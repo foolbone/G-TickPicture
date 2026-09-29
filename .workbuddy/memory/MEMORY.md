@@ -49,6 +49,17 @@ Flutter `D:\dev\flutter`；SDK `D:\dev\Android\SDK`；JDK21=AS jbr；doctor 全�
 ## 开放问题（需老板）
 真实清单/标签照片/作业记录；产品库「按组批量关联」。
 
+## 版本管理（2026-09-29 建立，仓库此前零 commit）
+- 规则在 `RELEASE.md`，变更记录在 `CHANGELOG.md`（Keep a Changelog 风格），发版唯一入口 `tools/release.ps1 -Bump patch|minor|major|none`。
+- 版本号 `MAJOR.MINOR.PATCH+BUILD`，**pubspec 是唯一真源**（`android/local.properties` 由构建生成，别手改别入库）。versionCode 严格递增。升位：修复=PATCH，新功能/性能优化=MINOR，schema 或交付格式不兼容=MAJOR，一次发布取最高档。
+- 六道门禁：analyze 无 issue / test 全绿 / 架构 PASS / build 成功**且核对产物时间戳** / CHANGELOG 有该版本条目 / 版本号已升。全部由脚本强制。
+- 已发布 tag **不可移动**；发错就升一位重发（Android 不允许降级安装）。
+- 签名密钥不入库：`keys/*.jks`、`android/key.properties`（含明文密码）均在 .gitignore。新机器发版需自备，见 RELEASE.md 第九节。
+- 首个 tag = **v0.7.0**（versionCode 6）。此后每次发版记得回填 CHANGELOG 的「真机验收」勾选。
+- ⚠️ 产物命名统一 `集刻-采集_v{versionName}_release.apk`；根目录遗留的 3 个 v0.6.0 APK（内容各不相同）是规则建立前的产物，待老板决定是否清理。
+
 ## 已固化技能
 `~/.workbuddy/skills/flutter-win-bootstrap/SKILL.md`
 `~/.workbuddy/skills/flutter-scroll-position-debug/SKILL.md`
+`~/.workbuddy/skills/flutter-perf-audit/SKILL.md`
+`~/.workbuddy/skills/flutter-release-automation/SKILL.md`
