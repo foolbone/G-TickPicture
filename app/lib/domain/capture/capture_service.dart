@@ -1,0 +1,96 @@
+import 'dart:async';
+
+/// 导入进度回调：`(已完成, 总数)`。
+///
+/// 加它的理由（2026-09-29 全 App 性能排查）：导入 N 张要复制 N 份原图，
+/// 现场选上百张时是几十秒的等待。没有进度，用户只看到"点了没反应"，
+/// 主观感受就是"卡死"——进度条不改变耗时，但改变"是否可信"。
+typedef ImportProgress = void Function(int done, int total);
+
+/// 采集服务 —— M2 实现见 `camera_capture_service.dart`。
+///
+/// 接口刻意**没有任何识别/建议相关的方法**。
+/// 理由：采集页是"零界面"的，一旦接口里出现"识别结果"，
+/// M4 就会顺手把 OCR 拖回采集流程里，那正是 v2.0 犯的错。
+///
+/// ┌─ 架构约束（tools/check_architecture.ps1 会强制）───────────┐
+/// │ 本文件所属目录 domain/capture/ 不得 import domain/suggest/ │
+/// │ 也就是说：采集流程在编译期就无法接触 OCR。                  │
+/// └───────────────────────────────────────────────────────────┘
+abstract interface class CaptureService {
+  /// 当前批次（capture_session）id。null 表示未在采集中。
+  String? get activeSessionId;
+
+  /// 本批次已拍张数。
+  int get sessionPhotoCount;
+
+  /// 张数变化流（UI 据此更新顶部数字与胶片条）。
+  Stream<int> get photoCountStream;
+
+  /// 开始一次采集。写入 capture_sessions(source=camera)。
+  ///
+  /// ⚠️ 若项目下已有**未结束**的批次，实现必须**续接**它而不是新开——
+  /// 这是 §8.2「息屏/来电/切后台自动暂停、回来自动续接同一批次」的落点。
+  Future<String> startSession(String projectId);
+
+  /// 快门：拍一张并落盘。
+  ///
+  /// 实现要求（§8.1）：快门到可再次拍摄 ≤ 400ms。
+  /// 做法：原图直写文件（含 flush），主线程只收路径；
+  /// 缩略图与尺寸异步回填，DB 单事务提交。
+  ///
+  /// 返回新照片的 id；相机未就绪或拍摄失败时返回空串。
+  Future<String> capture(String projectId);
+
+  /// 连拍：每 [intervalMs] 一张，共 [count] 张。
+  ///
+  /// 用 Stream 而不是 Future<List> 的理由：UI 要能一张一张地
+  /// 看到张数跳动 —— 那是现场唯一的反馈。
+  Stream<String> burst(String projectId, {int count, int intervalMs});
+
+  /// 切换前后摄。
+  Future<void> switchCamera();
+
+  /// 对焦/测光到预览坐标（0.0~1.0）。
+  Future<void> focusAt(double x, double y);
+
+  /// 设置曝光补偿（-4.0 ~ 4.0）。
+  Future<void> setExposureCompensation(double ev);
+
+  /// 相册导入：把选中的照片并入当前项目的"待整理池"。
+  ///
+  /// 它们会写成 `source = album` 的批次，与相机批次分列（审计可分）。
+  ///
+  /// [takenAts] 与 [filePaths] 按下标对齐的**拍摄时刻覆盖值**（可整体为 null）。
+  /// 微信导入必传：微信保存的图没有 EXIF，且旧链路只拿到临时副本的
+  /// 修改时间（=导入时刻），整批时间戳挤在同一两秒，排序与交付命名
+  /// 会失去真实先后（分组不受影响 —— 一批一组）。
+  /// 覆盖值为 null 的下标退回 EXIF → 文件修改时间的老路。
+  ///
+  /// [note] 批次备注（审计留痕用）。微信导入传「微信导入 N 张」，
+  /// 缺省为「相册导入 N 张」。
+  Future<int> importFromGallery(
+    String projectId,
+    List<String> filePaths, {
+    String? note,
+    List<DateTime?>? takenAts,
+    ImportProgress? onProgress,
+  });
+
+  /// 暂停当前批次（释放相机，保留 session 与计数）。
+  Future<void> pauseSession();
+
+  /// 结束当前批次。
+  Future<void> endSession();
+
+  /// 释放相机资源。离开采集页时调用。
+  Future<void> dispose();
+}
+
+/// 采集期被禁止的行为 —— 用注释固化，M2 实现时对照检查。
+///
+/// ❌ 不调用 OCR / 任何 SuggestService
+/// ❌ 不发起任何 HTTP 请求（包括 WebDAV 上传）
+/// ❌ 不弹任何 Dialog / SnackBar（唯一例外：存储空间不足）
+/// ❌ 不写 photo.item_id（归属属于整理阶段）
+/// ❌ 不在预览帧上做任何逐帧分析（耗电 + 发热 + 掉帧）

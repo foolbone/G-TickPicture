@@ -1,0 +1,54 @@
+# 项目：G-TickPicture（集刻-采集）
+
+## 定位
+仓库预检监装 Android 取证工具：按清单拍照 → 对应货品 → 打包交付。仅 Android（minSdk 26）免登录；Flutter 3.29.0/Dart 3.7.0 + Riverpod + go_router + drift；包名 `g_tick_picture`，applicationId `com.gtick.g_tick_picture`。规模：货品几百件×2张、作业1天、覆盖率≥80%。
+
+## 核心原则（v3.1 + M6/M7）
+- 三段式（采集→对应→交付）物理隔离；采集期零智能（禁 OCR/联网/弹窗）。
+- 归属 `itemId` 只能 AssignService 写；OCR 只落 `suggested_item_id`。部类/箱号与归属正交，OrganizeRepository 直接写。
+- **分组 = 按批次一组**（09-29 拍板）：一批 captureSession 整批一组不拆分，时序聚类/间隔/上限/开关全退场（grouping_service 已删）；5min 续接窗口定义「连续拍摄」边界；时间戳只服务排序与交付命名。
+- 原始文件永不改名；缺口不阻塞交付；措辞禁「现场未见」。已否决：先选货再拍、拍完即自动归档、按时序分组。
+- M6 采集三入口（相机/相册/微信）；预检按用户指定箱号（`carton` 列唯一依据）。M7 删除：项目软删+回收站。
+- 相册回存：只有 App 内拍的（source=camera）进 `Pictures/集刻-采集/<项目>`，导入照片再存=重复件。
+
+## 相册选择器（09-29 重写，取代 file_picker）
+- 原生 `GalleryBridge.kt`：`queryGalleryImages/queryGalleryBuckets/galleryThumb/readGalleryImages/galleryStatus`，MediaStore 直读。Dart 侧 `native_gallery_photo.dart` + `native_gallery_service.dart`（channel `gtick/gallery`）。
+- 导入链路：`runGalleryImport` → 原生 `readGalleryImages` 临时副本 + DATE_TAKEN → `importPaths(takenAts:...)`，结构上不可能把导入照片写回相册。
+- **SQL 铁律**：selection/sortOrder 列名一律用 SDK 常量拼（`DATE_TAKEN` 底层是 `datetaken`，裸写报 `Invalid token`）；排序只写「列+方向」——这台 vivo 连 LIMIT/OFFSET 都拒（`Invalid token LIMIT`），分页在 cursor 端做窗口（skip offset、收满 limit 即止），COALESCE→裸列三级降级。
+- **版本铁律**：`is_pending`/`BUCKET_DISPLAY_NAME` 是 API 29+ 列，8/9 须版本分支（DATA 路径推桶名）；分桶禁 GROUP BY hack，单列查询+内存计数。
+- **权限口径**：原生 `galleryStatus` 为准（Android 14 部分授权查询不报错只减行；partial=granted&&!full），UI 橙色横幅提示。
+- **错误可视化**：查询异常原样露出（`_BrokenStateBox`+重试/去设置），禁止把失败渲染成空态——三轮真机问题各一张截图锁死根因。
+- **底部贴边 UI 必查 SafeArea**：edgeToEdge 是常态（capture_page 离开时全局设置 + Android 15 强制），底部按钮不消费 bottom inset = 画在导航栏下面（三键导航 48dp 整块盖住）。排查口径：有 SafeArea 或 bottomNavigationBar 的页面安全。
+- **记忆/恢复滚动双雷**：①dispose 禁碰 `MediaQuery.of(context)`，行高等派生值在 didChangeDependencies 缓存成字段；②restore 必须 await 帧回调 + hasClients 重试，否则 jumpTo release 静默 no-op；③行高公式须与 GridView 布局严格一致。**位置记忆第二版**：存 MediaStore id（`gallery.last_viewed_id`）为主键+时间兜底；保存 clamp 到末行绝不丢（旧版滚到底直接 return=没存上）；恢复三阶段（已加载列表→翻页上限 30 页找 id→id 失效按时间退化）+ SnackBar 反馈 + restoreArmed 首次 _init 闸门（切相册/重试不恢复）。
+
+## 进度
+- M1~M7、P1~P7、M5.1 完成；M5 交付：平铺+CSV、极简 PDF。
+- 09-29 三项变更：位置记忆 V2（id 主键）/整理页箱号升第一主按钮（监装收进溢出菜单）/按批次一组，全链验证绿。
+- 待办：真机复测全部；WebDAV 同步；压测 1200 张/8h。
+
+## 环境
+Flutter `D:\dev\flutter`；SDK `D:\dev\Android\SDK`；JDK21=AS jbr；doctor 全绿。
+🔴 agent 跑 flutter 必走 `tools/run_unsandboxed.ps1`：签名 `-Command '"<exe>" <args>' -WorkingDirectory -OutFile(%TEMP%) -TimeoutSec`。`EXIT=` 行才权威（外层 exit code 会报假 failed），必须核对产物时间戳；输出 UTF-16LE 转码再读；Write-Host 被吞则落盘再 Read。analyze/test 前台；build 后台；构建中断 `gradlew --stop`；NDK 钉 27.0.12077973。
+
+## 工程铁律
+1. UI 禁 import `data/`；UI 需要的类型住 `domain/model/`；改 UI 必跑 check_architecture.ps1。
+2. 采集：NewPhoto 无归属；服务不持 BuildContext；缩略图降采样、列表只读缩略图；seq 跨批次连续；captureService autoDispose。
+3. Dart：表字段禁 `text`；enum 值禁与实例字段同名；drift 时间 int 毫秒；改表先 build_runner 再判 analyze；可变字段先落局部。
+4. confirmGroup 先写 assignments 再改 itemId；matcher 纠偏只留 O/I/L/S；先全角转半角再删分隔符。
+5. `Value.absent()`=跳过列、`Value(null)`=清空（撤销类必须 null）。
+6. 防并发排队不丢请求；「先删旧再写新」放主循环；同文件禁并行编辑。
+7. 交付：三堆一起遍历用 `plan.packagePhotos`；包内撞名加 `_2` 后缀，绝不覆盖。
+8. 后台成功≠命令成功，必须核对产物时间戳。
+9. `.ps1` 必须 UTF-8 BOM、禁 cp936 外字符（用 `[ OK ] [WARN] [FAIL]`）；验证一律用 powershell.exe 5.1。
+10. 测试用 `ProjectPaths` 覆写时 tearDown 顺序：先删目录→再解覆写→最后关库。
+11. productlib 前端：main.js 必须侧效应 import 全部特性模块；一个符号只在一处 export；跨层回调走 core 钩子注册表。
+12. 别信「0 项检查」的绿：新检查用探针验证真会失败；浏览器实跑监听 `Runtime.exceptionThrown`。
+13. **性能铁律（09-29 全 App 排查）**：①**导入路径绝不复制两遍** —— 原生临时目录放 `getExternalFilesDir(null)`（与 `ProjectPaths.filesRoot` 同根），Dart 侧 `rename` 移动，跨分区才回退 copy；②**批量查，别逐张查** —— MediaStore 逐张 query × 2N 是导入慢的隐形大头，用 `IN(...)` 分批 400；③**缩略图必须走原生** `PerfBridge.makeThumbs`（`inSampleSize` + RGB_565），`image` 包只能整图解码（实测 2.4MB 图 685ms/张）；④**重活过 `AsyncLimiter`**（并发按 `DeviceTier` 1/2/3，排队不丢）；⑤`build()` 里**禁同步 IO**（`existsSync`）与 O(n) 遍历，改缓存字段 + errorBuilder；⑥列表 `Image` 必给 `cacheWidth`；⑦耗时流程必须有进度（"没有进度"主观上等于卡死）。
+14. **滚动定位三铁律（相册选择器血的教训）**：①位置在**滚动中**记录（dispose 时 controller 已 detach，offset 读到 0 → 存成第一张）；②GridView 是懒构建 Sliver，`maxScrollExtent` ≪ 真实内容高，jumpTo 会被静默 clamp —— 必须**逼近式**跳转（跳→等帧→补页→再跳）；③行高公式须与 GridView 严格一致（padding 别算两遍）。改这类功能先写 widget 测试复现（mock MethodChannel + `SharedPreferences.setMockInitialValues`，等待信号用 SnackBar 而非"offset 稳定"）。
+
+## 开放问题（需老板）
+真实清单/标签照片/作业记录；产品库「按组批量关联」。
+
+## 已固化技能
+`~/.workbuddy/skills/flutter-win-bootstrap/SKILL.md`
+`~/.workbuddy/skills/flutter-scroll-position-debug/SKILL.md`

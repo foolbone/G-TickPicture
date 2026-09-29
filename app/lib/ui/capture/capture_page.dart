@@ -1,0 +1,1501 @@
+import 'dart:async';
+
+import 'package:camera/camera.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:permission_handler/permission_handler.dart';
+
+import '../../app/providers.dart';
+import '../../app/theme.dart';
+import '../../core/constants.dart';
+import '../../core/logger.dart';
+import '../../domain/capture/camera_capture_service.dart';
+import '../../domain/capture/camera_preferences.dart';
+import '../../domain/capture/capture_service.dart';
+import '../../domain/model/enums.dart';
+import '../../domain/model/project_summary.dart';
+import 'widgets/film_strip.dart';
+import 'widgets/frame_overlay.dart';
+import 'widgets/shutter_button.dart';
+
+/// P4 · 采集页 —— 全屏相机，**界面元素只有三个**（§4.3）。
+///
+/// ═══════════════════════════════════════════════════════════════
+/// 这一页的全部设计目标：**不干扰。**
+/// ═══════════════════════════════════════════════════════════════
+///
+/// 反面清单（这一页**不允许**出现的东西）：
+///   ✗ 「识别中…」「已归档」「置信度」「候选列表」
+///   ✗ 任何与"这张照片属于哪个货品"有关的元素
+///   ✗ 任何 loading 转圈（写盘提示只允许是一圈细弧）
+///   ✗ 任何 SnackBar / Dialog（唯一例外：存储不足、写盘失败）
+///
+/// 三条禁令（§5.2）在本页的落点：
+///   ① 禁 OCR —— 本文件不 import domain/suggest/（架构校验会验）
+///   ② 禁网络 —— 本文件不发起任何请求
+///   ③ 禁弹窗 —— 只保留两个**允许**的提示（见 _showBlocker）
+class CapturePage extends ConsumerStatefulWidget {
+  const CapturePage({super.key, required this.projectId, this.summary});
+
+  final String projectId;
+
+  /// 从工作台带过来的摘要（用于"还没导入清单"的轻微提示）。
+  final ProjectSummary? summary;
+
+  @override
+  ConsumerState<CapturePage> createState() => _CapturePageState();
+}
+
+class _CapturePageState extends ConsumerState<CapturePage>
+    with WidgetsBindingObserver {
+  CaptureService? _svc;
+  CameraCaptureService? _camera;
+
+  var _phase = _Phase.init;
+  String? _blocker; // 唯一允许的两种打断：存储不足 / 写盘失败
+  var _bursting = false;
+  Offset? _reticle;
+  var _readyShots = 0; // 首张之前的快门次数（用于"准备中"文案）
+  var _sessionStartedAt = DateTime.now();
+
+  // ── 相机控制面状态（09-26 老板诉求：变焦/画幅/闪光/网格）──
+  FlashMode _flash = FlashMode.off;
+  CameraAspectRatio _aspect = CameraAspectRatio.ratio4_3;
+  var _grid = false;
+  var _zoom = 1.0;
+  var _maxZoom = 1.0;
+  List<double> _zoomSteps = const [1.0];
+  double? _pinchBase; // 捏合起点时的倍率
+  bool _switching = false; // 正在重建控制器（切画幅）
+  String? _hudText; // 临时提示（倍率/闪光/画幅），一抬手就淡出
+  Timer? _hudTimer;
+
+  /// 拍照指引条是否可见（老板 09-27 诉求）。
+  ///
+  /// 默认可见，可随手关掉。关掉只是本次进页生效 —— 下次进来还会出现，
+  /// 因为"这张该拍什么"是每次作业都要对齐的一件事，不该被永久关掉。
+  var _guideVisible = true;
+
+  StreamSubscription<int>? _countSub;
+  StreamSubscription<String>? _shotSub;
+  var _sessionCount = 0;
+  List<FilmFrame> _frames = const [];
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    // 采集期锁竖屏：横屏会让单手快门的位置变化，现场不需要。
+    SystemChrome.setPreferredOrientations([
+      DeviceOrientation.portraitUp,
+    ]);
+    SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersiveSticky);
+    unawaited(_boot());
+  }
+
+  @override
+  void dispose() {
+    _hudTimer?.cancel();
+    _countSub?.cancel();
+    _shotSub?.cancel();
+    WidgetsBinding.instance.removeObserver(this);
+    SystemChrome.setPreferredOrientations(DeviceOrientation.values);
+    SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
+    // 相机释放必须 await 到底，否则下次进入会拿到"被占用"
+    unawaited(_camera?.dispose() ?? Future<void>.value());
+    super.dispose();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    // §8.2「息屏 / 来电 / 切后台」：暂停预览，**保留 session 与计数**。
+    // 回来时 resume 同一批次 —— 这是"进度不丢"的关键。
+    switch (state) {
+      case AppLifecycleState.inactive:
+      case AppLifecycleState.paused:
+      case AppLifecycleState.hidden:
+        unawaited(_svc?.pauseSession());
+      case AppLifecycleState.resumed:
+        unawaited(_resume());
+      case AppLifecycleState.detached:
+        break;
+    }
+  }
+
+  // ─────────────────────────────────────────────────────────
+  // 启动
+  // ─────────────────────────────────────────────────────────
+
+  Future<void> _boot() async {
+    setState(() => _phase = _Phase.permission);
+
+    // 权限：只在真正需要时才申请（§8.3）。
+    // CAMERA 是必需项；没有它这一页无法工作。
+    final cam = await Permission.camera.request();
+    if (!cam.isGranted) {
+      setState(() {
+        _phase = _Phase.denied;
+      });
+      return;
+    }
+
+    // 存储预检（§8.2）—— 采集前算，不是写失败才说。
+    // 查不到空间时保持沉默（StorageAudit.unknown）。
+    setState(() => _phase = _Phase.preflight);
+    final audit = await ref.read(storageAuditProvider(widget.projectId).future);
+    if (!audit.enough) {
+      setState(() {
+        _phase = _Phase.blocked;
+        _blocker = 'storage';
+      });
+      return;
+    }
+
+    // 相机初始化 —— §8.1「冷启动到可拍摄 ≤ 2.0s」的主要成本
+    setState(() => _phase = _Phase.camera);
+    try {
+      // 直接构造而不是走 captureServiceProvider：本页自己管理生命周期
+      // （boot 失败/退出时要 await 释放相机），autoDispose provider 需要
+      // 持续 watch 才保活。依赖一件不少 ——
+      // gallery：相册镜像（此前这里漏传导致镜像没生效，09-26 修复）；
+      // prefs：画幅/闪光偏好。
+      final svc = CameraCaptureService(
+        ref.read(captureRepositoryProvider),
+        gallery: ref.read(galleryServiceProvider),
+        prefs: ref.read(cameraPreferencesProvider),
+      );
+      await svc.initialize();
+      if (!mounted) {
+        await svc.dispose();
+        return;
+      }
+      _camera = svc;
+      _svc = svc;
+
+      _countSub = svc.photoCountStream.listen((n) {
+        if (mounted) setState(() => _sessionCount = n);
+      });
+      _shotSub = svc.lastShotStream.listen((_) => unawaited(_refreshFrames()));
+
+      // 续接或新开批次
+      await svc.startSession(widget.projectId);
+      _sessionStartedAt = DateTime.now();
+
+      // 相机控制面初始状态：网格来自偏好，其余从服务同步
+      // （initialize 时服务已把画幅/闪光从偏好里读出来并应用）。
+      var grid = false;
+      try {
+        grid = await ref.read(cameraPreferencesProvider).gridLines();
+      } catch (_) {}
+      if (!mounted) return;
+      setState(() {
+        _grid = grid;
+        _flash = svc.flashMode;
+        _aspect = svc.aspectRatio;
+        _zoom = svc.zoom;
+        _maxZoom = svc.maxZoom;
+        _zoomSteps = CameraCaptureService.zoomStepsFor(svc.minZoom, svc.maxZoom);
+        _phase = _Phase.ready;
+      });
+      // 首帧之后把最近几张读出来（胶片条），**不阻塞首屏**
+      unawaited(_refreshFrames());
+    } on CameraException catch (e) {
+      Log.e('CapturePage', 'camera boot failed: ${e.code}');
+      if (!mounted) return;
+      setState(() {
+        _phase = _Phase.blocked;
+        // §8.2「相机被其他 APP 占用」→ 给重试，已拍内容不受影响
+        _blocker = 'camera';
+      });
+    } catch (e) {
+      Log.e('CapturePage', 'boot failed', e);
+      if (!mounted) return;
+      setState(() {
+        _phase = _Phase.blocked;
+        _blocker = 'camera';
+      });
+    }
+  }
+
+  Future<void> _resume() async {
+    final c = _camera;
+    if (c == null) return;
+    try {
+      final ctrl = c.controller;
+      if (ctrl != null && !ctrl.value.isInitialized) {
+        await c.initialize();
+      } else {
+        await ctrl?.resumePreview();
+      }
+    } catch (e) {
+      Log.w('CapturePage', 'resume failed: $e');
+    }
+  }
+
+  Future<void> _refreshFrames() async {
+    try {
+      final rows = await ref
+          .read(captureRepositoryProvider)
+          .watchLatestThumbs(widget.projectId, limit: 5)
+          .first;
+      if (!mounted) return;
+      setState(() {
+        _frames = rows
+            .map((p) => FilmFrame(photoId: p.id, thumbPath: p.thumbPath))
+            .toList();
+      });
+    } catch (e) {
+      Log.d('CapturePage', 'refreshFrames: $e');
+    }
+  }
+
+  // ─────────────────────────────────────────────────────────
+  // 交互
+  // ─────────────────────────────────────────────────────────
+
+  Future<void> _onShutter() async {
+    final svc = _svc;
+    if (svc == null || _phase != _Phase.ready) return;
+    HapticFeedback.lightImpact();
+    _readyShots++;
+
+    try {
+      final id = await svc.capture(widget.projectId);
+      if (id.isEmpty) {
+        // 相机偶发失败（对焦未完成等）—— 静默，不打扰。
+        Log.d('CapturePage', 'capture returned empty');
+      }
+    } catch (e) {
+      // §8.2「采集过程中真的写失败」→ 暂停采集（少数允许打断的情况）
+      if (mounted) {
+        setState(() {
+          _phase = _Phase.blocked;
+          _blocker = 'write';
+        });
+      }
+    }
+  }
+
+  void _onBurstStart() {
+    final svc = _svc;
+    if (svc == null || _phase != _Phase.ready) return;
+    setState(() => _bursting = true);
+    HapticFeedback.mediumImpact();
+
+    // 长按连拍：松手即停（用一个可取消的订阅）
+    _burstSub?.cancel();
+    _burstSub = svc
+        .burst(
+          widget.projectId,
+          count: AppConst.burstMaxPhotos,
+          intervalMs: AppConst.burstIntervalMs,
+        )
+        .listen(
+          (_) {},
+          onError: (Object e) => Log.w('CapturePage', 'burst: $e'),
+          cancelOnError: false,
+        );
+  }
+
+  StreamSubscription<String>? _burstSub;
+
+  void _onBurstEnd() {
+    _burstSub?.cancel();
+    _burstSub = null;
+    if (mounted) setState(() => _bursting = false);
+  }
+
+  Future<void> _onTapPreview(TapDownDetails d) async {
+    final svc = _svc;
+    final box = context.findRenderObject() as RenderBox?;
+    if (svc == null || box == null) return;
+    final size = box.size;
+    final x = (d.localPosition.dx / size.width).clamp(0.0, 1.0);
+    final y = (d.localPosition.dy / size.height).clamp(0.0, 1.0);
+
+    setState(() => _reticle = Offset(x, y));
+    await svc.focusAt(x, y);
+
+    // 指示方块自动消失
+    await Future<void>.delayed(const Duration(milliseconds: 820));
+    if (mounted) setState(() => _reticle = null);
+  }
+
+  Future<void> _onFinish() async {
+    HapticFeedback.mediumImpact();
+    await _svc?.endSession();
+    if (mounted) Navigator.of(context).pop();
+  }
+
+  // ─────────────────────────────────────────────────────────
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      backgroundColor: Colors.black,
+      body: switch (_phase) {
+        _Phase.denied => _buildDenied(),
+        _Phase.blocked => _buildBlocked(),
+        _ => _buildCamera(),
+      },
+    );
+  }
+
+  // ── 相机界面：三样元素 ────────────────────────────────────
+  Widget _buildCamera() {
+    final ctrl = _camera?.controller;
+
+    return Stack(
+      fit: StackFit.expand,
+      children: [
+        // 预览（点击对焦 + 双指变焦）。切画幅重建控制器期间先收黑，
+        // 避免 CameraPreview 拿着已 dispose 的控制器绘制。
+        if (_switching)
+          const ColoredBox(color: Colors.black)
+        else
+          GestureDetector(
+            behavior: HitTestBehavior.opaque,
+            onTapDown: _phase == _Phase.ready ? _onTapPreview : null,
+            onScaleStart: _phase == _Phase.ready ? _onScaleStart : null,
+            onScaleUpdate: _phase == _Phase.ready ? _onScaleUpdate : null,
+            onScaleEnd: _phase == _Phase.ready ? _onScaleEnd : null,
+            child: _buildPreview(ctrl),
+          ),
+
+        // 取景框
+        if (!_switching && (_phase == _Phase.ready || _phase == _Phase.camera))
+          FrameOverlay(visible: !_bursting, grid: _grid),
+
+        // 对焦指示
+        if (!_switching && _reticle != null) FocusReticle(offset: _reticle!),
+
+        // 变焦档位（右侧竖排；镜头不支持变焦或只有一个可用档时不出现）
+        if (!_switching &&
+            _phase == _Phase.ready &&
+            _maxZoom > 1.05 &&
+            _zoomSteps.length > 1)
+          Positioned(
+            right: 10,
+            top: 0,
+            bottom: 240,
+            child: Center(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  for (final step in _zoomSteps.reversed)
+                    _ZoomStepButton(
+                      label: '${_zoomStepLabel(step)}x',
+                      active: (_zoom - step).abs() < 0.05,
+                      onTap: () => unawaited(_applyZoomStep(step)),
+                    ),
+                ],
+              ),
+            ),
+          ),
+
+        // 拍照指引（老板 09-27 诉求：采集界面要有拍照指引 + 照片要求说明）。
+        //
+        // 位置压在顶部条下方、HUD 上方 —— 三者互不遮挡：
+        // 指引常驻（一句话），HUD 是瞬时的操作反馈，取景优先不被破坏。
+        // 可随手关掉（_guideVisible），关掉后本页只剩快门。
+        if (_phase == _Phase.ready && _guideVisible)
+          Positioned(
+            top: 64,
+            left: 12,
+            right: 12,
+            child: _ShootingGuideBar(
+              onOpenRequirements: _openPhotoRequirements,
+              onDismiss: () => setState(() => _guideVisible = false),
+            ),
+          ),
+
+        // 临时提示（倍率 / 闪光 / 画幅）：一抬手就淡出，不驻留
+        if (_hudText != null)
+          Positioned(
+            top: 112,
+            left: 0,
+            right: 0,
+            child: Center(
+              child: _GlassChip(
+                child: Text(
+                  _hudText!,
+                  style: const TextStyle(
+                    color: Colors.white,
+                    fontSize: 13,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+              ),
+            ),
+          ),
+
+        // 顶部：返回 + 张数 + 时长 + 闪光 + 相机设置
+        Positioned(
+          top: 0,
+          left: 0,
+          right: 0,
+          child: SafeArea(child: _buildTopBar()),
+        ),
+
+        // 底部：胶片条 + 快门 + 结束
+        Positioned(
+          left: 0,
+          right: 0,
+          bottom: 0,
+          child: SafeArea(child: _buildBottomBar()),
+        ),
+
+        // 初始化遮罩（只在准备阶段出现，且不含任何进度文案以外的信息）
+        if (_phase != _Phase.ready) _buildPreparingOverlay(),
+      ],
+    );
+  }
+
+  Widget _buildPreview(CameraController? ctrl) {
+    if (ctrl == null || !ctrl.value.isInitialized) {
+      return const ColoredBox(color: Colors.black);
+    }
+    return SizedBox.expand(
+      child: FittedBox(
+        fit: BoxFit.cover,
+        child: SizedBox(
+          width: ctrl.value.previewSize?.height ?? 1,
+          height: ctrl.value.previewSize?.width ?? 1,
+          child: CameraPreview(ctrl),
+        ),
+      ),
+    );
+  }
+
+  /// 顶部只有三样：返回、张数、时长（§4.3 的"顶部只有张数+时长"）。
+  Widget _buildTopBar() {
+    final elapsed = DateTime.now().difference(_sessionStartedAt);
+
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(8, 8, 12, 8),
+      child: Row(
+        children: [
+          _GlassIconButton(
+            icon: Icons.arrow_back_ios_new,
+            onTap: _onFinish,
+          ),
+          const SizedBox(width: 6),
+          // 张数 —— 最有存在感的一个数字，也是唯一的"成就感"来源
+          _GlassChip(
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                const Icon(Icons.photo_camera, size: 14, color: Colors.white),
+                const SizedBox(width: 6),
+                Text(
+                  '$_sessionCount',
+                  style: const TextStyle(
+                    color: Colors.white,
+                    fontSize: 16,
+                    fontWeight: FontWeight.w800,
+                    fontFeatures: [FontFeature.tabularFigures()],
+                  ),
+                ),
+                const SizedBox(width: 4),
+                const Text(
+                  '张',
+                  style: TextStyle(color: Color(0xCCFFFFFF), fontSize: 11.5),
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(width: 8),
+          if (_bursting)
+            const _GlassChip(
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Icon(Icons.burst_mode, size: 14, color: Colors.white),
+                  SizedBox(width: 4),
+                  Text(
+                    '连拍中',
+                    style: TextStyle(
+                      color: Colors.white,
+                      fontSize: 11.5,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                ],
+              ),
+            )
+          else
+            _GlassChip(
+              child: Text(
+                _fmtElapsed(elapsed),
+                style: const TextStyle(
+                  color: Color(0xCCFFFFFF),
+                  fontSize: 11.5,
+                  fontFeatures: [FontFeature.tabularFigures()],
+                ),
+              ),
+            ),
+          const Spacer(),
+          // 闪光 + 相机设置（09-26 老板诉求「变焦/画幅/提高照片质量」）。
+          // 克制：只有两颗小钮，面板里也只放「画幅/网格线」两个真正
+          // 影响拍摄的选项 —— 识别/归属相关入口仍然禁止出现在采集期（§5.2）。
+          _GlassIconButton(
+            icon: switch (_flash) {
+              FlashMode.off => Icons.flash_off,
+              FlashMode.auto => Icons.flash_auto,
+              _ => Icons.flash_on,
+            },
+            onTap: _phase == _Phase.ready ? _cycleFlash : null,
+            compact: true,
+          ),
+          const SizedBox(width: 8),
+          _GlassIconButton(
+            icon: Icons.tune,
+            onTap: _phase == _Phase.ready ? _openCameraSettings : null,
+            compact: true,
+          ),
+        ],
+      ),
+    );
+  }
+
+  /// 底部：胶片条（左）+ 相册钮 + 快门（中）+ 结束（右）。
+  Widget _buildBottomBar() {
+    final ready = _phase == _Phase.ready;
+
+    return Container(
+      padding: const EdgeInsets.fromLTRB(16, 12, 16, 18),
+      decoration: const BoxDecoration(
+        gradient: LinearGradient(
+          begin: Alignment.topCenter,
+          end: Alignment.bottomCenter,
+          colors: [Color(0x00000000), Color(0x99000000)],
+        ),
+      ),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          // 胶片条
+          if (_frames.isNotEmpty)
+            Padding(
+              padding: const EdgeInsets.only(bottom: 14),
+              child: FilmStrip(items: _frames),
+            ),
+          Row(
+            crossAxisAlignment: CrossAxisAlignment.center,
+            children: [
+              // ── 导入入口已移走（老板 09-27 拍板）──
+              // 从相册导入 / 微信导入 现在并排在**采集 Tab** 上，
+              // 与「进入全屏相机」同一级。这一页只留快门。
+              // 理由：举着手机取景时，"选文件"的操作会挡住画面，
+              // 也会让人在现场犹豫"现在该拍还是该导"。
+              const Spacer(),
+              ShutterButton(
+                enabled: ready,
+                busy: _bursting,
+                onTap: _onShutter,
+                onLongPressStart: _onBurstStart,
+                onLongPressEnd: _onBurstEnd,
+                onSwitchCamera: () => unawaited(_onSwitchCamera()),
+              ),
+              const Spacer(),
+              // 曝光补偿：左右两个小钮。不做滑杆 —— 滑杆要看着调。
+              Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  _GlassIconButton(
+                    icon: Icons.exposure_plus_1,
+                    onTap: ready ? () => _nudgeExposure(0.5) : null,
+                    compact: true,
+                  ),
+                  const SizedBox(height: 8),
+                  _GlassIconButton(
+                    icon: Icons.exposure_minus_1,
+                    onTap: ready ? () => _nudgeExposure(-0.5) : null,
+                    compact: true,
+                  ),
+                ],
+              ),
+            ],
+          ),
+          const SizedBox(height: 12),
+          Row(
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: [
+              HoldToFinishButton(onFinish: _onFinish),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+
+  Future<void> _nudgeExposure(double d) async {
+    final svc = _svc;
+    if (svc is! CameraCaptureService) return;
+    final next = (svc.exposure + d).clamp(-4.0, 4.0);
+    await svc.setExposureCompensation(next);
+    if (mounted) setState(() {});
+  }
+
+  // ── 变焦（双指捏合 + 档位按钮）──────────────────────────
+
+  void _onScaleStart(ScaleStartDetails d) {
+    if (d.pointerCount < 2) return;
+    _pinchBase = _camera?.zoom;
+  }
+
+  void _onScaleUpdate(ScaleUpdateDetails d) {
+    // 只认双指：单指拖动是误触，不是变焦。
+    if (d.pointerCount < 2 || _pinchBase == null) return;
+    final svc = _camera;
+    if (svc == null || _switching) return;
+    unawaited(svc.setZoom(_pinchBase! * d.scale));
+    _showHud('${svc.zoom.toStringAsFixed(1)}x');
+    if (mounted) setState(() => _zoom = svc.zoom);
+  }
+
+  void _onScaleEnd(ScaleEndDetails d) {
+    _pinchBase = null;
+    _scheduleHudHide();
+  }
+
+  Future<void> _applyZoomStep(double step) async {
+    final svc = _camera;
+    if (svc == null || _switching) return;
+    HapticFeedback.selectionClick();
+    await svc.setZoom(step);
+    _showHud('${svc.zoom.toStringAsFixed(1)}x');
+    if (mounted) setState(() => _zoom = svc.zoom);
+  }
+
+  // ── 闪光 / 切镜头 / 设置面板 ──────────────────────────────
+
+  Future<void> _cycleFlash() async {
+    final svc = _camera;
+    if (svc == null || _switching) return;
+    final next = switch (svc.flashMode) {
+      FlashMode.off => FlashMode.auto,
+      FlashMode.auto => FlashMode.torch,
+      _ => FlashMode.off,
+    };
+    HapticFeedback.selectionClick();
+    await svc.setFlashMode(next);
+    _showHud(switch (next) {
+      FlashMode.off => '闪光灯 关',
+      FlashMode.auto => '闪光灯 自动',
+      _ => '闪光灯 常亮',
+    });
+    if (mounted) setState(() => _flash = next);
+  }
+
+  Future<void> _onSwitchCamera() async {
+    final svc = _camera;
+    if (svc == null || _switching) return;
+    await svc.switchCamera();
+    if (!mounted) return;
+    // 换镜头后变焦范围可能不同（广角/长焦），重算档位（服务已回 1x）
+    setState(() {
+      _zoom = svc.zoom;
+      _maxZoom = svc.maxZoom;
+      _zoomSteps = CameraCaptureService.zoomStepsFor(svc.minZoom, svc.maxZoom);
+    });
+  }
+
+  Future<void> _openCameraSettings() async {
+    if (_switching) return;
+    await showModalBottomSheet<void>(
+      context: context,
+      backgroundColor: Colors.transparent,
+      builder: (_) => _CameraSettingsSheet(
+        aspect: _aspect,
+        grid: _grid,
+        onGridChanged: _setGrid,
+        onAspectSelected: _onAspectRatioSelected,
+      ),
+    );
+  }
+
+  Future<void> _setGrid(bool value) async {
+    try {
+      await ref.read(cameraPreferencesProvider).setGridLines(value);
+    } catch (_) {}
+    if (mounted) setState(() => _grid = value);
+  }
+
+  /// 设置面板选了新画幅：先收面板 → 全屏提示 → 重建控制器。
+  Future<void> _onAspectRatioSelected(CameraAspectRatio ratio) async {
+    final svc = _camera;
+    if (svc == null || _switching || ratio == _aspect) return;
+    Navigator.of(context).pop();
+    setState(() {
+      _switching = true;
+      _hudText = '正在切换画幅…';
+    });
+    try {
+      await svc.setAspectRatio(ratio);
+      if (!mounted) return;
+      setState(() {
+        _aspect = ratio;
+        _zoom = svc.zoom;
+        _maxZoom = svc.maxZoom;
+        _zoomSteps = CameraCaptureService.zoomStepsFor(svc.minZoom, svc.maxZoom);
+        _switching = false;
+        _hudText = '已切换为 ${ratio.label}';
+      });
+      _scheduleHudHide();
+    } catch (e) {
+      Log.e('CapturePage', 'aspect switch failed: $e');
+      if (!mounted) return;
+      // 服务内部已做过一次兜底重开；到这里说明两次都失败，
+      // 相机大概率被占用 —— 提示后仍允许返回/重试拍摄。
+      setState(() {
+        _switching = false;
+        _hudText = '画幅切换失败';
+      });
+      _scheduleHudHide();
+    }
+  }
+
+  void _showHud(String text) {
+    _hudTimer?.cancel();
+    if (mounted) setState(() => _hudText = text);
+  }
+
+  void _scheduleHudHide() {
+    _hudTimer?.cancel();
+    _hudTimer = Timer(const Duration(milliseconds: 900), () {
+      if (mounted) setState(() => _hudText = null);
+    });
+  }
+
+  /// 档位文本：整数倍率不带小数点（1x / 2x / 5x）。
+  String _zoomStepLabel(double step) => step == step.roundToDouble()
+      ? step.toInt().toString()
+      : step.toStringAsFixed(1);
+
+  /// 打开「照片要求说明」（老板 09-27 诉求：采集界面要有照片要求说明）。
+  ///
+  /// 用底部弹层而不是 AlertDialog：单手可读、往下滑就走，
+  /// 不会像对话框那样把取景整个盖住还要找按钮。
+  ///
+  /// ⚠️ 「采集期禁弹窗」禁的是**系统主动打断**（"识别中""已归档"之类）。
+  ///    这里是用户自己点开的说明，属于用户发起的动作，不违反该纪律。
+  Future<void> _openPhotoRequirements() async {
+    await showModalBottomSheet<void>(
+      context: context,
+      backgroundColor: Colors.transparent,
+      isScrollControlled: true,
+      builder: (ctx) => const _PhotoRequirementsSheet(),
+    );
+  }
+
+  // ── 准备中（不带任何"识别"字样）──────────────────────────
+  Widget _buildPreparingOverlay() {
+    final text = switch (_phase) {
+      _Phase.permission => '正在申请相机权限…',
+      _Phase.preflight => '正在检查存储空间…',
+      _Phase.camera => '正在启动相机…',
+      _ => '',
+    };
+    return ColoredBox(
+      color: Colors.black87,
+      child: Center(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            const SizedBox(
+              width: 26,
+              height: 26,
+              child: CircularProgressIndicator(strokeWidth: 2, color: Colors.white70),
+            ),
+            const SizedBox(height: 14),
+            Text(
+              text,
+              style: const TextStyle(color: Colors.white70, fontSize: 13.5),
+            ),
+            if (_readyShots == 0 && _phase == _Phase.camera) ...[
+              const SizedBox(height: 6),
+              const Text(
+                '首次启动约 1~2 秒',
+                style: TextStyle(color: Colors.white38, fontSize: 11.5),
+              ),
+            ],
+          ],
+        ),
+      ),
+    );
+  }
+
+  // ── 权限被拒 ──────────────────────────────────────────────
+  Widget _buildDenied() {
+    return _BlockerScaffold(
+      icon: Icons.no_photography_outlined,
+      title: '需要相机权限',
+      body: '拍照是这个工具的核心功能，没有相机权限就无法工作。\n'
+          '请在系统设置里允许「相机」权限后重试。',
+      primaryLabel: '去设置',
+      onPrimary: () async {
+        await openAppSettings();
+        if (mounted) setState(() => _phase = _Phase.init);
+        unawaited(_boot());
+      },
+      secondaryLabel: '返回',
+      onSecondary: () => Navigator.of(context).pop(),
+    );
+  }
+
+  // ── 打断：只允许这两种（§8.2）─────────────────────────────
+  Widget _buildBlocked() {
+    if (_blocker == 'storage') {
+      return _BlockerScaffold(
+        icon: Icons.sd_card_alert_outlined,
+        title: '存储空间不足',
+        body: '已拍的照片都安全保存在本机。\n'
+            '建议先到「交付」生成一次包并上传/分享，或清理空间后再继续拍摄。',
+        secondaryLabel: '返回',
+        onSecondary: () => Navigator.of(context).pop(),
+      );
+    }
+    if (_blocker == 'write') {
+      return _BlockerScaffold(
+        icon: Icons.error_outline,
+        title: '照片写入失败',
+        body: '已拍的内容没有丢失，采集已暂停。\n'
+            '请检查存储空间是否耗尽，然后重试。',
+        primaryLabel: '重试',
+        onPrimary: () {
+          setState(() => _phase = _Phase.init);
+          unawaited(_boot());
+        },
+        secondaryLabel: '返回',
+        onSecondary: () => Navigator.of(context).pop(),
+      );
+    }
+    // 相机被占用 / 初始化失败
+    return _BlockerScaffold(
+      icon: Icons.videocam_off_outlined,
+      title: '相机无法启动',
+      body: '可能是其他应用正在使用相机。\n'
+          '请关闭其他相机类应用后重试。已拍的照片不受影响。',
+      primaryLabel: '重试',
+      onPrimary: () {
+        setState(() => _phase = _Phase.init);
+        unawaited(_boot());
+      },
+      secondaryLabel: '返回',
+      onSecondary: () => Navigator.of(context).pop(),
+    );
+  }
+
+  static String _fmtElapsed(Duration d) {
+    final h = d.inHours;
+    final m = d.inMinutes % 60;
+    final s = d.inSeconds % 60;
+    String two(int v) => v.toString().padLeft(2, '0');
+    return h > 0 ? '${two(h)}:${two(m)}:${two(s)}' : '${two(m)}:${two(s)}';
+  }
+}
+
+// ═══════════════════════════════════════════════════════════════
+// 内部组件
+// ═══════════════════════════════════════════════════════════════
+
+enum _Phase { init, permission, preflight, camera, ready, denied, blocked }
+
+class _GlassChip extends StatelessWidget {
+  const _GlassChip({required this.child});
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+      decoration: BoxDecoration(
+        color: Colors.black.withValues(alpha: 0.34),
+        borderRadius: BorderRadius.circular(15),
+        border: Border.all(color: Colors.white.withValues(alpha: 0.18)),
+      ),
+      child: child,
+    );
+  }
+}
+
+class _GlassIconButton extends StatelessWidget {
+  const _GlassIconButton({
+    required this.icon,
+    this.onTap,
+    this.compact = false,
+  });
+
+  final IconData icon;
+  final VoidCallback? onTap;
+  final bool compact;
+
+  @override
+  Widget build(BuildContext context) {
+    final side = compact ? 42.0 : AppTheme.minTapTarget;
+    return InkWell(
+      onTap: onTap,
+      customBorder: const CircleBorder(),
+      child: Container(
+        width: side,
+        height: side,
+        decoration: BoxDecoration(
+          shape: BoxShape.circle,
+          color: Colors.black.withValues(alpha: 0.34),
+          border: Border.all(color: Colors.white.withValues(alpha: 0.2)),
+        ),
+        child: Icon(
+          icon,
+          size: compact ? 19 : 21,
+          color: Colors.white.withValues(alpha: onTap == null ? 0.32 : 0.94),
+        ),
+      ),
+    );
+  }
+}
+
+/// 打断页（§8.2）。
+///
+/// 这是采集页**唯一允许的"对话框"**，而且它不是 Dialog ——
+/// 它是替换整个界面的全屏页，因为现场的一秒钟都不该被浮层遮挡取景。
+class _BlockerScaffold extends StatelessWidget {
+  const _BlockerScaffold({
+    required this.icon,
+    required this.title,
+    required this.body,
+    this.primaryLabel,
+    this.onPrimary,
+    this.secondaryLabel,
+    this.onSecondary,
+  });
+
+  final IconData icon;
+  final String title;
+  final String body;
+  final String? primaryLabel;
+  final VoidCallback? onPrimary;
+  final String? secondaryLabel;
+  final VoidCallback? onSecondary;
+
+  @override
+  Widget build(BuildContext context) {
+    return SafeArea(
+      child: Padding(
+        padding: const EdgeInsets.all(26),
+        child: Column(
+          mainAxisAlignment: MainAxisAlignment.center,
+          children: [
+            Icon(icon, size: 46, color: AppTheme.amber),
+            const SizedBox(height: 16),
+            Text(
+              title,
+              textAlign: TextAlign.center,
+              style: const TextStyle(
+                color: Colors.white,
+                fontSize: 18,
+                fontWeight: FontWeight.w700,
+              ),
+            ),
+            const SizedBox(height: 10),
+            Text(
+              body,
+              textAlign: TextAlign.center,
+              style: const TextStyle(
+                color: Color(0xCCFFFFFF),
+                fontSize: 13.5,
+                height: 1.7,
+              ),
+            ),
+            const SizedBox(height: 22),
+            if (primaryLabel != null)
+              FilledButton(
+                onPressed: onPrimary,
+                style: FilledButton.styleFrom(
+                  backgroundColor: AppTheme.accent,
+                  minimumSize: const Size(160, AppTheme.minTapTarget),
+                ),
+                child: Text(primaryLabel!),
+              ),
+            if (secondaryLabel != null) ...[
+              const SizedBox(height: 8),
+              TextButton(
+                onPressed: onSecondary,
+                child: Text(
+                  secondaryLabel!,
+                  style: const TextStyle(color: Color(0xAAFFFFFF)),
+                ),
+              ),
+            ],
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+/// 采集期的批次类型（相册导入提示用）。
+extension CaptureSourceLabel on CaptureSource {
+  String get captureLabel => switch (this) {
+        CaptureSource.camera => '现场拍摄',
+        CaptureSource.album => '相册导入',
+      };
+}
+
+/// 变焦档位按钮（右侧竖排小圆钮，46 ≥ 44 最小触控）。
+class _ZoomStepButton extends StatelessWidget {
+  const _ZoomStepButton({
+    required this.label,
+    required this.active,
+    required this.onTap,
+  });
+
+  final String label;
+  final bool active;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 10),
+      child: InkWell(
+        onTap: onTap,
+        customBorder: const CircleBorder(),
+        child: Container(
+          width: 46,
+          height: 46,
+          decoration: BoxDecoration(
+            shape: BoxShape.circle,
+            color: active
+                ? AppTheme.accent.withValues(alpha: 0.9)
+                : Colors.black.withValues(alpha: 0.38),
+            border: Border.all(
+              color:
+                  active ? Colors.white : Colors.white.withValues(alpha: 0.3),
+              width: active ? 1.6 : 1,
+            ),
+          ),
+          child: Center(
+            child: Text(
+              label,
+              style: TextStyle(
+                color: Colors.white,
+                fontSize: 12.5,
+                fontWeight: active ? FontWeight.w800 : FontWeight.w600,
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// 相机设置面板（09-26）：只有「画幅 / 网格线」两样。
+///
+/// 闪光不在面板里 —— 它是拍摄中的高频动作，放顶栏一键循环。
+/// 选画幅后立即关面板，由页面全屏提示重建进度（控制器先关后开，
+/// 约几百毫秒）；网格线即时生效并落偏好。
+class _CameraSettingsSheet extends StatelessWidget {
+  const _CameraSettingsSheet({
+    required this.aspect,
+    required this.grid,
+    required this.onGridChanged,
+    required this.onAspectSelected,
+  });
+
+  final CameraAspectRatio aspect;
+  final bool grid;
+  final Future<void> Function(bool) onGridChanged;
+  final void Function(CameraAspectRatio) onAspectSelected;
+
+  @override
+  Widget build(BuildContext context) {
+    return SafeArea(
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
+        child: Container(
+          padding: const EdgeInsets.fromLTRB(20, 18, 20, 14),
+          decoration: BoxDecoration(
+            color: const Color(0xF7141B26),
+            borderRadius: BorderRadius.circular(18),
+            border: Border.all(color: Colors.white.withValues(alpha: 0.12)),
+          ),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const Text(
+                '相机设置',
+                style: TextStyle(
+                  color: Colors.white,
+                  fontSize: 16,
+                  fontWeight: FontWeight.w700,
+                ),
+              ),
+              const SizedBox(height: 4),
+              Text(
+                '画幅影响照片的像素与比例，记住选择，下次拍摄仍生效。',
+                style: TextStyle(
+                  color: Colors.white.withValues(alpha: 0.55),
+                  fontSize: 12,
+                ),
+              ),
+              const SizedBox(height: 12),
+              for (final r in CameraAspectRatio.values)
+                _AspectOption(
+                  ratio: r,
+                  selected: r == aspect,
+                  onTap: () => onAspectSelected(r),
+                ),
+              const Divider(color: Colors.white12, height: 22),
+              SwitchListTile(
+                contentPadding: EdgeInsets.zero,
+                dense: true,
+                value: grid,
+                onChanged: (v) => onGridChanged(v),
+                activeColor: AppTheme.accent,
+                title: const Text(
+                  '九宫格构图线',
+                  style: TextStyle(
+                    color: Colors.white,
+                    fontSize: 14.5,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+                subtitle: Text(
+                  '辅助对准水平与三分位，仅取景显示，不进照片',
+                  style: TextStyle(
+                    color: Colors.white.withValues(alpha: 0.55),
+                    fontSize: 12,
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _AspectOption extends StatelessWidget {
+  const _AspectOption({
+    required this.ratio,
+    required this.selected,
+    required this.onTap,
+  });
+
+  final CameraAspectRatio ratio;
+  final bool selected;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    return InkWell(
+      onTap: onTap,
+      borderRadius: BorderRadius.circular(12),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(vertical: 9, horizontal: 4),
+        child: Row(
+          children: [
+            Icon(
+              selected ? Icons.radio_button_checked : Icons.radio_button_off,
+              size: 20,
+              color: selected ? AppTheme.accent : Colors.white54,
+            ),
+            const SizedBox(width: 12),
+            Text(
+              ratio.label,
+              style: const TextStyle(
+                color: Colors.white,
+                fontSize: 15,
+                fontWeight: FontWeight.w700,
+                fontFeatures: [FontFeature.tabularFigures()],
+              ),
+            ),
+            const SizedBox(width: 10),
+            Expanded(
+              child: Text(
+                ratio.note,
+                style: TextStyle(
+                  color: Colors.white.withValues(alpha: 0.6),
+                  fontSize: 12.5,
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+// ═══════════════════════════════════════════════════════════════
+// 拍照指引 + 照片要求说明（老板 2026-09-27 诉求）
+//
+// 要求写成常量数据而不是散在 Text 里：指引条（一句话）与说明弹层
+// （完整版）共用同一份来源，不会出现两处说法不一致。
+// ═══════════════════════════════════════════════════════════════
+
+/// 一条拍照要求。
+class _GuideRule {
+  const _GuideRule(this.icon, this.text);
+
+  final IconData icon;
+  final String text;
+}
+
+/// 预检照片要求 —— 与货品清单有关，收工后要按编码对应。
+const _precheckRules = <_GuideRule>[
+  _GuideRule(Icons.straighten_outlined, '远景一张：把货品整体和堆放位置拍进去'),
+  _GuideRule(Icons.qr_code_2_outlined, '近景一张：对准编码 / 唛头，字迹要能看清'),
+  _GuideRule(Icons.crop_free, '拍全：外包装、唛头、数量标识尽量在同一张里'),
+  _GuideRule(Icons.wb_sunny_outlined, '光线均匀，避免逆光和反光糊掉标签'),
+  _GuideRule(Icons.report_problem_outlined, '破损、变形、水湿要单独补拍一张'),
+];
+
+/// 监装照片要求 —— 记录装柜过程，与货品清单无关。
+const _supervisionRules = <_GuideRule>[
+  _GuideRule(Icons.inventory_2_outlined, '空箱一张：装货前的箱体内部'),
+  _GuideRule(Icons.density_medium_outlined, '半载一张：装到一半时的堆放状态'),
+  _GuideRule(Icons.done_all_outlined, '满载一张：装满后的整体与加固情况'),
+  _GuideRule(Icons.lock_outlined, '封条：封条号要拍清楚'),
+  _GuideRule(Icons.local_shipping_outlined, '车号 / 箱号：车牌与集装箱号各一张'),
+];
+
+/// 指引条 —— 常驻一句话 + 「要求」入口 + 关闭。
+///
+/// 一句话就够了：现场举着手机，没人会读完一整页说明；
+/// 想看完整要求的人点「要求」，那是一个底部弹层（往下滑即走）。
+class _ShootingGuideBar extends StatelessWidget {
+  const _ShootingGuideBar({
+    required this.onOpenRequirements,
+    required this.onDismiss,
+  });
+
+  final VoidCallback onOpenRequirements;
+  final VoidCallback onDismiss;
+
+  @override
+  Widget build(BuildContext context) {
+    return _GlassChip(
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          const Icon(Icons.tips_and_updates_outlined,
+              size: 14, color: Color(0xCCFFFFFF)),
+          const SizedBox(width: 6),
+          const Flexible(
+            child: Text(
+              '远景看整体 · 近景拍清编码 —— 一件拍完再拍下一件',
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(color: Colors.white, fontSize: 12, height: 1.3),
+            ),
+          ),
+          const SizedBox(width: 2),
+          InkWell(
+            onTap: onOpenRequirements,
+            borderRadius: BorderRadius.circular(12),
+            child: const Padding(
+              padding: EdgeInsets.symmetric(horizontal: 7, vertical: 4),
+              child: Text(
+                '要求',
+                style: TextStyle(
+                  color: AppTheme.accent,
+                  fontSize: 12,
+                  fontWeight: FontWeight.w700,
+                  decoration: TextDecoration.underline,
+                  decorationColor: AppTheme.accent,
+                ),
+              ),
+            ),
+          ),
+          InkWell(
+            onTap: onDismiss,
+            customBorder: const CircleBorder(),
+            child: const Padding(
+              padding: EdgeInsets.all(3),
+              child: Icon(Icons.close, size: 13, color: Colors.white54),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+/// 「照片要求说明」底部弹层。
+///
+/// 用弹层而不是对话框：单手可读、往下滑就走，不会像对话框那样
+/// 把取景整个盖住还要找按钮（现场不想被卡住）。
+class _PhotoRequirementsSheet extends StatelessWidget {
+  const _PhotoRequirementsSheet();
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      constraints:
+          BoxConstraints(maxHeight: MediaQuery.of(context).size.height * 0.78),
+      decoration: const BoxDecoration(
+        color: Color(0xFF171A1F),
+        borderRadius: BorderRadius.vertical(top: Radius.circular(16)),
+      ),
+      child: SafeArea(
+        top: false,
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            const SizedBox(height: 8),
+            Container(
+              width: 34,
+              height: 4,
+              decoration: BoxDecoration(
+                color: Colors.white.withValues(alpha: 0.28),
+                borderRadius: BorderRadius.circular(2),
+              ),
+            ),
+            const SizedBox(height: 10),
+            const Padding(
+              padding: EdgeInsets.symmetric(horizontal: 16),
+              child: Row(
+                children: [
+                  Icon(Icons.rule_outlined, size: 18, color: AppTheme.accent),
+                  SizedBox(width: 8),
+                  Text(
+                    '照片要求',
+                    style: TextStyle(
+                      color: Colors.white,
+                      fontSize: 16,
+                      fontWeight: FontWeight.w700,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            const SizedBox(height: 4),
+            Flexible(
+              child: ListView(
+                shrinkWrap: true,
+                padding: const EdgeInsets.fromLTRB(16, 8, 16, 20),
+                children: [
+                  const _RuleSection(
+                    title: '预检照片',
+                    hint: '与货品清单有关，收工后按编码对应',
+                    rules: _precheckRules,
+                  ),
+                  const SizedBox(height: 14),
+                  const _RuleSection(
+                    title: '监装照片',
+                    hint: '记录装柜过程，与清单无关',
+                    rules: _supervisionRules,
+                  ),
+                  const SizedBox(height: 16),
+                  Container(
+                    padding: const EdgeInsets.all(12),
+                    decoration: BoxDecoration(
+                      color: Colors.white.withValues(alpha: 0.06),
+                      borderRadius: BorderRadius.circular(10),
+                    ),
+                    child: const Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          '拍的时候不用分',
+                          style: TextStyle(
+                            color: Colors.white,
+                            fontSize: 13,
+                            fontWeight: FontWeight.w700,
+                          ),
+                        ),
+                        SizedBox(height: 6),
+                        Text(
+                          '预检和监装怎么分，收工后在「整理」页整组一选就行 —— '
+                          '现场只需要把该拍的都拍进去。\n'
+                          '每件货 2 张（一远一近）；拿不准就多拍一张，'
+                          '不用的照片整理时可以标掉，不会进交付包。',
+                          style: TextStyle(
+                            color: Colors.white70,
+                            fontSize: 12.5,
+                            height: 1.7,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _RuleSection extends StatelessWidget {
+  const _RuleSection({
+    required this.title,
+    required this.hint,
+    required this.rules,
+  });
+
+  final String title;
+  final String hint;
+  final List<_GuideRule> rules;
+
+  @override
+  Widget build(BuildContext context) {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Row(
+          children: [
+            Text(
+              title,
+              style: const TextStyle(
+                color: AppTheme.accent,
+                fontSize: 13.5,
+                fontWeight: FontWeight.w700,
+              ),
+            ),
+            const SizedBox(width: 8),
+            Expanded(
+              child: Text(
+                hint,
+                style: TextStyle(
+                  color: Colors.white.withValues(alpha: 0.45),
+                  fontSize: 11.5,
+                ),
+              ),
+            ),
+          ],
+        ),
+        const SizedBox(height: 6),
+        for (final r in rules)
+          Padding(
+            padding: const EdgeInsets.symmetric(vertical: 4),
+            child: Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Icon(r.icon, size: 16, color: Colors.white70),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: Text(
+                    r.text,
+                    style: const TextStyle(
+                      color: Colors.white,
+                      fontSize: 13,
+                      height: 1.5,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+      ],
+    );
+  }
+}

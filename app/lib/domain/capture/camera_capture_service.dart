@@ -1,0 +1,738 @@
+import 'dart:async';
+import 'dart:io';
+
+import 'package:camera/camera.dart';
+import 'package:flutter/foundation.dart';
+import 'package:flutter/painting.dart' show Offset;
+
+import '../../core/async_limiter.dart';
+import '../../core/constants.dart';
+import '../../core/device_tier.dart';
+import '../../core/logger.dart';
+import '../../data/fs/photo_exif.dart';
+import '../../data/fs/photo_file_sink.dart';
+import '../../data/fs/project_paths.dart';
+import '../../data/repo/capture_repository.dart';
+import '../model/enums.dart';
+import 'camera_preferences.dart';
+import 'capture_service.dart';
+import 'gallery_service.dart';
+
+/// M2 实现：把 [CaptureService] 的契约落到真实相机上。
+///
+/// ── 本类最重要的性质：它**不知道货品的存在** ─────────────────
+/// 整个文件没有一处引用 `Item` / `AssignService` / `suggest*`。
+/// 归属发生在整理阶段，采集期连"想写归属"的语法都写不出来。
+/// 这不是纪律问题，是 import 结构决定的（tools/check_architecture.ps1 会验）。
+///
+/// ── 三条禁令（§5.2）────────────────────────────────────────
+///   ❌ 禁 OCR     —— 不 import domain/suggest/
+///   ❌ 禁网络     —— 除 WebDAV 外本类不发起任何请求；此处没有任何 HTTP
+///   ❌ 禁弹窗     —— 本类不持有 BuildContext，物理上无法弹窗
+///
+/// 采集页 UI 只从流里读进度，所有"需要理解的信息"都留给整理阶段。
+///
+/// ── 相机控制面（09-26 老板诉求「变焦 / 画幅比例 / 提高照片质量」）──
+///   · 变焦   —— setZoom + min/max 探测（不支持变焦的镜头回退 [1,1]）
+///   · 画幅   —— CameraAspectRatio → ResolutionPreset 映射（preset 只能
+///     在控制器初始化时给定，切换画幅必须重建控制器）
+///   · 闪光   —— 用户可切（off/auto/torch），默认仍 off（§1.3 反光理由）
+///   · 偏好   —— 画幅/闪光持久化在 CameraPreferences（SP），网格线
+///     是纯 UI 状态不经过本类。
+class CameraCaptureService implements CaptureService {
+  /// [gallery] 可空 —— 单测里不注入就完全不触发相册逻辑；
+  /// 运行时由 provider 传入（默认开：P4 老板诉求「拍照要进手机相册」）。
+  ///
+  /// [prefs] 同理可空：null = 全部用默认值且不持久化（单测/老路径）。
+  CameraCaptureService(this._repo, {GalleryService? gallery, CameraPreferences? prefs})
+      : _gallery = gallery,
+        _prefs = prefs;
+
+  final CaptureRepository _repo;
+
+  /// 相册镜像（P4）。null = 未注入（测试）。
+  final GalleryService? _gallery;
+
+  /// 相机偏好（09-26）。null = 不读不写偏好。
+  final CameraPreferences? _prefs;
+
+  /// 项目 → 相册子目录名 的缓存。项目名作业期不会变。
+  final Map<String, String> _albumCache = {};
+
+  /// 缩略图并发闸门（2026-09-29 性能排查）。
+  ///
+  /// 导入 N 张时旧代码对每张都 `unawaited(_enrich(...))` —— N 个整图解码
+  /// 同时开跑，低配机内存直接触顶。闸门把并发压到设备档次允许的值，
+  /// 排队而非丢弃（一张都不会少生成，只是不一起上）。
+  final AsyncLimiter _thumbLimiter =
+      AsyncLimiter(DeviceTier.current.thumbConcurrency);
+
+  CameraController? _controller;
+  CameraDescription? _description;
+  List<CameraDescription> _cameras = const [];
+  var _lensIndex = 0;
+
+  String? _sessionId;
+  var _sessionCount = 0;
+  var _nextSeq = 0;
+
+  double _exposure = 0;
+  Offset? _focusPoint;
+
+  /// 画幅。默认 4:3（画质优先）。
+  CameraAspectRatio _aspect = CameraAspectRatio.ratio4_3;
+
+  /// 闪光。默认 off（§1.3：外包装反光，补光反而更糟）。
+  FlashMode _flash = FlashMode.off;
+
+  /// 变焦：当前值与镜头能力范围。不支持变焦时 [1,1]，UI 据此隐藏档位。
+  double _zoom = 1.0;
+  double _minZoom = 1.0;
+  double _maxZoom = 1.0;
+
+  final _countController = StreamController<int>.broadcast();
+  final _lastShotController = StreamController<String>.broadcast();
+  var _capturing = false;
+  var _disposed = false;
+
+  // ─────────────────────────────────────────────────────────
+  // 生命周期
+  // ─────────────────────────────────────────────────────────
+
+  bool get isInitialized => _controller?.value.isInitialized ?? false;
+
+  CameraController? get controller => _controller;
+
+  CameraDescription? get description => _description;
+
+  /// 当前曝光补偿（供 UI 显示）。
+  double get exposure => _exposure;
+
+  /// 对焦/测光点（预览坐标 0~1），供 UI 画小方块。null = 无。
+  Offset? get focusPoint => _focusPoint;
+
+  /// 新照片落盘的通知（采集页用它触发缩略图刷新）。
+  Stream<String> get lastShotStream => _lastShotController.stream;
+
+  // ── 相机控制面状态（UI 只读；写走对应方法）────────────────
+
+  /// 当前变焦倍率。
+  double get zoom => _zoom;
+
+  /// 镜头最小变焦倍率。
+  double get minZoom => _minZoom;
+
+  /// 镜头最大变焦倍率（== min 时表示不支持变焦）。
+  double get maxZoom => _maxZoom;
+
+  /// 当前画幅。
+  CameraAspectRatio get aspectRatio => _aspect;
+
+  /// 当前闪光模式。
+  FlashMode get flashMode => _flash;
+
+  /// 打开相机。
+  ///
+  /// ⚠️ 相机初始化是采集页"冷启动到可拍摄 ≤ 2.0s"（§8.1）的主要成本。
+  /// 这里只做必须的事：枚举设备 → 初始化预览。DB、胶片条、存储预检
+  /// 都排在它后面（由 UI 层并发调度，本类不主动做）。
+  Future<void> initialize({bool preferBack = true}) async {
+    try {
+      // 偏好先于控制器：画幅决定 preset，闪光在 _openController 里重放。
+      // 读失败不阻塞开相机 —— 回落默认值（4:3 / off）。
+      final prefs = _prefs;
+      if (prefs != null) {
+        try {
+          _aspect = await prefs.aspectRatio();
+          _flash = await prefs.flashMode();
+        } catch (e) {
+          Log.w('Capture', 'load camera prefs failed: $e');
+        }
+      }
+
+      _cameras = await availableCameras();
+      if (_cameras.isEmpty) {
+        // 设备上没有可用相机 —— 这在采集场景是"先装错了机器"，
+        // 不是可恢复状态，直接抛出由 UI 全屏说明（§8.2 唯一允许的打断）。
+        throw CameraException('no_camera', '设备上没有可用相机');
+      }
+
+      _lensIndex = _pickLens(preferBack);
+      _description = _cameras[_lensIndex];
+      await _openController(_description!);
+      Log.i('Capture', 'camera ready: ${_description?.name}');
+    } on CameraException catch (e) {
+      // §8.2「相机被其他 APP 占用」由 UI 层展示与重试，这里只上抛。
+      Log.e('Capture', 'initialize failed: ${e.code} / ${e.description}');
+      rethrow;
+    }
+  }
+
+  int _pickLens(bool preferBack) {
+    final want = preferBack
+        ? CameraLensDirection.back
+        : CameraLensDirection.front;
+    final i = _cameras.indexWhere((c) => c.lensDirection == want);
+    return i >= 0 ? i : 0;
+  }
+
+  Future<void> _openController(CameraDescription desc) async {
+    // 分辨率选型（09-26 升级）：
+    //  · 原 M2 选 veryHigh 的理由是存储压力（R7：max 单张 4~8MB）；
+    //  · 老板 09-26 明确「提高照片质量」→ 默认改走画幅映射：
+    //    4:3 → max（传感器原生，4000×3000 起）；16:9 → ultraHigh（4K 级）。
+    //  · 存储预检（§8.2）用的 estimatedPhotoBytes=5MB 本来就按高画质估算，
+    //    不需要联动改。
+    final res = presetFor(_aspect);
+    final c = CameraController(
+      desc,
+      res,
+      enableAudio: false, // 不录音 → 不申请麦克风权限
+      imageFormatGroup: ImageFormatGroup.jpeg,
+    );
+    await c.initialize();
+
+    // 每次开新控制器都重放一遍用户偏好（首次初始化 / 换镜头 / 换画幅共用）。
+    // 全部 try-catch：部分机型不支持某项能力时静默降级，绝不阻塞开相机。
+    try {
+      await c.setFlashMode(_flash);
+    } catch (_) {/* 部分机型无闪光灯 */}
+    try {
+      await c.setExposureMode(ExposureMode.auto);
+    } catch (_) {}
+    if (_exposure != 0) {
+      // 换镜头/画幅后曝光补偿不丢 —— 现场调好的明暗不该被一键清零
+      try {
+        await c.setExposureOffset(_exposure);
+      } catch (_) {}
+    }
+
+    // 变焦范围探测：两个通道往返，毫秒级；不支持时回退 [1,1]。
+    try {
+      final lo = await c.getMinZoomLevel();
+      final hi = await c.getMaxZoomLevel();
+      _minZoom = lo >= 1.0 ? lo : 1.0;
+      _maxZoom = hi > _minZoom ? hi : _minZoom;
+    } catch (_) {
+      _minZoom = 1.0;
+      _maxZoom = 1.0;
+    }
+    _zoom = 1.0; // 新控制器一律回 1x —— 残留的倍率会让人找不到北
+    try {
+      await c.setZoomLevel(1.0);
+    } catch (_) {}
+
+    if (_disposed) {
+      await c.dispose();
+      return;
+    }
+    final old = _controller;
+    _controller = c;
+    await old?.dispose();
+  }
+
+  // ─────────────────────────────────────────────────────────
+  // 会话
+  // ─────────────────────────────────────────────────────────
+
+  @override
+  String? get activeSessionId => _sessionId;
+
+  @override
+  int get sessionPhotoCount => _sessionCount;
+
+  @override
+  Stream<int> get photoCountStream => _countController.stream;
+
+  @override
+  Future<String> startSession(String projectId) async {
+    // 续接语义（APP 被杀续接 / 「退出对照清单 20 秒再进」的批次续接窗口）
+    // 全部在仓储 [CaptureRepository.startSession] 里 —— 服务层只委托并
+    // 恢复会话计数。photoCount > 0 即说明是续上的旧批次。
+    final id = await _repo.startSession(projectId);
+    _sessionId = id;
+    final s = await _repo.getSession(id);
+    _sessionCount = s?.photoCount ?? 0;
+    if (_sessionCount > 0) {
+      Log.i('Capture', 'resumed session $id ($_sessionCount photos)');
+    } else {
+      Log.i('Capture', 'started session $id');
+    }
+
+    await ProjectPaths.ensureProject(projectId);
+    _nextSeq = await _repo.nextSeq(projectId);
+    _emitCount();
+    return _sessionId!;
+  }
+
+  @override
+  Future<void> pauseSession() async {
+    // 暂停 ≠ 结束：只释放相机，保留 sessionId 与计数。
+    // 回来时 initialize() 后可直接续拍（startSession 会命中 findOpenSession）。
+    await _controller?.pausePreview().catchError((_) {});
+  }
+
+  @override
+  Future<void> endSession() async {
+    final id = _sessionId;
+    _sessionId = null;
+    _sessionCount = 0;
+    if (id != null) {
+      await _repo.endSession(id);
+      Log.i('Capture', 'ended session $id');
+    }
+    _emitCount();
+  }
+
+  // ─────────────────────────────────────────────────────────
+  // 拍摄
+  // ─────────────────────────────────────────────────────────
+
+  @override
+  Future<String> capture(String projectId) async {
+    return _shoot(projectId).then((id) => id ?? '');
+  }
+
+  /// 拍一张。返回新照片的 id；[skipIfBusy] 用于连拍（丢了不报错）。
+  Future<String?> _shoot(String projectId, {bool skipIfBusy = false}) async {
+    final c = _controller;
+    if (c == null || !c.value.isInitialized) {
+      Log.w('Capture', 'shoot skipped: camera not ready');
+      return null;
+    }
+    if (_capturing) {
+      // 连拍时"上一张还在写盘"是正常现象，静默跳过而不是排队 ——
+      // 排队会让连拍看起来"按了没反应"。
+      if (skipIfBusy) return null;
+    }
+    _capturing = true;
+    final sw = Stopwatch()..start();
+
+    try {
+      final shot = await c.takePicture();
+      final bytes = await shot.readAsBytes();
+
+      final session = _sessionId ?? await startSession(projectId);
+      final takenAt = DateTime.now();
+      final seq = _nextSeq++;
+
+      // ① 原图直写（含 flush），主线程只收路径 —— §8.1 的 400ms 预算落点
+      final w = await PhotoFileSink.writeRaw(
+        projectId: projectId,
+        sessionId: session,
+        takenAt: takenAt,
+        seq: seq,
+        bytes: bytes,
+      );
+
+      // ② 入库（item_id 为空，state = unassigned）
+      final ids = await _repo.insertPhotos(projectId, [
+        NewPhoto(
+          sessionId: session,
+          filePath: w.filePath,
+          seq: seq,
+          takenAt: takenAt,
+          bytes: w.bytes,
+        ),
+      ]);
+      final photoId = ids.first;
+
+      _sessionCount++;
+      _emitCount();
+      _lastShotController.add(photoId);
+
+      sw.stop();
+      Log.d('Capture', 'shot ok in ${sw.elapsedMilliseconds}ms → ${w.filePath}');
+
+      // ③ 缩略图 + 尺寸：**不 await**（异步补，失败不影响入库）
+      unawaited(_enrich(projectId, photoId, w.filePath));
+
+      // ④ 相册镜像：同样不 await。哪怕复制慢半拍，也绝不拖住下一张快门
+      //    —— 它排 ③ 后面，失败静默（GalleryService 纪律 2）。
+      unawaited(_toGallery(projectId, w.filePath, takenAt));
+
+      return photoId;
+    } on CameraException catch (e) {
+      Log.w('Capture', 'takePicture failed: ${e.code} / ${e.description}');
+      return null;
+    } catch (e, st) {
+      // §8.2「采集过程中真的写失败」→ 上抛给 UI 做全屏红条 + 暂停采集。
+      // 这里是**少数允许打断采集**的情况：写不进去就必须让人知道。
+      Log.e('Capture', 'write failed', e, st);
+      rethrow;
+    } finally {
+      _capturing = false;
+    }
+  }
+
+  /// 缩略图 + 尺寸回填。
+  ///
+  /// 过 [AsyncLimiter] 排队：并发数由设备档次决定（低配 = 1）。
+  /// 长边也按档次降（低配 192px）—— 列表格子只有 74dp，256px 是浪费。
+  Future<void> _enrich(String projectId, String photoId, String srcPath) async {
+    _thumbLimiter.max = DeviceTier.current.thumbConcurrency;
+    await _thumbLimiter.run(() async {
+      await _enrichNow(projectId, photoId, srcPath);
+    });
+  }
+
+  Future<void> _enrichNow(
+    String projectId,
+    String photoId,
+    String srcPath,
+  ) async {
+    try {
+      final dst = await ProjectPaths.thumbPath(projectId, photoId);
+      final size = await PhotoFileSink.makeThumbnail(
+        srcPath: srcPath,
+        dstPath: dst,
+        longEdge: DeviceTier.current.thumbLongEdge,
+      );
+      await _repo.patchMediaInfo(
+        photoId,
+        thumbPath: dst,
+        width: size?.$1,
+        height: size?.$2,
+      );
+    } catch (e) {
+      Log.w('Capture', 'enrich failed for $photoId :: $e');
+    }
+  }
+
+  /// 把刚落盘的照片**复制**一份进系统相册（P4 · 老板诉求）。
+  ///
+  /// 为什么在采集服务里做而不是 UI 层：相册镜像跟落盘是同一件事的
+  /// 两个副本，都发生在"快门之后"；UI 层做会让采集页多一个
+  /// "忘记调"的单点失败，服务层做则一次注入、永远生效。
+  ///
+  /// 纪律（与 [GalleryService] 对齐）：失败静默 —— 相册存不进去，
+  /// 照片在 App 里照样能用，不打断拍照。
+  Future<void> _toGallery(
+    String projectId,
+    String filePath,
+    DateTime takenAt,
+  ) async {
+    final gallery = _gallery;
+    if (gallery == null) return;
+    try {
+      if (!await gallery.isEnabled) return;
+      await gallery.save(
+        srcPath: filePath,
+        album: await _albumFor(projectId),
+        takenAt: takenAt,
+      );
+    } catch (e) {
+      Log.w('Capture', 'gallery mirror failed: $filePath :: $e');
+    }
+  }
+
+  /// 相册子目录名 = 项目名（已做非法字符清理）。每个项目只查一次。
+  Future<String> _albumFor(String projectId) async {
+    final cached = _albumCache[projectId];
+    if (cached != null) return cached;
+    final name = await _repo.projectName(projectId);
+    final album = GalleryService.safeFolderName(name);
+    _albumCache[projectId] = album;
+    return album;
+  }
+
+  @override
+  Stream<String> burst(
+    String projectId, {
+    int count = AppConst.burstMaxPhotos,
+    int intervalMs = AppConst.burstIntervalMs,
+  }) async* {
+    // 用 Stream 而不是 Future.wait 的理由：UI 要能一张一张地
+    // 看到张数跳动（那是现场唯一的反馈），而不是等全部拍完才动。
+    final n = count.clamp(1, AppConst.burstMaxPhotos);
+    for (var i = 0; i < n; i++) {
+      final id = await _shoot(projectId, skipIfBusy: true);
+      if (id != null && id.isNotEmpty) yield id;
+      if (i < n - 1) {
+        await Future<void>.delayed(Duration(milliseconds: intervalMs));
+      }
+    }
+  }
+
+  // ─────────────────────────────────────────────────────────
+  // 相机控制
+  // ─────────────────────────────────────────────────────────
+
+  @override
+  Future<void> switchCamera() async {
+    if (_cameras.length < 2) return;
+    _lensIndex = (_lensIndex + 1) % _cameras.length;
+    _description = _cameras[_lensIndex];
+    await _openController(_description!);
+  }
+
+  @override
+  Future<void> focusAt(double x, double y) async {
+    final c = _controller;
+    if (c == null || !c.value.isInitialized) return;
+    _focusPoint = Offset(x.clamp(0.0, 1.0), y.clamp(0.0, 1.0));
+    try {
+      await c.setFocusPoint(_focusPoint!);
+      await c.setExposurePoint(_focusPoint!);
+      // 锁一次 AE/AF，避免"对上了又跑掉"
+      await c.setFocusMode(FocusMode.auto);
+    } catch (e) {
+      // 部分机型不支持任意点对焦 —— 静默降级为中央对焦，不打扰用户。
+      Log.d('Capture', 'focusAt unsupported: $e');
+    }
+  }
+
+  @override
+  Future<void> setExposureCompensation(double ev) async {
+    final c = _controller;
+    if (c == null || !c.value.isInitialized) return;
+    _exposure = ev.clamp(-4.0, 4.0);
+    try {
+      await c.setExposureOffset(_exposure);
+    } catch (e) {
+      Log.d('Capture', 'setExposure unsupported: $e');
+    }
+  }
+
+  // ── 变焦 / 闪光 / 画幅（09-26 老板诉求）──────────────────
+
+  /// 连续变焦（捏合手势 / 档位按钮共用）。
+  ///
+  /// 越界自动 clamp；不支持变焦的镜头上调用是 no-op。
+  /// 失败静默 —— 变焦不成功不该打断"拍"这个主动作。
+  Future<void> setZoom(double value) async {
+    final c = _controller;
+    if (c == null || !c.value.isInitialized) return;
+    final v = value.clamp(_minZoom, _maxZoom);
+    try {
+      await c.setZoomLevel(v);
+      _zoom = v;
+    } catch (e) {
+      Log.d('Capture', 'setZoom unsupported: $e');
+    }
+  }
+
+  /// 切闪光（用户循环 off → auto → torch）。落偏好，下次开控制器仍生效。
+  Future<void> setFlashMode(FlashMode mode) async {
+    _flash = mode;
+    final c = _controller;
+    if (c != null && c.value.isInitialized) {
+      try {
+        await c.setFlashMode(mode);
+      } catch (e) {
+        // 前置镜头等无闪光灯场景：状态照记，效果没有 —— 不打扰
+        Log.d('Capture', 'flash unsupported: $e');
+      }
+    }
+    await _persistPrefs();
+  }
+
+  /// 切换画幅。
+  ///
+  /// ⚠️ preset 只能在控制器初始化时给定 → 必须**重建控制器**。
+  /// 同一摄像头无法双开 → 与 [_openController] 的"先挂新再 dispose 旧"
+  /// 不同，这里必须**先关后开**（间隙约几百毫秒，UI 层显示切换提示）。
+  /// 失败时按当前镜头再兜底重开一次；再失败就上抛，由 UI 提示。
+  Future<void> setAspectRatio(CameraAspectRatio ratio) async {
+    if (ratio == _aspect) return;
+    _aspect = ratio;
+    await _persistPrefs();
+
+    final desc = _description;
+    if (desc == null) return; // 相机还没开过：下次 initialize 生效
+
+    final old = _controller;
+    _controller = null;
+    try {
+      await old?.dispose();
+    } catch (_) {}
+
+    try {
+      await _openController(desc);
+    } catch (e) {
+      Log.e('Capture', 'aspect reopen failed: $e');
+      // 兜底：再试一次（偶发的相机占用恢复后重开通常能成）
+      await _openController(desc);
+    }
+  }
+
+  /// 画幅 → 分辨率映射。
+  ///
+  ///  · 4:3 → max：传感器原生比例，像素最大化（主流机型 4000×3000 起），
+  ///    唛头小字的清晰度最好 —— 画质优先的默认档；
+  ///  · 16:9 → ultraHigh：4K 级宽幅。不用 max 的原因是插件在宽幅档
+  ///    仍按比例出图，ultraHigh 已是 16:9 下的最高有效档。
+  static ResolutionPreset presetFor(CameraAspectRatio ratio) => switch (ratio) {
+        CameraAspectRatio.ratio4_3 => ResolutionPreset.max,
+        CameraAspectRatio.ratio16_9 => ResolutionPreset.ultraHigh,
+      };
+
+  /// 变焦快捷档位：候选里滤掉超出镜头能力的；一个都不剩时保底 1x。
+  static List<double> zoomStepsFor(double minZoom, double maxZoom) {
+    final steps = AppConst.zoomStepCandidates
+        .where((z) => z >= minZoom && z <= maxZoom)
+        .toList();
+    if (steps.isEmpty) return const <double>[1.0];
+    return steps;
+  }
+
+  Future<void> _persistPrefs() async {
+    final prefs = _prefs;
+    if (prefs == null) return;
+    try {
+      await prefs.setFlashMode(_flash);
+      await prefs.setAspectRatio(_aspect);
+    } catch (e) {
+      Log.w('Capture', 'persist camera prefs failed: $e');
+    }
+  }
+
+  // ─────────────────────────────────────────────────────────
+  // 相册导入
+  // ─────────────────────────────────────────────────────────
+
+  @override
+  Future<int> importFromGallery(
+    String projectId,
+    List<String> filePaths, {
+    String? note,
+    List<DateTime?>? takenAts,
+    ImportProgress? onProgress,
+  }) async {
+    if (filePaths.isEmpty) return 0;
+
+    // 相册导入**自成一个批次**（source = album）——
+    // 分组按批次进行（2026-09-29 拍板：一批一组），相册导入与相机
+    // 连拍天然分属不同批次、不会混组。
+    // 来源写进批次备注：相册导入与微信导入共用本入口，审计可分。
+    final session = await _repo.startSession(
+      projectId,
+      source: CaptureSource.album,
+      note: note ?? '相册导入 ${filePaths.length} 张',
+    );
+
+    var seq = await _repo.nextSeq(projectId);
+    final batch = <NewPhoto>[];
+
+    for (var i = 0; i < filePaths.length; i++) {
+      final path = filePaths[i];
+      final f = File(path);
+      if (!await f.exists()) continue;
+      // 时间戳优先级（2026-09-29 修订）：
+      //   ① 调用方覆盖值 —— 微信导入传 MediaStore DATE_TAKEN；相册导入
+      //      传按「文件名+大小」回查媒体库的 DATE_TAKEN（GalleryMetaService
+      //      ，file_picker 缓存副本把原始元数据丢了，只能回查）。
+      //      微信保存的图 / 截图没有 EXIF，不覆盖落库就全是导入时刻，
+      //      排序与交付命名会失去真实先后（分组不受影响：一批一组）。
+      //   ② EXIF DateTimeOriginal（相册原图大多有 = 快门时刻）。
+      //   ③ 文件修改时间（最后的兜底；转发图上它是转发时刻，
+      //      排序会有偏差 —— 但宁可时间不准也不能阻塞导入）。
+      // exists() + stat() 是两次 IO；直接 stat，失败即当作已丢失。
+      FileStat stat;
+      try {
+        stat = await f.stat();
+      } catch (_) {
+        continue;
+      }
+      if (stat.type == FileSystemEntityType.notFound) continue;
+      final DateTime? override =
+          (takenAts != null && i < takenAts.length) ? takenAts[i] : null;
+      // 有覆盖值时**不再读 EXIF** —— 相册导入的 takenAts 来自 MediaStore
+      // DATE_TAKEN，比 EXIF 更可靠，且省掉一次文件读取。
+      final takenAt = override ?? await PhotoExif.takenAt(path) ?? stat.modified;
+
+      final ext = _ext(path);
+      final dst = await ProjectPaths.importedFile(
+        projectId: projectId,
+        sessionId: session,
+        takenAt: takenAt,
+        seq: seq,
+        ext: ext,
+      );
+
+      // ⚠️ 性能（2026-09-29 排查）：旧代码无脑 `f.copy(dst)` —— 那是把
+      // 临时副本**再全量复制一遍**（选 100 张 = 多写 500MB）。原生临时目录
+      // 已改到与项目目录同根的外部私有 files，同根就能 `rename`：
+      // 一次原子重命名，零字节拷贝。跨分区等异常情况下回退 copy。
+      var bytes = 0;
+      try {
+        final moved = await f.rename(dst);
+        bytes = await moved.length();
+      } catch (_) {
+        await f.copy(dst);
+        bytes = await File(dst).length();
+      }
+      if (bytes <= 0) continue;
+
+      batch.add(NewPhoto(
+        sessionId: session,
+        filePath: dst,
+        seq: seq,
+        takenAt: takenAt,
+        bytes: bytes,
+      ));
+      seq++;
+      onProgress?.call(i + 1, filePaths.length);
+    }
+
+    if (batch.isEmpty) {
+      await _repo.endSession(session);
+      return 0;
+    }
+
+    final ids = await _repo.insertPhotos(projectId, batch);
+    await _repo.endSession(session);
+
+    // 缩略图排队生成（不阻塞返回）
+    for (var i = 0; i < ids.length; i++) {
+      unawaited(_enrich(projectId, ids[i], batch[i].filePath));
+    }
+
+    Log.i('Capture', 'gallery imported ${batch.length} photos');
+    return batch.length;
+  }
+
+  static String _ext(String path) {
+    final dot = path.lastIndexOf('.');
+    if (dot <= 0 || dot == path.length - 1) return 'jpg';
+    final e = path.substring(dot + 1).toLowerCase();
+    // 只放行图片扩展名，避免把奇怪的东西复制进来
+    const ok = {'jpg', 'jpeg', 'png', 'heic', 'heif', 'webp'};
+    return ok.contains(e) ? e : 'jpg';
+  }
+
+  // ─────────────────────────────────────────────────────────
+
+  @override
+  Future<void> dispose() async {
+    _disposed = true;
+    _sessionId = null;
+    await _controller?.dispose();
+    _controller = null;
+    await _countController.close();
+    await _lastShotController.close();
+  }
+
+  void _emitCount() {
+    if (!_countController.isClosed) _countController.add(_sessionCount);
+  }
+
+  /// 供 UI 在首帧显示（避免要等第一次快门才有数）。
+  int get projectPhotoCountHint => _nextSeq - 1;
+
+  /// 当前是否正在写盘。UI 用它给快门一个极轻的视觉反馈。
+  bool get isCapturing => _capturing;
+
+  /// 测试/调试用：直接注入一个假状态（不启动真实相机）。
+  @visibleForTesting
+  void debugInjectState({
+    required String sessionId,
+    required int count,
+    required int nextSeq,
+  }) {
+    _sessionId = sessionId;
+    _sessionCount = count;
+    _nextSeq = nextSeq;
+    _emitCount();
+  }
+}

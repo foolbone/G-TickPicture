@@ -1,0 +1,87 @@
+import 'package:camera/camera.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+
+/// 相机画幅比例（09-26 老板诉求「画幅比例等设置，提高照片质量」）。
+enum CameraAspectRatio {
+  /// 4:3 —— 传感器原生比例。映射 [ResolutionPreset.max]，
+  /// 像素最大化（主流机型 4000×3000 起），唛头小字的清晰度最好。
+  ratio4_3,
+
+  /// 16:9 —— 与预览/屏幕同比例的宽幅。映射 [ResolutionPreset.ultraHigh]。
+  ratio16_9,
+}
+
+extension CameraAspectRatioX on CameraAspectRatio {
+  /// UI 显示名。
+  String get label => switch (this) {
+        CameraAspectRatio.ratio4_3 => '4:3',
+        CameraAspectRatio.ratio16_9 => '16:9',
+      };
+
+  /// 设置面板里的说明。
+  String get note => switch (this) {
+        CameraAspectRatio.ratio4_3 => '传感器原生 · 画质最大化（推荐）',
+        CameraAspectRatio.ratio16_9 => '宽幅 · 与屏幕同比例',
+      };
+}
+
+/// 相机偏好（画幅 / 闪光 / 网格线）。
+///
+/// ── 为什么用 SharedPreferences 而不是 AppSettings 表 ──────────
+/// 与相册镜像开关（GalleryService 的 `capture.save_to_gallery`）同域
+/// 同款：采集域的轻量偏好走 SP，构造时允许注入 override 便于单测。
+/// 整理域的 `organize.auto_group_by_time` 之所以走 AppSettings 表，
+/// 是因为 OrganizeRepository 本来就持有 db —— 各随其主，不硬统一。
+///
+/// ── 与服务的关系 ─────────────────────────────────────────────
+/// 画幅与闪光由 CameraCaptureService 在开控制器时读取并应用；
+/// 网格线是纯 UI 状态，采集页直接读本类。写入口只有设置面板。
+class CameraPreferences {
+  CameraPreferences({SharedPreferences? prefs}) : _prefsOverride = prefs;
+
+  final SharedPreferences? _prefsOverride;
+  SharedPreferences? _prefsCache;
+
+  Future<SharedPreferences> get _prefs async =>
+      _prefsCache ??= _prefsOverride ?? await SharedPreferences.getInstance();
+
+  static const _kAspect = 'camera.aspect_ratio';
+  static const _kFlash = 'camera.flash_mode';
+  static const _kGrid = 'camera.grid_lines';
+
+  /// 画幅。默认 4:3（画质优先 —— 老板 09-26 诉求的直接落点）。
+  Future<CameraAspectRatio> aspectRatio() async {
+    final v = (await _prefs).getString(_kAspect);
+    if (v == CameraAspectRatio.ratio16_9.name) {
+      return CameraAspectRatio.ratio16_9;
+    }
+    // 未知/缺失值一律回落 4:3 —— 老版本升级上来也没有这个键
+    return CameraAspectRatio.ratio4_3;
+  }
+
+  Future<void> setAspectRatio(CameraAspectRatio value) async {
+    await (await _prefs).setString(_kAspect, value.name);
+  }
+
+  /// 闪光灯。默认关（§1.3：外包装反光，补光反而更糟 —— 但用户可切）。
+  Future<FlashMode> flashMode() async {
+    final v = (await _prefs).getString(_kFlash);
+    return switch (v) {
+      'auto' => FlashMode.auto,
+      'always' => FlashMode.always,
+      'torch' => FlashMode.torch,
+      _ => FlashMode.off,
+    };
+  }
+
+  Future<void> setFlashMode(FlashMode value) async {
+    await (await _prefs).setString(_kFlash, value.name);
+  }
+
+  /// 九宫格构图线。默认关（§4.3「不干扰」—— 网格是可选项不是默认项）。
+  Future<bool> gridLines() async => (await _prefs).getBool(_kGrid) ?? false;
+
+  Future<void> setGridLines(bool value) async {
+    await (await _prefs).setBool(_kGrid, value);
+  }
+}

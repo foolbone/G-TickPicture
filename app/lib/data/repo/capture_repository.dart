@@ -1,0 +1,387 @@
+import 'package:drift/drift.dart';
+import 'package:uuid/uuid.dart';
+
+import '../../core/constants.dart';
+import '../../domain/model/enums.dart';
+import '../../domain/model/gallery_photo.dart';
+import '../../domain/model/photo_thumb.dart';
+import '../db/database.dart';
+
+/// 采集期要落库的数据。
+///
+/// 刻意做成一个**不含任何归属字段**的结构 —— 从类型上就写不出 itemId。
+/// 这是 §6.1 物理隔离在 M2 的体现：采集代码不可能"顺手"写归属。
+class NewPhoto {
+  const NewPhoto({
+    required this.sessionId,
+    required this.filePath,
+    required this.seq,
+    required this.takenAt,
+    this.thumbPath,
+    this.width,
+    this.height,
+    this.bytes,
+  });
+
+  final String sessionId;
+  final String filePath;
+  final int seq;
+  final DateTime takenAt;
+  final String? thumbPath;
+  final int? width;
+  final int? height;
+  final int? bytes;
+}
+
+/// 采集仓储。
+///
+/// ⚠️ 本类**只增不改归属**。它绝不触碰 `photos.item_id` ——
+/// 那个字段的写入口只有 `AssignService`（见 §7.4 与架构约束 3）。
+class CaptureRepository {
+  CaptureRepository(this._db);
+
+  final AppDatabase _db;
+  static const _uuid = Uuid();
+
+  // ─────────────────────────────────────────────────────────
+  // 采集批次
+  // ─────────────────────────────────────────────────────────
+
+  /// 开（或续接）一个批次。
+  ///
+  /// 【2026-09-27 分组 BUG 修复 → 2026-09-29 扩展到相册】**同来源**
+  /// 批次带续接语义：
+  ///  ① 有未结束的同来源批次（APP 被杀导致）→ 续用它；
+  ///  ② 否则，上一个同来源批次在 [AppConst.sessionResumeWindow]（5 分钟）
+  ///     内结束 → 复活续用。两个来源各有现场节奏：
+  ///     · 相机：「拍一件 → 退出对照清单 → 20 秒后再进拍下一件」；
+  ///     · 相册：「导一批 → 想起漏了几张 → 过一两分钟再导一批」。
+  ///     分组按批次进行（组表 sessionId 外键，一批一组）——
+  ///     切批意味着两段照片**永远**不在一组。
+  ///  ③ 来源隔离：album 只续 album、camera 只续 camera ——
+  ///     两个来源各有现场节奏（见上），混续会把不相关的一批
+  ///     并进同一组。
+  Future<String> startSession(
+    String projectId, {
+    CaptureSource source = CaptureSource.camera,
+    String? note,
+  }) async {
+    final existing = await findOpenSession(projectId, source: source);
+    if (existing != null) return existing;
+
+    final resumable = await findResumableSession(
+      projectId,
+      source: source,
+      window: AppConst.sessionResumeWindow,
+    );
+    if (resumable != null) {
+      await reopenSession(resumable.id);
+      return resumable.id;
+    }
+
+    final id = _uuid.v4();
+    await _db.into(_db.captureSessions).insert(
+          CaptureSessionsCompanion.insert(
+            id: id,
+            projectId: projectId,
+            source: Value(source.code),
+            startedAt: DateTime.now().millisecondsSinceEpoch,
+            note: Value(note),
+          ),
+        );
+    return id;
+  }
+
+  /// 结束批次。**幂等** —— 重复调用不会把 endedAt 改来改去。
+  Future<void> endSession(String sessionId) async {
+    await (_db.update(_db.captureSessions)
+          ..where((t) => t.id.equals(sessionId) & t.endedAt.isNull()))
+        .write(
+      CaptureSessionsCompanion(endedAt: Value(DateTime.now().millisecondsSinceEpoch)),
+    );
+  }
+
+  /// 找一个未结束的批次（"回来自动续接同一 session"）。
+  ///
+  /// [source] 给定时只找该来源的 —— 两个来源的续接互不可见（来源隔离）。
+  Future<String?> findOpenSession(
+    String projectId, {
+    CaptureSource? source,
+  }) async {
+    final row = await (_db.select(_db.captureSessions)
+          ..where((t) =>
+              t.projectId.equals(projectId) &
+              (source == null
+                  ? t.endedAt.isNull()
+                  : t.source.equals(source.code) & t.endedAt.isNull()))
+          ..orderBy([(t) => OrderingTerm.desc(t.startedAt)])
+          ..limit(1))
+        .getSingleOrNull();
+    return row?.id;
+  }
+
+  /// 找一个「刚结束不久、可以续接」的同来源批次（分组 BUG 修复链）。
+  ///
+  /// 场景（两来源各有节奏，见 [startSession]）：相机是「拍一件 → 退出
+  /// 对照清单 → 20 秒后再进拍下一件」（2026-09-27）；相册是「导一批 →
+  /// 想起漏了几张 → 过一两分钟再导一批」（2026-09-29）。退出/导完时
+  /// 批次已结束，[findOpenSession] 找不到 → 新开批次 → 两段照片分属
+  /// 两个批次。而分组**按批次进行**（组表有 sessionId 外键），
+  /// 跨批次的照片永远不能同组。
+  ///
+  /// 本方法回找：同项目、**指定来源**、在 [window] 内结束的最近一个
+  /// 批次。命中后调用 [reopenSession] 复活它，两段照片就还在同一个
+  /// 批次里。来源隔离由 [source] 过滤保证：album 只续 album、
+  /// camera 只续 camera。
+  Future<CaptureSession?> findResumableSession(
+    String projectId, {
+    required CaptureSource source,
+    required Duration window,
+  }) async {
+    final earliest = DateTime.now().millisecondsSinceEpoch - window.inMilliseconds;
+    final row = await (_db.select(_db.captureSessions)
+          ..where((t) =>
+              t.projectId.equals(projectId) &
+              t.source.equals(source.code) &
+              t.endedAt.isNotNull() &
+              t.endedAt.isBiggerOrEqualValue(earliest))
+          ..orderBy([(t) => OrderingTerm.desc(t.endedAt)])
+          ..limit(1))
+        .getSingleOrNull();
+    return row;
+  }
+
+  /// 复活一个已结束的批次（endedAt 置 NULL），让后续照片继续落进它。
+  ///
+  /// 幂等：对未结束的批次调用是无害的 no-op（where 条件挡住）。
+  /// photoCount 列保留原值 —— 服务层的会话计数从 [getSession] 续读。
+  Future<void> reopenSession(String sessionId) async {
+    await (_db.update(_db.captureSessions)
+          ..where((t) => t.id.equals(sessionId) & t.endedAt.isNotNull()))
+        .write(const CaptureSessionsCompanion(endedAt: Value(null)));
+  }
+
+  Future<CaptureSession?> getSession(String sessionId) =>
+      (_db.select(_db.captureSessions)..where((t) => t.id.equals(sessionId)))
+          .getSingleOrNull();
+
+  /// 项目下全部批次（整理页按批次推进时用）。
+  Stream<List<CaptureSession>> watchSessions(String projectId) =>
+      (_db.select(_db.captureSessions)
+            ..where((t) => t.projectId.equals(projectId))
+            ..orderBy([(t) => OrderingTerm.asc(t.startedAt)]))
+          .watch();
+
+  // ─────────────────────────────────────────────────────────
+  // 照片
+  // ─────────────────────────────────────────────────────────
+
+  /// 项目内下一个全局序号。采集必须单调递增，否则文件名会撞。
+  Future<int> nextSeq(String projectId) async {
+    final row = await _db.customSelect(
+      'SELECT COALESCE(MAX(seq), 0) AS m FROM photos WHERE project_id = ?',
+      variables: [Variable.withString(projectId)],
+      readsFrom: {_db.photos},
+    ).getSingle();
+    return row.read<int>('m') + 1;
+  }
+
+  /// 批量插入照片。**一次事务、一次 flush** ——
+  /// 连拍时每张都单独开事务会让 SQLite 成为瓶颈（§8.1 要求 ≥10 张/5s）。
+  Future<List<String>> insertPhotos(
+    String projectId,
+    List<NewPhoto> photos,
+  ) async {
+    if (photos.isEmpty) return const [];
+
+    final ids = <String>[];
+    await _db.transaction(() async {
+      for (final p in photos) {
+        final id = _uuid.v4();
+        ids.add(id);
+        await _db.into(_db.photos).insert(
+              PhotosCompanion.insert(
+                id: id,
+                projectId: projectId,
+                sessionId: p.sessionId,
+                filePath: p.filePath,
+                seq: p.seq,
+                takenAt: p.takenAt.millisecondsSinceEpoch,
+                thumbPath: Value(p.thumbPath),
+                width: Value(p.width),
+                height: Value(p.height),
+                bytes: Value(p.bytes),
+                createdAt: DateTime.now().millisecondsSinceEpoch,
+              ),
+            );
+      }
+      // 批次张数同步累加，列表页据此显示"本次 128 张"
+      await _bumpSessionCount(photos.first.sessionId, photos.length);
+    });
+    return ids;
+  }
+
+  Future<void> _bumpSessionCount(String sessionId, int delta) async {
+    await _db.customUpdate(
+      'UPDATE capture_sessions SET photo_count = photo_count + ? WHERE id = ?',
+      variables: [Variable.withInt(delta), Variable.withString(sessionId)],
+      updates: {_db.captureSessions},
+    );
+  }
+
+  /// 回填尺寸与缩略图路径（缩略图是异步生成的，晚于入库）。
+  ///
+  /// ⚠️ 只更新这三列。**不碰 item_id / state** —— 本类没有那个权限。
+  Future<void> patchMediaInfo(
+    String photoId, {
+    int? width,
+    int? height,
+    String? thumbPath,
+    int? bytes,
+  }) async {
+    await (_db.update(_db.photos)..where((t) => t.id.equals(photoId))).write(
+      PhotosCompanion(
+        width: Value(width),
+        height: Value(height),
+        thumbPath: Value(thumbPath),
+        bytes: Value(bytes),
+      ),
+    );
+  }
+
+  /// 项目照片总数。
+  Stream<int> watchPhotoCount(String projectId) => _db.customSelect(
+        'SELECT COUNT(*) AS c FROM photos WHERE project_id = ?',
+        variables: [Variable.withString(projectId)],
+        readsFrom: {_db.photos},
+      ).watchSingle().map((r) => r.read<int>('c'));
+
+  /// 按 id 取单张（回填后核对、测试断言用）。
+  ///
+  /// 返回整行是刻意的：它住在 data 层，**UI 拿不到它**（架构规则 2），
+  /// 所以暴露完整行不会让界面顺手去读 itemId。
+  Future<Photo?> getPhoto(String photoId) =>
+      (_db.select(_db.photos)..where((t) => t.id.equals(photoId)))
+          .getSingleOrNull();
+
+  /// 待整理的照片（还没有归属的）。整理页的输入。
+  Stream<List<Photo>> watchPendingPhotos(String projectId) =>
+      (_db.select(_db.photos)
+            ..where((t) =>
+                t.projectId.equals(projectId) & t.itemId.isNull() & t.state.equals('unassigned'))
+            ..orderBy([(t) => OrderingTerm.asc(t.takenAt)]))
+          .watch();
+
+  /// 最近 N 张（采集页胶片条）。倒序取，调用方自行反转。
+  Stream<List<Photo>> watchLatestPhotos(String projectId, {int limit = 5}) =>
+      (_db.select(_db.photos)
+            ..where((t) => t.projectId.equals(projectId))
+            ..orderBy([(t) => OrderingTerm.desc(t.takenAt)])
+            ..limit(limit))
+          .watch();
+
+  /// 最近 N 张的**缩略图视图**（M2 胶片条 / 概览页"最近拍摄"）。
+  ///
+  /// 与 [watchLatestPhotos] 的区别是返回类型：这里只投影出
+  /// `id + thumbPath`，UI **在类型上**拿不到 itemId / ocr 字段 ——
+  /// 采集与概览阶段不需要看到归属（§5.2），这是靠类型约束而不是靠纪律。
+  Stream<List<PhotoThumb>> watchLatestThumbs(String projectId, {int limit = 5}) =>
+      (_db.select(_db.photos)
+            ..where((t) => t.projectId.equals(projectId))
+            ..orderBy([(t) => OrderingTerm.desc(t.takenAt)])
+            ..limit(limit))
+          .watch()
+          .map(
+            (rows) => rows
+                .map((r) => PhotoThumb(id: r.id, thumbPath: r.thumbPath))
+                .toList(growable: false),
+          );
+
+  /// 一次取一小批，供落盘后的媒体信息回填补齐（采集期用，避免全表扫）。
+  Future<List<Photo>> photosMissingThumb(String projectId, {int limit = 20}) =>
+      (_db.select(_db.photos)
+            ..where((t) => t.projectId.equals(projectId) & t.thumbPath.isNull())
+            ..orderBy([(t) => OrderingTerm.asc(t.seq)])
+            ..limit(limit))
+          .get();
+
+  // ─────────────────────────────────────────────────────────
+  // 采集期的"只读"依赖检查
+  // ─────────────────────────────────────────────────────────
+
+  /// 项目是否已导入清单。没清单也能拍（先拍后导入是允许的），
+  /// 但采集页要据此决定是否显示"还没导入清单"的轻微提示。
+  Future<bool> hasChecklist(String projectId) async {
+    final row = await _db.customSelect(
+      'SELECT COUNT(*) AS c FROM items WHERE project_id = ? AND deleted_at IS NULL',
+      variables: [Variable.withString(projectId)],
+      readsFrom: {_db.items},
+    ).getSingle();
+    return row.read<int>('c') > 0;
+  }
+
+  /// 项目下已落盘照片占用的总字节数（存储预检用）。
+  Future<int> totalPhotoBytes(String projectId) async {
+    final row = await _db.customSelect(
+      'SELECT COALESCE(SUM(bytes), 0) AS s FROM photos WHERE project_id = ?',
+      variables: [Variable.withString(projectId)],
+      readsFrom: {_db.photos},
+    ).getSingle();
+    return row.read<int>('s');
+  }
+
+  /// 项目名（相册文件夹要用）。
+  ///
+  /// 取不到时返回传入的 id —— 相册目录名叫什么都比"写不进去"强。
+  Future<String> projectName(String projectId) async {
+    final row = await (_db.select(_db.projects)
+          ..where((t) => t.id.equals(projectId)))
+        .getSingleOrNull();
+    return row?.name ?? projectId;
+  }
+
+  /// 项目下 **App 内拍的** 照片（路径 + 时刻 + 文件名），按拍摄顺序 ——
+  /// 「把已有照片补存到相册」的输入。
+  ///
+  /// ⚠️ **只收相机来源**（session.source = camera）：
+  /// 相册 / 微信导入的照片本来就在手机里，再抄一份进
+  /// `相册/集刻-采集/<项目>` 就变成相册里的重复件 ——
+  /// 老板 2026-09-29 拍板：**只有 App 里拍的才需要存相册**。
+  ///
+  /// ⚠️ 只投影出这几列：调用方（GalleryService）只需要这三样，
+  /// 拿到整行 Photo 会让"顺手读一下 itemId"变成可能（规则 2 的变形）。
+  Future<List<GalleryPhoto>> capturedPhotos(String projectId) async {
+    final rows = await (_db.select(_db.photos).join([
+      innerJoin(
+        _db.captureSessions,
+        _db.captureSessions.id.equalsExp(_db.photos.sessionId),
+      ),
+    ])
+          ..where(_db.photos.projectId.equals(projectId) &
+              _db.captureSessions.source.equals(CaptureSource.camera.code))
+          ..orderBy([OrderingTerm.asc(_db.photos.seq)]))
+        .get();
+    return rows.map((row) {
+      final ph = row.readTable(_db.photos);
+      return GalleryPhoto(
+        srcPath: ph.filePath,
+        displayName: _nameOf(ph.filePath),
+        // 表里 takenAt 是 int 毫秒（跨时区安全），GalleryPhoto 要 DateTime。
+        takenAt: DateTime.fromMillisecondsSinceEpoch(ph.takenAt),
+      );
+    }).toList();
+  }
+
+  /// [capturedPhotos] 的张数（相册卡据此决定要不要显示「补存」入口）。
+  ///
+  /// 故意复用列表查询而不是另写一条 COUNT —— 两条 SQL 各有一份筛选条件，
+  /// 迟早会漂移（改了列表忘了改计数，按钮数与实存数就对不上）。
+  Future<int> capturedPhotoCount(String projectId) async =>
+      (await capturedPhotos(projectId)).length;
+
+  static String _nameOf(String path) {
+    final i = path.lastIndexOf('/');
+    final name = i < 0 ? path : path.substring(i + 1);
+    return name.isEmpty ? '$path.jpg' : name;
+  }
+}

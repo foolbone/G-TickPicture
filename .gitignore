@@ -1,0 +1,58 @@
+# ═══════════════════════════════════════════════════════════════
+# G-TickPicture 仓库忽略规则
+#
+# 原则：仓库只放「源码 + 文档 + 脚本 + 小体积配置」。
+#       构建产物、签名密钥、测试素材、日志 —— 一律不入库。
+#
+# ⚠️ 加了规则后必须自检：git status --short 里**不能**出现
+#    keys/、*.apk、app/build、任何 *.jks。
+# ═══════════════════════════════════════════════════════════════
+
+# ── 1. 签名密钥与本地环境（含明文密码，绝对不能入库）─────────
+keys/
+*.jks
+*.keystore
+*.p12
+app/android/key.properties
+app/android/local.properties
+
+# ── 2. 构建产物 ───────────────────────────────────────────────
+app/build/
+app/android/build/
+app/android/app/build/
+app/android/.gradle/
+app/.dart_tool/
+app/.idea/
+*.iml
+*.apk
+*.aab
+*.apk.sha1
+
+# ── 3. 日志 / 临时输出 ────────────────────────────────────────
+*.log
+*.dtmp
+*.pyc
+__pycache__/
+.workbuddy/tmp/
+.workbuddy/**/*_check.txt
+.workbuddy/**/*_out*.txt
+.workbuddy/**/apk_verify.txt
+
+# ── 4. 测试素材与业务数据（GB 级，不入库）───────────────────
+# 这些是开发期的真实样本，不是工程的一部分。
+# 需要时从项目网盘/资料库取，不进 git。
+9.13 5x40HQ/
+历史图片/
+标准产品库/
+productlib/
+PP-OCRv6_small_det_onnx/
+doc/PIDU9352234/
+
+# ── 5. 交付产物（每次发版生成，不入库）───────────────────────
+# 根目录的「集刻-采集_vX.Y.Z_*.apk」由 tools/release.ps1 产出，
+# 归档路径另议，不污染仓库历史。
+集刻-采集_*.apk
+
+# ── 6. 系统垃圾 ──────────────────────────────────────────────
+.DS_Store
+Thumbs.db

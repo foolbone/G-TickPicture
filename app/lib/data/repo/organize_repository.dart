@@ -1,0 +1,677 @@
+import 'dart:convert';
+
+import 'package:drift/drift.dart';
+import 'package:uuid/uuid.dart';
+
+import '../../domain/model/assigned_group.dart';
+import '../../domain/model/enums.dart';
+import '../../domain/model/open_group.dart';
+import '../db/database.dart';
+
+/// 整理页的数据引擎（M3 / §5.4）。
+///
+/// 职责边界（很重要）：
+///  · **分组是建议**：本类负责把照片聚成组、改组结构（合并/拆分/移出）。
+///    2026-09-29 老板拍板后分组规则是**按批次**：一批（captureSession，
+///    相册一次导入或相机一段连拍）整批一组，不再按时序间隔拆分。
+///    组表上的 `suggestedItemId` / `suggestionConf` / `suggestState`
+///    系列字段它永远不碰 —— 那是 M4 的 SuggestService 专属。
+///  · **归属是决定**：`itemId` / `confirmedAt` 只能由 AssignService 写 ——
+///    本类从代码上就没有任何写这两个字段的路径（架构规则 3）。
+///  · 幂等与保护：[regroupPending] 处理「还没有组」的照片 + 未指派的
+///    单张组（边拍边触发时先把先到的照片拉回来，才能与同批次的后续
+///    照片合成一组）；多张组与已确认的组永不回收 —— 「现场随手清一段 +
+///    收工统一过」双路径共用同一套数据的前提（§5.4 S6）。
+class OrganizeRepository {
+  OrganizeRepository(this._db);
+
+  final AppDatabase _db;
+  static const _uuid = Uuid();
+
+  /// 正在跑重组的项目（P4 诉求 3 的重入锁）。键 = projectId。
+  ///
+  /// **为什么必须有**：[regroupPending] 是幂等的（只处理 `group_id IS NULL`
+  /// 的照片），但**幂等 ≠ 并发安全**。两次并发调用会同时读到同一批未入组
+  /// 照片、各自按批次建组，后写的一方覆盖 `group_id` —— 结果是一批
+  /// 永远没有照片的**孤儿空组**，它们会一直挂在整理页的待办流里，
+  /// 而人要逐个手动清掉。
+  ///
+  /// 触发场景很现实：整理页可见性改造后，切换 Tab、下拉刷新、
+  /// 采集后自动补组三条路径可能同时到达。
+  ///
+  /// 锁的语义：同一个 projectId 的第二次调用**等第一次跑完**再跑一次
+  /// （不是直接返回）—— 因为第一次可能只处理了它拿到的那批，
+  /// 等待期间新落的照片需要被这一轮补上。
+  final _regroupLocks = <String, Future<int>>{};
+
+  // ─────────────────────────────────────────────────────────
+  // 按批次分组落库
+  // ─────────────────────────────────────────────────────────
+
+  /// 把「还没有组」的照片按批次聚成组（一批一组）并落库。返回新建组数。
+  ///
+  /// 串行化的重入外壳 —— 见 [_regroupLocks] 的说明。
+  ///
+  /// 前一次还没跑完时，本次调用排队等它结束再执行自己的那一轮。
+  Future<int> regroupPending(String projectId) {
+    final prev = _regroupLocks[projectId] ?? Future<int>.value(0);
+    // 用 late 声明：whenComplete 的闭包要拿 next 自己去做"我还是队尾吗"的判断，
+    // 而 `final next = ...` 的自引用在 Dart 里是编译错误
+    //（referenced_before_declaration）。
+    late final Future<int> next;
+    next = prev
+        .then((_) => _regroupPendingOnce(projectId),
+            onError: (_) => _regroupPendingOnce(projectId))
+        .whenComplete(() {
+      // 只有自己还是"队尾"时才清锁，避免把后来者的排队链误删
+      if (identical(_regroupLocks[projectId], next)) {
+        _regroupLocks.remove(projectId);
+      }
+    });
+    _regroupLocks[projectId] = next;
+    return next;
+  }
+
+  /// 把「还没有组」的照片**按批次**聚成组并落库。返回新建组数。
+  ///
+  /// 【2026-09-29 老板拍板：分组 = 一批一组】
+  /// 「选择导入的一批，或者连续拍摄的照片为一组」—— 相册一次导入、
+  /// 相机一段连拍（同一个 captureSession）整批成一组，不再按时序间隔
+  /// 拆分。回收口径与旧全量版一致（保守）：
+  ///  · **未指派的单张组** —— 拆掉后连照片一起按批次重组。相机是边拍
+  ///    边触发补组的：第 1 张先到已立成单张组，不回收的话第 2 张永远
+  ///    无法与它合成「连续拍摄的一组」（09-27 分组 BUG 的同款机理）。
+  ///  · **游离照片** —— 收进来按批次成组。
+  ///  · 已确认归属的组、**多张组**（自动聚过或人工合并的成果）——
+  ///    一律不动；旧规则聚出的多张小组想并成批次组，用整理页的合并。
+  ///  · 监装照片不参与（category 过滤）—— 它们不与清单对应，
+  ///    家是监装照片墙（2026-09-27 部类卫生修复）。
+  ///
+  /// ⚠️ 外部调用请走 [regroupPending]（带重入锁），不要直接调本方法。
+  Future<int> _regroupPendingOnce(String projectId) async {
+    // ① 候选一：未指派的单张**预检**组（photoCount <= 1 且 itemId IS NULL）。
+    //    已确认的组被 itemId IS NULL 挡住 —— 归属是 AssignService 的地盘。
+    final loneGroups = await (_db.select(_db.photoGroups)
+          ..where((t) =>
+              t.projectId.equals(projectId) &
+              t.itemId.isNull() &
+              t.category.equals(PhotoCategory.precheck.code) &
+              t.photoCount.isSmallerOrEqualValue(1)))
+        .get();
+    final groupIds = loneGroups.map((g) => g.id).toList();
+
+    // ② 候选二：游离照片（group_id IS NULL —— 还没跑过任何一轮成组）。
+    //    同样只收预检：游离监装照片的家是照片墙，不是组。
+    final orphanPhotos = await (_db.select(_db.photos)
+          ..where((t) =>
+              t.projectId.equals(projectId) &
+              t.groupId.isNull() &
+              t.category.equals(PhotoCategory.precheck.code)))
+        .get();
+
+    // ③ 被回收组里的照片（组级 itemId IS NULL 时组内照片必然未指派
+    //    —— confirmGroup 同时写组与组内照片；万一数据损坏出现例外，
+    //    group_id 置 NULL 不触碰照片上的 itemId，归属仍可追溯，且
+    //    交付自检（orphan 审计）会如实暴露，不会静默丢归属）。
+    final recycled = groupIds.isEmpty
+        ? const <Photo>[]
+        : await (_db.select(_db.photos)
+              ..where((t) => t.groupId.isIn(groupIds)))
+            .get();
+
+    final candidates = [...recycled, ...orphanPhotos];
+    if (groupIds.isEmpty && candidates.isEmpty) return 0;
+
+    // ④ 按批次（session）分桶 —— 一批一组的最小单元。
+    //    批次来源决定 origin（"照片从哪来"）。
+    final sessions = await (_db.select(_db.captureSessions)
+          ..where((t) => t.projectId.equals(projectId)))
+        .get();
+    final isAlbumBySession = <String, bool>{
+      for (final s in sessions)
+        s.id: s.source == CaptureSource.album.code,
+    };
+
+    final bySession = <String, ({bool isAlbum, List<String> photoIds})>{};
+    for (final p in candidates) {
+      bySession
+          .putIfAbsent(
+            p.sessionId,
+            // 防御：找不到批次记录时按相机批次处理（宁多勿错）
+            () => (isAlbum: isAlbumBySession[p.sessionId] ?? false, photoIds: <String>[]),
+          )
+          .photoIds
+          .add(p.id);
+    }
+
+    // ⑤ 整批成组：一个批次一个组，**不按时序拆分**（2026-09-29 拍板）。
+    final clusters =
+        <({String sessionId, List<String> photoIds, GroupOrigin origin})>[];
+    bySession.forEach((sessionId, bucket) {
+      clusters.add((
+        sessionId: sessionId,
+        photoIds: bucket.photoIds,
+        origin: bucket.isAlbum ? GroupOrigin.album : GroupOrigin.camera,
+      ));
+    });
+
+    // ⑥ 事务落库：拆旧单张组 → 挂新组。⚠️ 全程不触碰 itemId。
+    return _db.transaction(() async {
+      if (groupIds.isNotEmpty) {
+        await (_db.update(_db.photos)..where((t) => t.groupId.isIn(groupIds)))
+            .write(const PhotosCompanion(groupId: Value(null)));
+        await (_db.delete(_db.photoGroups)..where((t) => t.id.isIn(groupIds)))
+            .go();
+      }
+      return _persistClusters(projectId, clusters);
+    });
+  }
+
+  // ─────────────────────────────────────────────────────────
+  // 分组方式（2026-09-29 老板拍板：**按批次一组**，去掉时序聚类）
+  //
+  // 旧版的三件套 —— 「自动按时序聚类」开关（09-26/09-27 两度改拍板）、
+  // 归组间隔（organize.group_gap_seconds）、单组上限
+  // （organize.group_max_photos）—— 已整体移除：分组规则不再可配，
+  // 一批（captureSession）就是一组。AppSettings 表里的旧键值不再被
+  // 任何代码读取，留在库里无害。
+  // ─────────────────────────────────────────────────────────
+
+  /// 把分组结果落库：建组 + 照片挂组。调用方负责开事务。
+  ///
+  /// 从 [_regroupPendingOnce] 抽出的落库段（seq 连续、photoCount 实算）。
+  Future<int> _persistClusters(
+    String projectId,
+    List<({String sessionId, List<String> photoIds, GroupOrigin origin})> clusters,
+  ) async {
+    if (clusters.isEmpty) return 0;
+    var seq = await _maxGroupSeq(projectId);
+    final now = DateTime.now().millisecondsSinceEpoch;
+    var created = 0;
+
+    for (final c in clusters) {
+      seq++;
+      final groupId = _uuid.v4();
+
+      await _db.into(_db.photoGroups).insert(
+            PhotoGroupsCompanion.insert(
+              id: groupId,
+              projectId: projectId,
+              sessionId: c.sessionId,
+              seq: seq,
+              coverPhotoId: Value(c.photoIds.first),
+              photoCount: Value(c.photoIds.length),
+              origin: Value(c.origin.code),
+              // 本仓储聚出来的只会是预检组（两条入口都过滤了部类）；
+              // 显式写死而不是依赖列默认值 —— 默认值一改这里就悄悄漏。
+              category: Value(PhotoCategory.precheck.code),
+              createdAt: now,
+            ),
+          );
+
+      await (_db.update(_db.photos)..where((t) => t.id.isIn(c.photoIds)))
+          .write(PhotosCompanion(groupId: Value(groupId)));
+
+      created++;
+    }
+    return created;
+  }
+
+  Future<int> _maxGroupSeq(String projectId) async {
+    final row = await _db.customSelect(
+      'SELECT COALESCE(MAX(seq), 0) AS m FROM photo_groups WHERE project_id = ?',
+      variables: [Variable.withString(projectId)],
+      readsFrom: {_db.photoGroups},
+    ).getSingle();
+    return row.read<int>('m');
+  }
+
+  // ─────────────────────────────────────────────────────────
+  // 组结构调整（§5.4 的三个手工修正）
+  //
+  // 都只动"分组"这个建议层；照片与组的归属字段（itemId）
+  // 由 AssignService 在确认时统一回填，这里改结构不需要通知它。
+  // ─────────────────────────────────────────────────────────
+
+  /// 新建一个空组（给「移出」的照片安家）。
+  Future<String> createGroup(String projectId, String sessionId) async {
+    final id = _uuid.v4();
+    await _db.into(_db.photoGroups).insert(
+          PhotoGroupsCompanion.insert(
+            id: id,
+            projectId: projectId,
+            sessionId: sessionId,
+            seq: await _maxGroupSeq(projectId) + 1,
+            origin: Value(GroupOrigin.manual.code),
+            createdAt: DateTime.now().millisecondsSinceEpoch,
+          ),
+        );
+    return id;
+  }
+
+  /// 合并若干组为一组（photoId 全部并入 [targetGroupId]）。
+  ///
+  /// 空组会被清掉（不留壳）。已确认归属的组不允许被合并
+  /// —— 那会绕过 AssignService 的决策记录。
+  Future<void> mergeGroups(
+    String projectId, {
+    required String targetGroupId,
+    required List<String> otherGroupIds,
+  }) async {
+    if (otherGroupIds.isEmpty) return;
+    await _db.transaction(() async {
+      // 已确认的组不能参与合并（会丢决策记录）—— 目标组与被并走的源组都算
+      final locked = await (_db.select(_db.photoGroups)
+            ..where((t) =>
+                (t.id.isIn(otherGroupIds) | t.id.equals(targetGroupId)) &
+                t.itemId.isNotNull()))
+          .get();
+      if (locked.isNotEmpty) {
+        throw StateError('已确认归属的组不允许合并（id=${locked.map((e) => e.id)}）');
+      }
+
+      await (_db.update(_db.photos)
+            ..where((t) => t.groupId.isIn(otherGroupIds)))
+          .write(PhotosCompanion(groupId: Value(targetGroupId)));
+
+      // 目标组的张数同步
+      final n = await _countPhotos(targetGroupId);
+      await (_db.update(_db.photoGroups)
+            ..where((t) => t.id.equals(targetGroupId)))
+          .write(PhotoGroupsCompanion(photoCount: Value(n)));
+
+      // 清掉被并走的空组
+      await (_db.delete(_db.photoGroups)
+            ..where((t) => t.id.isIn(otherGroupIds)))
+          .go();
+    });
+  }
+
+  /// 把一张照片移出组（落入新的空组，等待重新安置或独立归属）。
+  Future<void> movePhotoOut(String projectId, String photoId) async {
+    await _db.transaction(() async {
+      final photo = await (_db.select(_db.photos)
+            ..where((t) => t.id.equals(photoId)))
+          .getSingleOrNull();
+      if (photo == null || photo.groupId == null) return;
+
+      final oldGroupId = photo.groupId!;
+
+      // 已确认的照片不允许移出 —— 归属是 AssignService 的地盘
+      if (photo.itemId != null || photo.state == PhotoState.confirmed.code) {
+        throw StateError('已确认归属的照片不允许移出（photoId=$photoId）');
+      }
+
+      await (_db.update(_db.photos)..where((t) => t.id.equals(photoId)))
+          .write(const PhotosCompanion(groupId: Value(null)));
+
+      final n = await _countPhotos(oldGroupId);
+      if (n == 0) {
+        await (_db.delete(_db.photoGroups)
+              ..where((t) => t.id.equals(oldGroupId)))
+            .go();
+      } else {
+        await (_db.update(_db.photoGroups)
+              ..where((t) => t.id.equals(oldGroupId)))
+            .write(PhotoGroupsCompanion(photoCount: Value(n)));
+      }
+
+      // 给它一个新家（manual 组），这样它仍在待办流里
+      final newGroupId = await createGroup(projectId, photo.sessionId);
+      await (_db.update(_db.photos)..where((t) => t.id.equals(photoId)))
+          .write(PhotosCompanion(groupId: Value(newGroupId)));
+    });
+  }
+
+  Future<int> _countPhotos(String groupId) async {
+    final row = await _db.customSelect(
+      'SELECT COUNT(*) AS c FROM photos WHERE group_id = ?',
+      variables: [Variable.withString(groupId)],
+      readsFrom: {_db.photos},
+    ).getSingle();
+    return row.read<int>('c');
+  }
+
+  // ─────────────────────────────────────────────────────────
+  // 待办流（整理页主列表）
+  // ─────────────────────────────────────────────────────────
+
+  /// 「还没入组的照片数」信号流（P4 诉求 3）。
+  ///
+  /// 为什么要它：整理页的待办流（[watchOpenGroups]）查的是 `photo_groups`
+  /// 表，而**刚拍的照片 `group_id` 是 NULL，根本不在那张表里** ——
+  /// 所以它不是"刷新慢"，是"查不到"。要让它出现，必须先跑一次
+  /// [regroupPending] 把照片聚成组。
+  ///
+  /// 这条流就是这个"该跑重组了"的信号：数值 > 0 就意味着有待入组的照片。
+  /// 调用方（provider）拿它当触发器，一旦有新的未入组照片就补一轮分组。
+  ///
+  /// ⚠️ 它只**读** photos 表，不写任何东西 —— 分组仍然只由
+  /// [regroupPending] 落库（那才是唯一的写入口）。
+  Stream<int> watchPendingPhotoCount(String projectId) => _db.customSelect(
+        // 监装照片不算"待处理"：它们不需要入组、不需要对应编码，
+        // 在整理页只是躺在一个照片墙里等着打包。把它们算进待办数，
+        // 会让"还剩多少活"这个数字永远清不掉。
+        'SELECT COUNT(*) AS c FROM photos '
+        'WHERE project_id = ? AND group_id IS NULL '
+        "AND category = 'precheck'",
+        variables: [Variable.withString(projectId)],
+        readsFrom: {_db.photos},
+      ).watchSingle().map((r) => r.read<int>('c'));
+
+  /// 待处理组流：还没有归属的组 + 组内照片（缩略图投影）+ **M4 建议字段**。
+  ///
+  /// 排序：按首张拍摄时间升序 —— 与现场走动顺序一致，
+  /// 人的记忆是按时间组织的，翻起来最省力。
+  /// 组一旦确认归属，就从这条流里消失（§5.4：只看剩下的）。
+  ///
+  /// M4：建议（suggestedItemId + 清单编码/品名 + 置信度 + 状态 + 依据）
+  /// 一并投影 —— 建议进 UI 是设计方案 §5.3.2 的明文承诺；
+  /// 本方法仍然是**只读投影**，不写任何字段。
+  Stream<List<OpenGroup>> watchOpenGroups(String projectId) {
+    final groupsQuery = (_db.select(_db.photoGroups)
+          ..where((t) =>
+              t.projectId.equals(projectId) &
+              t.itemId.isNull() &
+              // 监装组不进待办流：它本来就不需要对应编码，
+              // 放在这里只会让人以为"还有活没干"。
+              t.category.equals(PhotoCategory.precheck.code)))
+        .watch();
+
+    return groupsQuery.asyncMap((groups) async {
+      if (groups.isEmpty) return const <OpenGroup>[];
+
+      // 一把查出照片，避免 N+1（几百组 × 2 张的量级毫无压力）
+      final ids = groups.map((g) => g.id).toList();
+      final photos = await (_db.select(_db.photos)
+            ..where((t) => t.groupId.isIn(ids))
+            ..orderBy([(t) => OrderingTerm.asc(t.takenAt)]))
+          .get();
+
+      final photosByGroup = <String, List<GroupPhotoThumb>>{};
+      // 原始行另存一份：OCR 状态计数要用（缩略图投影不带状态字段）。
+      final rawByGroup = <String, List<Photo>>{};
+      for (final p in photos) {
+        final gid = p.groupId;
+        if (gid == null) continue;
+        photosByGroup
+            .putIfAbsent(gid, () => [])
+            .add(GroupPhotoThumb(
+              id: p.id,
+              takenAtMs: p.takenAt,
+              thumbPath: p.thumbPath,
+              // P4 诉求 2：全屏查看用。列表**不得**拿它去解码（见模型注释）。
+              originalPath: p.filePath,
+            ));
+        rawByGroup.putIfAbsent(gid, () => []).add(p);
+      }
+
+      // ── 建议货品的清单信息（编码/品名）一把查，同样避免 N+1 ──
+      final suggestedIds = groups
+          .map((g) => g.suggestedItemId)
+          .whereType<String>()
+          .toSet();
+      final itemInfo = <String, ({String code, String? name})>{};
+      if (suggestedIds.isNotEmpty) {
+        final items = await (_db.select(_db.items)
+              ..where((t) => t.id.isIn(suggestedIds)))
+            .get();
+        for (final it in items) {
+          itemInfo[it.id] = (code: it.code, name: it.name);
+        }
+      }
+
+      final result = groups.map((g) {
+        final suggested = g.suggestedItemId;
+        final info = suggested == null ? null : itemInfo[suggested];
+        final groupPhotos = photosByGroup[g.id] ?? const <GroupPhotoThumb>[];
+        // 组内 OCR 状态计数（P4 · 真机反馈）：失败必须可见，
+        // 否则"识别崩了"会被「未识别到清晰编码」这句话说成"没有编码"。
+        var pendingCount = 0;
+        var failedCount = 0;
+        for (final p in rawByGroup[g.id] ?? const <Photo>[]) {
+          switch (p.ocrState) {
+            case 'pending':
+            case 'running':
+              pendingCount++;
+            case 'failed':
+              failedCount++;
+          }
+        }
+        return OpenGroup(
+          groupId: g.id,
+          seq: g.seq,
+          takenAtMs: photosByGroup[g.id]?.first.takenAtMs ?? 0,
+          photos: groupPhotos,
+          suggestedItemId: suggested,
+          suggestedCode: info?.code,
+          suggestedName: info?.name,
+          suggestionConf: g.suggestionConf,
+          suggestState: GroupSuggestState.fromCode(g.suggestState),
+          evidence: _evidenceOf(g.suggestionJson),
+          ocrPendingCount: pendingCount,
+          ocrFailedCount: failedCount,
+          category: PhotoCategory.fromCode(g.category),
+          carton: g.carton,
+        );
+      }).toList()
+        ..sort((a, b) => a.takenAtMs.compareTo(b.takenAtMs));
+      return result;
+    });
+  }
+
+  /// 从 `suggestionJson` 里只取 UI 要的 evidence。
+  ///
+  /// 候选列表（candidates）第一版不上 UI —— "改派候选"面板等到真有人
+  /// 抱怨排序不对再做（§3 原则 7：建议可解释的最低实现是命中依据）。
+  /// 坏 JSON 不该发生（管道只写自产 JSON）；解析失败按无证据处理。
+  static List<String> _evidenceOf(String? json) {
+    if (json == null) return const [];
+    try {
+      final decoded = jsonDecode(json);
+      if (decoded is Map && decoded['evidence'] is List) {
+        return (decoded['evidence'] as List).whereType<String>().toList();
+      }
+    } catch (_) {
+      // 按"无证据"处理 —— 不让一个坏字段挡住整条待办流。
+    }
+    return const [];
+  }
+
+  /// 已指派组流（P4 · 真机反馈修复）：已有归属的组 + 归属信息 + 组内缩略图。
+  ///
+  /// ═════════════════════════════════════════════════════════════
+  /// 为什么要有这条流：v3.1「只显示缺口」让 [watchOpenGroups] 只查
+  /// `item_id IS NULL` —— 已确认的组从待办流里消失，这在「专注待办」
+  /// 上是对的，但它有个没被审视过的副作用：**指派错了的人找不到
+  /// 那组照片在哪**（真机实测 2026-09-24：「在整理时，无法看到已经
+  /// 指派的照片，导致无法修改」）。
+  ///
+  /// 修法不是把已确认的组塞回待办流（那会毁掉"列表只会越来越短"的
+  /// 收工体验），而是**并行的第二条流**：待办流回答"还剩什么没干"，
+  /// 本流回答"已经干了什么、干得对不对"。
+  ///
+  /// 本方法是**只读投影** —— 撤销/改派仍然只能走 AssignService
+  /// （revokeGroup / confirmGroup），这里没有任何写路径。
+  /// ═════════════════════════════════════════════════════════════
+  Stream<List<AssignedGroup>> watchAssignedGroups(String projectId) {
+    final groupsQuery = (_db.select(_db.photoGroups)
+          ..where((t) =>
+              t.projectId.equals(projectId) &
+              t.itemId.isNotNull() &
+              // 「已指派」是预检这一段的事 —— 监装照片不与清单对应，
+              // 也就不存在"指派给哪件货"。
+              t.category.equals(PhotoCategory.precheck.code)))
+        .watch();
+
+    return groupsQuery.asyncMap((groups) async {
+      if (groups.isEmpty) return const <AssignedGroup>[];
+
+      final ids = groups.map((g) => g.id).toList();
+      final photos = await (_db.select(_db.photos)
+            ..where((t) => t.groupId.isIn(ids))
+            ..orderBy([(t) => OrderingTerm.asc(t.takenAt)]))
+          .get();
+
+      final photosByGroup = <String, List<GroupPhotoThumb>>{};
+      for (final p in photos) {
+        final gid = p.groupId;
+        if (gid == null) continue;
+        photosByGroup
+            .putIfAbsent(gid, () => [])
+            .add(GroupPhotoThumb(
+              id: p.id,
+              takenAtMs: p.takenAt,
+              thumbPath: p.thumbPath,
+              // 全屏查看用；列表同样只准读缩略图。
+              originalPath: p.filePath,
+            ));
+      }
+
+      // 归属货品的清单信息（编码/品名/箱号）一把查，避免 N+1。
+      // 箱号是 M5.1「整理按箱号分组」的数据源（老板 09-26 拍板）。
+      final itemIds = groups.map((g) => g.itemId).whereType<String>().toSet();
+      final itemInfo =
+          <String, ({String code, String? name, String? containerSummary})>{};
+      if (itemIds.isNotEmpty) {
+        final items = await (_db.select(_db.items)
+              ..where((t) => t.id.isIn(itemIds)))
+            .get();
+        for (final it in items) {
+          itemInfo[it.id] = (
+            code: it.code,
+            name: it.name,
+            containerSummary: it.containerSummary,
+          );
+        }
+      }
+
+      final result = groups.map((g) {
+        final itemId = g.itemId ?? '';
+        final info = itemInfo[itemId];
+        return AssignedGroup(
+          groupId: g.id,
+          seq: g.seq,
+          takenAtMs: photosByGroup[g.id]?.first.takenAtMs ?? 0,
+          itemId: itemId,
+          itemCode: info?.code ?? '（清单已变，货品不存在）',
+          itemName: info?.name,
+          containerSummary: info?.containerSummary,
+          confirmedAtMs: g.confirmedAt ?? g.createdAt,
+          category: PhotoCategory.fromCode(g.category),
+          carton: g.carton,
+          photos: photosByGroup[g.id] ?? const [],
+        );
+      }).toList()
+        // 已指派的按**确认时间倒序** —— 刚指派的在最上面，
+        // 因为"刚指派完发现错了要改"是本流存在的第一理由。
+        ..sort((a, b) => b.confirmedAtMs.compareTo(a.confirmedAtMs));
+      return result;
+    });
+  }
+
+  // ─────────────────────────────────────────────────────────
+  // 部类（预检 / 监装）与箱号（老板 2026-09-27 拍板）
+  //
+  // ⚠️ 与归属的分界线（很重要）：
+  //   归属 = "这组照片属于哪件货" → 只能 AssignService 写，留决策凭据。
+  //   部类 = "这些照片进交付包的哪个文件夹" → 人说了算，不留凭据
+  //          （它不是一个事实判断，只是交付时的整理方式）。
+  //   箱号同理：它是**人输入**的一个标签，不是清单数据。
+  //
+  //   所以下面这几个方法**不碰 itemId / confirmedAt / assignments**，
+  //   与架构规则 3 不冲突。
+  // ─────────────────────────────────────────────────────────
+
+  /// 把一组照片整组归到某个部类（预检 / 监装）。
+  ///
+  /// 组表与照片表**在同一个事务里**一起更新：整理页按组展示与切换，
+  /// 打包与统计却按照片走（监装照片可能根本不进组）。只写一边就会
+  /// 出现"组是监装、照片还是预检"的裂缝，包里就会放错文件夹。
+  Future<void> setGroupCategory(
+    String groupId,
+    PhotoCategory category,
+  ) async {
+    await _db.transaction(() async {
+      await (_db.update(_db.photoGroups)..where((t) => t.id.equals(groupId)))
+          .write(PhotoGroupsCompanion(category: Value(category.code)));
+      await (_db.update(_db.photos)..where((t) => t.groupId.equals(groupId)))
+          .write(PhotosCompanion(category: Value(category.code)));
+    });
+  }
+
+  /// 把一批**没入组**的照片直接标成监装（游离照片的兜底入口）。
+  ///
+  /// 主路径是整组切换（[setGroupCategory]）；这一条给"拍完没聚成组"
+  /// 的零星照片用 —— 不让它们卡在预检的待办里永远清不掉。
+  Future<int> setPhotosCategory(
+    List<String> photoIds,
+    PhotoCategory category,
+  ) async {
+    if (photoIds.isEmpty) return 0;
+    await (_db.update(_db.photos)..where((t) => t.id.isIn(photoIds))).write(
+      PhotosCompanion(category: Value(category.code)),
+    );
+    return photoIds.length;
+  }
+
+  /// 设置一组照片的箱号（**用户指定**，不查清单）。
+  ///
+  /// null / 空串 / 纯空格 = 清除箱号 → 交付时进 `_未分箱/`。
+  Future<void> setGroupCarton(String groupId, String? carton) async {
+    final c = (carton ?? '').trim();
+    await (_db.update(_db.photoGroups)..where((t) => t.id.equals(groupId)))
+        .write(PhotoGroupsCompanion(carton: Value(c.isEmpty ? null : c)));
+  }
+
+  /// 本项目已经用过的箱号（去重，按组序号升序）。
+  ///
+  /// 给「指定箱号」面板做快捷选择：现场箱号就是有限的一批，
+  /// 让人每一箱都手打一遍是没必要的负担（§4.2 少输入原则）。
+  Future<List<String>> listCartons(String projectId) async {
+    final rows = await (_db.select(_db.photoGroups)
+          ..where((t) => t.projectId.equals(projectId) & t.carton.isNotNull())
+          ..orderBy([(t) => OrderingTerm.asc(t.seq)]))
+        .get();
+    final out = <String>[];
+    for (final r in rows) {
+      final c = (r.carton ?? '').trim();
+      if (c.isNotEmpty && !out.contains(c)) out.add(c);
+    }
+    return out;
+  }
+
+  /// 监装照片墙：所有被标为监装的照片（按拍摄时间升序）。
+  ///
+  /// 用 [GroupPhotoThumb] 这个投影只是因为它正好是"一张照片的最小
+  /// 投影"（id + 时间 + 缩略图 + 全屏查看用原图），与是不是"组内"
+  /// 无关 —— 列表只读缩略图这条纪律照样适用（R1b）。
+  Stream<List<GroupPhotoThumb>> watchSupervisionPhotos(String projectId) =>
+      (_db.select(_db.photos)
+            ..where((t) =>
+                t.projectId.equals(projectId) &
+                t.category.equals(PhotoCategory.supervision.code))
+            ..orderBy([(t) => OrderingTerm.asc(t.takenAt)]))
+          .watch()
+          .map((rows) => rows
+              .map((p) => GroupPhotoThumb(
+                    id: p.id,
+                    takenAtMs: p.takenAt,
+                    thumbPath: p.thumbPath,
+                    originalPath: p.filePath,
+                  ))
+              .toList());
+
+  /// 已被占用的货品 id 流（已有确认归属的组占用的 item）。
+  ///
+  /// 整理页指派面板用它把"已有一组归属"的货品置灰 ——
+  /// 一件货只允许一个主组，这个规则要在 UI 上就挡住，
+  /// 而不是等报告员在交付对照表里发现重复。
+  Stream<Set<String>> watchAssignedItemIds(String projectId) {
+    return (_db.select(_db.photoGroups)
+          ..where((t) =>
+              t.projectId.equals(projectId) & t.itemId.isNotNull()))
+        .watch()
+        .map((rows) => rows.map((r) => r.itemId!).toSet());
+  }
+}

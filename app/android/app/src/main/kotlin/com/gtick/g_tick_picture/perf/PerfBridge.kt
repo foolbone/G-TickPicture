@@ -1,0 +1,201 @@
+package com.gtick.g_tick_picture.perf
+
+import android.app.ActivityManager
+import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import io.flutter.plugin.common.MethodCall
+import io.flutter.plugin.common.MethodChannel
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.launch
+import java.io.File
+import java.io.FileOutputStream
+import kotlin.math.max
+import kotlin.math.roundToInt
+
+/**
+ * 性能相关的原生能力（2026-09-29「全 App 性能排查」）。
+ *
+ * 两件事 Dart 侧做不好、原生做很便宜：
+ *
+ *  1. **设备分级** —— 内存级别 / 是否低内存机 / CPU 核数。Dart 拿不到这些，
+ *     而它们直接决定「一次能并发生成几张缩略图」「网格一次加载多少格」。
+ *     低配机上按高配的参数跑 = 卡顿 + OOM，这是本次优化要解决的核心。
+ *
+ *  2. **缩略图解码** —— Dart 侧 `image` 包只能**整图解码再缩放**：
+ *     一张 4000x3000 的 JPEG 要 200~600ms、峰值内存 48MB+（ARGB8888）。
+ *     BitmapFactory 的 `inSampleSize` 在解码阶段就降采样（硬件/内存友好），
+ *     再配 RGB_565，峰值内存降到 1/8 左右，且是批量一次跨通道往返完成。
+ *
+ * 生命周期跟随 engine（见 MainActivity.cleanUpFlutterEngine）。
+ */
+class PerfBridge(private val context: Context) : MethodChannel.MethodCallHandler {
+
+    private val scope = CoroutineScope(Dispatchers.Default + Job())
+    private val mainHandler = Handler(Looper.getMainLooper())
+
+    override fun onMethodCall(call: MethodCall, result: MethodChannel.Result) {
+        when (call.method) {
+            "deviceProfile" -> postResult(result) { deviceProfile() }
+
+            // 批量缩略图：一次通道往返处理 N 张，省掉 N 次跨平台调用开销。
+            // 入参 jobs: [{src, dst, px, quality}]，出参 [{ok, w, h}]（按下标对齐）。
+            "makeThumbs" -> {
+                val jobs = call.argument<List<Map<String, Any?>>>("jobs")
+                if (jobs.isNullOrEmpty()) {
+                    result.error("BAD_ARGS", "jobs 必填", null)
+                    return
+                }
+                scope.launch {
+                    try {
+                        val out = makeThumbs(jobs)
+                        postResult(result) { out }
+                    } catch (t: Throwable) {
+                        android.util.Log.e(TAG, "makeThumbs failed", t)
+                        postError(result, "THUMB_ERROR", t.message ?: t.javaClass.simpleName)
+                    }
+                }
+            }
+
+            else -> result.notImplemented()
+        }
+    }
+
+    fun shutdown() {
+        try {
+            scope.coroutineContext[Job]?.cancel()
+        } catch (_: Throwable) {
+        }
+    }
+
+    // ───────────────────────────────────────────────────────────
+
+    private fun deviceProfile(): Map<String, Any?> {
+        val am = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
+        val mi = ActivityManager.MemoryInfo()
+        val totalMemMB = try {
+            if (am != null) {
+                am.getMemoryInfo(mi)
+                mi.totalMem / (1024L * 1024L)
+            } else {
+                0L
+            }
+        } catch (_: Throwable) {
+            0L
+        }
+        val memoryClassMB = try {
+            am?.memoryClass ?: 0
+        } catch (_: Throwable) {
+            0
+        }
+        val lowRam = try {
+            // isLowRamDevice 需要 API 19+，minSdk 26 起一律可用；仍留兜底。
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.KITKAT) am?.isLowRamDevice == true else false
+        } catch (_: Throwable) {
+            false
+        }
+        return mapOf(
+            "totalMemMB" to totalMemMB,
+            "memoryClassMB" to memoryClassMB,
+            "lowRam" to lowRam,
+            "cpuCores" to Runtime.getRuntime().availableProcessors(),
+            "sdkInt" to Build.VERSION.SDK_INT,
+        )
+    }
+
+    /**
+     * 批量生成缩略图。**串行**执行 —— 并发解码 N 张大图会让低配机内存峰值
+     * 直接翻倍，省下的那点时间远不如一次 OOM 重启的代价。
+     */
+    private fun makeThumbs(jobs: List<Map<String, Any?>>): List<Map<String, Any?>> {
+        val out = ArrayList<Map<String, Any?>>(jobs.size)
+        for (j in jobs) {
+            val src = j["src"] as? String
+            val dst = j["dst"] as? String
+            val px = (j["px"] as? Number)?.toInt() ?: 256
+            val quality = (j["quality"] as? Number)?.toInt() ?: 78
+            if (src == null || dst == null) {
+                out.add(mapOf("ok" to false, "w" to 0, "h" to 0))
+                continue
+            }
+            out.add(makeThumb(src, dst, px.coerceAtLeast(16), quality.coerceIn(30, 95)))
+        }
+        return out
+    }
+
+    private fun makeThumb(src: String, dst: String, px: Int, quality: Int): Map<String, Any?> {
+        var bmp: Bitmap? = null
+        var scaled: Bitmap? = null
+        try {
+            // ① 只读头部拿尺寸（不分配像素缓冲）
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeFile(src, bounds)
+            val ow = bounds.outWidth
+            val oh = bounds.outHeight
+            if (ow <= 0 || oh <= 0) return fail()
+
+            // ② inSampleSize 只接受 2 的幂：取「仍不小于目标长边」的最大幂，
+            //    这样解码出的图略大于目标，再精确缩放，画质与内存都合适。
+            val longEdge = max(ow, oh)
+            var sample = 1
+            while (longEdge / (sample * 2) >= px) sample *= 2
+
+            val opts = BitmapFactory.Options().apply {
+                inSampleSize = sample
+                // RGB_565：缩略图不需要 alpha，像素缓冲直接减半
+                inPreferredConfig = Bitmap.Config.RGB_565
+            }
+            bmp = BitmapFactory.decodeFile(src, opts) ?: return fail()
+
+            val bw = bmp.width
+            val bh = bmp.height
+            val bLong = max(bw, bh).toFloat()
+            val scale = if (bLong > px.toFloat()) px.toFloat() / bLong else 1.0f
+
+            val tw = if (scale < 1.0f) (bw * scale).roundToInt().coerceAtLeast(1) else bw
+            val th = if (scale < 1.0f) (bh * scale).roundToInt().coerceAtLeast(1) else bh
+
+            scaled = if (scale < 1.0f) Bitmap.createScaledBitmap(bmp, tw, th, true) else bmp
+
+            val dir = File(dst).parentFile
+            if (dir != null && !dir.exists() && !dir.mkdirs()) return fail()
+
+            FileOutputStream(dst).use { out ->
+                scaled.compress(Bitmap.CompressFormat.JPEG, quality, out)
+                out.flush()
+            }
+            return mapOf("ok" to true, "w" to tw, "h" to th)
+        } catch (t: Throwable) {
+            android.util.Log.w(TAG, "makeThumb failed: $src :: ${t.message}")
+            return fail()
+        } finally {
+            try {
+                if (scaled != null && scaled !== bmp) scaled.recycle()
+            } catch (_: Throwable) {
+            }
+            try {
+                bmp?.recycle()
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
+    private fun fail(): Map<String, Any?> = mapOf("ok" to false, "w" to 0, "h" to 0)
+
+    private fun postResult(result: MethodChannel.Result, block: () -> Any?) {
+        mainHandler.post { result.success(block()) }
+    }
+
+    private fun postError(result: MethodChannel.Result, code: String, msg: String) {
+        mainHandler.post { result.error(code, msg, null) }
+    }
+
+    private companion object {
+        const val TAG = "PerfBridge"
+    }
+}
