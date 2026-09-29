@@ -72,18 +72,43 @@ $bld = [int]$m.Groups[4].Value
 $cur = "$maj.$min.$pat+$bld"
 Ok "当前版本: $cur"
 
-switch ($Bump) {
-  'major' { $maj++; $min = 0; $pat = 0 }
-  'minor' { $min++; $pat = 0 }
-  'patch' { $pat++ }
-  'none'  { }
+# 续跑检测：门禁失败中断后，pubspec 已被改过但没提交。此时工作区版本与
+# HEAD 不一致 —— 必须**沿用工作区版本**，否则重启一次就把 0.7.0 推成 0.8.0。
+$headVer = ''
+$resume  = $false
+$headRaw = & git -C $root show 'HEAD:app/pubspec.yaml' 2>$null
+if ($headRaw) {
+  $hm = [regex]::Match(($headRaw -join "`n"), '(?m)^version:\s*(\d+)\.(\d+)\.(\d+)\+(\d+)\s*$')
+  if ($hm.Success) {
+    $headVer = "$($hm.Groups[1].Value).$($hm.Groups[2].Value).$($hm.Groups[3].Value)+$($hm.Groups[4].Value)"
+  }
 }
-$newBld = $bld + 1
-$newName = "$maj.$min.$pat"
-$newVer  = "$newName+$newBld"
-Ok "目标版本: $newVer  (Bump=$Bump, versionCode $bld -> $newBld)"
+if ($headVer -ne '' -and $headVer -ne $cur) {
+  $resume = $true
+  Warn "工作区 $cur != HEAD $headVer —— 判定为上次中断后续跑，不再升版本号"
+}
 
-if ($newBld -le $bld) { Fail 'versionCode 必须严格递增' }
+if ($resume) {
+  $newName = "$maj.$min.$pat"
+  $newBld  = $bld
+  $newVer  = $cur
+  Ok "目标版本: $newVer  (续跑，版本号不动)"
+} else {
+  switch ($Bump) {
+    'major' { $maj++; $min = 0; $pat = 0 }
+    'minor' { $min++; $pat = 0 }
+    'patch' { $pat++ }
+    'none'  { }
+  }
+  $newName = "$maj.$min.$pat"
+  if ($Bump -eq 'none') { $newBld = $bld } else { $newBld = $bld + 1 }
+  $newVer  = "$newName+$newBld"
+  Ok "目标版本: $newVer  (Bump=$Bump, versionCode $bld -> $newBld)"
+}
+
+if (-not $resume -and $Bump -ne 'none' -and $newBld -le $bld) {
+  Fail 'versionCode 必须严格递增'
+}
 
 # ── 2. 工作区检查 ───────────────────────────────────────────
 Say '=== 2/8 工作区检查 ==='
