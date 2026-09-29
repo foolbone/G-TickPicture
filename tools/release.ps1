@@ -112,7 +112,11 @@ if (-not $resume -and $Bump -ne 'none' -and $newBld -le $bld) {
 
 # ── 2. 工作区检查 ───────────────────────────────────────────
 Say '=== 2/8 工作区检查 ==='
-$porcelain = & git -C $root status --porcelain
+$porcelain = @(& git -C $root status --porcelain)
+if ($resume) {
+  # 续跑时 pubspec 的改动就是上次本脚本留下的，不算脏。
+  $porcelain = @($porcelain | Where-Object { $_ -notlike '*app/pubspec.yaml' })
+}
 if ($porcelain -and -not $AllowDirty) {
   Fail "工作区不干净（-AllowDirty 可放行）：`n$($porcelain -join "`n")"
 }
