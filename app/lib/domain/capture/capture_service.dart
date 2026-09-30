@@ -77,6 +77,12 @@ abstract interface class CaptureService {
     ImportProgress? onProgress,
   });
 
+  /// 补齐本项目缺失的缩略图，返回补上的张数。
+  ///
+  /// 缩略图是入库后异步生成的，列表不会自动刷新 —— 进整理页前跑一次，
+  /// 补完由调用方 invalidate 刷新即可见。
+  Future<int> backfillThumbnails(String projectId);
+
   /// 暂停当前批次（释放相机，保留 session 与计数）。
   Future<void> pauseSession();
 

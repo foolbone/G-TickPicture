@@ -20,7 +20,6 @@ import '../domain/capture/capture_service.dart';
 import '../domain/capture/gallery_meta_service.dart';
 import '../domain/capture/gallery_service.dart';
 import '../domain/capture/native_gallery_service.dart';
-import '../domain/capture/wechat_import_service.dart';
 import '../domain/export/delivery_plan_builder.dart';
 import '../domain/export/export_service.dart';
 import '../domain/export/export_service_impl.dart';
@@ -85,13 +84,6 @@ final integrityChecksProvider = Provider<IntegrityChecks>(
 /// 让 `ensurePermission` 的探测结果只走一次通道。
 final galleryServiceProvider = Provider<GalleryService>(
   (ref) => GalleryService(),
-);
-
-/// 「从微信导入」服务（M5.1 · 老板 09-26 拍板）。
-///
-/// 纯无状态（通道薄封装），单例即可。
-final wechatImportServiceProvider = Provider<WechatImportService>(
-  (ref) => const WechatImportService(),
 );
 
 /// 媒体库元数据回查（相册导入找回真实拍摄时刻，2026-09-29）。

@@ -141,22 +141,25 @@ void main() {
   group('缩略图优先走原生', () {
     test('原生可用时不再整图解码（源文件不存在也能出结果）', () async {
       var nativeCalls = 0;
+      final tmp = await Directory.systemTemp.createTemp('gtick_perf_thumb');
+      addTearDown(() => tmp.deleteSync(recursive: true));
+      final outPath = '${tmp.path}/out.jpg';
       TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
           .setMockMethodCallHandler(perfChannel, (call) async {
         if (call.method != 'makeThumbs') return null;
         nativeCalls++;
+        // 模拟原生实现：把缩略图真的写到 dstPath（非 0 字节），
+        // 这样 验货（stat 非空）才会放行，返回的尺寸才是可信的。
+        File(outPath).writeAsBytesSync([0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10]);
         final jobs = (call.arguments as Map)['jobs'] as List;
         return [
           for (final _ in jobs) {'ok': true, 'w': 240, 'h': 180},
         ];
       });
 
-      final tmp = await Directory.systemTemp.createTemp('gtick_perf_thumb');
-      addTearDown(() => tmp.deleteSync(recursive: true));
-
       final size = await PhotoFileSink.makeThumbnail(
         srcPath: '${tmp.path}/does_not_exist.jpg',
-        dstPath: '${tmp.path}/out.jpg',
+        dstPath: outPath,
         longEdge: 256,
       );
 

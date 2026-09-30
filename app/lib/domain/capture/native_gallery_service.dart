@@ -6,8 +6,8 @@ import '../model/native_gallery_photo.dart';
 
 /// 「相册选择器」原生服务（2026-09-29「优化从相册选择照片」）。
 ///
-/// 与 [WechatImportService] 同构：只是对 `gtick/gallery` 通道几个新方法的薄封装，
-/// 把原生返回的 `Map` 翻译成域模型。纯无状态、单例即可。
+/// 只是对 `gtick/gallery` 通道几个方法的薄封装，把原生返回的 `Map`
+/// 翻译成域模型。纯无状态、单例即可。
 ///
 /// 为什么不用 file_picker：它的系统对话框不支持连选 / 时间定位 / 记忆位置 /
 /// 大图预览，而这些是现场取证挑图的高频动作。原生直读 MediaStore +

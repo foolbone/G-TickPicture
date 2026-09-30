@@ -17,10 +17,8 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:permission_handler/permission_handler.dart';
 
 import '../../app/providers.dart';
-import '../../domain/capture/wechat_import_service.dart';
 import '../../domain/model/native_gallery_photo.dart';
 import 'gallery_picker_page.dart';
-import 'wechat_import_page.dart';
 
 /// 相册权限。
 ///
@@ -222,37 +220,12 @@ class _ImportProgressDialog extends StatelessWidget {
   }
 }
 
-/// 「从微信聊天记录导入」。
-///
-/// 选择器页自己处理权限与查询，这里只接收它带回的临时路径与
-/// 真实拍摄时刻（DATE_TAKEN），走与相册导入相同的主路径 ——
-/// 但时间戳必须覆盖：没有它，整批照片的落库时间全是导入时刻，
-/// 整理页的时序分组永远判定"不可信"而不归组。
-///
-/// 诚实边界：安卓分区存储下，**只有**微信"保存"过、已进公共媒体库的图
-/// 才读得到；聊天记录里的原图缓存系统层面不可见（本 App 不申请全盘权限）。
-/// 选择器页的空态文案会如实说明这一点。
-Future<void> runWechatImport(
-  BuildContext context,
-  WidgetRef ref,
-  String projectId,
-) async {
-  final picks = await Navigator.of(context).push<List<WechatPickedImage>>(
-    MaterialPageRoute(
-      builder: (_) => WechatImportPage(projectId: projectId),
-    ),
-  );
-  if (!context.mounted || picks == null || picks.isEmpty) return;
-
-  await importPaths(
-    context,
-    ref,
-    projectId,
-    [for (final p in picks) p.tempPath],
-    note: '微信导入 ${picks.length} 张',
-    takenAts: [for (final p in picks) p.takenAt],
-  );
-
-  // 导入完成即清临时副本（已 copy 进项目私有目录，缓存不再需要）
-  await ref.read(wechatImportServiceProvider).cleanupTemp();
-}
+// 「从微信聊天记录导入」已整体下线（老板 2026-09-29 拍板）。
+//
+// 下线原因：安卓分区存储下，**只有**微信里"保存"过、已进公共媒体库的图才
+// 读得到；聊天记录里的原图缓存系统层面不可见（本 App 不申请全盘权限）。
+// 现场实际使用时基本读不到东西 —— 一个看起来能用、实际拿不到图的入口，
+// 比没有这个入口更糟（用户会以为"导入失败"是 App 坏了）。
+//
+// 它带的 `takenAts` 覆盖能力（用 MediaStore DATE_TAKEN 当落库时间）被
+// 相册导入继承下来了，不是白写 —— 见 [importPaths] 的注释。

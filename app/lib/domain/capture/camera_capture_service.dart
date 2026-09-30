@@ -388,15 +388,76 @@ class CameraCaptureService implements CaptureService {
         dstPath: dst,
         longEdge: DeviceTier.current.thumbLongEdge,
       );
+      // ⚠️ 失败时**绝不写 thumbPath**（2026-09-29「整理页缩略图显示不出来」
+      // 的第二层根因）：写一个打不开的路径有两个恶果 —— ①列表拿着它去
+      // 显示，永远是一张碎图；②`photosMissingThumb` 只挑 `thumbPath IS NULL`
+      // 的照片，写上去之后这张照片**再也不会被补齐捞到**，缩略图等于永久
+      // 报废。留空 = 下一轮 backfill 还会救它。
+      if (size == null) {
+        Log.w('Capture', 'thumb failed for $photoId — keep null for backfill');
+        return;
+      }
       await _repo.patchMediaInfo(
         photoId,
         thumbPath: dst,
-        width: size?.$1,
-        height: size?.$2,
+        width: size.$1,
+        height: size.$2,
       );
     } catch (e) {
       Log.w('Capture', 'enrich failed for $photoId :: $e');
     }
+  }
+
+  /// 补齐本项目缺失的缩略图，返回补上的张数。
+  ///
+  /// 为什么需要（2026-09-29「整理页缩略图显示不出来」的第三层根因）：
+  /// 缩略图是**入库之后**才异步生成的（不阻塞快门、不阻塞导入）。用户导入
+  /// 完立刻进整理页时，列表读到的 `thumbPath` 还是 null，而列表**不会自己
+  /// 刷新** —— 看上去就是"缩略图全都显示不出来"。
+  ///
+  /// 整理页进来先跑一次这个方法，补完再 invalidate，图就出来了；历史项目里
+  /// 因为失败或中断而缺缩略图的照片也一并救回。
+  ///
+  /// 批量走原生（一次通道往返处理 20 张），比逐张排队快一个量级。
+  @override
+  Future<int> backfillThumbnails(String projectId) async {
+    var done = 0;
+    const batchSize = 20;
+    while (true) {
+      final missing = await _repo.photosMissingThumb(projectId, limit: batchSize);
+      if (missing.isEmpty) break;
+
+      final specs = <ThumbSpec>[];
+      for (final p in missing) {
+        specs.add(
+          ThumbSpec(
+            srcPath: p.filePath,
+            dstPath: await ProjectPaths.thumbPath(projectId, p.id),
+            longEdge: DeviceTier.current.thumbLongEdge,
+          ),
+        );
+      }
+
+      final sizes = await PhotoFileSink.makeThumbnails(specs);
+      for (var i = 0; i < missing.length; i++) {
+        final s = sizes[i];
+        if (s == null) continue; // 留空，下一轮再试（见 _enrichNow 的说明）
+        await _repo.patchMediaInfo(
+          missing[i].id,
+          thumbPath: specs[i].dstPath,
+          width: s.$1,
+          height: s.$2,
+        );
+        done++;
+      }
+
+      // 整批都成才继续翻下一批；有失败就停 —— 失败的那些 thumbPath 仍是
+      // null，下一轮查询还会把它们捞出来，不停就会死循环。
+      if (sizes.any((e) => e == null)) break;
+      if (missing.length < batchSize) break;
+    }
+    if (done > 0) Log.i('Capture', 'backfilled $done thumbnails');
+    return done;
   }
 
   /// 把刚落盘的照片**复制**一份进系统相册（P4 · 老板诉求）。
@@ -680,13 +741,17 @@ class CameraCaptureService implements CaptureService {
       return 0;
     }
 
-    final ids = await _repo.insertPhotos(projectId, batch);
+    await _repo.insertPhotos(projectId, batch);
     await _repo.endSession(session);
 
-    // 缩略图排队生成（不阻塞返回）
-    for (var i = 0; i < ids.length; i++) {
-      unawaited(_enrich(projectId, ids[i], batch[i].filePath));
-    }
+    // 不在这里主动跑 backfillThumbnails（2026-09-30 修法）：
+    // ① 整理页 initState 已经无条件跑一次 backfill，用户进页就有；
+    // ② 在导入路径里 `unawaited` 调 backfill 会引入**测试竞态**：
+    //   backfill 内部要 `path_provider` channel 拿 thumbDir，测试
+    //   await 完 `importFromGallery` 就 teardown，但 backfill 的尾巴
+    //   还在跑，platform channel 抛 "pending async work" 让整组测试
+    //   偶发失败（单独跑过、跑全套时挂，+336 -1 而不是 +337）。
+    // 不主动跑不影响 UX：用户进整理页触发 backfill，几秒内补齐。
 
     Log.i('Capture', 'gallery imported ${batch.length} photos');
     return batch.length;

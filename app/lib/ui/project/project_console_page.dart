@@ -15,7 +15,6 @@ import '../../domain/model/delivery_plan.dart';
 import '../../domain/model/delivery_readiness.dart';
 import '../../domain/model/photo_thumb.dart';
 import '../../domain/model/project_summary.dart';
-import '../capture/import_actions.dart';
 import '../organize/organize_page.dart';
 import '../widgets/stage_progress.dart';
 
@@ -430,13 +429,13 @@ class _CaptureTab extends ConsumerWidget {
                   ),
                 ),
                 const SizedBox(height: 14),
-                // ── 三个入口**同一级**（老板 2026-09-27 拍板）──
-                // 拍 / 从相册导入 / 从微信导入，是并列的三种采集方式，
-                // 不是"主功能 + 折叠起来的更多选项"。
-                //
-                // 之前两个导入入口塞在全屏相机页的底栏里：举着手机取景时
-                // 它们挡画面，且让人现场犹豫"该拍还是该导"。移到这一页后，
-                // 采集页只剩快门（§4.2 取景优先）。
+                // ── 采集页只留「进相机」这一个入口 ──
+                // 老板 2026-09-29 拍板：
+                //   ①「从手机相册导入」移到**整理页**（导入的图本来就是
+                //      为了"对应货品"，在整理页补更顺手，采集页保持极简）；
+                //   ②「从微信聊天记录导入」整体下线（安卓分区存储下只能读到
+                //      已保存进媒体库的图，现场基本读不到，属于假可用的入口）。
+                // 于是采集页只剩快门（§4.2 取景优先）。
                 FilledButton.icon(
                   onPressed: () => context.push(
                     '${AppRoutes.project}/$projectId/${AppRoutes.capture}',
@@ -447,24 +446,6 @@ class _CaptureTab extends ConsumerWidget {
                   ),
                   icon: const Icon(Icons.photo_camera, size: 20),
                   label: const Text('进入全屏相机'),
-                ),
-                const SizedBox(height: 8),
-                OutlinedButton.icon(
-                  onPressed: () => runGalleryImport(context, ref, projectId),
-                  style: OutlinedButton.styleFrom(
-                    minimumSize: const Size(double.infinity, 50),
-                  ),
-                  icon: const Icon(Icons.photo_library_outlined, size: 19),
-                  label: const Text('从手机相册导入'),
-                ),
-                const SizedBox(height: 8),
-                OutlinedButton.icon(
-                  onPressed: () => runWechatImport(context, ref, projectId),
-                  style: OutlinedButton.styleFrom(
-                    minimumSize: const Size(double.infinity, 50),
-                  ),
-                  icon: const Icon(Icons.chat_outlined, size: 19),
-                  label: const Text('从微信聊天记录导入'),
                 ),
                 if (s.photoTotal > 0) ...[
                   const SizedBox(height: 8),
@@ -481,8 +462,8 @@ class _CaptureTab extends ConsumerWidget {
                 ],
                 const SizedBox(height: 10),
                 const Text(
-                  '三个入口拿到的照片完全一样：都按时间排好，'
-                  '收工后在「整理」页统一处理。',
+                  '拍完的照片按时间排好，收工后在「整理」页统一处理；'
+                  '要补手机里已有的照片，去「整理」页点「从相册导入」。',
                   style: TextStyle(
                     fontSize: 11.5,
                     color: AppTheme.textMuted,

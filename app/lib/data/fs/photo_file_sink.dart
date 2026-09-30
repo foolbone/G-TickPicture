@@ -29,8 +29,8 @@ class WriteResult {
 }
 
 /// 缩略图生成的入参（必须是可跨 isolate 传递的简单值）。
-class _ThumbJob {
-  const _ThumbJob({
+class ThumbSpec {
+  const ThumbSpec({
     required this.srcPath,
     required this.dstPath,
     required this.longEdge,
@@ -123,36 +123,83 @@ class PhotoFileSink {
     required String dstPath,
     int longEdge = AppConst.thumbLongEdge,
   }) async {
+    final r = await makeThumbnails([
+      ThumbSpec(srcPath: srcPath, dstPath: dstPath, longEdge: longEdge),
+    ]);
+    return r.isEmpty ? null : r.first;
+  }
+
+  /// 批量生成。**一次原生通道往返处理整批**（原生内部串行解码 ——
+  /// 并发解码 N 张大图会让低配机内存峰值直接翻倍）。
+  ///
+  /// 返回与 [jobs] 等长、按下标对齐的结果；`null` = 该张失败。
+  ///
+  /// ⚠️ **原生报成功也要验货**（2026-09-29 真机"整理页缩略图全空"的第一层
+  /// 防线）：`ok=true` 只代表原生没抛异常，不代表文件真的落盘了。`compress`
+  /// 返回 false、目录创建失败等情况下都会出现"报成功但没文件" —— 一旦把这
+  /// 种路径写进库，列表就会拿着一个永远打不开的路径去显示，看起来就是
+  /// "缩略图全都显示不出来"。所以这里必须 `stat` 一次确认非空。
+  static Future<List<(int, int)?>> makeThumbnails(List<ThumbSpec> jobs) async {
+    if (jobs.isEmpty) return const [];
+
+    final out = List<(int, int)?>.filled(jobs.length, null);
+    final retry = <int>[];
+
     try {
       final native = await PerfBridge.makeThumbs([
-        ThumbJob(
-          srcPath: srcPath,
-          dstPath: dstPath,
-          longEdge: longEdge,
-          quality: AppConst.thumbQuality,
-        ),
+        for (final j in jobs)
+          ThumbJob(
+            srcPath: j.srcPath,
+            dstPath: j.dstPath,
+            longEdge: j.longEdge,
+            quality: AppConst.thumbQuality,
+          ),
       ]);
-      if (native.length == 1 && native.first.ok) {
-        return (native.first.width, native.first.height);
+      if (native.length == jobs.length) {
+        for (var i = 0; i < jobs.length; i++) {
+          final r = native[i];
+          if (r.ok && r.width > 0 && r.height > 0 && _nonEmpty(jobs[i].dstPath)) {
+            out[i] = (r.width, r.height);
+          } else {
+            retry.add(i);
+          }
+        }
+      } else {
+        retry.addAll(List.generate(jobs.length, (i) => i));
       }
     } catch (e) {
-      // 通道异常不算异常 —— 回退 isolate 即可
-      Log.d('PhotoFileSink', 'native thumb unavailable: $e');
+      // 通道异常不算异常 —— 全部回退 isolate 即可
+      Log.d('PhotoFileSink', 'native thumbs unavailable: $e');
+      retry
+        ..clear()
+        ..addAll(List.generate(jobs.length, (i) => i));
     }
+
+    for (final i in retry) {
+      out[i] = await _viaIsolate(jobs[i]);
+    }
+    return out;
+  }
+
+  /// 目标文件存在且非空（验货用；不在 build 路径上，同步 stat 是可接受的）。
+  static bool _nonEmpty(String path) {
     try {
-      final r = await Isolate.run(
-        () => _generate(_ThumbJob(
-          srcPath: srcPath,
-          dstPath: dstPath,
-          longEdge: longEdge,
-        )),
-      );
+      return File(path).statSync().size > 0;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /// Dart isolate 回退路径（原生不可用 / 该张失败）。
+  static Future<(int, int)?> _viaIsolate(ThumbSpec job) async {
+    try {
+      final r = await Isolate.run(() => _generate(job));
       // 0×0 = 解码失败（`_generate` 的失败返回值）。返回 null 而不是把
       // 0 写进库 —— 否则列表会拿一个"存在但为空"的缩略图路径去显示。
       if (r.width <= 0 || r.height <= 0) return null;
       return (r.width, r.height);
     } catch (e) {
-      Log.w('PhotoFileSink', 'thumbnail failed: $srcPath :: $e');
+      Log.w('PhotoFileSink', 'thumbnail failed: ${job.srcPath} :: $e');
       return null;
     }
   }
@@ -161,7 +208,7 @@ class PhotoFileSink {
   ///
   /// 关键点：**先 getInfo 拿尺寸，再按比例指定目标尺寸解码**，
   /// 而不是先整图解码再缩放。
-  static _ThumbResult _generate(_ThumbJob job) {
+  static _ThumbResult _generate(ThumbSpec job) {
     final src = File(job.srcPath);
     if (!src.existsSync()) return const _ThumbResult(0, 0);
 
