@@ -65,6 +65,51 @@ class ThumbResult {
   final int height;
 }
 
+/// 一个交付照片压缩任务（原生侧串行执行）。
+class CompressJob {
+  const CompressJob({
+    required this.srcPath,
+    required this.dstPath,
+    this.longEdge = 2560,
+    this.quality = 85,
+  });
+
+  final String srcPath;
+  final String dstPath;
+  final int longEdge;
+  final int quality;
+
+  Map<String, Object?> toMap() => {
+        'src': srcPath,
+        'dst': dstPath,
+        'px': longEdge,
+        'quality': quality,
+      };
+}
+
+/// 压缩结果。
+///
+/// - `ok == true && skipped == true`：原图长边已不超目标 → **没有写 dst**，
+///   调用方应复制原图（零画质损失）。
+/// - `ok == true && skipped == false`：压缩产物已写到 dst，[bytes] 是其大小。
+/// - `ok == false`：压缩失败（文件损坏等）→ 调用方回退复制原图。
+///   **压缩失败绝不能丢照片** —— 这是交付，不是优化。
+class CompressResult {
+  const CompressResult({
+    required this.ok,
+    required this.skipped,
+    required this.width,
+    required this.height,
+    required this.bytes,
+  });
+
+  final bool ok;
+  final bool skipped;
+  final int width;
+  final int height;
+  final int bytes;
+}
+
 /// `gtick/perf` 通道封装（2026-09-29 全 App 性能排查）。
 ///
 /// 只做两件事：问设备档次、批量生成缩略图。都是"Dart 做不好、原生很便宜"的活。
@@ -114,6 +159,39 @@ class PerfBridge {
             )
           else
             const ThumbResult(ok: false, width: 0, height: 0),
+      ];
+    } on PlatformException catch (_) {
+      return const [];
+    } catch (_) {
+      return const [];
+    }
+  }
+
+  /// 批量压缩交付照片（原生 inSampleSize + ARGB_8888 + JPEG q85）。
+  ///
+  /// 与 [makeThumbs] 同样的失败口径：**异常/通道不可用返回空列表**，
+  /// 调用方据此把所有任务回退成「复制原图」—— 压缩只是优化，绝不能
+  /// 因为它失败而少交付一张照片。
+  static Future<List<CompressResult>> compressPhotos(List<CompressJob> jobs) async {
+    if (jobs.isEmpty) return const [];
+    try {
+      final res = await _channel.invokeListMethod<Object?>(
+        'compressPhotos',
+        {'jobs': [for (final j in jobs) j.toMap()]},
+      );
+      if (res == null || res.length != jobs.length) return const [];
+      return [
+        for (final row in res)
+          if (row is Map)
+            CompressResult(
+              ok: (row['ok'] as bool?) ?? false,
+              skipped: (row['skipped'] as bool?) ?? false,
+              width: (row['w'] as num?)?.toInt() ?? 0,
+              height: (row['h'] as num?)?.toInt() ?? 0,
+              bytes: (row['bytes'] as num?)?.toInt() ?? 0,
+            )
+          else
+            const CompressResult(ok: false, skipped: false, width: 0, height: 0, bytes: 0),
       ];
     } on PlatformException catch (_) {
       return const [];

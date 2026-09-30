@@ -814,6 +814,28 @@ class _DeliverTabState extends ConsumerState<_DeliverTab> {
                     () => _options = _copyOptions(includeUnused: v),
                   ),
                 ),
+                _OptionSwitch(
+                  title: '压缩画质（微信传输）',
+                  subtitle: '长边 2560 / 质量 85，标签和箱号依然清晰；'
+                      '原图不会被改动，关掉就交付原图',
+                  value: _options.compressPhotos,
+                  enabled: packing == null,
+                  onChanged: (v) => setState(
+                    () => _options = _copyOptions(compressPhotos: v),
+                  ),
+                ),
+                if (_options.compressPhotos)
+                  _OptionSwitch(
+                    title: '自动分卷',
+                    subtitle: '超过 500MB 自动拆成多个 ZIP（每卷都能独立解压），'
+                        '适配微信单文件 1GB 上限；关掉就出单个包（走网盘用）',
+                    value: _options.splitVolumes,
+                    enabled: packing == null,
+                    indent: true,
+                    onChanged: (v) => setState(
+                      () => _options = _copyOptions(splitVolumes: v),
+                    ),
+                  ),
               ],
             ),
           ),
@@ -862,12 +884,16 @@ class _DeliverTabState extends ConsumerState<_DeliverTab> {
     bool? includeManifest,
     bool? includeUnused,
     bool? groupByCarton,
+    bool? compressPhotos,
+    bool? splitVolumes,
   }) =>
       ExportOptions(
         includeRaw: includeRaw ?? _options.includeRaw,
         includeManifest: includeManifest ?? _options.includeManifest,
         includeUnused: includeUnused ?? _options.includeUnused,
         groupByCarton: groupByCarton ?? _options.groupByCarton,
+        compressPhotos: compressPhotos ?? _options.compressPhotos,
+        splitVolumes: splitVolumes ?? _options.splitVolumes,
       );
 
   Future<void> _startPack() async {
@@ -931,11 +957,19 @@ class _DeliverTabState extends ConsumerState<_DeliverTab> {
       // share_plus 10.x 的 API 是静态 `Share.shareXFiles`。
       // （11.x 改成了 `SharePlus.instance.share(ShareParams(...))`，
       //  本工程钉在 pubspec 的 `^10.0.2`，别按 11 的写法改。）
+      //
+      // 分卷交付：一次带上全部卷，收件端按文件名排序即可顺序解压。
+      // 微信对一次多文件有自身限制时会回落成逐个转发 —— 卷名里带
+      // 「第NN卷-共MM卷」，用户也能手动一卷一卷发。
+      final files = result.volumes.isEmpty
+          ? [XFile(result.zipPath)] // 兼容旧记录（v0.11 只存单 zip 路径）
+          : [for (final v in result.volumes) XFile(v.path)];
       await Share.shareXFiles(
-        [XFile(result.zipPath)],
+        files,
         subject: '预检照片交付包',
         text: '预检照片交付包：${result.itemCount} 件货品 / '
-            '${result.photoCount} 张照片',
+            '${result.photoCount} 张照片'
+            '${result.isSplit ? '（分 ${result.volumes.length} 卷）' : ''}',
       );
     } catch (e) {
       if (!mounted) return;
@@ -1177,7 +1211,8 @@ class _DoneCard extends StatelessWidget {
             const SizedBox(height: 9),
             Text(
               '${result.itemCount} 件货品 · ${result.photoCount} 张照片 · '
-              '${mb.toStringAsFixed(1)} MB',
+              '${mb.toStringAsFixed(1)} MB'
+              '${result.isSplit ? ' · 分 ${result.volumes.length} 卷' : ''}',
               style: const TextStyle(
                 fontSize: 12.5,
                 color: AppTheme.green,

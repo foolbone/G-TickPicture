@@ -62,6 +62,28 @@ class PerfBridge(private val context: Context) : MethodChannel.MethodCallHandler
                 }
             }
 
+            // 批量压缩交付照片（2026-09-30 微信 1GB 限制）。
+            // 入参 jobs: [{src, dst, px, quality}]，出参 [{ok, skipped, w, h, bytes}]。
+            // 与 makeThumbs 的三点区别：ARGB_8888（交付画质，不用 565）、
+            // 原图已小于目标长边时返回 skipped=true（原图直出，零画质损失）、
+            // 回传 bytes（Dart 分卷要用，省一次 stat）。
+            "compressPhotos" -> {
+                val jobs = call.argument<List<Map<String, Any?>>>("jobs")
+                if (jobs.isNullOrEmpty()) {
+                    result.error("BAD_ARGS", "jobs 必填", null)
+                    return
+                }
+                scope.launch {
+                    try {
+                        val out = compressPhotos(jobs)
+                        postResult(result) { out }
+                    } catch (t: Throwable) {
+                        android.util.Log.e(TAG, "compressPhotos failed", t)
+                        postError(result, "COMPRESS_ERROR", t.message ?: t.javaClass.simpleName)
+                    }
+                }
+            }
+
             else -> result.notImplemented()
         }
     }
@@ -186,6 +208,96 @@ class PerfBridge(private val context: Context) : MethodChannel.MethodCallHandler
     }
 
     private fun fail(): Map<String, Any?> = mapOf("ok" to false, "w" to 0, "h" to 0)
+
+    /**
+     * 批量压缩交付照片。**串行**执行 —— 一张 12MP 的 ARGB_8888 位图 48MB，
+     * 并发解码会让低配机内存峰值翻倍，交付不是抢时间的场景，稳比快重要。
+     */
+    private fun compressPhotos(jobs: List<Map<String, Any?>>): List<Map<String, Any?>> {
+        val out = ArrayList<Map<String, Any?>>(jobs.size)
+        for (j in jobs) {
+            val src = j["src"] as? String
+            val dst = j["dst"] as? String
+            val px = (j["px"] as? Number)?.toInt() ?: 2560
+            val quality = (j["quality"] as? Number)?.toInt() ?: 85
+            if (src == null || dst == null) {
+                out.add(fail())
+                continue
+            }
+            out.add(compressPhoto(src, dst, px.coerceAtLeast(640), quality.coerceIn(50, 95)))
+        }
+        return out
+    }
+
+    private fun compressPhoto(src: String, dst: String, maxEdge: Int, quality: Int): Map<String, Any?> {
+        var bmp: Bitmap? = null
+        var scaled: Bitmap? = null
+        try {
+            // ① 只读头部拿尺寸（不分配像素缓冲）
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeFile(src, bounds)
+            val ow = bounds.outWidth
+            val oh = bounds.outHeight
+            if (ow <= 0 || oh <= 0) return fail()
+
+            // ② 原图长边已不超目标 → 不动它，原图直出（零画质损失）。
+            //    Dart 侧见 skipped=true 会走复制原图路径。
+            val longEdge = max(ow, oh)
+            if (longEdge <= maxEdge) {
+                return mapOf(
+                    "ok" to true, "skipped" to true,
+                    "w" to ow, "h" to oh, "bytes" to File(src).length(),
+                )
+            }
+
+            // ③ inSampleSize 解码阶段降采样：取「仍不小于目标长边」的最大幂，
+            //    解码出的图略大于目标，再精确缩放。
+            var sample = 1
+            while (longEdge / (sample * 2) >= maxEdge) sample *= 2
+
+            val opts = BitmapFactory.Options().apply {
+                inSampleSize = sample
+                // 交付照片用 ARGB_8888：RGB_565 是 16 位色，标签/箱号
+                // 这类文字边缘可能出现色带 —— 画质优先。
+                inPreferredConfig = Bitmap.Config.ARGB_8888
+            }
+            bmp = BitmapFactory.decodeFile(src, opts) ?: return fail()
+
+            val bw = bmp.width
+            val bh = bmp.height
+            val bLong = max(bw, bh).toFloat()
+            val scale = if (bLong > maxEdge.toFloat()) maxEdge.toFloat() / bLong else 1.0f
+
+            val tw = if (scale < 1.0f) (bw * scale).roundToInt().coerceAtLeast(1) else bw
+            val th = if (scale < 1.0f) (bh * scale).roundToInt().coerceAtLeast(1) else bh
+
+            scaled = if (scale < 1.0f) Bitmap.createScaledBitmap(bmp, tw, th, true) else bmp
+
+            val dir = File(dst).parentFile
+            if (dir != null && !dir.exists() && !dir.mkdirs()) return fail()
+
+            FileOutputStream(dst).use { out ->
+                scaled.compress(Bitmap.CompressFormat.JPEG, quality, out)
+                out.flush()
+            }
+            return mapOf(
+                "ok" to true, "skipped" to false,
+                "w" to tw, "h" to th, "bytes" to File(dst).length(),
+            )
+        } catch (t: Throwable) {
+            android.util.Log.w(TAG, "compressPhoto failed: $src :: ${t.message}")
+            return fail()
+        } finally {
+            try {
+                if (scaled != null && scaled !== bmp) scaled.recycle()
+            } catch (_: Throwable) {
+            }
+            try {
+                bmp?.recycle()
+            } catch (_: Throwable) {
+            }
+        }
+    }
 
     private fun postResult(result: MethodChannel.Result, block: () -> Any?) {
         mainHandler.post { result.success(block()) }

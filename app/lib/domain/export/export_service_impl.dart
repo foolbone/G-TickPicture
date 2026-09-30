@@ -10,12 +10,14 @@ import 'package:uuid/uuid.dart';
 
 import '../../core/constants.dart';
 import '../../core/logger.dart';
+import '../../core/perf_bridge.dart';
 import '../../data/db/database.dart';
 import '../../data/fs/project_paths.dart';
 import '../model/delivery_plan.dart';
 import '../model/delivery_readiness.dart';
 import 'delivery_plan_builder.dart';
 import 'export_service.dart';
+import 'volume_planner.dart';
 
 /// 打包导出服务的真实实现 —— M5，09-27 升级为「预检 / 监装」两大部分。
 ///
@@ -39,7 +41,8 @@ import 'export_service.dart';
 /// ├── _未使用/                              ← 勾选「含未使用」才有
 /// └── manifest.json                         ← 机器可读的交付清单
 /// ```
-/// 同时打一个 ZIP 便于微信直发。
+/// 同时打 ZIP 便于微信直发（2026-09-30 起：可选压缩画质 + 超 500MB
+/// 自动分卷 —— 微信单文件 1GB 上限；每卷都独立可解压且含 manifest）。
 ///
 /// 2026-09-30（老板）：包内不再产出 `_对照表.csv` 与 `_清单缺口.txt`，
 /// 交付包只留照片 + manifest —— 报告员直接翻照片即可。
@@ -85,6 +88,12 @@ class ExportServiceImpl implements ExportService {
     if (est.shouldPreferWebdav) {
       warnings.add('交付包较大，建议改走网盘发送');
     }
+    // 微信单文件 1GB 上限（老板 09-30）：关了分卷又超限时必须提前说，
+    // 别让人打完 3GB 的包才发现微信发不出去。
+    if (!options.splitVolumes && est.totalBytes > 1024 * 1024 * 1024) {
+      warnings.add('单包超过微信 1GB 上限，微信发不出去 —— '
+          '建议打开「自动分卷」或改走网盘');
+    }
 
     return ExportPrecheck(
       readiness: DeliveryReadiness(
@@ -127,13 +136,18 @@ class ExportServiceImpl implements ExportService {
       }
     }
 
+    // 压缩开 → 按长边 2560/q85 的经验系数估（0.45，宁大勿小）；
+    // 原图直出的部分会高估 —— 空间检查宁可保守。
+    final payloadBytes =
+        options.compressPhotos ? (rawBytes * 0.45).round() : rawBytes;
+
     // JPEG 已压缩，再压几乎无收益；留 0.5% + 64KB 给文本文件与 ZIP 目录项
     const overheadFloor = 64 * 1024;
-    final overhead = (rawBytes * 0.005).round() + overheadFloor;
+    final overhead = (payloadBytes * 0.005).round() + overheadFloor;
 
     return ExportEstimate(
       rawBytes: rawBytes,
-      totalBytes: rawBytes + overhead,
+      totalBytes: payloadBytes + overhead,
       photoCount: plan.photoCount,
       itemCount: plan.itemTotal,
     );
@@ -146,7 +160,18 @@ class ExportServiceImpl implements ExportService {
     void Function(double ratio, String stage)? onProgress,
     bool Function()? isCancelled,
   }) async {
-    void tick(double r, String s) => onProgress?.call(r, s);
+    void tick0(double r, String s) => onProgress?.call(r, s);
+
+    // 单调钳制：压缩段（0.05+0.55*i/n）与复制/ZIP 段的比例是**分段计算**
+    // 的浮点数，段间交界可能出现 1e-16 级的回退（0.6000000000000001 → 0.6）。
+    // 进度条对用户必须单调不减，在源头统一钳制。
+    var lastRatio = 0.0;
+    void tick(double r, String s) {
+      final v = r < lastRatio ? lastRatio : r;
+      lastRatio = v;
+      tick0(v, s);
+    }
+
     bool cancelled() => isCancelled?.call() ?? false;
 
     tick(0.0, '正在统计照片');
@@ -199,48 +224,102 @@ class ExportServiceImpl implements ExportService {
       }
     }
 
-    // ── 重 IO（复制 + manifest + ZIP）放到**后台 isolate** ──
+    // ── 压缩阶段（老板 09-30 拍板，适配微信 1GB 单文件上限）──
+    //
+    // 为什么压缩在**主 isolate**、复制/ZIP 在后台 isolate：
+    //   压缩走平台通道（原生 BitmapFactory），Dart 侧只是 await 通道回复
+    //   —— 重活在原生线程（Dispatchers.Default），主 isolate 不阻塞；
+    //   且按 8 张/块分块，1000 张只有 ~125 次 await，即使按「每 await
+    //   ~100ms」的最坏环境也就十几秒。原生侧**串行**压缩（一张 12MP
+    //   ARGB 位图 48MB，并发会顶爆低配机内存）。
+    //
+    // 失败口径：通道不可用 / 返回异常 → 全部按「未压缩」处理，交由
+    // [_packEntry] 回退复制原图 —— **压缩只是优化，绝不能让它丢照片**。
+    // 目标目录在压缩前建好 —— 压缩产物直接写进包内目录（预检/监装/…），
+    // 不建的话原生/替身写 dst 时目录还不存在。目录数 ≈ 箱号数 + 2，
+    // 同步创建的开销可忽略（与照片数无关）。[_packEntry] 里的创建保留，
+    // 幂等，纯防御。
+    final outDirs = <String>{for (final f in files) p.dirname(f[1])};
+    for (final dir in outDirs) {
+      Directory(dir).createSync(recursive: true);
+    }
+
+    final compressFlags = List<bool>.filled(files.length, false);
+    if (options.compressPhotos && files.isNotEmpty) {
+      const chunk = 8;
+      final n = files.length;
+      tick(0.05, '正在压缩照片 0 / $n');
+      for (var start = 0; start < n; start += chunk) {
+        if (cancelled()) throw const ExportCancelled();
+        final end = start + chunk < n ? start + chunk : n;
+        final jobs = [
+          for (var i = start; i < end; i++)
+            CompressJob(srcPath: files[i][0], dstPath: files[i][1]),
+        ];
+        final results = await PerfBridge.compressPhotos(jobs);
+        for (var k = 0; k < results.length; k++) {
+          final r = results[k];
+          // ok && !skipped → 压缩产物已由原生写到 dst；
+          // skipped（原图够小）/失败 → 保持 false，打包时复制原图。
+          compressFlags[start + k] = r.ok && !r.skipped;
+        }
+        tick(0.05 + 0.55 * end / n, '正在压缩照片 $end / $n');
+      }
+    }
+
+    // ── 重 IO（复制 + manifest + 分卷 ZIP）放到**后台 isolate** ──
     //
     // 为什么不留在主 isolate：这三步是纯粹的磁盘读写（1000+ 次文件创建 /
     // 读取 / 写入），在低端机或「文件操作昂贵」的环境下累计可达数十秒。
     // 放到后台 isolate 后：① UI 线程全程不阻塞 —— 进度照跳、取消可点，
     // 不会出现「点了打包 App 就假死」；② 重 IO 的临时缓冲不进 UI 堆。
     // 见 [_packEntry]。
-    tick(0.05, '正在整理照片 0 / ${files.length}');
-    final zipPath = '${outRoot.path}.zip';
+    tick(options.compressPhotos ? 0.60 : 0.05, '正在打包 0 / ${files.length}');
+    final zipBase = outRoot.path; // 单卷 → '<base>.zip'；多卷 → '<base>_第NN卷-共MM卷.zip'
     final manifestJson =
         const JsonEncoder.withIndent('  ').convert(_manifestOf(plan, options));
 
-    final int zipBytes;
+    final List<DeliveryVolume> volumes;
     try {
-      zipBytes = await _packIo(
+      volumes = await _packIo(
         outRoot: outRoot.path,
-        zipPath: zipPath,
+        zipBase: zipBase,
         manifestPath: p.join(outRoot.path, 'manifest.json'),
         manifestJson: manifestJson,
         files: files,
+        compressFlags: compressFlags,
+        compressAttempted: options.compressPhotos,
+        volumeLimit:
+            options.splitVolumes ? options.volumeLimitBytes : 0, // 0 = 不分卷
         onProgress: tick,
         isCancelled: cancelled,
       );
     } on ExportCancelled {
-      // 取消留下的是不完整的 zip，删掉免得用户误发出去。
+      // 取消留下的是不完整的卷（可能不止一个），删掉免得用户误发出去。
       // ⚠️ 被 kill 的 isolate 可能还没来得及释放文件句柄（Windows 上会
       // 删不掉）——删不掉就算了，绝不能因此把「已取消」变成别的异常。
       try {
-        final partial = File(zipPath);
-        if (partial.existsSync()) partial.deleteSync();
+        final parent = Directory(p.dirname(zipBase));
+        final baseName = p.basename(zipBase);
+        for (final e in parent.listSync()) {
+          if (e is File &&
+              e.path.endsWith('.zip') &&
+              p.basename(e.path).startsWith(baseName)) {
+            e.deleteSync();
+          }
+        }
       } catch (_) {/* 忽略：句柄未释放时删不掉 */}
       rethrow;
     }
 
+    final totalBytes =
+        volumes.fold<int>(0, (sum, v) => sum + v.bytes);
+
     // ── 完整性自检：包内照片数必须与计划一致 ──
     // 少一张都意味着"计划里有、包内没有"，那是数据交付事故。
     // 判定口径：`files` 是**逐张经过 `existsSync()` 过滤后**的复制清单，
-    // 而 `_packEntry` 里每张都用 `copySync`（失败即抛，不会静默跳过）——
+    // 而 `_packEntry` 里每张都落盘（压缩产物或复制，失败即抛）——
     // 所以「复制清单长度」就等价于「包里实际照片数」，无需再遍历目录。
-    // （旧实现用 `outRoot.list(recursive:true)` 异步遍历，在事件循环粗糙的
-    //   环境里又是一次上百毫秒的往返 —— 见 `_copyFile`。同步遍历虽可行，
-    //   但这里用已知长度更省一次全盘 stat。）
     if (files.length < plan.photoCount) {
       throw StateError(
         '打包中断：计划 ${plan.photoCount} 张，可读取的源文件只有 ${files.length} 张。'
@@ -258,8 +337,10 @@ class ExportServiceImpl implements ExportService {
             projectId: projectId,
             createdAt: DateTime.now().millisecondsSinceEpoch,
             optionsJson: jsonEncode(options.toJson()),
-            zipPath: Value(zipPath),
-            bytes: Value(zipBytes),
+            // DB 两个字段不迁移：zipPath 存第一卷（多卷时是卷 1），
+            // bytes 存全部卷的总和。
+            zipPath: Value(volumes.first.path),
+            bytes: Value(totalBytes),
             itemCount: Value(plan.itemTotal),
             photoCount: Value(plan.photoCount),
           ),
@@ -267,11 +348,12 @@ class ExportServiceImpl implements ExportService {
 
     return DeliveryResult(
       deliveryId: deliveryId,
-      zipPath: zipPath,
+      zipPath: volumes.first.path,
       folderPath: outRoot.path,
-      bytes: zipBytes,
+      bytes: totalBytes,
       itemCount: plan.itemTotal,
       photoCount: plan.photoCount,
+      volumes: volumes,
     );
   }
 
@@ -341,32 +423,40 @@ class ExportServiceImpl implements ExportService {
         ],
       };
 
-  /// 在**后台 isolate** 里完成「照片复制 + manifest + ZIP」（2026-09-30）。
+  /// 在**后台 isolate** 里完成「照片落盘 + manifest + 分卷 ZIP」。
   ///
-  /// 只传纯数据（绝对路径 / JSON 字符串），isolate 里只做 `dart:io`，
-  /// 不碰 db、不碰平台通道 —— 所以不需要任何 isolate 初始化。
+  /// 只传纯数据（绝对路径 / JSON 字符串 / bool 列表），isolate 里只做
+  /// `dart:io`，不碰 db、不碰 path_provider —— 所以不需要任何 isolate 初始化。
   ///
-  /// 进度：复制映射到 `[0..0.5]`、打包映射到 `[0.9..1.0]`；
-  /// 取消：kill isolate（不完整的 zip 由调用方删除）。
+  /// 进度：复制映射到 `[复制起点..0.90]`（压缩开 → 0.60 起，关 → 0.05 起）、
+  /// 打包映射到 `[0.90..1.0]`；取消：kill isolate（半成品卷由调用方删除）。
   ///
-  /// 为什么值得多这一层：这三步是 1000+ 次文件创建 / 读取 / 写入，
-  /// 在低端机上累计可达数十秒。放在后台 isolate 后，UI 线程全程不阻塞，
-  /// 不会出现「一点打包 App 就假死/被判无响应」。
-  Future<int> _packIo({
+  /// [volumeLimit] 为 0 表示不分卷（单卷 ZIP，哪怕超过微信上限 —— 关掉
+  /// 「自动分卷」走网盘的场景）。
+  ///
+  /// [compressAttempted] = 是否跑过压缩阶段（开关开了就算，与实际有没有
+  /// 压成无关）：它决定复制阶段的进度起点（0.60 或 0.05）—— **进度条必须
+  /// 单调**，压缩阶段把比例推到 0.60 之后，复制就不能再从 0.05 开始。
+  Future<List<DeliveryVolume>> _packIo({
     required String outRoot,
-    required String zipPath,
+    required String zipBase,
     required String manifestPath,
     required String manifestJson,
     required List<List<String>> files,
+    required List<bool> compressFlags,
+    required bool compressAttempted,
+    required int volumeLimit,
     required void Function(double ratio, String stage) onProgress,
     required bool Function() isCancelled,
   }) async {
+    final copyFrom = compressAttempted ? 0.60 : 0.05;
+
     final rp = ReceivePort();
-    final completer = Completer<int>();
+    final completer = Completer<List<DeliveryVolume>>();
     Isolate? iso;
     late final StreamSubscription<dynamic> sub;
 
-    void finish(Object? error, int? value) {
+    void finish(Object? error, List<DeliveryVolume>? value) {
       if (completer.isCompleted) return;
       sub.cancel();
       rp.close();
@@ -387,16 +477,16 @@ class ExportServiceImpl implements ExportService {
       final m = msg as List<dynamic>;
       switch (m[0] as String) {
         case 'copy':
-          // 复制占 [0.05 .. 0.90]
+          // 复制占 [copyFrom .. 0.90]（压缩开时通常没有或只有极少量回退复制）
           final i = m[1] as int;
           final n = m[2] as int;
           onProgress(
-            n == 0 ? 0.05 : 0.05 + 0.85 * i / n,
+            n == 0 ? copyFrom : copyFrom + (0.90 - copyFrom) * i / n,
             '正在整理照片 $i / $n',
           );
           break;
         case 'zip':
-          // 打包占 [0.90 .. 1.00]
+          // 打包占 [0.90 .. 1.00]（跨全部卷累计）
           final i = m[1] as int;
           final n = m[2] as int;
           onProgress(
@@ -405,7 +495,17 @@ class ExportServiceImpl implements ExportService {
           );
           break;
         case 'done':
-          finish(null, m[1] as int);
+          final raw = m[1] as List<dynamic>;
+          finish(
+            null,
+            [
+              for (final row in raw)
+                DeliveryVolume(
+                  path: (row as List<dynamic>)[0] as String,
+                  bytes: (row[1] as num).toInt(),
+                ),
+            ],
+          );
           break;
         case 'error':
           finish(StateError('打包失败：${m[1]}'), null);
@@ -418,10 +518,12 @@ class ExportServiceImpl implements ExportService {
       _PackReq(
         send: rp.sendPort,
         outRoot: outRoot,
-        zipPath: zipPath,
+        zipBase: zipBase,
         manifestPath: manifestPath,
         manifestJson: manifestJson,
         files: files,
+        compressFlags: compressFlags,
+        volumeLimit: volumeLimit,
       ),
     );
 
@@ -509,23 +611,35 @@ class _PackReq {
   const _PackReq({
     required this.send,
     required this.outRoot,
-    required this.zipPath,
+    required this.zipBase,
     required this.manifestPath,
     required this.manifestJson,
     required this.files,
+    required this.compressFlags,
+    required this.volumeLimit,
   });
 
   final SendPort send;
   final String outRoot;
-  final String zipPath;
+
+  /// 卷名基底（不含扩展名）。单卷 → `<zipBase>.zip`；
+  /// 多卷 → `<zipBase>_第NN卷-共MM卷.zip`。
+  final String zipBase;
   final String manifestPath;
   final String manifestJson;
 
   /// 每项 `[源绝对路径, 目标绝对路径]`。
   final List<List<String>> files;
+
+  /// 与 [files] 对齐：true = 压缩产物已写到 dst（跳过复制）；
+  /// false = 需要复制原图（含压缩失败 / 原图直出的回退）。
+  final List<bool> compressFlags;
+
+  /// 单卷字节上限；0 = 不分卷。
+  final int volumeLimit;
 }
 
-/// 后台 isolate 入口：复制照片 → 写 manifest → 打 ZIP。
+/// 后台 isolate 入口：照片落盘 → 写 manifest → 规划分卷 → 逐卷打 ZIP。
 ///
 /// 只做 `dart:io`，不碰 db / path_provider / 平台通道 —— 因此不需要
 /// `BackgroundIsolateBinaryMessenger` 之类的初始化。
@@ -537,8 +651,8 @@ class _PackReq {
 ///    代价：这个后台 isolate 的线程会被占满（这正是我们想要的：
 ///    主 isolate / UI 线程完全不受影响）。取消粒度 = 一个文件（~2ms）。
 ///
-/// 消息协议：`['copy'|'zip', 已完成, 总数]` / `['done', zipBytes]` /
-/// `['error', message]`。
+/// 消息协议：`['copy'|'zip', 已完成, 总数]` /
+/// `['done', [[卷路径, 字节], ...]]` / `['error', message]`。
 void _packEntry(_PackReq req) {
   final send = req.send;
   try {
@@ -552,49 +666,113 @@ void _packEntry(_PackReq req) {
     // 进度节流：最多回 ~100 条/阶段，避免 UI 端被上千次 setState 淹没
     final step = n <= 100 ? 1 : n ~/ 100;
 
-    // 复制照片：**同步**（`File.copySync`，~2ms/文件）
+    // ── 照片落盘 ──
+    // 压缩产物原生已写好；这里只负责复制原图（含「压缩失败/原图直出」
+    // 的回退）。保险起见：标记已压缩但 dst 缺失/为空的也回退复制 ——
+    // 宁可多复制一张，绝不能让包里少一张。
     for (var i = 0; i < n; i++) {
       final f = req.files[i];
-      _copyFile(File(f[0]), f[1]);
+      final dst = File(f[1]);
+      var ok = false;
+      if (req.compressFlags[i]) {
+        ok = dst.existsSync() && dst.lengthSync() > 0;
+      }
+      if (!ok) {
+        _copyFile(File(f[0]), f[1]);
+      }
       if ((i + 1) % step == 0 || i + 1 == n) send.send(['copy', i + 1, n]);
     }
 
     // manifest.json（机器可读的交付清单）—— 同步写
-    File(req.manifestPath).writeAsStringSync(req.manifestJson);
+    final manifestFile = File(req.manifestPath)
+      ..writeAsStringSync(req.manifestJson);
+    final manifestBytes = manifestFile.lengthSync();
 
-    // ZIP：同步 STORED 直存（JPEG 再压几乎无收益，且省掉一次 deflate）
+    // ── 分卷规划（纯函数，见 volume_planner.dart）──
+    final sizes = [for (final f in req.files) File(f[1]).lengthSync()];
+    final List<List<int>> volumeIndexes;
+    if (req.volumeLimit > 0) {
+      // 每卷还要装 manifest + 每文件的 ZIP 目录项开销（~512B/文件冗余）
+      final budget = req.volumeLimit - manifestBytes - 16 * 1024;
+      volumeIndexes = planVolumes(
+        [for (final s in sizes) s + 512],
+        budget > 0 ? budget : req.volumeLimit,
+      );
+    } else {
+      volumeIndexes = [
+        [for (var i = 0; i < n; i++) i],
+      ];
+    }
+    // 零照片的交付也出包（空 zip + manifest），不能让 volumes.first 崩
+    if (volumeIndexes.isEmpty) volumeIndexes.add(<int>[]);
+    final volTotal = volumeIndexes.length;
+
+    // ── 逐卷打包（同步 STORED 直存）──
     //
     // 用 `ZipEncoder` 而不是 `ZipFileEncoder`：后者的 `addFile` 是 async
     // （内部 `await fileStream.close()`），一文件一 await —— 正是慢源。
     // `ZipEncoder.addFile` 是同步的，配合 `InputFileStream`/`ArchiveFile.stream`
     // 逐文件读→写，内存与照片总量无关（现场 2-4MB 照片安全）。
-    final output = OutputFileStream(req.zipPath);
-    final encoder = ZipEncoder();
-    encoder.startEncode(output, level: ZipFileEncoder.STORE);
-    try {
-      for (var i = 0; i < n; i++) {
-        final f = req.files[i];
-        // ZIP 内用 `/` 作分隔符（ZIP 规范要求，不是 `\`）
-        final rel = p.relative(f[1], from: req.outRoot).replaceAll(r'\', '/');
-        final stat = File(f[1]).statSync();
-        final input = InputFileStream(f[1]);
+    //
+    // 每卷都完整包含 manifest.json：微信分卷发送后，报告员解压任何一卷
+    // 都能看到「这份交付是什么」。
+    final volumes = <List<Object?>>[]; // [path, bytes]
+    var zipped = 0;
+    for (var v = 0; v < volTotal; v++) {
+      final indexes = volumeIndexes[v];
+      final nn = (v + 1).toString().padLeft(2, '0');
+      final mm = volTotal.toString().padLeft(2, '0');
+      final zipPath = volTotal == 1
+          ? '${req.zipBase}.zip'
+          : '${req.zipBase}_第$nn卷-共$mm卷.zip';
+
+      final output = OutputFileStream(zipPath);
+      final encoder = ZipEncoder();
+      encoder.startEncode(output, level: ZipFileEncoder.STORE);
+      try {
+        // ① manifest.json 打头
+        final mStat = manifestFile.statSync();
+        final mInput = InputFileStream(req.manifestPath);
         try {
-          final af = ArchiveFile.stream(rel, input.length, input)
-            ..compress = false // STORE：不压缩
-            ..lastModTime = stat.modified.millisecondsSinceEpoch ~/ 1000
-            ..mode = stat.mode;
-          encoder.addFile(af);
+          encoder.addFile(
+            ArchiveFile.stream('manifest.json', mInput.length, mInput)
+              ..compress = false
+              ..lastModTime = mStat.modified.millisecondsSinceEpoch ~/ 1000
+              ..mode = mStat.mode,
+          );
         } finally {
-          input.closeSync();
+          mInput.closeSync();
         }
-        if ((i + 1) % step == 0 || i + 1 == n) send.send(['zip', i + 1, n]);
+
+        // ② 本卷的照片，ZIP 内用 `/` 分隔符（ZIP 规范要求，不是 `\`）
+        for (final i in indexes) {
+          final f = req.files[i];
+          final rel = p.relative(f[1], from: req.outRoot).replaceAll(r'\', '/');
+          final stat = File(f[1]).statSync();
+          final input = InputFileStream(f[1]);
+          try {
+            encoder.addFile(
+              ArchiveFile.stream(rel, input.length, input)
+                ..compress = false // STORE：不压缩
+                ..lastModTime = stat.modified.millisecondsSinceEpoch ~/ 1000
+                ..mode = stat.mode,
+            );
+          } finally {
+            input.closeSync();
+          }
+          zipped++;
+          if (zipped % step == 0 || zipped == n) {
+            send.send(['zip', zipped, n]);
+          }
+        }
+      } finally {
+        encoder.endEncode();
+        output.closeSync();
       }
-    } finally {
-      encoder.endEncode();
-      output.closeSync();
+      volumes.add([zipPath, File(zipPath).lengthSync()]);
     }
 
-    send.send(['done', File(req.zipPath).lengthSync()]);
+    send.send(['done', volumes]);
   } catch (e) {
     send.send(['error', '$e']);
   }

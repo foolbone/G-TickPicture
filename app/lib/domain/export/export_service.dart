@@ -38,7 +38,14 @@ class ExportOptions {
     this.includeManifest = true,
     this.includeUnused = false,
     this.groupByCarton = true,
+    this.compressPhotos = true,
+    this.splitVolumes = true,
+    this.volumeLimitBytes = defaultVolumeLimitBytes,
   });
+
+  /// 自动分卷的单卷上限（老板 2026-09-30 拍板：500MB，微信单文件 1GB
+  /// 上限留一半余量，弱网重传代价也小）。
+  static const int defaultVolumeLimitBytes = 500 * 1024 * 1024;
 
   /// 原始照片（按货品命名）
   final bool includeRaw;
@@ -56,11 +63,33 @@ class ExportOptions {
   /// 不负责兜底。清掉箱号的旧清单照常出平铺包。
   final bool groupByCarton;
 
+  /// 压缩交付照片（老板 2026-09-30 拍板，适配微信 1GB 单文件上限）。
+  ///
+  /// 默认**开**：长边 2560px / JPEG 质量 85 —— 压到「标签、箱号文字
+  /// 依然清晰」的程度（老板 09-30 补充拍板：压缩不能丢关键信息）。
+  /// 原图长边不超目标时**原图直出**（零画质损失）；压缩失败的单张
+  /// 回退复制原图。**App 内的原图永远不被改动**，压坏了随时重打。
+  final bool compressPhotos;
+
+  /// 超过单卷上限自动分卷（老板 2026-09-30 拍板：可选开关，默认开）。
+  ///
+  /// 每卷都是**独立可解压**的完整 ZIP（含 manifest.json），卷内按交付
+  /// 顺序整文件分配，绝不把一张照片拆进两卷。关掉它就出单个 ZIP
+  /// （走网盘等不限大小的渠道时用）。
+  final bool splitVolumes;
+
+  /// 单卷上限字节。放进选项而非写死常量：测试用小上限就能驱动
+  /// 多卷路径，不需要造 500MB 数据。UI 不暴露。
+  final int volumeLimitBytes;
+
   Map<String, Object?> toJson() => {
         'includeRaw': includeRaw,
         'includeManifest': includeManifest,
         'includeUnused': includeUnused,
         'groupByCarton': groupByCarton,
+        'compressPhotos': compressPhotos,
+        'splitVolumes': splitVolumes,
+        'volumeLimitBytes': volumeLimitBytes,
       };
 }
 
@@ -107,6 +136,17 @@ class ExportEstimate {
   bool get shouldPreferWebdav => totalBytes > 200 * 1024 * 1024;
 }
 
+/// 一卷 ZIP（2026-09-30 分卷交付）。单卷交付时列表长度为 1。
+class DeliveryVolume {
+  const DeliveryVolume({required this.path, required this.bytes});
+
+  final String path;
+  final int bytes;
+
+  /// 文件名（UI 显示用）。
+  String get fileName => path.split('/').last.split('\\').last;
+}
+
 /// 打包产物。
 class DeliveryResult {
   const DeliveryResult({
@@ -116,17 +156,25 @@ class DeliveryResult {
     required this.bytes,
     required this.itemCount,
     required this.photoCount,
+    this.volumes = const [],
   });
 
   final String deliveryId;
 
-  /// ZIP 包路径
+  /// ZIP 包路径（单卷 = 那个包；多卷 = 第一卷，DB 记录兼容用）
   final String zipPath;
 
   /// 未压缩的目录（可单独 SAF 导出）
   final String folderPath;
 
+  /// 全部卷的字节总和
   final int bytes;
   final int itemCount;
   final int photoCount;
+
+  /// 分卷产物。空 = 旧记录（v0.11 及以前只有单 zip 字段）。
+  final List<DeliveryVolume> volumes;
+
+  /// 是否分了多卷（UI 显示「N 卷」用）。
+  bool get isSplit => volumes.length > 1;
 }

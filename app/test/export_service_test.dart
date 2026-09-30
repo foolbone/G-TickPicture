@@ -5,6 +5,7 @@ import 'dart:io';
 import 'package:archive/archive.dart';
 import 'package:drift/drift.dart' hide isNull, isNotNull;
 import 'package:drift/native.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:g_tick_picture/core/naming.dart';
 import 'package:g_tick_picture/data/db/database.dart';
@@ -878,7 +879,9 @@ void main() {
         final sw = Stopwatch()..start();
         final result = await ExportServiceImpl(db).build(
           projectId: projectId,
-          options: const ExportOptions(),
+          // 纯 IO 压力口径：显式关掉压缩 —— 压缩路径有自己的专门用例
+          //（见「压缩与分卷」组），这里不掺通道因素。
+          options: const ExportOptions(compressPhotos: false),
         );
         sw.stop();
         final rssDelta = ProcessInfo.currentRss - rssBefore;
@@ -917,6 +920,200 @@ void main() {
       //    所以超时给足 10 分钟，避免慢机器上假红。
       timeout: const Timeout(Duration(minutes: 10)),
     );
+  });
+
+  // ═════════════════════════════════════════════════════════
+  // 压缩 + 分卷（微信单文件 1GB 上限 · 老板 2026-09-30 拍板）
+  // ═════════════════════════════════════════════════════════
+
+  group('压缩与分卷（微信 1GB · 老板 09-30）', () {
+    const channel = MethodChannel('gtick/perf');
+
+    setUp(() {
+      TestWidgetsFlutterBinding.ensureInitialized();
+    });
+
+    tearDown(() {
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(channel, null);
+    });
+
+    /// 压缩通道替身：把「压缩产物」写成 32 字节 0xAB，回 ok/skipped=false。
+    void mockCompressOk({bool skipped = false}) {
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(channel,         (call) async {
+        expect(call.method, 'compressPhotos');
+        final jobs = (call.arguments as Map)['jobs'] as List;
+        if (!skipped) {
+          for (final j in jobs) {
+            final job = j as Map;
+            await File(job['dst'] as String)
+                .writeAsBytes(List<int>.filled(32, 0xAB));
+          }
+        }
+        return [
+          for (final _ in jobs)
+            {'ok': true, 'skipped': skipped, 'w': 100, 'h': 75, 'bytes': 32},
+        ];
+      });
+    }
+
+    test('压缩开：包内是压缩产物，原图一个字节都不动，zip 含 manifest', () async {
+      final itemIds = await importItems([('A-1', '甲')]);
+      final photoIds = await shoot(2, filePrefix: 'cmp');
+      await confirmPhoto(photoIds[0], itemIds[0]);
+      await confirmPhoto(photoIds[1], itemIds[0]);
+      mockCompressOk();
+
+      final result = await ExportServiceImpl(db).build(
+        projectId: projectId,
+        options: const ExportOptions(),
+      );
+
+      // 包内 = 压缩产物（32 字节 0xAB），不是原图（64 字节 0xFF）
+      final preDir = Directory(p.join(result.folderPath, '预检'));
+      final delivered =
+          await File(p.join(preDir.path, '001_A-1_01.jpg')).readAsBytes();
+      expect(delivered, List<int>.filled(32, 0xAB));
+
+      // ★ 原图不动 —— 压缩只发生在交付输出，取证底稿永远在手机里
+      for (final pid in photoIds) {
+        final src = (await (db.select(db.photos)
+                  ..where((x) => x.id.equals(pid)))
+                .getSingle())
+            .filePath;
+        expect(
+          await File(src).readAsBytes(),
+          List<int>.filled(64, 0xFF),
+          reason: '压缩绝不能改写原图',
+        );
+      }
+
+      // 默认体积不超限 → 单卷；zip 里要有 manifest（v0.12 起入包）
+      expect(result.volumes.length, 1);
+      final decoded =
+          ZipDecoder().decodeBytes(await File(result.zipPath).readAsBytes());
+      expect(decoded.files.map((f) => f.name), contains('manifest.json'));
+      expect(
+        decoded.files.where((f) => f.name.endsWith('.jpg')).length,
+        2,
+      );
+    });
+
+    test('压缩通道不可用 → 全部回退复制原图，一张不少', () async {
+      final itemIds = await importItems([('A-1', '甲')]);
+      final photoIds = await shoot(2, filePrefix: 'nofb');
+      await confirmPhoto(photoIds[0], itemIds[0]);
+      await confirmPhoto(photoIds[1], itemIds[0]);
+      // 不注册 mock —— 通道在测试环境没有实现，等价于原生缺失/异常
+
+      final result = await ExportServiceImpl(db).build(
+        projectId: projectId,
+        options: const ExportOptions(),
+      );
+
+      expect(result.photoCount, 2, reason: '压缩失败绝不能丢照片');
+      final preDir = Directory(p.join(result.folderPath, '预检'));
+      final delivered =
+          await File(p.join(preDir.path, '001_A-1_01.jpg')).readAsBytes();
+      expect(delivered, List<int>.filled(64, 0xFF), reason: '回退 = 复制原图');
+    });
+
+    test('原生报 skipped（原图长边已够小）→ 原图直出', () async {
+      final itemIds = await importItems([('A-1', '甲')]);
+      final photoIds = await shoot(1, filePrefix: 'skip');
+      await confirmPhoto(photoIds[0], itemIds[0]);
+      mockCompressOk(skipped: true);
+
+      final result = await ExportServiceImpl(db).build(
+        projectId: projectId,
+        options: const ExportOptions(),
+      );
+
+      final preDir = Directory(p.join(result.folderPath, '预检'));
+      final delivered =
+          await File(p.join(preDir.path, '001_A-1_01.jpg')).readAsBytes();
+      expect(delivered, List<int>.filled(64, 0xFF),
+          reason: '原图够小就不该重编码 —— 零画质损失');
+    });
+
+    test('超限自动分卷：多卷 ZIP 独立可解压，照片不重不漏', () async {
+      final itemIds = await importItems([('A-1', '甲'), ('A-2', '乙')]);
+      final photoIds = await shoot(3, filePrefix: 'vol');
+      await confirmPhoto(photoIds[0], itemIds[0]);
+      await confirmPhoto(photoIds[1], itemIds[1]);
+      await confirmPhoto(photoIds[2], itemIds[1]);
+      mockCompressOk();
+
+      // 上限 1KB：压缩产物 32B + 512B 目录开销 > 1KB 放两张 → 一卷一张
+      final result = await ExportServiceImpl(db).build(
+        projectId: projectId,
+        options: const ExportOptions(volumeLimitBytes: 1024),
+      );
+
+      expect(result.volumes.length, 3, reason: '应按上限切成 3 卷');
+      expect(result.isSplit, isTrue);
+      expect(result.bytes,
+          result.volumes.fold<int>(0, (s, v) => s + v.bytes));
+
+      // 卷名带序号与总数，收件端按文件名排序即顺序正确
+      expect(p.basename(result.volumes[0].path), contains('第01卷-共03卷'));
+      expect(p.basename(result.volumes[2].path), contains('第03卷-共03卷'));
+
+      // 每卷独立可解压：都含 manifest + 自己那部分照片；并集 = 全部、无重复
+      final seen = <String>{};
+      for (final v in result.volumes) {
+        expect(await File(v.path).exists(), isTrue);
+        final decoded = ZipDecoder()
+            .decodeBytes(await File(v.path).readAsBytes());
+        expect(decoded.files.map((f) => f.name), contains('manifest.json'),
+            reason: '每卷都要自描述');
+        for (final f in decoded.files) {
+          if (f.isFile && f.name.endsWith('.jpg')) {
+            expect(seen.add(f.name), isTrue,
+                reason: '同一张照片绝不能出现在两卷里');
+          }
+        }
+      }
+      expect(seen.length, 3, reason: '三张照片必须每卷恰好分到，不重不漏');
+    });
+
+    test('关闭分卷 → 永远单卷 ZIP（走网盘场景）', () async {
+      final itemIds = await importItems([('A-1', '甲')]);
+      final photoIds = await shoot(3, filePrefix: 'nsv');
+      for (final pid in photoIds) {
+        await confirmPhoto(pid, itemIds[0]);
+      }
+      mockCompressOk();
+
+      final result = await ExportServiceImpl(db).build(
+        projectId: projectId,
+        options: const ExportOptions(
+          splitVolumes: false,
+          volumeLimitBytes: 1024, // 即使远超上限也不许切
+        ),
+      );
+
+      expect(result.volumes.length, 1);
+      final decoded =
+          ZipDecoder().decodeBytes(await File(result.zipPath).readAsBytes());
+      expect(decoded.files.where((f) => f.name.endsWith('.jpg')).length, 3);
+    });
+
+    test('零照片也能出包（空 zip + manifest，不崩）', () async {
+      await importItems([('A-1', '甲')]);
+
+      final result = await ExportServiceImpl(db).build(
+        projectId: projectId,
+        options: const ExportOptions(volumeLimitBytes: 1024),
+      );
+
+      expect(result.photoCount, 0);
+      expect(result.volumes.length, 1);
+      final decoded =
+          ZipDecoder().decodeBytes(await File(result.zipPath).readAsBytes());
+      expect(decoded.files.map((f) => f.name), contains('manifest.json'));
+    });
   });
 }
 
