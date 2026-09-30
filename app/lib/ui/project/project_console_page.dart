@@ -769,7 +769,7 @@ class _DeliverTabState extends ConsumerState<_DeliverTab> {
 
         const SizedBox(height: 10),
 
-        // ── 四个勾选框（§4.3 P9）──
+        // ── 勾选项（§4.3 P9）──
         Card(
           child: Padding(
             padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 8),
@@ -794,26 +794,6 @@ class _DeliverTabState extends ConsumerState<_DeliverTab> {
                     indent: true,
                     onChanged: (v) => setState(
                       () => _options = _copyOptions(groupByCarton: v),
-                    ),
-                  ),
-                _OptionSwitch(
-                  title: '照片联系表（PDF）',
-                  subtitle: '一页若干张的速览图，便于快速核对',
-                  value: _options.includePdf,
-                  enabled: packing == null,
-                  onChanged: (v) => setState(
-                    () => _options = _copyOptions(includePdf: v),
-                  ),
-                ),
-                if (_options.includePdf)
-                  _OptionSwitch(
-                    title: '精简联系表',
-                    subtitle: '图更小、包更小，微信发送更快',
-                    value: _options.litePdf,
-                    enabled: packing == null,
-                    indent: true,
-                    onChanged: (v) => setState(
-                      () => _options = _copyOptions(litePdf: v),
                     ),
                   ),
                 _OptionSwitch(
@@ -879,18 +859,14 @@ class _DeliverTabState extends ConsumerState<_DeliverTab> {
 
   ExportOptions _copyOptions({
     bool? includeRaw,
-    bool? includePdf,
     bool? includeManifest,
     bool? includeUnused,
-    bool? litePdf,
     bool? groupByCarton,
   }) =>
       ExportOptions(
         includeRaw: includeRaw ?? _options.includeRaw,
-        includePdf: includePdf ?? _options.includePdf,
         includeManifest: includeManifest ?? _options.includeManifest,
         includeUnused: includeUnused ?? _options.includeUnused,
-        litePdf: litePdf ?? _options.litePdf,
         groupByCarton: groupByCarton ?? _options.groupByCarton,
       );
 
@@ -1155,8 +1131,7 @@ class _PackageLayoutCard extends StatelessWidget {
             '监装/          — ${plan.supervisionPhotos.length} 张，'
             '与清单无关，用原始文件名\n'
             '_对照表.csv   — 报告员按它逐件核对（主要工作文件，含箱号列）\n'
-            '_清单缺口.txt — 哪些货品没有照片\n'
-            '联系表.pdf    — 速览图（可选）',
+            '_清单缺口.txt — 哪些货品没有照片',
             style: const TextStyle(
               fontSize: 11.5,
               color: AppTheme.navy,
@@ -1332,7 +1307,7 @@ class _OptionSwitch extends StatelessWidget {
   final bool enabled;
   final ValueChanged<bool> onChanged;
 
-  /// 子选项缩进（如「精简联系表」挂在「照片联系表」下）。
+  /// 子选项缩进（如「按箱号分文件夹」挂在「原始照片」下）。
   final bool indent;
 
   @override

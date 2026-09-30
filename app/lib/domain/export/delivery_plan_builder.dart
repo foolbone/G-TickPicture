@@ -26,8 +26,7 @@ import '../model/enums.dart';
 /// │   └── _未分箱/                ← 没指定箱号的（也可能整体平铺）
 /// ├── 监装/                       ← 与清单无关，一个文件夹，原始文件名
 /// ├── _未使用/                    ← 勾选「含未使用」才有
-/// ├── _对照表.csv / _清单缺口.txt / manifest.json
-/// └── 联系表.pdf（可选）
+/// └── _对照表.csv / _清单缺口.txt / manifest.json
 /// ```
 class DeliveryPlanBuilder {
   DeliveryPlanBuilder(this._db);

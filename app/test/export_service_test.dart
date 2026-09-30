@@ -14,7 +14,6 @@ import 'package:g_tick_picture/domain/assign/assign_service.dart';
 import 'package:g_tick_picture/domain/export/delivery_plan_builder.dart';
 import 'package:g_tick_picture/domain/export/export_service.dart';
 import 'package:g_tick_picture/domain/export/export_service_impl.dart';
-import 'package:g_tick_picture/domain/export/pdf_contact_sheet.dart';
 import 'package:g_tick_picture/domain/model/enums.dart';
 import 'package:path/path.dart' as p;
 
@@ -646,7 +645,7 @@ void main() {
 
       final result = await ExportServiceImpl(db).build(
         projectId: projectId,
-        options: const ExportOptions(includePdf: false),
+        options: const ExportOptions(),
       );
 
       expect(
@@ -680,161 +679,6 @@ void main() {
   });
 
   // ═════════════════════════════════════════════════════════
-  // 5. PDF 生成器
-  // ═════════════════════════════════════════════════════════
-
-  group('PDF 联系表', () {
-    /// 造一个含真实 SOF0 段的 JPEG 头 + 任意载荷 + EOI。
-    Uint8List fakeJpeg({
-      required int width,
-      required int height,
-      List<int> payload = const [],
-    }) =>
-        Uint8List.fromList([
-          0xFF, 0xD8, // SOI
-          0xFF, 0xC0, 0x00, 0x11, 0x08, // SOF0, len=17, precision=8
-          (height >> 8) & 0xFF, height & 0xFF,
-          (width >> 8) & 0xFF, width & 0xFF,
-          0x03, // 3 components
-          ...List<int>.filled(9, 0),
-          ...payload,
-          0xFF, 0xD9, // EOI
-        ]);
-
-    test('readJpegSize 从 SOF 段读出宽高（不解码像素）', () {
-      final size = readJpegSize(fakeJpeg(width: 400, height: 300));
-      expect(size, isNotNull);
-      expect(size!.width, 400);
-      expect(size.height, 300);
-    });
-
-    test('非 JPEG 字节返回 null（不崩）', () {
-      expect(readJpegSize(Uint8List.fromList([1, 2, 3])), isNull);
-      expect(readJpegSize(Uint8List.fromList([])), isNull);
-      expect(readJpegSize(Uint8List.fromList([0xFF, 0xD8])), isNull);
-    });
-
-    test('生成合法 PDF 骨架：头 / 对象 / xref / trailer 齐备', () {
-      final pdf = buildContactSheetPdf(
-        tiles: [
-          PdfTile(
-            jpegBytes: fakeJpeg(width: 150, height: 100),
-            caption: '001_A-1_01.jpg',
-            pixelWidth: 150,
-            pixelHeight: 100,
-          ),
-        ],
-        layout: const ContactSheetLayout(),
-        title: 'Test Sheet',
-        headerLines: const ['line one'],
-      );
-
-      final text = String.fromCharCodes(pdf);
-      expect(text, startsWith('%PDF-1.4'));
-      expect(text, contains('/Type /Catalog'));
-      expect(text, contains('/Type /Pages'));
-      expect(text, contains('/Type /Page '));
-      expect(text, contains('/Filter /DCTDecode'));
-      expect(text, contains('xref'));
-      expect(text, contains('trailer'));
-      expect(text, contains('startxref'));
-      expect(text, endsWith('%%EOF\n'));
-      expect(text, contains('Test Sheet'));
-    });
-
-    test('中文标题被 ASCII 兜底（不产生乱码字节）', () {
-      // 中文只出现在 title + headerLines 里，两者都过 _esc（非 ASCII → '?'）。
-      // 断言：整个 PDF 里不出现中文字节，且确实替换成了 '?'。
-      final pdf = buildContactSheetPdf(
-        tiles: const [],
-        layout: const ContactSheetLayout(),
-        title: '预检照片联系表',
-        headerLines: const ['项目: 测试'],
-      );
-      final all = String.fromCharCodes(pdf);
-      expect(all, contains('?'));
-      expect(all, isNot(contains('预')));
-      expect(all, isNot(contains('测')));
-    });
-
-    test('零图也产出 1 页 PDF（不能是空文件）', () {
-      final pdf = buildContactSheetPdf(
-        tiles: const [],
-        layout: const ContactSheetLayout(),
-        title: 'Empty',
-      );
-      expect(pdf.length, greaterThan(200));
-      expect(String.fromCharCodes(pdf), contains('/Count 1'));
-    });
-
-    test('JPEG 字节被原样嵌入（不被字符串往返破坏）', () {
-      // 这些字节里含 NUL、高位、括号、反斜杠 —— 字符串往返必坏
-      final marker = <int>[0x00, 0x80, 0xFF, 0x28, 0x29, 0x5C];
-      final pdf = buildContactSheetPdf(
-        tiles: [
-          PdfTile(
-            jpegBytes: fakeJpeg(width: 10, height: 10, payload: marker),
-            caption: 'x',
-            pixelWidth: 10,
-            pixelHeight: 10,
-          ),
-        ],
-        layout: const ContactSheetLayout(),
-        title: 't',
-      );
-
-      var found = false;
-      for (var i = 0; i + marker.length <= pdf.length; i++) {
-        var ok = true;
-        for (var k = 0; k < marker.length; k++) {
-          if (pdf[i + k] != marker[k]) {
-            ok = false;
-            break;
-          }
-        }
-        if (ok) {
-          found = true;
-          break;
-        }
-      }
-      expect(found, isTrue, reason: 'JPEG 原始字节必须逐字节保留');
-    });
-
-    test('多图跨页：每页 /Count 与 Kids 数量一致', () {
-      final tiles = [
-        for (var i = 0; i < 40; i++)
-          PdfTile(
-            jpegBytes: fakeJpeg(width: 100, height: 75),
-            caption: 'tile $i',
-            pixelWidth: 100,
-            pixelHeight: 75,
-          ),
-      ];
-      final pdf = buildContactSheetPdf(
-        tiles: tiles,
-        layout: const ContactSheetLayout(),
-        title: 'Multi',
-      );
-      final text = String.fromCharCodes(pdf);
-
-      final m = RegExp(r'/Count (\d+)').firstMatch(text);
-      expect(m, isNotNull);
-      final declared = int.parse(m!.group(1)!);
-      // Kids 数组里的 Page 对象数应与 /Count 一致
-      final kids = RegExp(r'/Kids \[([^\]]*)\]').firstMatch(text);
-      expect(kids, isNotNull);
-      final kidCount = kids!
-          .group(1)!
-          .trim()
-          .split(RegExp(r'\s+'))
-          .where((s) => s == 'R')
-          .length;
-      expect(kidCount, declared);
-      expect(declared, greaterThan(1), reason: '40 张图必须多于 1 页');
-    });
-  });
-
-  // ═════════════════════════════════════════════════════════
   // 6. 端到端打包
   // ═════════════════════════════════════════════════════════
 
@@ -853,7 +697,7 @@ void main() {
 
       final result = await ExportServiceImpl(db).build(
         projectId: projectId,
-        options: const ExportOptions(includePdf: false),
+        options: const ExportOptions(),
       );
 
       final out = Directory(result.folderPath);
@@ -861,6 +705,9 @@ void main() {
 
       final entries = await out.list().toList();
       final names = entries.map((e) => p.basename(e.path)).toSet();
+
+      // 09-30：PDF 联系表已整体移除（1000+ 张时 OOM 崩溃）→ 交付包不含它
+      expect(names, isNot(contains('联系表.pdf')));
 
       // 09-27 起照片先分「预检 / 监装」；本例全是预检 → 只有一个子目录
       expect(names, contains('预检'));
@@ -902,25 +749,6 @@ void main() {
       expect(manifest, contains('BOX-M11'));
     });
 
-    test('includePdf 时产出联系表 PDF 且非空', () async {
-      final itemIds = await importItems([('A-1', '甲')]);
-      final photoIds = await shoot(2, filePrefix: 'pd');
-      await confirmPhoto(photoIds[0], itemIds[0]);
-      await confirmPhoto(photoIds[1], itemIds[0]);
-
-      final result = await ExportServiceImpl(db).build(
-        projectId: projectId,
-        options: const ExportOptions(includePdf: true),
-      );
-
-      expect(result.pdfPath, isNotNull);
-      final pdf = File(result.pdfPath!);
-      expect(await pdf.exists(), isTrue);
-      expect(await pdf.length(), greaterThan(300));
-      final head = String.fromCharCodes((await pdf.readAsBytes()).take(8));
-      expect(head, startsWith('%PDF-1.4'));
-    });
-
     test('生成前后不修改任何原始文件（永不改名）', () async {
       final itemIds = await importItems([('A-1', '甲')]);
       final photoIds = await shoot(1, filePrefix: 'orig');
@@ -935,7 +763,7 @@ void main() {
 
       await ExportServiceImpl(db).build(
         projectId: projectId,
-        options: const ExportOptions(includePdf: false),
+        options: const ExportOptions(),
       );
 
       expect(await File(srcPath).exists(), isTrue);
@@ -956,7 +784,7 @@ void main() {
       final ratios = <double>[];
       await ExportServiceImpl(db).build(
         projectId: projectId,
-        options: const ExportOptions(includePdf: false),
+        options: const ExportOptions(),
         onProgress: (r, _) => ratios.add(r),
       );
 
@@ -975,7 +803,7 @@ void main() {
       await expectLater(
         ExportServiceImpl(db).build(
           projectId: projectId,
-          options: const ExportOptions(includePdf: false),
+          options: const ExportOptions(),
           isCancelled: () => true,
         ),
         throwsA(isA<ExportCancelled>()),
@@ -999,7 +827,7 @@ void main() {
 
       final result = await ExportServiceImpl(db).build(
         projectId: projectId,
-        options: const ExportOptions(includePdf: false, includeUnused: true),
+        options: const ExportOptions(includeUnused: true),
       );
 
       expect(result.photoCount, 1, reason: '「不用」的照片不算进交付数');
@@ -1015,7 +843,7 @@ void main() {
 
       final result = await ExportServiceImpl(db).build(
         projectId: projectId,
-        options: const ExportOptions(includePdf: false),
+        options: const ExportOptions(),
       );
 
       // 老板 09-27：去掉检查，直接按分组打包 —— 未对应的照样交付

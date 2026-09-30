@@ -14,7 +14,6 @@ import '../model/delivery_plan.dart';
 import '../model/delivery_readiness.dart';
 import 'delivery_plan_builder.dart';
 import 'export_service.dart';
-import 'pdf_contact_sheet.dart';
 
 /// 打包导出服务的真实实现 —— M5，09-27 升级为「预检 / 监装」两大部分。
 ///
@@ -38,8 +37,7 @@ import 'pdf_contact_sheet.dart';
 /// ├── _未使用/                              ← 勾选「含未使用」才有
 /// ├── _对照表.csv                           ← 核心交付物（含箱号列）
 /// ├── _清单缺口.txt
-/// ├── manifest.json
-/// └── 联系表.pdf（可选）
+/// └── manifest.json
 /// ```
 /// 同时打一个 ZIP 便于微信直发。
 ///
@@ -126,23 +124,13 @@ class ExportServiceImpl implements ExportService {
       }
     }
 
-    // PDF 用降采样图，经验值约为原图 4~8%（1200px JPEG q78）
-    final pdfBytes = options.includePdf
-        ? (plan.photoCount *
-                (options.litePdf
-                    ? AppConst.estimatedPhotoBytes * 0.04
-                    : AppConst.estimatedPhotoBytes * 0.08))
-            .round()
-        : 0;
-
     // JPEG 已压缩，再压几乎无收益；留 0.5% + 64KB 给文本文件与 ZIP 目录项
     const overheadFloor = 64 * 1024;
     final overhead = (rawBytes * 0.005).round() + overheadFloor;
 
     return ExportEstimate(
       rawBytes: rawBytes,
-      pdfBytes: pdfBytes,
-      totalBytes: rawBytes + pdfBytes + overhead,
+      totalBytes: rawBytes + overhead,
       photoCount: plan.photoCount,
       itemCount: plan.itemTotal,
     );
@@ -241,22 +229,6 @@ class ExportServiceImpl implements ExportService {
 
     if (cancelled()) throw const ExportCancelled();
 
-    // ── PDF 联系表 ──
-    String? pdfPath;
-    if (options.includePdf && plan.photoCount > 0) {
-      tick(0.78, '正在生成联系表');
-      pdfPath = p.join(outRoot.path, '联系表.pdf');
-      await _writeContactSheet(
-        projectId: projectId,
-        plan: plan,
-        outPath: pdfPath,
-        lite: options.litePdf,
-        onProgress: (r) => tick(0.78 + 0.12 * r, '正在生成联系表'),
-      );
-    }
-
-    if (cancelled()) throw const ExportCancelled();
-
     // ── 完整性自检：包内照片数必须与计划一致 ──
     // 少一张都意味着"计划里有、包内没有"，那是数据交付事故，
     // 不能靠"用户事后发现"来兜底。
@@ -307,7 +279,6 @@ class ExportServiceImpl implements ExportService {
             createdAt: DateTime.now().millisecondsSinceEpoch,
             optionsJson: jsonEncode(options.toJson()),
             zipPath: Value(zipPath),
-            pdfPath: Value(pdfPath),
             bytes: Value(zipBytes),
             itemCount: Value(plan.itemTotal),
             photoCount: Value(plan.photoCount),
@@ -318,7 +289,6 @@ class ExportServiceImpl implements ExportService {
       deliveryId: deliveryId,
       zipPath: zipPath,
       folderPath: outRoot.path,
-      pdfPath: pdfPath,
       bytes: zipBytes,
       itemCount: plan.itemTotal,
       photoCount: plan.photoCount,
@@ -390,70 +360,6 @@ class ExportServiceImpl implements ExportService {
             },
         ],
       };
-
-  /// 生成 PDF 联系表。
-  ///
-  /// ⚠️ 只读**缩略图**（256px 降采样），绝不解码原图 ——
-  ///    1200 张原图走一遍会把内存打爆（§8.1 长时作业资源约束）。
-  ///    缩略图缺失时才退回原图（虽然大，但宁可慢也不能少一页）。
-  Future<void> _writeContactSheet({
-    required String projectId,
-    required DeliveryPlan plan,
-    required String outPath,
-    required bool lite,
-    void Function(double)? onProgress,
-  }) async {
-    final longEdge =
-        lite ? AppConst.litePdfLongEdge : AppConst.contactSheetLongEdge;
-
-    final tiles = <PdfTile>[];
-    // 三堆全进联系表 —— 报告员翻的是"这次交付了什么"，
-    // 只放已对应的会让监装与未对应的照片在速览里凭空消失。
-    final all = plan.packagePhotos;
-
-    for (var i = 0; i < all.length; i++) {
-      final ph = all[i];
-      onProgress?.call(all.isEmpty ? 1.0 : i / all.length);
-
-      // 缩略图优先
-      final thumb = await ProjectPaths.thumbPath(projectId, ph.photoId);
-      final bytes = await tryReadBytes(thumb) ??
-          await tryReadBytes(ph.sourcePath);
-      if (bytes == null) continue;
-
-      final size = readJpegSize(bytes);
-      if (size == null) continue;
-
-      // 长边超出目标太多时也照用（PDF 阅读器会缩放），
-      // 但要记录：这里刻意不做重编码，重编码 = 解码整图 = 内存峰值。
-      tiles.add(
-        PdfTile(
-          jpegBytes: bytes,
-          caption: '${ph.fileName}  ${_shortTime(ph.takenAt)}',
-          pixelWidth: size.width,
-          pixelHeight: size.height,
-        ),
-      );
-    }
-
-    final pdf = buildContactSheetPdf(
-      tiles: tiles,
-      layout: ContactSheetLayout(longEdge: longEdge),
-      title: '交付照片联系表 - ${_ascii(plan.projectName)}',
-      headerLines: [
-        '项目: ${_ascii(plan.projectName)}'
-            '${plan.client == null ? '' : '   客户: ${_ascii(plan.client!)}'}',
-        '货品 ${plan.itemTotal} 件 / 照片 ${plan.photoCount} 张 '
-            '/ 缺口 ${plan.gapCount} 件',
-        // 预检 / 监装 分开报 —— 报告员一眼知道两大部分各有多少
-        '预检 ${plan.precheckPhotoCount} 张 / '
-            '监装 ${plan.supervisionPhotos.length} 张',
-        '生成: ${_shortTime(plan.generatedAt)}',
-      ],
-    );
-    await File(outPath).writeAsBytes(pdf, flush: true);
-    onProgress?.call(1.0);
-  }
 
   /// 流式打 ZIP（2026-09-30 重写，替代整包进内存的旧实现）。
   ///
@@ -540,21 +446,4 @@ String _safe(String raw) {
   var s = raw.trim().replaceAll(RegExp(r'[\\/:*?"<>|]'), '_');
   s = s.replaceAll(RegExp(r'[ .]+$'), '');
   return s.isEmpty ? '未命名' : s;
-}
-
-String _shortTime(int ms) {
-  if (ms <= 0) return '';
-  final d = DateTime.fromMillisecondsSinceEpoch(ms);
-  String two(int n) => n.toString().padLeft(2, '0');
-  return '${two(d.month)}-${two(d.day)} ${two(d.hour)}:${two(d.minute)}';
-}
-
-/// PDF 标准字体不支持中文 → 页眉文字降级为 ASCII。
-/// 中文信息不丢：它在 `_对照表.csv` 与 `manifest.json` 里，且那是 UTF-8 全量。
-String _ascii(String raw) {
-  final b = StringBuffer();
-  for (final r in raw.runes) {
-    b.writeCharCode(r >= 0x20 && r <= 0x7E ? r : 0x3F);
-  }
-  return b.toString();
 }

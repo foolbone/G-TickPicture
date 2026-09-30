@@ -300,7 +300,7 @@ class Deliveries extends Table {
   TextColumn get projectId => text().references(Projects, #id)();
   IntColumn get createdAt => integer()();
 
-  /// includeRaw / includePdf / includeManifest / includeUnused
+  /// includeRaw / includeManifest / includeUnused / groupByCarton
   TextColumn get optionsJson => text()();
 
   TextColumn get zipPath => text().nullable()();

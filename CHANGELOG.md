@@ -7,6 +7,37 @@
 
 ---
 
+## [0.10.1] - 2026-09-30
+
+版本串 `0.10.1+11`（versionCode 11）。修复 1000+ 张 / 70+ 组项目打交付包时 APP 直接崩溃退出的问题，按老板要求移除 PDF 联系表，升 PATCH。
+
+### 修复
+
+- **修复「打交付包时 APP 直接崩溃退出」** —— v0.10.0 的流式 ZIP 修复没有解决问题，真机在 1000+ 张 / 70+ 组时依旧卡死并崩溃。真正的根因是 **PDF 联系表**（`ExportOptions.includePdf` 默认 `true`，人人都会生成）：
+  - `_writeContactSheet` 把所有照片的 JPEG 字节攒进 `List<PdfTile>`；缩略图缺失时退到**读原图**（2-4MB/张），1000+ 张 = 2-4GB 常驻内存。
+  - `buildContactSheetPdf` 用 `List<int>[...head, ...jpegBytes, ...tail]` 把每张图**展开复制**（boxed list，内存放大 8-10 倍），`_assemble` 的 `BytesBuilder` 再攒一份、`toBytes()` 又一份。
+  - 三者叠加，1000+ 张规模下必然 OOM，Android 直接杀进程。
+
+### 变更
+
+- **移除 PDF 联系表**（老板 09-30 拍板「不需要 PDF 联系表」）—— 交付选项、生成逻辑、`pdf_contact_sheet.dart` 模块与相关测试整体删除。交付包现在只含：预检/监装 照片 + `_对照表.csv` + `_清单缺口.txt` + `manifest.json` + ZIP。
+  - `ExportOptions` 去掉 `includePdf` / `litePdf`；`ExportEstimate` 去掉 `pdfBytes`；`DeliveryResult` 去掉 `pdfPath`。交付页不再有「照片联系表（PDF）」勾选框。
+  - （`deliveries.pdf_path` 列保留不动，避免 DB schema 迁移。）
+
+### 验证
+
+- `flutter analyze` → **No issues found!** (32.4s)
+- `flutter test` → **332 项 All tests passed**
+- `tools/check_architecture.ps1` → **RESULT: PASS**
+
+### 真机验收
+
+- [ ] 1000+ 张照片、70+ 组的项目生成交付包：不再卡死、不再崩溃，进度走完并产出 zip
+- [ ] 交付页不再有「照片联系表（PDF）」勾选框
+- [ ] zip 可正常解压，含 预检/ 监装/ _对照表.csv / _清单缺口.txt / manifest.json
+
+---
+
 ## [0.10.0] - 2026-09-30
 
 版本串 `0.10.0+10`（versionCode 10）。一项卡死级性能修复 + 两项整理页体验升级（老板 09-30 拍板），最高档为新功能，升 MINOR。

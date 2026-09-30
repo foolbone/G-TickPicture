@@ -1,7 +1,7 @@
 name: g_tick_picture
 description: 仓库预检监装现场取证工具 —— 批量采集 / 统一对应 / 打包交付
 publish_to: 'none'
-version: 0.10.0+10
+version: 0.10.1+11
 # ─────────────────────────────────────────────────────────────
 # 依赖按里程碑分级：M1 只启用「骨架 + 数据层 + 清单导入」所需，
 # 后续里程碑的包先注释掉。这样 M1 的 pub get 面最小、最易通过。
@@ -62,17 +62,12 @@ dependencies:
   # 离线 on-device 识别，不联网（§3 隐私边界）。只做建议，不做归属。
   google_mlkit_text_recognition: ^0.13.0
 
-  # ── M5 交付（ZIP / PDF / 分享 / WebDAV）—— M5 启用 ──────────
+  # ── M5 交付（ZIP / 分享 / WebDAV）—— M5 启用 ──────────────
   # （archive 已在 M1 清单导入区启用：xlsx 修复 + 交付打包共用）
   #
-  # ⚠️ PDF 联系表**刻意不引入 `pdf` 包**（虽然它质量很好）。理由：
-  #    1. `pdf` 的常用路径依赖 `printing`，那是原生插件，会引入
-  #       Android 端编译风险（本工程已在 disk_space_plus 上吃过一次亏）。
-  #    2. 联系表的需求极窄 —— 图片网格 + 一段文字，不需要字体嵌入、
-  #       不需要 CJK 排版引擎（中文品名走"图片化后的标签"或 ASCII 兜底）。
-  #    3. 自研纯 Dart 生成器可被单测直接断言（PDF 是文本结构，
-  #       能断言 xref/对象数/页面数），插件的产物只能上真机眼看。
-  #    见 domain/export/pdf_contact_sheet.dart。
+  # ⚠️ 2026-09-30：PDF 联系表已整体移除（老板拍板「不需要 PDF 联系表」）。
+  #    旧实现把 1000+ 张图的字节全攒进内存，在 1000+ 张 / 70+ 组的项目上
+  #    必然 OOM 崩溃。交付包现在只含：预检/监装 照片 + 对照表 + 缺口 + manifest。
   share_plus: ^10.0.2
   # webdav_client + flutter_secure_storage：WebDAV 同步阶段再启用
   # webdav_client: ^1.2.1

@@ -27,30 +27,27 @@ abstract interface class ExportService {
 }
 
 /// 打包选项。对应交付页上的勾选框（§4.3 P9）。
+///
+/// ⚠️ 2026-09-30：**PDF 联系表已整体移除**。旧实现（`_writeContactSheet`
+/// 把 1000+ 张图的字节全攒进内存 + `buildContactSheetPdf` 的 `List<int>`
+/// 展开 + `BytesBuilder` 多份副本）在 1000+ 张 / 70+ 组的项目上必然 OOM，
+/// 直接让 APP 崩溃退出。老板拍板「不需要 PDF 联系表」→ 连选项一起删掉。
 class ExportOptions {
   const ExportOptions({
     this.includeRaw = true,
-    this.includePdf = true,
     this.includeManifest = true,
     this.includeUnused = false,
-    this.litePdf = false,
     this.groupByCarton = true,
   });
 
   /// 原始照片（按货品命名）
   final bool includeRaw;
 
-  /// PDF 联系表
-  final bool includePdf;
-
   /// manifest.json
   final bool includeManifest;
 
   /// 未使用的照片（进 `_未使用/`）
   final bool includeUnused;
-
-  /// 精简版 PDF（长边 800px，体积更小、微信更好发）
-  final bool litePdf;
 
   /// 按箱号分文件夹（老板 2026-09-26 拍板：打包时按箱号分文件夹）。
   ///
@@ -61,10 +58,8 @@ class ExportOptions {
 
   Map<String, Object?> toJson() => {
         'includeRaw': includeRaw,
-        'includePdf': includePdf,
         'includeManifest': includeManifest,
         'includeUnused': includeUnused,
-        'litePdf': litePdf,
         'groupByCarton': groupByCarton,
       };
 }
@@ -98,14 +93,12 @@ class ExportPrecheck {
 class ExportEstimate {
   const ExportEstimate({
     required this.rawBytes,
-    required this.pdfBytes,
     required this.totalBytes,
     required this.photoCount,
     required this.itemCount,
   });
 
   final int rawBytes;
-  final int pdfBytes;
   final int totalBytes;
   final int photoCount;
   final int itemCount;
@@ -120,7 +113,6 @@ class DeliveryResult {
     required this.deliveryId,
     required this.zipPath,
     required this.folderPath,
-    required this.pdfPath,
     required this.bytes,
     required this.itemCount,
     required this.photoCount,
@@ -133,9 +125,6 @@ class DeliveryResult {
 
   /// 未压缩的目录（可单独 SAF 导出）
   final String folderPath;
-
-  /// PDF 联系表路径（可能为 null）
-  final String? pdfPath;
 
   final int bytes;
   final int itemCount;

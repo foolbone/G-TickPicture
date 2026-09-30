@@ -104,9 +104,6 @@ class AppConst {
   /// 列表缩略图长边
   static const int thumbLongEdge = 256;
 
-  /// PDF 联系表用图长边
-  static const int contactSheetLongEdge = 1200;
-
   /// 单个采集批次（capture_session）的照片数软上限。
   /// 仅用于提示，不阻断 —— 按 v3.1 真实规模（600~1600 张）设定。
   static const int sessionSoftLimit = 1600;
@@ -123,9 +120,6 @@ class AppConst {
 
   /// 超过此体积时：ZIP 分片、并提示改走网盘
   static const int splitThresholdBytes = 50 * 1024 * 1024;
-
-  /// 「精简版」PDF 用图长边
-  static const int litePdfLongEdge = 800;
 
   /// 生成交付包前要求的剩余空间倍数
   static const double freeSpaceFactor = 1.5;
