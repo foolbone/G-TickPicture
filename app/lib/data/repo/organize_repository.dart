@@ -287,6 +287,84 @@ class OrganizeRepository {
     });
   }
 
+  /// 把一批照片**挂进指定组**（2026-09-30「组内添加照片」）。
+  ///
+  /// 挂的是**分组**（groupId），不是归属（itemId）—— 后者仍然只有
+  /// AssignService 能写。典型来源：组内补拍 / 从相册补导（UI 在
+  /// 导入或拍摄完成后立刻调本方法）。
+  ///
+  /// 移动语义，竞态免疫：
+  ///  · 照片当前可能还游离（groupId NULL）—— 直接挂；
+  ///  · 也可能已被 regroup 抢先按批次聚进了临时组 —— 从那儿**搬**过来，
+  ///    搬空的临时组顺手删掉（与 [mergeGroups] 同一套收尾）。
+  ///  两种起点最终状态一致：照片在目标组、临时组不留空壳、
+  ///  photoCount 列实算（regroup 回收单张组靠这列，虚高/虚低都会出错）。
+  ///
+  /// 只允许挂进**未指派的预检组**：
+  ///  · 已指派组（itemId 非空）不再收人 —— confirmGroup 时会按组回填
+  ///    照片 itemId，事后加进来的照片 itemId 是 NULL，交付计划按 itemId
+  ///    挑照片时它会凭空消失。要补拍就先撤销归属。
+  ///  · 监装组没有"组内补"的语义（照片墙自身有入口）。
+  ///
+  /// 返回实际挂进目标的张数（不存在的照片 id 会被静默跳过）。
+  Future<int> attachPhotosToGroup(
+    String projectId,
+    String groupId,
+    List<String> photoIds,
+  ) async {
+    if (photoIds.isEmpty) return 0;
+
+    return _db.transaction(() async {
+      final group = await (_db.select(_db.photoGroups)
+            ..where((t) => t.id.equals(groupId)))
+          .getSingleOrNull();
+      if (group == null || group.projectId != projectId) {
+        throw StateError('目标组不存在（groupId=$groupId）');
+      }
+      if (group.itemId != null) {
+        throw StateError('该组已指派货品，不能再往里加照片 —— 请先撤销归属');
+      }
+      if (group.category != PhotoCategory.precheck.code) {
+        throw StateError('监装组不支持组内添加照片');
+      }
+
+      // 只认本项目的照片；顺带记下它们现在的组（可能为空）
+      final photos = await (_db.select(_db.photos)
+            ..where((t) => t.id.isIn(photoIds) & t.projectId.equals(projectId)))
+          .get();
+      if (photos.isEmpty) return 0;
+
+      final oldGroupIds = <String>{
+        for (final p in photos)
+          if (p.groupId != null && p.groupId != groupId) p.groupId!,
+      };
+
+      await (_db.update(_db.photos)
+            ..where((t) => t.id.isIn(photos.map((e) => e.id).toList())))
+          .write(PhotosCompanion(groupId: Value(groupId)));
+
+      // 搬空的旧组删掉；没搬空的实算张数（列被 regroup 回收逻辑依赖）
+      for (final oldId in oldGroupIds) {
+        final n = await _countPhotos(oldId);
+        if (n == 0) {
+          await (_db.delete(_db.photoGroups)..where((t) => t.id.equals(oldId)))
+              .go();
+        } else {
+          await (_db.update(_db.photoGroups)
+                ..where((t) => t.id.equals(oldId)))
+              .write(PhotoGroupsCompanion(photoCount: Value(n)));
+        }
+      }
+
+      // 目标组张数同步
+      final n = await _countPhotos(groupId);
+      await (_db.update(_db.photoGroups)..where((t) => t.id.equals(groupId)))
+          .write(PhotoGroupsCompanion(photoCount: Value(n)));
+
+      return photos.length;
+    });
+  }
+
   /// 把一张照片移出组（落入新的空组，等待重新安置或独立归属）。
   Future<void> movePhotoOut(String projectId, String photoId) async {
     await _db.transaction(() async {

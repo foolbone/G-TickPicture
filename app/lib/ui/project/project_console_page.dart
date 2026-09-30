@@ -93,14 +93,30 @@ class _ProjectConsolePageState extends ConsumerState<ProjectConsolePage> {
             title: Text(summary.name),
             actions: [
               if (summary.itemTotal == 0)
-                TextButton.icon(
-                  onPressed: () => context
-                      .push('${AppRoutes.project}/${widget.projectId}/${AppRoutes.import}'),
-                  icon: const Icon(Icons.upload_file, size: 17, color: Colors.white),
-                  label: const Text(
-                    '导入清单',
-                    style: TextStyle(color: Colors.white),
-                  ),
+                // 「导入清单」是低频一次性动作（2026-09-30 老板拍板弱化）
+                // —— 从常驻文字按钮收进 ⋯ 菜单，别在工作台顶栏抢视觉。
+                // 未导入清单时主流程是"先拍先整理"，清单随时能补。
+                PopupMenuButton<String>(
+                  tooltip: '更多',
+                  icon: const Icon(Icons.more_vert, color: Colors.white),
+                  onSelected: (v) {
+                    if (v == 'import') {
+                      context.push('${AppRoutes.project}/'
+                          '${widget.projectId}/${AppRoutes.import}');
+                    }
+                  },
+                  itemBuilder: (_) => const [
+                    PopupMenuItem(
+                      value: 'import',
+                      child: Row(
+                        children: [
+                          Icon(Icons.upload_file, size: 18),
+                          SizedBox(width: 8),
+                          Text('导入货品清单'),
+                        ],
+                      ),
+                    ),
+                  ],
                 ),
             ],
           ),

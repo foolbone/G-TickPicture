@@ -36,12 +36,29 @@ import 'widgets/shutter_button.dart';
 ///   ② 禁网络 —— 本文件不发起任何请求
 ///   ③ 禁弹窗 —— 只保留两个**允许**的提示（见 _showBlocker）
 class CapturePage extends ConsumerStatefulWidget {
-  const CapturePage({super.key, required this.projectId, this.summary});
+  const CapturePage({
+    super.key,
+    required this.projectId,
+    this.summary,
+    this.intoGroupId,
+    this.groupSeq,
+  });
 
   final String projectId;
 
   /// 从工作台带过来的摘要（用于"还没导入清单"的轻微提示）。
   final ProjectSummary? summary;
+
+  /// 非空 = **组内补拍模式**（2026-09-30）：本次会话拍的照片在退出时
+  /// 全部挂进这个组。路由 `?group=<id>&gseq=<seq>` 传入。
+  ///
+  /// 实现说明：快门 id 在本页收集（[capture] 每次返回照片 id），
+  /// 退出时随 pop 结果带回，由整理页调 OrganizeRepository 挂组 ——
+  /// 采集服务不碰分组（那是整理层的地盘，架构边界）。
+  final String? intoGroupId;
+
+  /// 补拍目标的组序号，仅用于顶部横幅文案。
+  final int? groupSeq;
 
   @override
   ConsumerState<CapturePage> createState() => _CapturePageState();
@@ -81,6 +98,9 @@ class _CapturePageState extends ConsumerState<CapturePage>
   StreamSubscription<String>? _shotSub;
   var _sessionCount = 0;
   List<FilmFrame> _frames = const [];
+
+  /// 组内补拍模式：本会话成功入库的照片 id（退出时带回给整理页挂组）。
+  final List<String> _groupShots = [];
 
   @override
   void initState() {
@@ -265,6 +285,8 @@ class _CapturePageState extends ConsumerState<CapturePage>
       if (id.isEmpty) {
         // 相机偶发失败（对焦未完成等）—— 静默，不打扰。
         Log.d('CapturePage', 'capture returned empty');
+      } else if (widget.intoGroupId != null) {
+        _groupShots.add(id);
       }
     } catch (e) {
       // §8.2「采集过程中真的写失败」→ 暂停采集（少数允许打断的情况）
@@ -292,7 +314,12 @@ class _CapturePageState extends ConsumerState<CapturePage>
           intervalMs: AppConst.burstIntervalMs,
         )
         .listen(
-          (_) {},
+          (id) {
+            // 组内补拍：连拍同样要收集（退出时挂组）
+            if (widget.intoGroupId != null && id.isNotEmpty) {
+              _groupShots.add(id);
+            }
+          },
           onError: (Object e) => Log.w('CapturePage', 'burst: $e'),
           cancelOnError: false,
         );
@@ -325,7 +352,13 @@ class _CapturePageState extends ConsumerState<CapturePage>
   Future<void> _onFinish() async {
     HapticFeedback.mediumImpact();
     await _svc?.endSession();
-    if (mounted) Navigator.of(context).pop();
+    if (!mounted) return;
+    // 组内补拍：把本会话拍到的照片 id 带回给整理页（由它挂组）。
+    // 普通采集 pop(null)，调用方按"没有补拍"处理。
+    final shots = widget.intoGroupId == null
+        ? null
+        : List<String>.of(_groupShots);
+    Navigator.of(context).pop(shots);
   }
 
   // ─────────────────────────────────────────────────────────
@@ -399,7 +432,26 @@ class _CapturePageState extends ConsumerState<CapturePage>
         // 位置压在顶部条下方、HUD 上方 —— 三者互不遮挡：
         // 指引常驻（一句话），HUD 是瞬时的操作反馈，取景优先不被破坏。
         // 可随手关掉（_guideVisible），关掉后本页只剩快门。
-        if (_phase == _Phase.ready && _guideVisible)
+        // 组内补拍横幅（2026-09-30）：本页唯一的"模式提示"。
+        // 补拍模式下替换掉拍照指引条 —— 用户已经知道该拍什么（他正在
+        // 给一个具体的组补照片），这时指引条反而占地方。
+        if (_phase == _Phase.ready && widget.intoGroupId != null)
+          Positioned(
+            top: 64,
+            left: 12,
+            right: 12,
+            child: _GlassChip(
+              child: Text(
+                '补拍：照片将在退出后加入第 ${widget.groupSeq ?? '?'} 组',
+                style: const TextStyle(
+                  color: Colors.white,
+                  fontSize: 13,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+            ),
+          )
+        else if (_phase == _Phase.ready && _guideVisible)
           Positioned(
             top: 64,
             left: 12,

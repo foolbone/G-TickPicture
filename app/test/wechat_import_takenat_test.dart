@@ -71,13 +71,13 @@ void main() {
         await fakeJpeg('b.jpg'),
       ];
 
-      final n = await svc.importFromGallery(
+      final ids = await svc.importFromGallery(
         projectId,
         paths,
         note: '微信导入 2 张',
         takenAts: [t0, t1],
       );
-      expect(n, 2);
+      expect(ids, hasLength(2));
 
       final rows = await (db.select(db.photos)
             ..where((p) => p.projectId.equals(projectId))
@@ -96,13 +96,13 @@ void main() {
       final before = DateTime.now().millisecondsSinceEpoch;
 
       final path = await fakeJpeg('c.jpg');
-      final n = await svc.importFromGallery(
+      final ids = await svc.importFromGallery(
         projectId,
         [path],
         note: '微信导入 1 张',
         takenAts: [null], // MediaStore 也没记时间 → 走 EXIF/mtime 老路
       );
-      expect(n, 1);
+      expect(ids, hasLength(1));
 
       final row = await (db.select(db.photos)
             ..where((p) => p.projectId.equals(projectId)))
@@ -119,8 +119,8 @@ void main() {
       final before = DateTime.now().millisecondsSinceEpoch;
 
       final path = await fakeJpeg('d.jpg');
-      final n = await svc.importFromGallery(projectId, [path]);
-      expect(n, 1);
+      final ids = await svc.importFromGallery(projectId, [path]);
+      expect(ids, hasLength(1));
 
       final row = await (db.select(db.photos)
             ..where((p) => p.projectId.equals(projectId)))
@@ -137,12 +137,12 @@ void main() {
         await fakeJpeg('e.jpg'),
         await fakeJpeg('f.jpg'),
       ];
-      final n = await svc.importFromGallery(
+      final ids = await svc.importFromGallery(
         projectId,
         paths,
         takenAts: [t0], // 只给了第一张
       );
-      expect(n, 2);
+      expect(ids, hasLength(2));
 
       final rows = await (db.select(db.photos)
             ..where((p) => p.projectId.equals(projectId))

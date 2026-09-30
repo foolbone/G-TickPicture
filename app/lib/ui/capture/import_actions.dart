@@ -61,14 +61,16 @@ Future<bool> requestGalleryPermission(WidgetRef ref) async {
 /// 少于这个张数就不弹进度框（几张而已，弹框比等待更烦人）。
 const int _progressDialogThreshold = 8;
 
-/// 返回成功导入的张数。
-Future<int> importPaths(
+/// 返回成功导入的照片 id（长度 = 张数）。
+Future<List<String>> importPaths(
   BuildContext context,
   WidgetRef ref,
   String projectId,
   List<String> paths, {
   required String note,
   List<DateTime?>? takenAts,
+  String? intoGroupId,
+  String? groupLabel,
 }) async {
   final messenger = ScaffoldMessenger.of(context);
   final svc = ref.read(captureServiceProvider);
@@ -93,17 +95,37 @@ Future<int> importPaths(
     ));
   }
 
-  final n = await svc.importFromGallery(
+  final ids = await svc.importFromGallery(
     projectId,
     paths,
     note: note,
     takenAts: takenAts,
     onProgress: (done, _) => progress.value = done,
   );
+  final n = ids.length;
 
   final dc = dialogCtx;
   if (dc != null && dc.mounted) Navigator.of(dc).pop();
   progress.dispose();
+
+  // 组内补照（2026-09-30）：导入完成立刻挂进目标组。
+  // 挂组走 OrganizeRepository（分组是整理期的地盘）；移动语义会顺带
+  // 收回被自动分组抢走的照片，晚几毫秒调也不出错。
+  if (ids.isNotEmpty && intoGroupId != null) {
+    try {
+      await ref
+          .read(organizeRepositoryProvider)
+          .attachPhotosToGroup(projectId, intoGroupId, ids);
+      ref.invalidate(openGroupsProvider(projectId));
+    } catch (e) {
+      if (!context.mounted) return ids;
+      messenger.showSnackBar(SnackBar(
+        content: Text('照片已导入，但加入组失败：$e\n可在整理页手动合并。'),
+        duration: const Duration(seconds: 4),
+      ));
+      return ids;
+    }
+  }
 
   // 计数与"最近拍摄"都是流，写库后本会自动推新值；
   // 但 invalidate 一次能确保"我点了导入"这个动作有确定的反馈，
@@ -137,18 +159,20 @@ Future<int> importPaths(
     }());
   }
 
-  if (!context.mounted) return n;
+  if (!context.mounted) return ids;
   messenger.showSnackBar(
     SnackBar(
       content: Text(
         n > 0
-            ? '已导入 $n 张，它们会在整理页出现。'
+            ? (intoGroupId != null
+                ? '已把 $n 张照片加入${groupLabel ?? '所选组'}。'
+                : '已导入 $n 张，它们会在整理页出现。')
             : '没有导入成功 —— 可能这些图片已被删除或无法读取。',
       ),
       duration: const Duration(seconds: 3),
     ),
   );
-  return n;
+  return ids;
 }
 
 /// 「从相册导入」。
@@ -160,11 +184,15 @@ Future<int> importPaths(
 /// ⚠️ 导入路径**不写系统相册**：相册 / 微信导入的照片本来就在手机里，
 /// 再抄进「集刻-采集/<项目>」就是重复件（老板 09-29 拍板 + 09-29 去重）。
 /// 这里传的是原生直读的 DATE_TAKEN，时序分组也能正确归组。
+/// [intoGroupId] 非空 = 组内补照模式：导入完成后照片直接挂进该组
+/// （见 [importPaths]）。[groupLabel] 只用于提示文案（如「第 3 组」）。
 Future<void> runGalleryImport(
   BuildContext context,
   WidgetRef ref,
-  String projectId,
-) async {
+  String projectId, {
+  String? intoGroupId,
+  String? groupLabel,
+}) async {
   final ok = await requestGalleryPermission(ref);
   if (!ok) {
     if (!context.mounted) return;
@@ -191,8 +219,12 @@ Future<void> runGalleryImport(
     ref,
     projectId,
     [for (final p in picked) p.tempPath],
-    note: '相册导入 ${picked.length} 张',
+    note: intoGroupId == null
+        ? '相册导入 ${picked.length} 张'
+        : '组内补照 ${picked.length} 张',
     takenAts: [for (final p in picked) p.dateTaken],
+    intoGroupId: intoGroupId,
+    groupLabel: groupLabel,
   );
 
   // 导入完成即清临时副本（已复制进项目私有目录，缓存不再需要）

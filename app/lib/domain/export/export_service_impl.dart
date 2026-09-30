@@ -1,7 +1,7 @@
 import 'dart:convert';
 import 'dart:io';
 
-import 'package:archive/archive.dart';
+import 'package:archive/archive_io.dart';
 import 'package:drift/drift.dart';
 import 'package:path/path.dart' as p;
 import 'package:uuid/uuid.dart';
@@ -268,15 +268,33 @@ class ExportServiceImpl implements ExportService {
         .length;
     if (written < plan.photoCount) {
       throw StateError(
-        '打包中断：计划 $plan.photoCount 张，实际写入 $written 张。'
+        '打包中断：计划 ${plan.photoCount} 张，实际写入 $written 张。'
         '请检查存储空间后重试。',
       );
     }
 
     // ── 打 ZIP ──
+    // 2026-09-30 修复「卡在 92%」：1000+ 张时旧实现把**所有文件
+    // readAsBytes 进内存**（2-4GB），`ZipEncoder().encode` 再在内存里
+    // 生成整个 ZIP 的完整副本，`writeAsBytes` 又一份 —— Android 应用
+    // 堆直接被打爆，系统卡死。改用 `ZipFileEncoder` 流式写盘：
+    // 输入/输出都按 1MB 块走磁盘，内存常驻 ~3MB，与照片数无关。
     tick(0.92, '正在打包');
     final zipPath = '${outRoot.path}.zip';
-    final zipBytes = await _zipDirectory(outRoot, zipPath);
+    final int zipBytes;
+    try {
+      zipBytes = await _zipDirectory(
+        outRoot,
+        zipPath,
+        onProgress: (r) => tick(0.92 + 0.08 * r, '正在打包'),
+        isCancelled: cancelled,
+      );
+    } on ExportCancelled {
+      // 取消留下的是不完整的 zip，删掉免得用户误发出去
+      final partial = File(zipPath);
+      if (await partial.exists()) await partial.delete();
+      rethrow;
+    }
 
     tick(1.0, '完成');
 
@@ -437,26 +455,41 @@ class ExportServiceImpl implements ExportService {
     onProgress?.call(1.0);
   }
 
-  Future<int> _zipDirectory(Directory dir, String zipPath) async {
-    final archive = Archive();
+  /// 流式打 ZIP（2026-09-30 重写，替代整包进内存的旧实现）。
+  ///
+  /// · `ZipFileEncoder` 逐文件 `addFile` —— 内部按 1MB 块从磁盘读、
+  ///   按块写盘，单文件处理完流就关，内存与照片总数**无关**。
+  /// · JPEG 已压缩，DEFLATE 几乎无收益（估算代码本来就按 0.5% overhead
+  ///   算的）→ 用 STORE 直存，比压缩快一个数量级，低配机不烫手。
+  /// · 逐文件报进度、逐文件查取消；取消时关闭编码器（flush 出不完整的
+  ///   zip），由调用方负责清理。
+  Future<int> _zipDirectory(
+    Directory dir,
+    String zipPath, {
+    void Function(double ratio)? onProgress,
+    bool Function()? isCancelled,
+  }) async {
     final files = (await dir.list(recursive: true).toList())
         .whereType<File>()
         .toList()
       ..sort((a, b) => a.path.compareTo(b.path));
 
-    for (final f in files) {
-      // ZIP 内用 `/` 作分隔符（ZIP 规范要求，不是 `\`）
-      final rel = p.relative(f.path, from: dir.path).replaceAll(r'\', '/');
-      final bytes = await f.readAsBytes();
-      archive.addFile(ArchiveFile(rel, bytes.length, bytes));
-    }
-
-    final encoded = ZipEncoder().encode(archive);
-    if (encoded == null) {
-      throw StateError('ZIP 编码失败');
+    final encoder = ZipFileEncoder();
+    encoder.create(zipPath);
+    try {
+      for (var i = 0; i < files.length; i++) {
+        if (isCancelled?.call() ?? false) throw const ExportCancelled();
+        final f = files[i];
+        // ZIP 内用 `/` 作分隔符（ZIP 规范要求，不是 `\`）
+        final rel =
+            p.relative(f.path, from: dir.path).replaceAll(r'\', '/');
+        await encoder.addFile(f, rel, ZipFileEncoder.STORE);
+        onProgress?.call(files.isEmpty ? 1.0 : (i + 1) / files.length);
+      }
+    } finally {
+      await encoder.close();
     }
     final out = File(zipPath);
-    await out.writeAsBytes(encoded, flush: true);
     return out.lengthSync();
   }
 

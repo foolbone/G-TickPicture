@@ -2,8 +2,10 @@ import 'dart:io';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:go_router/go_router.dart';
 
 import '../../app/providers.dart';
+import '../../app/router.dart';
 import '../../app/theme.dart';
 import '../../domain/model/assigned_group.dart';
 import '../../domain/model/bulk_confirm_candidate.dart';
@@ -325,6 +327,83 @@ class _OrganizePageState extends ConsumerState<OrganizePage> {
     ref.invalidate(assignedGroupsProvider(widget.projectId));
     ref.invalidate(supervisionPhotosProvider(widget.projectId));
     messenger.showSnackBar(SnackBar(content: Text('已删除第 $seq 组')));
+  }
+
+  // ── 组内添加照片（2026-09-30）──────────────────────────────
+
+  /// 给一个**待处理**组补照片：从相册选，或现场补拍。
+  ///
+  /// 两条路殊途同归：照片先照常入库（source=album 批次 / 相机批次），
+  /// 再由 [OrganizeRepository.attachPhotosToGroup] 挂进目标组 ——
+  /// 挂组是移动语义，即便自动分组抢先收走了照片也能搬回来。
+  ///
+  /// 只在待处理视图提供入口：已指派组不再收人（confirmGroup 按组回填
+  /// 照片 itemId，事后加进来的照片会漏出交付计划），要补先撤销归属。
+  Future<void> _addPhotosToGroup(OpenGroup g) async {
+    final projectId = widget.projectId;
+    final label = '第 ${g.seq} 组';
+
+    final choice = await showModalBottomSheet<String>(
+      context: context,
+      builder: (ctx) => SafeArea(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            const SizedBox(height: 6),
+            ListTile(
+              leading: const Icon(Icons.photo_library_outlined),
+              title: Text('从相册选择 → 加入$label'),
+              subtitle: const Text('在手机相册里选中照片补进这组',
+                  style: TextStyle(fontSize: 12)),
+              onTap: () => Navigator.of(ctx).pop('gallery'),
+            ),
+            ListTile(
+              leading: const Icon(Icons.photo_camera_outlined),
+              title: Text('相机拍摄 → 加入$label'),
+              subtitle: const Text('打开相机补拍，拍完自动加入这组',
+                  style: TextStyle(fontSize: 12)),
+              onTap: () => Navigator.of(ctx).pop('camera'),
+            ),
+            const SizedBox(height: 8),
+          ],
+        ),
+      ),
+    );
+    if (choice == null || !mounted) return;
+
+    if (choice == 'gallery') {
+      await runGalleryImport(
+        context,
+        ref,
+        projectId,
+        intoGroupId: g.groupId,
+        groupLabel: label,
+      );
+      return;
+    }
+
+    // 相机补拍：路由带 ?group=<id>&gseq=<seq>；退出时带回本会话照片 id
+    final messenger = ScaffoldMessenger.of(context);
+    final shots = await context.push<List<String>>(
+      '${AppRoutes.project}/$projectId/${AppRoutes.capture}'
+      '?group=${Uri.encodeComponent(g.groupId)}&gseq=${g.seq}',
+    );
+    if (shots == null || shots.isEmpty || !mounted) return;
+
+    try {
+      await ref
+          .read(organizeRepositoryProvider)
+          .attachPhotosToGroup(projectId, g.groupId, shots);
+      ref.invalidate(openGroupsProvider(projectId));
+      messenger.showSnackBar(
+        SnackBar(content: Text('已把 ${shots.length} 张照片加入$label')),
+      );
+    } catch (e) {
+      messenger.showSnackBar(SnackBar(
+        content: Text('照片已拍，但加入组失败：$e\n可在待处理列表里手动合并。'),
+        duration: const Duration(seconds: 4),
+      ));
+    }
   }
 
   // ── 已指派视图（P4 · 真机反馈修复）──────────────────────────
@@ -685,6 +764,7 @@ class _OrganizePageState extends ConsumerState<OrganizePage> {
                             picked: _picked.contains(g.groupId),
                             onPick: () => _togglePick(g.groupId),
                             onAssign: () => _assign(g),
+                            onAddPhotos: () => _addPhotosToGroup(g),
                             onMoveOut: (photoId) => _moveOut(photoId),
                             onOpenPhoto: (index) => _openViewer(g, index),
                             onSetCarton: () => _setCarton(g),
@@ -898,6 +978,7 @@ class _GroupCard extends StatelessWidget {
     required this.picked,
     required this.onPick,
     required this.onAssign,
+    required this.onAddPhotos,
     required this.onMoveOut,
     required this.onOpenPhoto,
     required this.onSetCarton,
@@ -912,6 +993,10 @@ class _GroupCard extends StatelessWidget {
   final bool picked;
   final VoidCallback onPick;
   final VoidCallback onAssign;
+
+  /// 「添加照片」—— 给本组补拍 / 补导（2026-09-30）。
+  final VoidCallback onAddPhotos;
+
   final void Function(String photoId) onMoveOut;
 
   /// 点缩略图看全图（P4 诉求 2），参数是组内索引。
@@ -1098,23 +1183,52 @@ class _GroupCard extends StatelessWidget {
                   ),
                 ),
                 const SizedBox(height: 6),
-                // ── 次按钮行：归属（手动指派）──
-                // 归属仍是整理的核心步骤，但视觉层级让位给箱号 ——
-                // 现场节奏是「先定这组进哪个箱，再慢慢对应货品」。
-                // OCR 建议已关闭，归属一律手动指派。
-                SizedBox(
-                  width: double.infinity,
-                  height: 40,
-                  child: FilledButton.tonalIcon(
-                    onPressed: onAssign,
-                    style: FilledButton.styleFrom(
-                      backgroundColor: AppTheme.accent.withValues(alpha: 0.13),
-                      foregroundColor: AppTheme.accent,
+                // ── 次按钮行（2026-09-30 弱化）：指派 + 添加照片 ──
+                // 指派货品从整行主按钮降为半宽描边按钮（老板 09-30：
+                // 不是常用功能），腾出的位置给「添加照片」—— 组内补拍
+                // / 补导是更高频的整理动作。
+                Row(
+                  children: [
+                    Expanded(
+                      child: SizedBox(
+                        height: 36,
+                        child: OutlinedButton.icon(
+                          onPressed: onAssign,
+                          style: OutlinedButton.styleFrom(
+                            foregroundColor: AppTheme.accent,
+                            side: BorderSide(
+                              color: AppTheme.accent.withValues(alpha: 0.4),
+                            ),
+                            padding: const EdgeInsets.symmetric(horizontal: 6),
+                          ),
+                          icon: const Icon(Icons.assignment_turned_in,
+                              size: 15),
+                          label: const Text('指派货品',
+                              style: TextStyle(fontSize: 12)),
+                        ),
+                      ),
                     ),
-                    icon: const Icon(Icons.assignment_turned_in, size: 17),
-                    label: const Text('指派货品',
-                        style: TextStyle(fontSize: 13)),
-                  ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: SizedBox(
+                        height: 36,
+                        child: OutlinedButton.icon(
+                          onPressed: onAddPhotos,
+                          style: OutlinedButton.styleFrom(
+                            foregroundColor: AppTheme.textMain,
+                            side: BorderSide(
+                              color: AppTheme.line.withValues(alpha: 0.9),
+                            ),
+                            padding: const EdgeInsets.symmetric(horizontal: 6),
+                          ),
+                          icon: const Icon(Icons.add_photo_alternate_outlined,
+                              size: 15),
+                          label: const Text('添加照片',
+                              style: TextStyle(fontSize: 12)),
+                        ),
+                      ),
+                    ),
+                  ],
                 ),
                 // 「标为监装」是低频操作（一个项目标不了几次），从动作区
                 // 收进右上角「更多」菜单，把按钮位让给箱号。

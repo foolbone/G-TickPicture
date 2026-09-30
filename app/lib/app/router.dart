@@ -56,6 +56,11 @@ final GoRouter appRouter = GoRouter(
           name: 'capture',
           builder: (context, state) => CapturePage(
             projectId: state.pathParameters['id']!,
+            // 组内补拍（2026-09-30）：?group=<groupId>&gseq=<组序号>。
+            // 两个都给才进补拍模式；退出时照片 id 随 pop 结果带回。
+            intoGroupId: state.uri.queryParameters['group'],
+            groupSeq: int.tryParse(
+                state.uri.queryParameters['gseq'] ?? ''),
           ),
         ),
       ],

@@ -653,14 +653,14 @@ class CameraCaptureService implements CaptureService {
   // ─────────────────────────────────────────────────────────
 
   @override
-  Future<int> importFromGallery(
+  Future<List<String>> importFromGallery(
     String projectId,
     List<String> filePaths, {
     String? note,
     List<DateTime?>? takenAts,
     ImportProgress? onProgress,
   }) async {
-    if (filePaths.isEmpty) return 0;
+    if (filePaths.isEmpty) return const [];
 
     // 相册导入**自成一个批次**（source = album）——
     // 分组按批次进行（2026-09-29 拍板：一批一组），相册导入与相机
@@ -738,10 +738,11 @@ class CameraCaptureService implements CaptureService {
 
     if (batch.isEmpty) {
       await _repo.endSession(session);
-      return 0;
+      return const [];
     }
 
-    await _repo.insertPhotos(projectId, batch);
+    // insertPhotos 返回的就是入库照片 id（与 batch 顺序一致）
+    final ids = await _repo.insertPhotos(projectId, batch);
     await _repo.endSession(session);
 
     // 不在这里主动跑 backfillThumbnails（2026-09-30 修法）：
@@ -754,7 +755,7 @@ class CameraCaptureService implements CaptureService {
     // 不主动跑不影响 UX：用户进整理页触发 backfill，几秒内补齐。
 
     Log.i('Capture', 'gallery imported ${batch.length} photos');
-    return batch.length;
+    return ids;
   }
 
   static String _ext(String path) {

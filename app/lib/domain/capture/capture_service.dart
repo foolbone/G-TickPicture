@@ -69,7 +69,12 @@ abstract interface class CaptureService {
   ///
   /// [note] 批次备注（审计留痕用）。微信导入传「微信导入 N 张」，
   /// 缺省为「相册导入 N 张」。
-  Future<int> importFromGallery(
+  ///
+  /// 返回**成功入库的照片 id**（数量 = length；与入参顺序不保证一致，
+  /// 不存在的文件会被跳过）。返回 id 而不是张数，是因为「往指定组里
+  /// 补照片」（2026-09-30）要在导入后把这些照片挂到目标组 ——
+  /// 挂组是 OrganizeRepository 的地盘，采集服务只负责交出"导入了哪些"。
+  Future<List<String>> importFromGallery(
     String projectId,
     List<String> filePaths, {
     String? note,
