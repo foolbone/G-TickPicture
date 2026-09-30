@@ -43,7 +43,7 @@ Flutter `D:\dev\flutter`；SDK `D:\dev\Android\SDK`；JDK21=AS jbr；doctor 全�
 10. 测试用 `ProjectPaths` 覆写时 tearDown 顺序：先删目录→再解覆写→最后关库。
 11. productlib 前端：main.js 必须侧效应 import 全部特性模块；一个符号只在一处 export；跨层回调走 core 钩子注册表。
 12. 别信「0 项检查」的绿：新检查用探针验证真会失败；浏览器实跑监听 `Runtime.exceptionThrown`。
-13. **性能铁律（09-29 全 App 排查）**：①**导入路径绝不复制两遍** —— 原生临时目录放 `getExternalFilesDir(null)`（与 `ProjectPaths.filesRoot` 同根），Dart 侧 `rename` 移动，跨分区才回退 copy；②**批量查，别逐张查** —— MediaStore 逐张 query × 2N 是导入慢的隐形大头，用 `IN(...)` 分批 400；③**缩略图必须走原生** `PerfBridge.makeThumbs`（`inSampleSize` + RGB_565），`image` 包只能整图解码（实测 2.4MB 图 685ms/张）；④**重活过 `AsyncLimiter`**（并发按 `DeviceTier` 1/2/3，排队不丢）；⑤`build()` 里**禁同步 IO**（`existsSync`）与 O(n) 遍历，改缓存字段 + errorBuilder；⑥列表 `Image` 必给 `cacheWidth`；⑦耗时流程必须有进度（"没有进度"主观上等于卡死）。
+13. **性能铁律（09-29 全 App 排查）**：①**导入路径绝不复制两遍** —— 原生临时目录放 `getExternalFilesDir(null)`（与 `ProjectPaths.filesRoot` 同根），Dart 侧 `rename` 移动，跨分区才回退 copy；②**批量查，别逐张查** —— MediaStore 逐张 query × 2N 是导入慢的隐形大头，用 `IN(...)` 分批 400；③**缩略图必须走原生** `PerfBridge.makeThumbs`（`inSampleSize` + RGB_565），`image` 包只能整图解码（实测 2.4MB 图 685ms/张）；④**重活过 `AsyncLimiter`**（并发按 `DeviceTier` 1/2/3，排队不丢）；⑤`build()` 里**禁同步 IO**（`existsSync`）与 O(n) 遍历，改缓存字段 + errorBuilder；⑥列表 `Image` 必给 `cacheWidth`；⑦耗时流程必须有进度（"没有进度"主观上等于卡死）；⑧**批量文件 IO 一律同步 + 放后台 isolate** —— 每个文件一次 `await`（`File.copy` / `openWrite().addStream` / `ZipFileEncoder.addFile`）在事件循环粗糙时要 **~100–184ms/次**（**与字节数无关**），1000 张=184s 且把 isolate 拖死；同步 `copySync` 只要 ~2ms/张，**不经过事件循环**所以免疫。打包链路 = 同步复制 + 同步 `ZipEncoder.addFile` + 后台 isolate（见 `flutter-perf-audit` 技能「大批量文件 IO：async 才是陷阱」整节）。
 14. **滚动定位三铁律（相册选择器血的教训）**：①位置在**滚动中**记录（dispose 时 controller 已 detach，offset 读到 0 → 存成第一张）；②GridView 是懒构建 Sliver，`maxScrollExtent` ≪ 真实内容高，jumpTo 会被静默 clamp —— 必须**逼近式**跳转（跳→等帧→补页→再跳）；③行高公式须与 GridView 严格一致（padding 别算两遍）。改这类功能先写 widget 测试复现（mock MethodChannel + `SharedPreferences.setMockInitialValues`，等待信号用 SnackBar 而非"offset 稳定"）。
 
 ## 开放问题（需老板）
@@ -51,7 +51,8 @@ Flutter `D:\dev\flutter`；SDK `D:\dev\Android\SDK`；JDK21=AS jbr；doctor 全�
 
 ## 版本管理（2026-09-29 建立，仓库此前零 commit）
 - 规则在 `RELEASE.md`，变更记录在 `CHANGELOG.md`（Keep a Changelog 风格），发版唯一入口 `tools/release.ps1 -Bump patch|minor|major|none`。
-- 版本号 `MAJOR.MINOR.PATCH+BUILD`，**pubspec 是唯一真源**（`android/local.properties` 由构建生成，别手改别入库）。versionCode 严格递增。升位：修复=PATCH，新功能/性能优化=MINOR，schema 或交付格式不兼容=MAJOR，一次发布取最高档。
+- 版本号 `MAJOR.MINOR.PATCH+BUILD`，**pubspec 是唯一真源**（`android/local.properties` 由构建生成，别手改别入库）。versionCode 严格递增。升位：修复=PATCH，新功能/性能优化=MINOR，schema 或交付格式不兼容=MAJOR，一次发布取最高档。⚠️ 本仓库 MAJOR 的实际含义是 `0.x→1.0.0` **正式上线**（不是 0.10→0.11！）；**交付包内容增删**不升 MAJOR，先例：v0.10.1 去 PDF 联系表=PATCH、v0.11.0 去对照表/缺口=MINOR。
+- 当前版本 **v0.11.0+12**（tag `v0.11.0`）。
 - 六道门禁：analyze 无 issue / test 全绿 / 架构 PASS / build 成功**且核对产物时间戳** / CHANGELOG 有该版本条目 / 版本号已升。全部由脚本强制。
 - 已发布 tag **不可移动**；发错就升一位重发（Android 不允许降级安装）。
 - 签名密钥不入库：`keys/*.jks`、`android/key.properties`（含明文密码）均在 .gitignore。新机器发版需自备，见 RELEASE.md 第九节。
