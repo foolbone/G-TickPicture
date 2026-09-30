@@ -7,6 +7,38 @@
 
 ---
 
+## [0.8.1] - 2026-09-30
+
+版本串 `0.8.1+8`（versionCode 8）。修 v0.8.0 真机反馈「从相册导入后组内缩略图还是显示不出来」。
+
+### 修复
+
+- **从相册导入后组内缩略图显示不出来**（v0.8.0 真机反馈）：
+  根因是 v0.8.0 的 backfill 只挂在 `OrganizePage.initState`，而
+  `OrganizePage` 是 `IndexedStack` 子页 —— **进项目那一刻就 initState**，
+  此时项目里还没刚导入的照片，backfill 找不到 missing 项；等用户点
+  「从相册导入」完成后，initState 不会再触发，新照片的 `thumbPath`
+  永远是 null，UI 显示空图标。
+  修法：在 `import_paths.dart` 的 `importPaths` 尾段（导入落库后、
+  SnackBar 之前），**后台** `unawaited` 启动 `backfillThumbnails`，
+  补完 `ref.invalidate(openGroups / assignedGroups / supervisionPhotos)`
+  让整理页三个流重读新 thumbPath。用 `unawaited` 而非 `await`：
+  ①不阻塞 SnackBar 反馈（用户立刻看到「已导入 N 张」）；②不在测试场景
+  （测试调 `svc.importFromGallery` 不调本函数），无 path_provider
+  channel race 风险。`try/catch` 兜底 widget dispose 后 invalidate 抛错。
+
+### 验证
+
+- `flutter analyze` → **No issues found!** (5.3s)
+- `flutter test` → **337 项 All tests passed**
+
+### 真机验收
+
+- [ ] 相册导入 N 张 → 立刻看到 SnackBar → 几秒后整理页组内缩略图出来
+- [ ] 历史项目（v0.8.0 装的，有缺缩略图照片）进整理页 → initState backfill 兜底救回（v0.8.0 已修，复测）
+
+---
+
 ## [0.8.0] - 2026-09-30
 
 版本串 `0.8.0+7`（versionCode 7）。含「整理页缩略图回归修复」+「相册导入入口迁移」+「OCR 入口移除」三项，按 RELEASE.md「多类变更取最高档」升 MINOR。

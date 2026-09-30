@@ -111,6 +111,32 @@ Future<int> importPaths(
   ref.invalidate(projectPhotoCountProvider(projectId));
   ref.invalidate(latestThumbsProvider(projectId));
 
+  // 主动补齐刚导入照片的缩略图（2026-09-30「从相册导入后组内缩略图
+  // 显示不出来」根因修复）：
+  // 整理页 initState 的 backfill 在 IndexedStack 下进项目时就跑完了，
+  // 用户点「从相册导入」完成后再也不会触发；新导入的照片 thumbPath 还是
+  // null，UI 显示空图标 —— 用户看到的就是"缩略图显示不出来"。
+  // 这里**后台**补一轮（不阻塞 SnackBar 反馈），完成后 invalidate 整理页
+  // 三个流，让组内缩略图立刻可见。
+  // 用 unawaited 而非 await：①不让用户在 progress dialog 关闭后等几秒
+  // 看到 SnackBar；②这里不在测试场景（测试调 svc.importFromGallery 不
+  // 调本函数），无 path_provider channel race 风险（见 camera_capture_
+  // service.dart importFromGallery 内的说明）。
+  // try/catch 兜底：widget dispose 后 ref.invalidate 会抛 StateError，
+  // 吞掉即可（缩略图只影响观感）。
+  if (n > 0) {
+    unawaited(() async {
+      try {
+        final filled = await svc.backfillThumbnails(projectId);
+        if (filled > 0) {
+          ref.invalidate(openGroupsProvider(projectId));
+          ref.invalidate(assignedGroupsProvider(projectId));
+          ref.invalidate(supervisionPhotosProvider(projectId));
+        }
+      } catch (_) {/* 缩略图不影响导入计数，静默 */}
+    }());
+  }
+
   if (!context.mounted) return n;
   messenger.showSnackBar(
     SnackBar(
