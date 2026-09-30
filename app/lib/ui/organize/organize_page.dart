@@ -2125,6 +2125,17 @@ class _SupervisionWall extends ConsumerWidget {
           );
         }
 
+        // 监装照片没有"组"的概念，但 [PhotoViewerPage] 以组为单位工作 ——
+        // 构一个影子组把整面墙的照片装进去，点哪张从哪张开始翻。
+        // groupLabel 覆盖页脚的「第 0 组」为「监装照片」（09-30）。
+        final viewerGroup = OpenGroup(
+          groupId: 'supervision-$projectId',
+          seq: 0,
+          takenAtMs: photos.first.takenAtMs,
+          photos: photos,
+          category: PhotoCategory.supervision,
+        );
+
         return Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
@@ -2180,12 +2191,39 @@ class _SupervisionWall extends ConsumerWidget {
                 itemBuilder: (_, i) => _SupervisionTile(
                   photo: photos[i],
                   onDelete: () => onDeletePhoto(photos[i].id),
+                  // 点看大图（09-30）：复用全屏查看页，双指缩放看细节；
+                  // 删除按钮在查看页右上角同样可用（M7 流已覆盖监装墙）。
+                  onTap: () => _openViewer(context, viewerGroup, i),
                 ),
               ),
             ),
           ],
         );
       },
+    );
+  }
+
+  /// 打开监装照片的大图查看（09-30）。
+  ///
+  /// 复用 [PhotoViewerPage]（与待处理/已指派组同一套交互：双指缩放、
+  /// 左右翻页、右上角删除）。监装墙在 IndexedStack 下没有
+  /// `_openViewer(OpenGroup, int)` 可用（那是 State 的方法，且参数语义
+  /// 是"组"），所以这里是独立入口 —— 影子组在 build 时已备好。
+  Future<void> _openViewer(
+    BuildContext context,
+    OpenGroup group,
+    int index,
+  ) async {
+    await Navigator.of(context).push<int>(
+      MaterialPageRoute(
+        fullscreenDialog: true,
+        builder: (_) => PhotoViewerPage(
+          projectId: projectId,
+          group: group,
+          initialIndex: index,
+          groupLabel: '监装照片',
+        ),
+      ),
     );
   }
 
@@ -2286,12 +2324,15 @@ class _SupervisionEmpty extends StatelessWidget {
 }
 
 class _SupervisionTile extends StatelessWidget {
-  const _SupervisionTile({required this.photo, this.onDelete});
+  const _SupervisionTile({required this.photo, this.onDelete, this.onTap});
 
   final GroupPhotoThumb photo;
 
   /// 逐张删除（M7）：非 null 时在右上角显示删除按钮。
   final VoidCallback? onDelete;
+
+  /// 点按看大图（老板 2026-09-30 拍板：监装照片要允许查看大图）。
+  final VoidCallback? onTap;
 
   @override
   Widget build(BuildContext context) {
@@ -2314,9 +2355,13 @@ class _SupervisionTile extends StatelessWidget {
 
     final tile = ClipRRect(
       borderRadius: BorderRadius.circular(7),
-      child: Container(
-        color: AppTheme.bg,
-        child: img,
+      child: GestureDetector(
+        onTap: onTap,
+        behavior: HitTestBehavior.opaque,
+        child: Container(
+          color: AppTheme.bg,
+          child: img,
+        ),
       ),
     );
 

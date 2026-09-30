@@ -1,5 +1,4 @@
 import 'dart:async';
-import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
@@ -14,6 +13,7 @@ import '../../core/async_limiter.dart';
 import '../../core/device_tier.dart';
 import '../../domain/capture/native_gallery_service.dart';
 import '../../domain/model/native_gallery_photo.dart';
+import '../widgets/zoomable_image.dart';
 import 'import_actions.dart';
 
 /// 「从相册选择照片」页面（2026-09-29 重写，替代 file_picker 系统对话框）。
@@ -1201,6 +1201,10 @@ class _TileState extends State<_Tile> {
 }
 
 /// 大图预览（长按格子进入）。可在此直接切换选中，确认这张是不是要的。
+///
+/// 2026-09-30 拍板：预览必须支持双指缩放看细节 —— 现场要核对标签
+/// 小字 / 封条号，一张 fit 屏宽的静态图看不清。手势用公用组件
+/// [ZoomableImage]（与整理页全屏查看同一套：双指缩放 / 平移 / 双击复位）。
 class _PreviewPage extends StatefulWidget {
   const _PreviewPage({required this.result, required this.initialSelected});
 
@@ -1238,18 +1242,53 @@ class _PreviewPageState extends State<_PreviewPage> {
           ),
         ],
       ),
-      body: Center(
-        child: Image.file(
-          File(widget.result.tempPath),
-          fit: BoxFit.contain,
-          // ⚠️ 预览的是**原图**（可能 12MP）。不限制解码尺寸的话，一张就
-          // 要开出 ~48MB 的像素缓冲，低配机连翻几张就会被系统杀进程。
-          // 屏幕只有那么宽 —— 按屏幕物理宽度解码，肉眼无损、内存省几倍。
-          cacheWidth: (MediaQuery.of(context).size.width *
-                  MediaQuery.devicePixelRatioOf(context))
-              .round(),
-          filterQuality: FilterQuality.medium,
-        ),
+      body: Column(
+        children: [
+          Expanded(
+            child: ZoomableImage(
+              path: widget.result.tempPath,
+              // ⚠️ 预览的是**原图**（可能 12MP）。不限制解码尺寸的话，一张就
+              // 要开出 ~48MB 的像素缓冲，低配机连翻几张就会被系统杀进程。
+              // 解码宽度 = **2 倍**屏幕物理宽度（09-30 起支持缩放看细节）：
+              // 1 倍屏宽的图放大 2 倍就糊（像素不够）；2 倍 = 放大 2 倍依然
+              // 清晰，而内存只多花约 14MB（2160x1620x4B），单张页可接受。
+              // 真要看更细就长按前的原图，这里已经覆盖"核对标签小字"。
+              cacheWidth: (MediaQuery.of(context).size.width *
+                      MediaQuery.devicePixelRatioOf(context) *
+                      2)
+                  .round(),
+              filterQuality: FilterQuality.medium,
+              errorBuilder: (context) => const Center(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Icon(Icons.broken_image_outlined,
+                        size: 40, color: AppTheme.textMuted),
+                    SizedBox(height: 8),
+                    Text(
+                      '这张照片读不出来',
+                      style: TextStyle(color: AppTheme.textMuted, fontSize: 13),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+          // 底部操作提示（与全屏查看页同款文案习惯，现场人员不用学）
+          SafeArea(
+            top: false,
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(16, 8, 16, 12),
+              child: Text(
+                '双指放大看细节 · 双击复位',
+                style: TextStyle(
+                  fontSize: 11.5,
+                  color: AppTheme.textMuted.withValues(alpha: 0.9),
+                ),
+              ),
+            ),
+          ),
+        ],
       ),
     );
   }
