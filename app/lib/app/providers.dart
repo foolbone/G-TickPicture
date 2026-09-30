@@ -479,7 +479,7 @@ final exportServiceProvider = Provider<ExportService>(
   (ref) => ExportServiceImpl(ref.watch(appDatabaseProvider)),
 );
 
-/// 交付计划（平铺命名 / 缺口 / 对照表都在它里面算好）。
+/// 交付计划（文件名、缺口统计都在它里面算好）。
 ///
 /// `autoDispose` + family：交付页打开时算一次，离开即弃。
 /// 计划会遍历全部照片算文件名，不该被长期缓存（整理的每一次改动

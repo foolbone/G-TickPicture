@@ -16,7 +16,7 @@ import '../widgets/stage_progress.dart';
 /// 这里**绝不直接写数据库**（架构规则 3）。
 ///
 /// 「已有一组归属」的货品在这里被置灰（一货一组在 UI 上就挡住），
-/// 而不是等报告员在交付对照表里发现重复。
+/// 而不是等报告员在交付包里发现重复。
 Future<void> showAssignSheet(
   BuildContext context,
   OpenGroup group, {

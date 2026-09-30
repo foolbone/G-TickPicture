@@ -744,7 +744,7 @@ class _DeliverTabState extends ConsumerState<_DeliverTab> {
                 const SizedBox(height: 10),
                 const Text(
                   '没对上编码的照片照样交付 —— 跟着箱号走、保留原始文件名，'
-                  '报告员还能按时间顺序对照。清单缺口会写进 _清单缺口.txt。',
+                  '报告员还能按时间顺序对照。',
                   style: TextStyle(
                     fontSize: 12,
                     color: AppTheme.textMuted,
@@ -1130,8 +1130,7 @@ class _PackageLayoutCard extends StatelessWidget {
           Text(
             '监装/          — ${plan.supervisionPhotos.length} 张，'
             '与清单无关，用原始文件名\n'
-            '_对照表.csv   — 报告员按它逐件核对（主要工作文件，含箱号列）\n'
-            '_清单缺口.txt — 哪些货品没有照片',
+            'manifest.json — 机器可读的交付清单',
             style: const TextStyle(
               fontSize: 11.5,
               color: AppTheme.navy,
@@ -1243,7 +1242,7 @@ class _DeliverTips extends StatelessWidget {
             '· 拍的照片原件永远不会被改名或移动，包里的是副本。\n'
             '· 照片按「预检 / 监装」分开；预检按你指定的箱号分文件夹。\n'
             '· 对上编码的用「序号_编码_张序」命名，对不上的保留原始文件名。\n'
-            '· 清单有缺口也能交付，缺口会写进 _清单缺口.txt 一并说明。\n'
+            '· 清单有缺口也能交付（缺口在 App 内查看，不写进包）。\n'
             '· 缺口原因不用在现场填 —— 报告员线下确认更准确。',
             style: TextStyle(
               fontSize: 11.5,

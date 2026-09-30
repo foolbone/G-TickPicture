@@ -26,7 +26,7 @@ import '../model/enums.dart';
 /// │   └── _未分箱/                ← 没指定箱号的（也可能整体平铺）
 /// ├── 监装/                       ← 与清单无关，一个文件夹，原始文件名
 /// ├── _未使用/                    ← 勾选「含未使用」才有
-/// └── _对照表.csv / _清单缺口.txt / manifest.json
+/// └── manifest.json               ← 机器可读的交付清单
 /// ```
 class DeliveryPlanBuilder {
   DeliveryPlanBuilder(this._db);
@@ -44,8 +44,8 @@ class DeliveryPlanBuilder {
   /// 「没有对应的就用原始文件名」。只有被显式标记「本张不用」的照片
   /// 才进 `_未使用/`。
   ///
-  /// 计划先行、选项进构建器的原因：manifest 与对照表都是计划的直接
-  /// 投影 —— 命名在计划里定了，两者就不可能与包内目录不一致。
+  /// 计划先行、选项进构建器的原因：manifest 是计划的直接投影 ——
+  /// 命名在计划里定了，它就不可能再与包内目录不一致。
   Future<DeliveryPlan> build(
     String projectId, {
     bool groupByCarton = true,

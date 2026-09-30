@@ -2,6 +2,7 @@
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:archive/archive.dart';
 import 'package:drift/drift.dart' hide isNull, isNotNull;
 import 'package:drift/native.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -20,12 +21,11 @@ import 'package:path/path.dart' as p;
 /// 交付模块契约测试 —— M5。
 ///
 /// 断言的是**交付包的形状**，不是实现细节。三件事必须有断言：
-///   1. **平铺命名自带身份**：`{3位货品序号}_{编码}_{2位张序}.jpg`
-///      —— 老板 09-23 拍板的"全平铺 + 对照表"结构下，
-///      文件名一旦退化成 `001.jpg`，报告员就失去了唯一线索。
+///   1. **命名自带身份**：`{3位货品序号}_{编码}_{2位张序}.jpg`
+///      —— 文件名一旦退化成 `001.jpg`，报告员就失去了唯一线索。
 ///   2. **归属完整性异常留痕**（老板 09-26 拍板：交付不设限制条件）：
 ///      orphan > 0 不再拒绝打包，manifest 记录异常数。
-///   3. **覆盖率不是闸门**：缺口照样能交付，只汇总进 `_清单缺口.txt`。
+///   3. **覆盖率不是闸门**：缺口照样能交付。
 void main() {
   late AppDatabase db;
   late CaptureRepository capture;
@@ -418,78 +418,6 @@ void main() {
   });
 
   // ═════════════════════════════════════════════════════════
-  // 4. 交付文本产物
-  // ═════════════════════════════════════════════════════════
-
-  group('缺口汇总与对照表', () {
-    test('缺口报告：只出现「缺口」，绝不出现「现场未见」', () async {
-      // 这是措辞纪律（原则 13）—— 替业务下判断会被报告员误读
-      final itemIds = await importItems([('A-1', '甲'), ('A-2', '乙')]);
-      final photoIds = await shoot(1, filePrefix: 'i');
-      await confirmPhoto(photoIds[0], itemIds[0]);
-
-      final plan = await builder.build(projectId);
-      final report = plan.buildGapReport();
-
-      expect(report, contains('缺口'));
-      expect(report, isNot(contains('现场未见')));
-      expect(report, contains('A-2'));
-      expect(report, contains('报告员'));
-    });
-
-    test('缺口报告在零缺口时给出明确的正向结论', () async {
-      final itemIds = await importItems([('A-1', '甲')]);
-      final photoIds = await shoot(1, filePrefix: 'j');
-      await confirmPhoto(photoIds[0], itemIds[0]);
-
-      final report = (await builder.build(projectId)).buildGapReport();
-      expect(report, contains('没有缺口'));
-    });
-
-    test('对照表 CSV 的行数与照片数一致，且首行是表头', () async {
-      final itemIds = await importItems([('A-1', '甲'), ('A-2', '乙')]);
-      final photoIds = await shoot(3, filePrefix: 'k');
-      await confirmPhoto(photoIds[0], itemIds[0]);
-      await confirmPhoto(photoIds[1], itemIds[0]);
-      await confirmPhoto(photoIds[2], itemIds[1]);
-
-      final csv = (await builder.build(projectId)).buildCrossReferenceCsv();
-      final lines = csv.trim().split('\n');
-
-      expect(lines.first, startsWith('文件名,箱号,货品序号,编码,品名'));
-
-      // 3 张照片 + 1 表头 = 4 行（无缺口）
-      final dataLines = lines.where((l) => !l.startsWith('#')).toList();
-      expect(dataLines.length, 4);
-      expect(dataLines[1], contains('001_A-1_01.jpg'));
-      expect(dataLines[3], contains('002_A-2_01.jpg'));
-    });
-
-    test('对照表把缺口也列出来（报告员需要看到"少了什么"）', () async {
-      final itemIds = await importItems([('A-1', '甲'), ('A-2', '乙')]);
-      final photoIds = await shoot(1, filePrefix: 'l');
-      await confirmPhoto(photoIds[0], itemIds[0]);
-
-      final csv = (await builder.build(projectId)).buildCrossReferenceCsv();
-      expect(csv, contains('# 以下为缺口'));
-      expect(csv, contains('A-2'));
-      expect(csv, contains('(无照片)'));
-    });
-
-    test('CSV 字段含逗号时被正确转义', () async {
-      final itemIds = await importItems([('A-1', '甲,乙,丙')]);
-      final photoIds = await shoot(1, filePrefix: 'm');
-      await confirmPhoto(photoIds[0], itemIds[0]);
-
-      final csv = (await builder.build(projectId)).buildCrossReferenceCsv();
-      final dataLine = csv
-          .split('\n')
-          .firstWhere((l) => l.contains('001_A-1_01.jpg'));
-      expect(dataLine, contains('"甲,乙,丙"'));
-    });
-  });
-
-  // ═════════════════════════════════════════════════════════
   // 4.5 按箱号分文件夹（老板 09-26 拍板：打包时按箱号分文件夹）
   // ═════════════════════════════════════════════════════════
 
@@ -556,7 +484,7 @@ void main() {
       // ★ 分箱只认人指定的：清单箱号再全也不生效
       expect(plan.hasCartonData, isFalse);
       expect(plan.photos[0].fileName, '预检/001_A-1_01.jpg');
-      // 但清单信息不丢 —— 对照表里还能看到
+      // 但清单信息不丢 —— manifest 里还能看到
       expect(plan.items[0].containerSummary, '清单箱');
     });
 
@@ -621,20 +549,6 @@ void main() {
       expect(plan.unmatchedPhotos[1].fileName, '预检/same_2.jpg');
     });
 
-    test('对照表 CSV 文件名列带目录，箱号列是用户指定的那个', () async {
-      final itemIds = await importItems([('A-1', '甲')]);
-      final ids = await shoot(1, filePrefix: 'c5');
-      await confirmPhoto(ids[0], itemIds[0]);
-      await setCarton([ids[0]], '箱A');
-
-      final csv = (await builder.build(projectId)).buildCrossReferenceCsv();
-      expect(csv, startsWith('文件名,箱号,'));
-      final line =
-          csv.split('\n').firstWhere((l) => l.contains('001_A-1_01.jpg'));
-      expect(line.split(',')[0], '预检/箱A/001_A-1_01.jpg');
-      expect(line.split(',')[1], '箱A');
-    });
-
     test('打包：预检/监装两个目录落地，manifest layout=by-part', () async {
       final itemIds = await importItems([('A-1', '甲')]);
       final ids = await shoot(3, filePrefix: 'c6');
@@ -683,7 +597,7 @@ void main() {
   // ═════════════════════════════════════════════════════════
 
   group('ExportServiceImpl 端到端', () {
-    test('产出目录含平铺照片 + 对照表 + 缺口 + manifest + ZIP', () async {
+    test('产出目录含平铺照片 + manifest + ZIP，不含对照表/缺口/联系表', () async {
       final itemIds = await importItems([
         ('BOX-M11', '底板'),
         ('BOX-M12', '侧板'),
@@ -706,8 +620,10 @@ void main() {
       final entries = await out.list().toList();
       final names = entries.map((e) => p.basename(e.path)).toSet();
 
-      // 09-30：PDF 联系表已整体移除（1000+ 张时 OOM 崩溃）→ 交付包不含它
+      // 09-30：PDF 联系表（OOM）+ 对照表/缺口（老板「都可以不要」）均已移除
       expect(names, isNot(contains('联系表.pdf')));
+      expect(names, isNot(contains('_对照表.csv')));
+      expect(names, isNot(contains('_清单缺口.txt')));
 
       // 09-27 起照片先分「预检 / 监装」；本例全是预检 → 只有一个子目录
       expect(names, contains('预检'));
@@ -719,9 +635,7 @@ void main() {
       expect(photoNames, contains('001_BOX-M11_01.jpg'));
       expect(photoNames, contains('001_BOX-M11_02.jpg'));
       expect(photoNames, contains('002_BOX-M12_01.jpg'));
-      // 三个文本产物
-      expect(names, contains('_对照表.csv'));
-      expect(names, contains('_清单缺口.txt'));
+      // 唯一的文本产物是 manifest
       expect(names, contains('manifest.json'));
       // 预检内部没有再套子目录（平铺的含义）
       expect(
@@ -734,14 +648,7 @@ void main() {
       expect(await File(result.zipPath).exists(), isTrue);
       expect(result.bytes, greaterThan(0));
 
-      // 缺口内容
-      final gapText =
-          await File(p.join(out.path, '_清单缺口.txt')).readAsString();
-      expect(gapText, contains('BOX-M13'));
-      expect(gapText, contains('缺口'));
-      expect(gapText, isNot(contains('现场未见')));
-
-      // manifest 记录了分部类布局
+      // manifest 记录了分部类布局（缺口信息也在这里，不再单出文本）
       final manifest =
           await File(p.join(out.path, 'manifest.json')).readAsString();
       expect(manifest, contains('"layout": "by-part"'));
@@ -893,6 +800,123 @@ void main() {
           .precheck(projectId, const ExportOptions());
       expect(pre.blocked, isTrue);
     });
+  });
+
+  // ═════════════════════════════════════════════════════════
+  // 8. 大项目压力（1000+ 张 / 70+ 组）
+  //    09-30 真机「打交付包崩溃」回归 —— 数量维度必须被验证，
+  //    而且 ZIP 必须真能解压（此前测试只查文件是否存在，
+  //    掩盖过「ZIP 产出但内容不完整」这类故障）。
+  // ═════════════════════════════════════════════════════════
+
+  group('大项目压力（1000+ 张 / 70+ 组）', () {
+    test(
+      '1000 张 / 70 组：打包成功，ZIP 真能解压且照片数完整',
+      () async {
+        // 70 件货品（真实清单规模）
+        final itemIds = await importItems([
+          for (var i = 0; i < 70; i++)
+            ('C-${(i + 1).toString().padLeft(3, '0')}', '货品${i + 1}'),
+        ]);
+
+        // 1000 张照片，每张真落 ~64KB 文件（打包会逐张 copy + 打 ZIP）
+        const total = 1000;
+        const bytesPer = 64 * 1024;
+        final s = await capture.startSession(projectId);
+        final photos = [
+          for (var i = 0; i < total; i++)
+            NewPhoto(
+              sessionId: s,
+              filePath: p.join(
+                tmpRoot.path,
+                'big${i.toString().padLeft(4, '0')}.jpg',
+              ),
+              seq: i + 1,
+              takenAt: t(i),
+              bytes: bytesPer,
+            ),
+        ];
+        final ids = await capture.insertPhotos(projectId, photos);
+        await capture.endSession(s);
+        final blob = List<int>.filled(bytesPer, 0xAB);
+        for (final ph in photos) {
+          // 用 openWrite 而非 writeAsBytes —— 后者同为「每文件 ~100ms」的
+          // 慢路径（与 File.copy 同源），1000 张会让 setup 自己就超时。
+          final s = File(ph.filePath).openWrite();
+          s.add(blob);
+          await s.close();
+        }
+
+        // 每 15 张一组 → ≈67 组；每组前 2 张确认归属到对应货品
+        const groupSize = 15;
+        var groups = 0;
+        for (var g = 0; g * groupSize < total; g++) {
+          final start = g * groupSize;
+          final end = (start + groupSize).clamp(0, total);
+          final slice = ids.sublist(start, end);
+          final gs = await capture.startSession(projectId);
+          await db.into(db.photoGroups).insert(
+                PhotoGroupsCompanion.insert(
+                  id: 'grp-$g',
+                  projectId: projectId,
+                  sessionId: gs,
+                  seq: g + 1,
+                  createdAt: t(g).millisecondsSinceEpoch,
+                ),
+              );
+          await capture.endSession(gs);
+          await (db.update(db.photos)..where((x) => x.id.isIn(slice)))
+              .write(PhotosCompanion(groupId: Value('grp-$g')));
+          for (final pid in slice.take(2)) {
+            await confirmPhoto(pid, itemIds[g % itemIds.length]);
+          }
+          groups++;
+        }
+        expect(groups, greaterThanOrEqualTo(60));
+
+        final rssBefore = ProcessInfo.currentRss;
+        final sw = Stopwatch()..start();
+        final result = await ExportServiceImpl(db).build(
+          projectId: projectId,
+          options: const ExportOptions(),
+        );
+        sw.stop();
+        final rssDelta = ProcessInfo.currentRss - rssBefore;
+        // ignore: avoid_print
+        print('[stress] ${result.photoCount} 张 / $groups 组：'
+            '耗时 ${sw.elapsedMilliseconds}ms，'
+            'RSS ${rssBefore ~/ 1048576}MB→'
+            '${ProcessInfo.currentRss ~/ 1048576}MB');
+
+        // 成功 + 数量正确
+        expect(result.photoCount, total);
+        expect(await File(result.zipPath).exists(), isTrue);
+        expect(result.bytes, greaterThan(0));
+
+        // ★ 流式实现下，内存增量应远小于「整包读进内存」的量级
+        //   （1000 × 64KB = 64MB；整包 + 副本则 ≥ 128MB）
+        expect(
+          rssDelta,
+          lessThan(96 * 1048576),
+          reason: '打包内存增量 ${rssDelta ~/ 1048576}MB 过大 —— '
+              '疑似退回「整包读内存」实现',
+        );
+
+        // ★ ZIP 必须真能解压，且照片条目数完整
+        final decoded =
+            ZipDecoder().decodeBytes(await File(result.zipPath).readAsBytes());
+        final jpgEntries = decoded.files
+            .where((f) => f.isFile && f.name.toLowerCase().endsWith('.jpg'))
+            .length;
+        expect(jpgEntries, total, reason: 'ZIP 内照片条目数必须与计划一致');
+        decoded.clear();
+      },
+      // ⚠️ 这里的**绝对耗时与机器强相关**（同一台 Windows 上实测波动 2-8 倍，
+      //    疑似 Defender 首次扫描 / 冷缓存；1000 张同步复制从 9s 到 82s 都出现过）。
+      //    本用例真正要守的是「不超时 + 内存有界 + ZIP 条目完整」，
+      //    所以超时给足 10 分钟，避免慢机器上假红。
+      timeout: const Timeout(Duration(minutes: 10)),
+    );
   });
 }
 

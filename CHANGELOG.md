@@ -7,6 +7,73 @@
 
 ---
 
+## [0.11.0] - 2026-09-30
+
+版本串 `0.11.0+12`（versionCode 12）。打包卡死/崩溃的**真正根因**终于定位并修掉
+（v0.10.0 的流式 ZIP、v0.10.1 的去 PDF 都没打中），同时按老板要求把交付包里的
+`_对照表.csv` / `_清单缺口.txt` 拿掉。含**性能修复 + 交付包内容变更** → 升 MINOR。
+（未升 MAJOR：RELEASE.md 里 MAJOR 对应 `0.x → 1.0.0` 正式上线；包内少两个文本文件
+不动 App 侧契约、无需迁移，且 v0.10.1 移除 PDF 联系表同样按包内容变更处理、只升了 PATCH。）
+
+### 性能 / 修复
+
+- **修复「打交付包卡死 / 崩溃（1000+ 张、70+ 组）」** —— 这一轮不再靠猜，而是把耗时**按阶段插桩**
+  量出来，才看到真根因：整条链路**每个文件一次 `await`**。
+
+  | 阶段 | 旧写法 | 每次是否 await |
+  |---|---|---|
+  | 汇总待复制清单 | `await File(src).exists()` | 是（跑在**主 isolate** 上） |
+  | 复制照片 | `await File.copy()` / `openWrite().addStream(openRead())` | 是 |
+  | 打 ZIP | `await ZipFileEncoder.addFile()`（内部 `await stream.close()`） | 是 |
+
+  实测（同一台机器、同样 1000 张 64KB）：
+  - 异步「每文件一 await」复制 = **184 秒**；同步复制 = **9～21 秒**。
+  - 「发起异步文件 IO → 等事件循环回投完成事件」这一趟往返，在事件循环粗糙的环境要
+    **约 100～184ms**。慢的**不是**字节吞吐 —— `openRead()` 纯读只要 1.1ms/文件 —— 而是**那一次 await**。
+  - 1000+ 张时主 isolate 被这种等待长期占住 → 真机判定无响应，杀进程（表现为「一点打包就崩溃退出」）。
+
+  修复（三处，缺一不可）：
+  1. **打包链路全同步、零 await**：复制 `File.copySync`、清单 `writeAsStringSync`、ZIP 改用
+     **同步**的 `ZipEncoder.addFile` + `InputFileStream`/`OutputFileStream`
+     （`ZipFileEncoder.addFile` 是 async 的，不能用）。同步系统调用在调用线程直接完成，
+     **完全不经过事件循环**，因此对事件循环抖动免疫。
+  2. **整条重 IO 链路搬进后台 isolate**（复制 → manifest → ZIP）。UI 线程全程不阻塞，
+     进度照跳、取消可点，不会「一点打包 App 就假死」；进度回传做节流（约 100 条/阶段），
+     避免上千次 setState。取消时会清理不完整的 zip（isolate 句柄未释放时删不掉也不报错）。
+  3. **汇总清单与自检也去 await**：`existsSync()` 取代逐张 `await exists()`；打包后的
+     「照片数自检」不再用 `outRoot.list(recursive: true)` 异步遍历，改用已知的复制清单长度
+     （`copySync` 失败即抛，长度即实际张数）。
+
+  > ⚠️ 本机（Windows + Defender）文件 IO 计时波动极大 —— 同一段代码在 9s～82s 之间都出现过，
+  > 所以**绝对耗时不可跨机器比较**。本次真正修掉的是两个**结构性**缺陷：
+  > 「每文件一次 await」与「重 IO 占住 UI isolate」。
+
+### 变更
+
+- **交付包不再产出 `_对照表.csv` 与 `_清单缺口.txt`**（老板 09-30 拍板「这些都可以不要」）。
+  交付包现在只含：`预检/`、`监装/`、`_未使用/`（勾选「含未使用」才有）、`manifest.json`，以及同名 ZIP。
+  缺口 / 未对应 / 逐件照片映射等信息仍**完整保留在 `manifest.json`**（机器可读），报告员直接翻照片即可。
+  - 删除 `DeliveryPlan.buildCrossReferenceCsv()` / `buildGapReport()` 及配套的 CSV、时间格式化辅助函数。
+  - 交付页、整理页、`naming.dart`、`tables.dart`、`delivery_plan_builder.dart` 等处与
+    「对照表 / 清单缺口」相关的文案、注释同步清理。
+  - 测试改为**断言这两类文件不再出现**，并删掉仅为其存在的用例。
+
+### 验证
+
+- `flutter analyze` → **No issues found!** (57.1s)
+- `flutter test` → **327 项 All tests passed**（含「大项目压力（1000+ 张 / 70+ 组）」：
+  真跑 1000 张、ZIP 真解压、条目数完整、内存增量有界）
+- `tools/check_architecture.ps1` → **RESULT: PASS**
+
+### 真机验收
+
+- [ ] 1000+ 张照片、70+ 组的项目生成交付包：**进度持续前进、UI 不假死、能取消、最终产出 zip**
+- [ ] 包内只有 `预检/` `监装/` `manifest.json`（+ ZIP），**没有** `_对照表.csv`、`_清单缺口.txt`
+- [ ] zip 可正常解压，照片张数与项目一致
+- [ ] 打包过程中切换后台再回来，App 不被杀
+
+---
+
 ## [0.10.1] - 2026-09-30
 
 版本串 `0.10.1+11`（versionCode 11）。修复 1000+ 张 / 70+ 组项目打交付包时 APP 直接崩溃退出的问题，按老板要求移除 PDF 联系表，升 PATCH。

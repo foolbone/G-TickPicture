@@ -9,8 +9,7 @@
 ///      不需要真的建 ZIP、不需要碰文件系统。
 ///   2. **可预检**：体积估算、空间校验、闸门判定都基于计划，
 ///      写完才发现空间不够是最糟的顺序。
-///   3. **可审**：manifest.json 与对照表都是计划的直接投影，
-///      三者不可能算错成不一致。
+///   3. **可审**：manifest.json 是计划的直接投影，不会与包内目录不一致。
 ///
 /// 层级：`domain/model/` —— UI 需要具名引用它（交付页预览），
 /// 而 UI 不得 import `lib/data/`（架构约束规则 2）。
@@ -252,107 +251,6 @@ class DeliveryPlan {
   /// 与 [coverage] 严格区分：覆盖率是业务指标，从来不阻塞交付。
   bool get canDeliver => orphanCount == 0;
 
-  /// 缺口汇总文本（写入 `_清单缺口.txt`）。
-  ///
-  /// 措辞纪律（原则 13）：只说「缺口」，不说「现场未见」。
-  /// 也**不要求**人工逐件标原因 —— 原因由报告员线下确认更准确。
-  String buildGapReport() {
-    final b = StringBuffer();
-    b.writeln('清单缺口汇总');
-    b.writeln('项目：$projectName');
-    b.writeln('生成时间：${_fmtTime(generatedAt)}');
-    b.writeln('=' * 46);
-    b.writeln();
-    b.writeln('清单内货品：$itemTotal 件');
-    b.writeln('已拍到照片：$itemDone 件');
-    b.writeln('缺口（清单里有、无照片）：$gapCount 件');
-    b.writeln('清单覆盖率：${(coverage * 100).toStringAsFixed(1)}%');
-    b.writeln();
-
-    if (gaps.isEmpty) {
-      b.writeln('本次没有缺口 —— 清单内每一件货都有照片。');
-    } else {
-      b.writeln('── 缺口清单 ──');
-      b.writeln();
-      for (final it in gaps) {
-        final spec = (it.spec == null || it.spec!.isEmpty) ? '' : '  ${it.spec}';
-        b.writeln('${it.seq.toString().padLeft(3, '0')}  ${it.code}'
-            '  ${it.displayName}$spec');
-      }
-      b.writeln();
-      b.writeln('说明：以上货品在本次作业中没有拍到照片。');
-      b.writeln('缺口原因是多样的（货未到 / 已提走 / 压垛底 / 漏拍），');
-      b.writeln('不由现场判定，请报告员结合实际情况确认。');
-    }
-
-    if (underShot.isNotEmpty) {
-      b.writeln();
-      b.writeln('── 张数未达标的货品（仅供参考）──');
-      b.writeln();
-      for (final it in underShot) {
-        final spec = (it.spec == null || it.spec!.isEmpty) ? '' : '  ${it.spec}';
-        b.writeln('${it.seq.toString().padLeft(3, '0')}  ${it.code}'
-            '  ${it.displayName}$spec'
-            '  —— 要求 ${it.requiredPhotos} 张，实拍 ${it.photos.length} 张');
-      }
-    }
-
-    return b.toString();
-  }
-
-  /// 对照表 CSV。
-  ///
-  /// 老板 09-23 拍板的交付结构是「照片平铺 + 对照表」，
-  /// 09-26 拍板升级为「按箱号分文件夹」—— 文件名列随之带上目录
-  /// 前缀（如 `箱A/007_X_01.jpg`），并新增「箱号」列给出**完整**
-  /// 汇总（一货多箱时目录取主箱，其余箱号只在这里看得到）。
-  /// 对照表仍是报告员的主要工作界面，列的顺序按"报告员怎么读"来排。
-  String buildCrossReferenceCsv() {
-    final b = StringBuffer();
-    b.writeln('文件名,箱号,货品序号,编码,品名,规格,数量,单位,该品第几张,拍摄时间');
-
-    for (final it in items) {
-      if (it.photos.isEmpty) continue;
-      for (final p in it.photos) {
-        b.writeln([
-          _csv(p.fileName),
-          // 箱号列给的是**交付目录用的箱号**（人指定的那个），
-          // 不是清单里写的汇总 —— 报告员按目录找照片时看的是这个。
-          _csv(it.carton ?? ''),
-          '${it.seq}',
-          _csv(it.code),
-          _csv(it.displayName),
-          _csv(it.spec ?? ''),
-          '',
-          '',
-          '${p.indexInItem}',
-          _csv(_fmtTime(p.takenAt)),
-        ].join(','));
-      }
-    }
-
-    if (gaps.isNotEmpty) {
-      b.writeln();
-      b.writeln('# 以下为缺口：清单里有、本次没有拍到照片');
-      for (final it in gaps) {
-        b.writeln([
-          _csv('(无照片)'),
-          _csv(it.carton ?? ''),
-          '${it.seq}',
-          _csv(it.code),
-          _csv(it.displayName),
-          _csv(it.spec ?? ''),
-          '',
-          '',
-          '0',
-          '',
-        ].join(','));
-      }
-    }
-
-    return b.toString();
-  }
-
   /// 计划摘要（写进 manifest + 交付页展示）。
   Map<String, Object?> toSummaryJson() => {
         'projectId': projectId,
@@ -372,21 +270,4 @@ class DeliveryPlan {
         'orphanCount': orphanCount,
         'canDeliver': canDeliver,
       };
-}
-
-/// CSV 字段转义：含逗号/引号/换行时用双引号包裹。
-String _csv(String raw) {
-  if (raw.contains(',') || raw.contains('"') || raw.contains('\n')) {
-    return '"${raw.replaceAll('"', '""')}"';
-  }
-  return raw;
-}
-
-/// `yyyy-MM-dd HH:mm:ss`（本地时区，避免依赖 intl 的 locale 数据）。
-String _fmtTime(int ms) {
-  if (ms <= 0) return '';
-  final d = DateTime.fromMillisecondsSinceEpoch(ms);
-  String two(int n) => n.toString().padLeft(2, '0');
-  return '${d.year}-${two(d.month)}-${two(d.day)} '
-      '${two(d.hour)}:${two(d.minute)}:${two(d.second)}';
 }

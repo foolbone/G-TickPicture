@@ -550,7 +550,7 @@ class _OrganizePageState extends ConsumerState<OrganizePage> {
   ///
   /// 箱号**由人输入**，不查清单（老板拍板原话：
   /// 「分组时，由用户输入或指定箱号，不依赖货品清单」）。
-  /// 清单里的箱号列只作为对照表信息保留，不参与分箱。
+  /// 清单里的箱号列只作为清单信息保留，不参与分箱。
   Future<void> _setCarton(OpenGroup g) async {
     final result = await showModalBottomSheet<String>(
       context: context,
@@ -885,8 +885,7 @@ class _CoverageHeader extends StatelessWidget {
               const SizedBox(width: 6),
               const Tooltip(
                 message: '已有照片的货品 ÷ 清单货品。\n'
-                    '业务验收线 80%：缺口不阻塞交付，'
-                    '会自动汇总进对照表。',
+                    '业务验收线 80%：缺口不阻塞交付。',
                 child: Icon(Icons.info_outline,
                     size: 14, color: AppTheme.textMuted),
               ),
@@ -1520,7 +1519,7 @@ class _AssignedListView extends ConsumerWidget {
         // ⚠️ 分箱依据已改为 **group.carton（人指定的箱号）**，
         //    不再看清单里写的 containerSummary：老板明确要求
         //    「分组时，由用户输入或指定箱号，不依赖货品清单」。
-        //    清单箱号列仍然导入、仍然出现在对照表里，但不参与分箱。
+        //    清单箱号列仍然导入、仍然出现在 manifest 里，但不参与分箱。
         //
         // 一组箱号都没指定时保持平铺 —— 不给"还没整理"制造一个
         // 装着所有组的「未标箱号」段头。组内保持确认时间倒序。
@@ -2135,8 +2134,7 @@ class _AllDoneCard extends StatelessWidget {
             Text(
               s.itemGap == 0
                   ? '清单 ${s.itemTotal} 件全部有照片，覆盖率 100%。'
-                  : '还有 ${s.itemGap} 件货品缺口 —— 不阻塞交付，'
-                      '会自动汇总进交付包的对照表。',
+                  : '还有 ${s.itemGap} 件货品缺口 —— 不阻塞交付。',
               textAlign: TextAlign.center,
               style: const TextStyle(
                 fontSize: 13,

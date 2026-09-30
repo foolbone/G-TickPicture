@@ -1,5 +1,7 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:isolate';
 
 import 'package:archive/archive_io.dart';
 import 'package:drift/drift.dart';
@@ -35,11 +37,12 @@ import 'export_service.dart';
 /// ├── 监装/
 /// │   └── P_20260927_110000.jpg            ← 与清单无关，一个文件夹
 /// ├── _未使用/                              ← 勾选「含未使用」才有
-/// ├── _对照表.csv                           ← 核心交付物（含箱号列）
-/// ├── _清单缺口.txt
-/// └── manifest.json
+/// └── manifest.json                         ← 机器可读的交付清单
 /// ```
 /// 同时打一个 ZIP 便于微信直发。
+///
+/// 2026-09-30（老板）：包内不再产出 `_对照表.csv` 与 `_清单缺口.txt`，
+/// 交付包只留照片 + manifest —— 报告员直接翻照片即可。
 ///
 /// ── 三条硬约束（不要为了"快一点"破坏）───────────────────────
 ///   1. **原始文件永不改名**。包内照片是**副本**，源文件只读。
@@ -154,7 +157,7 @@ class ExportServiceImpl implements ExportService {
     // ── 归属完整性（老板 09-26 + 09-27 两次拍板：交付不设任何检查）──
     // orphan > 0 意味着归属数据被绕开 AssignService 改过（正常操作造不出来）。
     // 行为：只 Log + 写进 manifest，不提示、不拦截、不弹确认。
-    // 现场要的是"点了就出包"，异常留给报告员在对照表里核对。
+    // 现场要的是"点了就出包"，异常只写进 manifest 备查。
     if (!plan.canDeliver) {
       Log.w('Export',
           '归属完整性异常 orphanCount=${plan.orphanCount}，按拍板继续打包（留痕）');
@@ -172,100 +175,77 @@ class ExportServiceImpl implements ExportService {
     }
     await outRoot.create(recursive: true);
 
-    // ── 逐个复制照片（按箱号分文件夹或平铺；源文件只读）──
-    // fileName 现在是**相对路径**（可能带 `箱号/` 目录前缀），
-    // 目标父目录逐张创建 —— 一次 create 换 1200 张的结构化交付，值当。
+    // ── 汇总「要复制哪些文件」（src → dst 绝对路径）──
+    //
+    // ⚠️ 性能（2026-09-30 第三轮定位，最终结论）：**这里也一个 await 都不能有**。
+    //    每个 async 文件操作在事件循环粗糙的环境要 ~100-184ms（详见 `_copyFile`），
+    //    1000 张照片光 `await src.exists()` 就要 100+ 秒 —— 它跑在**主 isolate**
+    //    上，比后台 isolate 里的复制更致命（直接把 UI 拖死）。
+    //    所以一律 `existsSync()`；真正的重 IO 在 [_packEntry] 里同步完成。
     final looseCount = options.includeUnused ? plan.unusedPhotos.length : 0;
-    final total = plan.packagePhotos.length + looseCount;
 
-    var done = 0;
-
+    final files = <List<String>>[];
     for (final ph in plan.packagePhotos) {
-      if (cancelled()) throw const ExportCancelled();
-      done++;
-      tick(
-        total == 0 ? 0.5 : 0.5 * (done / total),
-        '正在整理照片 $done / $total',
-      );
       final src = File(ph.sourcePath);
-      if (!await src.exists()) continue;
-      final dst = File(p.join(outRoot.path, ph.fileName));
-      await dst.parent.create(recursive: true);
-      await src.copy(dst.path);
+      if (!src.existsSync()) continue;
+      files.add([src.path, p.join(outRoot.path, ph.fileName)]);
     }
-
-    // ── 未使用照片（`_未使用/`）──
     if (options.includeUnused && looseCount > 0) {
-      final looseDir = Directory(p.join(outRoot.path, '_未使用'));
-      await looseDir.create(recursive: true);
-      final loose = plan.unusedPhotos;
-      for (final ph in loose) {
-        if (cancelled()) throw const ExportCancelled();
-        done++;
-        tick(0.5 * (done / (total == 0 ? 1 : total)), '正在整理未使用照片');
+      final looseDir = p.join(outRoot.path, '_未使用');
+      for (final ph in plan.unusedPhotos) {
         final src = File(ph.sourcePath);
-        if (!await src.exists()) continue;
-        final dst = File(p.join(looseDir.path, p.basename(ph.fileName)));
-        await src.copy(dst.path);
+        if (!src.existsSync()) continue;
+        files.add([src.path, p.join(looseDir, p.basename(ph.fileName))]);
       }
     }
 
-    // ── 对照表（核心交付物）──
-    tick(0.62, '正在生成对照表');
-    await File(p.join(outRoot.path, '_对照表.csv'))
-        .writeAsString(plan.buildCrossReferenceCsv(), encoding: utf8);
-
-    // ── 缺口汇总 ──
-    tick(0.68, '正在汇总清单缺口');
-    await File(p.join(outRoot.path, '_清单缺口.txt'))
-        .writeAsString(plan.buildGapReport(), encoding: utf8);
-
-    // ── manifest.json ──
-    tick(0.72, '正在写入清单');
-    await File(p.join(outRoot.path, 'manifest.json')).writeAsString(
-      const JsonEncoder.withIndent('  ').convert(_manifestOf(plan, options)),
-      encoding: utf8,
-    );
-
-    if (cancelled()) throw const ExportCancelled();
-
-    // ── 完整性自检：包内照片数必须与计划一致 ──
-    // 少一张都意味着"计划里有、包内没有"，那是数据交付事故，
-    // 不能靠"用户事后发现"来兜底。
-    // ⚠️ 必须递归 —— 按箱号分文件夹后照片在子目录里，只数根级
-    //    会得到 0，把一次成功的打包误报成"打包中断"。
-    final written = (await outRoot.list(recursive: true).toList())
-        .whereType<File>()
-        .where((f) => f.path.toLowerCase().endsWith('.jpg'))
-        .length;
-    if (written < plan.photoCount) {
-      throw StateError(
-        '打包中断：计划 ${plan.photoCount} 张，实际写入 $written 张。'
-        '请检查存储空间后重试。',
-      );
-    }
-
-    // ── 打 ZIP ──
-    // 2026-09-30 修复「卡在 92%」：1000+ 张时旧实现把**所有文件
-    // readAsBytes 进内存**（2-4GB），`ZipEncoder().encode` 再在内存里
-    // 生成整个 ZIP 的完整副本，`writeAsBytes` 又一份 —— Android 应用
-    // 堆直接被打爆，系统卡死。改用 `ZipFileEncoder` 流式写盘：
-    // 输入/输出都按 1MB 块走磁盘，内存常驻 ~3MB，与照片数无关。
-    tick(0.92, '正在打包');
+    // ── 重 IO（复制 + manifest + ZIP）放到**后台 isolate** ──
+    //
+    // 为什么不留在主 isolate：这三步是纯粹的磁盘读写（1000+ 次文件创建 /
+    // 读取 / 写入），在低端机或「文件操作昂贵」的环境下累计可达数十秒。
+    // 放到后台 isolate 后：① UI 线程全程不阻塞 —— 进度照跳、取消可点，
+    // 不会出现「点了打包 App 就假死」；② 重 IO 的临时缓冲不进 UI 堆。
+    // 见 [_packEntry]。
+    tick(0.05, '正在整理照片 0 / ${files.length}');
     final zipPath = '${outRoot.path}.zip';
+    final manifestJson =
+        const JsonEncoder.withIndent('  ').convert(_manifestOf(plan, options));
+
     final int zipBytes;
     try {
-      zipBytes = await _zipDirectory(
-        outRoot,
-        zipPath,
-        onProgress: (r) => tick(0.92 + 0.08 * r, '正在打包'),
+      zipBytes = await _packIo(
+        outRoot: outRoot.path,
+        zipPath: zipPath,
+        manifestPath: p.join(outRoot.path, 'manifest.json'),
+        manifestJson: manifestJson,
+        files: files,
+        onProgress: tick,
         isCancelled: cancelled,
       );
     } on ExportCancelled {
-      // 取消留下的是不完整的 zip，删掉免得用户误发出去
-      final partial = File(zipPath);
-      if (await partial.exists()) await partial.delete();
+      // 取消留下的是不完整的 zip，删掉免得用户误发出去。
+      // ⚠️ 被 kill 的 isolate 可能还没来得及释放文件句柄（Windows 上会
+      // 删不掉）——删不掉就算了，绝不能因此把「已取消」变成别的异常。
+      try {
+        final partial = File(zipPath);
+        if (partial.existsSync()) partial.deleteSync();
+      } catch (_) {/* 忽略：句柄未释放时删不掉 */}
       rethrow;
+    }
+
+    // ── 完整性自检：包内照片数必须与计划一致 ──
+    // 少一张都意味着"计划里有、包内没有"，那是数据交付事故。
+    // 判定口径：`files` 是**逐张经过 `existsSync()` 过滤后**的复制清单，
+    // 而 `_packEntry` 里每张都用 `copySync`（失败即抛，不会静默跳过）——
+    // 所以「复制清单长度」就等价于「包里实际照片数」，无需再遍历目录。
+    // （旧实现用 `outRoot.list(recursive:true)` 异步遍历，在事件循环粗糙的
+    //   环境里又是一次上百毫秒的往返 —— 见 `_copyFile`。同步遍历虽可行，
+    //   但这里用已知长度更省一次全盘 stat。）
+    if (files.length < plan.photoCount) {
+      throw StateError(
+        '打包中断：计划 ${plan.photoCount} 张，可读取的源文件只有 ${files.length} 张。'
+        '请检查存储空间后重试。',
+      );
     }
 
     tick(1.0, '完成');
@@ -361,42 +341,96 @@ class ExportServiceImpl implements ExportService {
         ],
       };
 
-  /// 流式打 ZIP（2026-09-30 重写，替代整包进内存的旧实现）。
+  /// 在**后台 isolate** 里完成「照片复制 + manifest + ZIP」（2026-09-30）。
   ///
-  /// · `ZipFileEncoder` 逐文件 `addFile` —— 内部按 1MB 块从磁盘读、
-  ///   按块写盘，单文件处理完流就关，内存与照片总数**无关**。
-  /// · JPEG 已压缩，DEFLATE 几乎无收益（估算代码本来就按 0.5% overhead
-  ///   算的）→ 用 STORE 直存，比压缩快一个数量级，低配机不烫手。
-  /// · 逐文件报进度、逐文件查取消；取消时关闭编码器（flush 出不完整的
-  ///   zip），由调用方负责清理。
-  Future<int> _zipDirectory(
-    Directory dir,
-    String zipPath, {
-    void Function(double ratio)? onProgress,
-    bool Function()? isCancelled,
+  /// 只传纯数据（绝对路径 / JSON 字符串），isolate 里只做 `dart:io`，
+  /// 不碰 db、不碰平台通道 —— 所以不需要任何 isolate 初始化。
+  ///
+  /// 进度：复制映射到 `[0..0.5]`、打包映射到 `[0.9..1.0]`；
+  /// 取消：kill isolate（不完整的 zip 由调用方删除）。
+  ///
+  /// 为什么值得多这一层：这三步是 1000+ 次文件创建 / 读取 / 写入，
+  /// 在低端机上累计可达数十秒。放在后台 isolate 后，UI 线程全程不阻塞，
+  /// 不会出现「一点打包 App 就假死/被判无响应」。
+  Future<int> _packIo({
+    required String outRoot,
+    required String zipPath,
+    required String manifestPath,
+    required String manifestJson,
+    required List<List<String>> files,
+    required void Function(double ratio, String stage) onProgress,
+    required bool Function() isCancelled,
   }) async {
-    final files = (await dir.list(recursive: true).toList())
-        .whereType<File>()
-        .toList()
-      ..sort((a, b) => a.path.compareTo(b.path));
+    final rp = ReceivePort();
+    final completer = Completer<int>();
+    Isolate? iso;
+    late final StreamSubscription<dynamic> sub;
 
-    final encoder = ZipFileEncoder();
-    encoder.create(zipPath);
-    try {
-      for (var i = 0; i < files.length; i++) {
-        if (isCancelled?.call() ?? false) throw const ExportCancelled();
-        final f = files[i];
-        // ZIP 内用 `/` 作分隔符（ZIP 规范要求，不是 `\`）
-        final rel =
-            p.relative(f.path, from: dir.path).replaceAll(r'\', '/');
-        await encoder.addFile(f, rel, ZipFileEncoder.STORE);
-        onProgress?.call(files.isEmpty ? 1.0 : (i + 1) / files.length);
+    void finish(Object? error, int? value) {
+      if (completer.isCompleted) return;
+      sub.cancel();
+      rp.close();
+      if (error != null) {
+        completer.completeError(error);
+      } else {
+        completer.complete(value!);
       }
-    } finally {
-      await encoder.close();
     }
-    final out = File(zipPath);
-    return out.lengthSync();
+
+    sub = rp.listen((dynamic msg) {
+      if (completer.isCompleted) return;
+      if (isCancelled()) {
+        iso?.kill(priority: Isolate.immediate);
+        finish(const ExportCancelled(), null);
+        return;
+      }
+      final m = msg as List<dynamic>;
+      switch (m[0] as String) {
+        case 'copy':
+          // 复制占 [0.05 .. 0.90]
+          final i = m[1] as int;
+          final n = m[2] as int;
+          onProgress(
+            n == 0 ? 0.05 : 0.05 + 0.85 * i / n,
+            '正在整理照片 $i / $n',
+          );
+          break;
+        case 'zip':
+          // 打包占 [0.90 .. 1.00]
+          final i = m[1] as int;
+          final n = m[2] as int;
+          onProgress(
+            n == 0 ? 1.0 : 0.90 + 0.10 * i / n,
+            '正在打包 $i / $n',
+          );
+          break;
+        case 'done':
+          finish(null, m[1] as int);
+          break;
+        case 'error':
+          finish(StateError('打包失败：${m[1]}'), null);
+          break;
+      }
+    });
+
+    iso = await Isolate.spawn(
+      _packEntry,
+      _PackReq(
+        send: rp.sendPort,
+        outRoot: outRoot,
+        zipPath: zipPath,
+        manifestPath: manifestPath,
+        manifestJson: manifestJson,
+        files: files,
+      ),
+    );
+
+    try {
+      return await completer.future;
+    } finally {
+      // 无论成功 / 失败 / 取消，都不让 isolate 滞留
+      iso.kill(priority: Isolate.beforeNextEvent);
+    }
   }
 
   /// 剩余空间。
@@ -446,4 +480,122 @@ String _safe(String raw) {
   var s = raw.trim().replaceAll(RegExp(r'[\\/:*?"<>|]'), '_');
   s = s.replaceAll(RegExp(r'[ .]+$'), '');
   return s.isEmpty ? '未命名' : s;
+}
+
+/// 复制一个文件 —— **同步**，且**绝不要 await**（2026-09-30 第三轮定位）。
+///
+/// ── 为什么是 sync + 不能用 async ───────────────────────────────
+/// 实测（bench4 + 测试内插桩）：
+///   · `File.copySync` 在**任何**环境都 ~2ms/文件（无事件循环参与）。
+///   · `await File.copy` / `await encoder.addFile` 在事件循环精细时 ~2ms，
+///     但在**事件循环粗糙**的环境（`flutter test`/`flutter_tester`，
+///     以及主 isolate 被占满时）每个 await 往返要 **~100-184ms** ——
+///     1000 张照片 = 184 秒，真机上就是「打包卡死」，且**每个版本都中招**
+///     （v0.10.0 的 File.copy、v0.10.1 的 addStream 都是一 await 一文件）。
+///
+/// 机制：慢的不是字节吞吐（`openRead` 纯读只要 1.1ms/文件），而是
+/// **「发起异步 IO → 等事件循环回投完成事件」这一趟往返**。同步 API 直接
+/// 在调用线程完成系统调用，**完全不经过事件循环**，因此对事件循环抖动免疫。
+///
+/// 结论：整条打包链路（复制 / manifest / ZIP）一律用 `*Sync`，
+/// 彻底消灭「每文件一次 await」。**写这个文件时不要再引入任何 await。**
+/// ──────────────────────────────────────────────────────────────
+void _copyFile(File src, String dstPath) {
+  src.copySync(dstPath);
+}
+
+/// 后台 isolate 的打包请求（只含可发送的纯数据）。
+class _PackReq {
+  const _PackReq({
+    required this.send,
+    required this.outRoot,
+    required this.zipPath,
+    required this.manifestPath,
+    required this.manifestJson,
+    required this.files,
+  });
+
+  final SendPort send;
+  final String outRoot;
+  final String zipPath;
+  final String manifestPath;
+  final String manifestJson;
+
+  /// 每项 `[源绝对路径, 目标绝对路径]`。
+  final List<List<String>> files;
+}
+
+/// 后台 isolate 入口：复制照片 → 写 manifest → 打 ZIP。
+///
+/// 只做 `dart:io`，不碰 db / path_provider / 平台通道 —— 因此不需要
+/// `BackgroundIsolateBinaryMessenger` 之类的初始化。
+///
+/// ⚠️ **本函数刻意保持「零 await」**（见 `_copyFile` 的长注释）：
+///    每个 await 往返在事件循环粗糙的环境要 ~100-184ms，1000 张就是 184s。
+///    复制用 `copySync`、manifest 用 `writeAsStringSync`、ZIP 用同步
+///    `ZipEncoder.addFile` —— 全同步，系统调用在调用线程直接完成。
+///    代价：这个后台 isolate 的线程会被占满（这正是我们想要的：
+///    主 isolate / UI 线程完全不受影响）。取消粒度 = 一个文件（~2ms）。
+///
+/// 消息协议：`['copy'|'zip', 已完成, 总数]` / `['done', zipBytes]` /
+/// `['error', message]`。
+void _packEntry(_PackReq req) {
+  final send = req.send;
+  try {
+    // 目标目录一次性建好（避免逐张 create 的重复 stat）
+    final dirs = <String>{for (final f in req.files) p.dirname(f[1])};
+    for (final dir in dirs) {
+      Directory(dir).createSync(recursive: true);
+    }
+
+    final n = req.files.length;
+    // 进度节流：最多回 ~100 条/阶段，避免 UI 端被上千次 setState 淹没
+    final step = n <= 100 ? 1 : n ~/ 100;
+
+    // 复制照片：**同步**（`File.copySync`，~2ms/文件）
+    for (var i = 0; i < n; i++) {
+      final f = req.files[i];
+      _copyFile(File(f[0]), f[1]);
+      if ((i + 1) % step == 0 || i + 1 == n) send.send(['copy', i + 1, n]);
+    }
+
+    // manifest.json（机器可读的交付清单）—— 同步写
+    File(req.manifestPath).writeAsStringSync(req.manifestJson);
+
+    // ZIP：同步 STORED 直存（JPEG 再压几乎无收益，且省掉一次 deflate）
+    //
+    // 用 `ZipEncoder` 而不是 `ZipFileEncoder`：后者的 `addFile` 是 async
+    // （内部 `await fileStream.close()`），一文件一 await —— 正是慢源。
+    // `ZipEncoder.addFile` 是同步的，配合 `InputFileStream`/`ArchiveFile.stream`
+    // 逐文件读→写，内存与照片总量无关（现场 2-4MB 照片安全）。
+    final output = OutputFileStream(req.zipPath);
+    final encoder = ZipEncoder();
+    encoder.startEncode(output, level: ZipFileEncoder.STORE);
+    try {
+      for (var i = 0; i < n; i++) {
+        final f = req.files[i];
+        // ZIP 内用 `/` 作分隔符（ZIP 规范要求，不是 `\`）
+        final rel = p.relative(f[1], from: req.outRoot).replaceAll(r'\', '/');
+        final stat = File(f[1]).statSync();
+        final input = InputFileStream(f[1]);
+        try {
+          final af = ArchiveFile.stream(rel, input.length, input)
+            ..compress = false // STORE：不压缩
+            ..lastModTime = stat.modified.millisecondsSinceEpoch ~/ 1000
+            ..mode = stat.mode;
+          encoder.addFile(af);
+        } finally {
+          input.closeSync();
+        }
+        if ((i + 1) % step == 0 || i + 1 == n) send.send(['zip', i + 1, n]);
+      }
+    } finally {
+      encoder.endEncode();
+      output.closeSync();
+    }
+
+    send.send(['done', File(req.zipPath).lengthSync()]);
+  } catch (e) {
+    send.send(['error', '$e']);
+  }
 }

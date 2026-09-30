@@ -744,7 +744,7 @@ class OrganizeRepository {
   ///
   /// 整理页指派面板用它把"已有一组归属"的货品置灰 ——
   /// 一件货只允许一个主组，这个规则要在 UI 上就挡住，
-  /// 而不是等报告员在交付对照表里发现重复。
+  /// 而不是等报告员在交付包里发现重复。
   Stream<Set<String>> watchAssignedItemIds(String projectId) {
     return (_db.select(_db.photoGroups)
           ..where((t) =>
