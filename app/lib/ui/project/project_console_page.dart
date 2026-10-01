@@ -8,6 +8,7 @@ import '../../app/providers.dart';
 import '../../app/router.dart';
 import '../../app/theme.dart';
 import '../../domain/capture/gallery_service.dart';
+import '../../domain/export/delivery_share.dart';
 import '../../domain/export/export_service.dart';
 import '../../domain/export/export_service_impl.dart';
 import '../../domain/model/delivery_plan.dart';
@@ -29,11 +30,19 @@ import '../widgets/stage_progress.dart';
 ///   · 真正在干活的只有「整理」。
 ///
 /// 现在的结构：**照片 / 交付**。
-///   · 「照片」= 拍照入库 + 对应货品（拍照、相册导入、待处理、已指派、
-///     监装墙、清单缺口全在这一页）；
+///   · 「照片」= 拍照入库 + 归组成箱（拍照、相册导入、预检组列表、
+///     监装墙全在这一页）；
 ///   · 「交付」= 打包发送。
-/// 概览里唯一有价值的那块（清单缺口）搬进了照片页，并接上「去补拍」；
+///
 /// 相册镜像开关收进 AppBar 的 ⋯ 菜单。
+///
+/// ═══════════════════════════════════════════════════════════════
+/// 2026-10-01（同日第二刀）：**指派下线**。
+/// ═══════════════════════════════════════════════════════════════
+/// 「指派货品」被判定为没用，UI 层整条链路拆除：指派面板、已指派页签、
+/// 一键确认、清单缺口面板、照片页的覆盖率仪表。
+/// 照片的组织维度收敛为**部类 → 箱号 → 组**，不再与货品关联。
+/// 交付不受影响 —— 未指派照片本来就走「原始文件名 + 箱号目录」那一路。
 class ProjectConsolePage extends ConsumerStatefulWidget {
   const ProjectConsolePage({
     super.key,
@@ -248,6 +257,9 @@ class _DeliverTab extends ConsumerStatefulWidget {
 class _DeliverTabState extends ConsumerState<_DeliverTab> {
   ExportOptions _options = const ExportOptions();
 
+  /// 「交付内容」明细是否展开。默认收起 —— 老板 2026-10-01：说明太多占屏。
+  bool _showDetail = false;
+
   /// 打包进行中。非空即表示正在跑 —— 此时禁用按钮、显示进度与取消。
   _PackProgress? _packing;
 
@@ -273,11 +285,17 @@ class _DeliverTabState extends ConsumerState<_DeliverTab> {
     final plan = planAsync.valueOrNull;
     final packing = _packing;
 
-    // 三堆照片分别显示 —— 老板 09-27 拍板后「未对应」不再等于「不交付」，
-    // 混成一个数字会让用户以为没对应的照片丢了。
-    final matched = plan?.photos.length ?? (r.photoConfirmed - r.photoUnassigned);
-    final unmatched = plan?.unmatchedPhotos.length ?? r.photoUnassigned;
+    // 指派下线后「已对应编码」恒为 0，所以不再单独列这一堆 ——
+    // 显示一个永远是 0 的行纯属占地方。
+    //
+    // ⚠️ 顺手修掉一处潜伏 bug：plan 尚未算完时原本是
+    //    `photoConfirmed - photoUnassigned`。这两个是**互斥的 photos.state**
+    //    （见 integrity_checks.readiness 的 SQL），相减没有意义，
+    //    一旦 unassigned > confirmed 还会显示负数。改成相加（预检总量）。
     final supervision = plan?.supervisionPhotos.length ?? 0;
+    final precheckTotal = plan == null
+        ? (r.photoConfirmed + r.photoUnassigned)
+        : plan.photos.length + plan.unmatchedPhotos.length;
 
     return ListView(
       padding: const EdgeInsets.fromLTRB(12, 12, 12, 28),
@@ -285,51 +303,82 @@ class _DeliverTabState extends ConsumerState<_DeliverTab> {
         // ── 交付内容预览 ──
         // ⚠️ 没有自检卡片是刻意的：老板 09-27 拍板「交付时去掉原来的检查，
         //    直接按分组打包」。异常只在包内 manifest 留痕，不在现场打扰人。
+        //
+        // 2026-10-01 压缩：原先这里是一张「交付内容预览」卡（4 行 + 一段
+        // 两行说明），加上下面「包内布局」「关于交付」两张说明卡，三段文字
+        // 占了半个屏幕，而人真正要点的只有最底下那个「生成交付包」。
+        // 现在把全部数字压成**一行**，说明全部收起。
         Card(
           child: Padding(
-            padding: const EdgeInsets.all(14),
+            padding: const EdgeInsets.fromLTRB(14, 11, 14, 11),
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                const Text(
-                  '交付内容预览',
-                  style: TextStyle(
-                    fontSize: 14.5,
-                    fontWeight: FontWeight.w700,
-                    color: AppTheme.navy,
-                  ),
+                Row(
+                  children: [
+                    const Text(
+                      '交付内容',
+                      style: TextStyle(
+                        fontSize: 13,
+                        fontWeight: FontWeight.w700,
+                        color: AppTheme.navy,
+                      ),
+                    ),
+                    const SizedBox(width: 6),
+                    Text(
+                      _packing == null
+                          ? '预检 $precheckTotal 张 · 监装 $supervision 张'
+                          : '打包中',
+                      style: const TextStyle(
+                          fontSize: 12.5, color: AppTheme.textMuted),
+                    ),
+                    const Spacer(),
+                    if (r.photoUnused > 0)
+                      _MiniChip(text: '不用 ${r.photoUnused}'),
+                    const SizedBox(width: 4),
+                    // 明细与包内布局说明折叠在这里 —— 想看的人才展开。
+                    IconButton(
+                      tooltip: '展开明细',
+                      visualDensity: VisualDensity.compact,
+                      constraints: const BoxConstraints(
+                          minWidth: 32, minHeight: 32),
+                      padding: EdgeInsets.zero,
+                      icon: Icon(
+                        _showDetail
+                            ? Icons.expand_less
+                            : Icons.expand_more,
+                        size: 20,
+                        color: AppTheme.textMuted,
+                      ),
+                      onPressed: () =>
+                          setState(() => _showDetail = !_showDetail),
+                    ),
+                  ],
                 ),
-                const SizedBox(height: 10),
-                _Line('预检 · 已对应编码', '$matched 张'),
-                _Line('预检 · 没对上编码（用原始文件名）', '$unmatched 张'),
-                _Line('监装', '$supervision 张'),
-                _Line('清单缺口', '${r.itemGap} / ${r.itemTotal} 件',
-                    alert: r.itemGap > 0),
-                _Line('标记不用的照片', '${r.photoUnused} 张'),
-                const SizedBox(height: 10),
-                const Text(
-                  '没对上编码的照片照样交付 —— 跟着箱号走、保留原始文件名，'
-                  '报告员还能按时间顺序对照。',
-                  style: TextStyle(
-                    fontSize: 12,
-                    color: AppTheme.textMuted,
-                    height: 1.6,
+                    if (_showDetail) ...[
+                      const SizedBox(height: 8),
+                      const Divider(height: 1),
+                      const SizedBox(height: 6),
+                      _Line('预检照片', '$precheckTotal 张'),
+                      _Line('监装照片', '$supervision 张'),
+                      _Line('标记不用的照片', '${r.photoUnused} 张'),
+                      const SizedBox(height: 4),
+                      const Text(
+                        '原件不会被改名或移动 —— 包里放的一直是副本。',
+                        style: TextStyle(
+                            fontSize: 11.5, color: AppTheme.textMuted),
+                      ),
+                      planAsync.maybeWhen(
+                    data: (plan) => _PackageLayoutCard(
+                      plan: plan,
+                      groupByCarton: _options.groupByCarton,
+                    ),
+                    orElse: () => const SizedBox.shrink(),
                   ),
-                ),
+                ],
               ],
             ),
           ),
-        ),
-
-        const SizedBox(height: 10),
-
-        // ── 包内布局说明（09-23 平铺拍板 + 09-26 箱号拍板）──
-        planAsync.maybeWhen(
-          data: (plan) => _PackageLayoutCard(
-            plan: plan,
-            groupByCarton: _options.groupByCarton,
-          ),
-          orElse: () => const SizedBox.shrink(),
         ),
 
         const SizedBox(height: 10),
@@ -340,11 +389,17 @@ class _DeliverTabState extends ConsumerState<_DeliverTab> {
             padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 8),
             child: Column(
               children: [
+                // 勾选项：只留标题 + 极短副标题。
+                // 原先每个选项都带两三行说明（"长边 2560 / 质量 85，标签和
+                // 箱号依然清晰；原图不会被改动…"），六项加起来占掉一整屏。
+                // 这些解释是**选完之后**才关心的，要解释也只在点开的那一瞬，
+                // 所以压成一个 ⓘ：按住看一眼即可。
                 _OptionSwitch(
                   title: '原始照片',
-                  subtitle: '按货品命名平铺，每个货品一个序号前缀',
+                  subtitle: null,
                   value: _options.includeRaw,
                   enabled: packing == null,
+                  hint: '交付按「预检 / 监装」分开的照片本身。关掉就只剩清单文件。',
                   onChanged: (v) => setState(
                     () => _options = _copyOptions(includeRaw: v),
                   ),
@@ -352,55 +407,62 @@ class _DeliverTabState extends ConsumerState<_DeliverTab> {
                 if (_options.includeRaw)
                   _OptionSwitch(
                     title: '按箱号分文件夹',
-                    subtitle: '按整理时你指定的箱号分文件夹；'
-                        '没指定箱号的进「_未分箱」',
+                    subtitle: null,
                     value: _options.groupByCarton,
                     enabled: packing == null,
                     indent: true,
+                    hint: '按整理时你指定的箱号分文件夹；没指定箱号的进「_未分箱」。',
                     onChanged: (v) => setState(
                       () => _options = _copyOptions(groupByCarton: v),
                     ),
                   ),
                 _OptionSwitch(
                   title: '照片清单文件',
-                  subtitle: '给程序读的完整记录（不用于人工核对）',
+                  subtitle: null,
                   value: _options.includeManifest,
                   enabled: packing == null,
+                  hint: '给程序读的完整记录（manifest.json），不用于人工核对。',
                   onChanged: (v) => setState(
                     () => _options = _copyOptions(includeManifest: v),
                   ),
                 ),
                 _OptionSwitch(
                   title: '含未使用照片',
-                  subtitle: '标记为「这张不用」的照片，放进「_未使用」文件夹',
+                  subtitle: null,
                   value: _options.includeUnused,
                   enabled: packing == null,
+                  hint: '标记为「这张不用」的照片，放进「_未使用」文件夹。',
                   onChanged: (v) => setState(
                     () => _options = _copyOptions(includeUnused: v),
                   ),
                 ),
                 _OptionSwitch(
                   title: '压缩画质（微信传输）',
-                  subtitle: '长边 2560 / 质量 85，标签和箱号依然清晰；'
-                      '原图不会被改动，关掉就交付原图',
+                  subtitle: null,
                   value: _options.compressPhotos,
                   enabled: packing == null,
+                  hint: '长边 2560 / 质量 85，标签和箱号依然清晰；'
+                      '原图不会被改动，关掉就交付原图。',
                   onChanged: (v) => setState(
                     () => _options = _copyOptions(compressPhotos: v),
                   ),
                 ),
-                if (_options.compressPhotos)
-                  _OptionSwitch(
-                    title: '自动分卷',
-                    subtitle: '超过 500MB 自动拆成多个 ZIP（每卷都能独立解压），'
-                        '适配微信单文件 1GB 上限；关掉就出单个包（走网盘用）',
-                    value: _options.splitVolumes,
-                    enabled: packing == null,
-                    indent: true,
-                    onChanged: (v) => setState(
-                      () => _options = _copyOptions(splitVolumes: v),
-                    ),
+                _OptionSwitch(
+                  title: '自动分卷',
+                  subtitle: null,
+                  value: _options.splitVolumes,
+                  enabled: packing == null,
+                  // 【2026-10-01】原来它是「压缩画质」的**子选项**（`if (compressPhotos)`），
+                  // 理由是"压缩过才会超微信上限"。这个耦合是错的：
+                  // 关掉压缩后走原图，单包更容易破 1GB —— 恰恰是更需要分卷的场景。
+                  // 老板拍板两者独立，于是提到顶层、去掉 indent。
+                  hint: '超过 500MB 自动拆成多个 ZIP（每卷都能独立解压），'
+                      '适配微信单文件 1GB 上限；关掉就出单个包（走网盘用）。'
+                      '注意：分卷后要逐卷发送，微信不收一次多文件。',
+                  onChanged: (v) => setState(
+                    () => _options = _copyOptions(splitVolumes: v),
                   ),
+                ),
               ],
             ),
           ),
@@ -426,18 +488,16 @@ class _DeliverTabState extends ConsumerState<_DeliverTab> {
             onCancel: _cancelPack,
           ),
 
-        // ── 上一次的产物 ──
-        if (_lastResult != null) ...[
-          const SizedBox(height: 12),
-          _DoneCard(
-            result: _lastResult!,
-            onShare: () => _share(_lastResult!),
-          ),
-        ],
-
-        const SizedBox(height: 14),
-
-        const _DeliverTips(),
+              // ── 上一次的产物 ──
+              if (_lastResult != null) ...[
+                const SizedBox(height: 12),
+                _DoneCard(
+                  result: _lastResult!,
+                  sentVolumes: _sentVolumes,
+                  onShareVolume: _shareVolume,
+                  onShareAll: _shareAllVolumes,
+                ),
+              ],
       ],
     );
   }
@@ -468,6 +528,8 @@ class _DeliverTabState extends ConsumerState<_DeliverTab> {
     setState(() {
       _packing = const _PackProgress(ratio: 0, stage: '准备中');
       _lastResult = null;
+      // 上一次各卷的「已发送」标记跟旧包一起作废。
+      _sentVolumes.clear();
     });
 
     try {
@@ -515,27 +577,54 @@ class _DeliverTabState extends ConsumerState<_DeliverTab> {
   void initState() {
     super.initState();
     _cancelledFlag = false;
+    // share_plus 10.x 的 API 是静态 `Share.shareXFiles`。
+    // （11.x 改成了 `SharePlus.instance.share(ShareParams(...))`，
+    //  本工程钉在 pubspec 的 `^10.0.2`，别按 11 的写法改。）
+    _sharer = DeliverySharer((paths, {required subject, required text}) async {
+      await Share.shareXFiles(
+        [for (final path in paths) XFile(path)],
+        subject: subject,
+        text: text,
+      );
+    });
   }
 
-  Future<void> _share(DeliveryResult result) async {
+  // ═══════════════════════════════════════════════════════════
+  // 分享
+  // ═══════════════════════════════════════════════════════════
+
+  /// 已经发出去的卷（路径集合）。只用于界面上的「已发送」标记，
+  /// 不作 truth —— Android 的分享结果本来就不可靠（share_plus 文档明说
+  /// "not guaranteed that the user actually shared something"）。
+  final _sentVolumes = <String>{};
+
+  /// 分享策略收口在 [DeliverySharer] —— 那里管"一次传几个文件"，
+  /// 这是微信能不能出现在面板里的决定性因素。
+  late final DeliverySharer _sharer;
+
+  /// 逐卷发送完整一次性分享：
+  ///   1 个文件  → ACTION_SEND        （微信在面板里）
+  ///   ≥2 个文件 → ACTION_SEND_MULTIPLE（微信**不在**，故不可用于常规交付）
+  /// 想看这条平台差异的依据，见 share_plus-10.1.4 的 `Share.kt`。
+  Future<void> _shareVolume(DeliveryVolume v) async {
+    final result = _lastResult;
+    if (result == null) return;
     try {
-      // share_plus 10.x 的 API 是静态 `Share.shareXFiles`。
-      // （11.x 改成了 `SharePlus.instance.share(ShareParams(...))`，
-      //  本工程钉在 pubspec 的 `^10.0.2`，别按 11 的写法改。）
-      //
-      // 分卷交付：一次带上全部卷，收件端按文件名排序即可顺序解压。
-      // 微信对一次多文件有自身限制时会回落成逐个转发 —— 卷名里带
-      // 「第NN卷-共MM卷」，用户也能手动一卷一卷发。
-      final files = result.volumes.isEmpty
-          ? [XFile(result.zipPath)] // 兼容旧记录（v0.11 只存单 zip 路径）
-          : [for (final v in result.volumes) XFile(v.path)];
-      await Share.shareXFiles(
-        files,
-        subject: '预检照片交付包',
-        text: '预检照片交付包：${result.itemCount} 件货品 / '
-            '${result.photoCount} 张照片'
-            '${result.isSplit ? '（分 ${result.volumes.length} 卷）' : ''}',
-      );
+      await _sharer.shareVolume(result, v);
+      if (!mounted) return;
+      setState(() => _sentVolumes.add(v.path));
+    } catch (e) {
+      if (!mounted) return;
+      _showError('分享失败：$e');
+    }
+  }
+
+  /// 一次发送全部卷（ACTION_SEND_MULTIPLE —— **不含微信**）。
+  Future<void> _shareAllVolumes() async {
+    final result = _lastResult;
+    if (result == null) return;
+    try {
+      await _sharer.shareAll(result);
     } catch (e) {
       if (!mounted) return;
       _showError('分享失败：$e');
@@ -744,14 +833,29 @@ class _PackageLayoutCard extends StatelessWidget {
 
 /// 打包完成卡片。
 class _DoneCard extends StatelessWidget {
-  const _DoneCard({required this.result, required this.onShare});
+  const _DoneCard({
+    required this.result,
+    required this.sentVolumes,
+    required this.onShareVolume,
+    required this.onShareAll,
+  });
 
   final DeliveryResult result;
-  final VoidCallback onShare;
+
+  /// 已发过的卷（路径）。见 _DeliverTabState 里的同名集合。
+  final Set<String> sentVolumes;
+
+  /// 逐卷发送（单文件 ACTION_SEND —— 微信会出现在系统面板里）。
+  final Future<void> Function(DeliveryVolume volume) onShareVolume;
+
+  /// 一次发送全部（ACTION_SEND_MULTIPLE —— **不含微信**）。
+  final VoidCallback onShareAll;
 
   @override
   Widget build(BuildContext context) {
     final mb = result.bytes / (1024 * 1024);
+    final volumes = result.volumes;
+
     return Card(
       color: AppTheme.greenBg,
       child: Padding(
@@ -777,7 +881,7 @@ class _DoneCard extends StatelessWidget {
             Text(
               '${result.itemCount} 件货品 · ${result.photoCount} 张照片 · '
               '${mb.toStringAsFixed(1)} MB'
-              '${result.isSplit ? ' · 分 ${result.volumes.length} 卷' : ''}',
+              '${result.isSplit ? ' · 分 ${volumes.length} 卷' : ''}',
               style: const TextStyle(
                 fontSize: 12.5,
                 color: AppTheme.green,
@@ -785,21 +889,73 @@ class _DoneCard extends StatelessWidget {
               ),
             ),
             const SizedBox(height: 13),
-            Row(
-              children: [
-                Expanded(
-                  child: FilledButton.icon(
-                    onPressed: onShare,
-                    style: FilledButton.styleFrom(
-                      backgroundColor: AppTheme.green,
-                      minimumSize: const Size(0, 46),
-                    ),
-                    icon: const Icon(Icons.ios_share, size: 18),
-                    label: const Text('发送交付包'),
+
+            // ── 单卷：一个按钮搞定，与以前完全一致 ──
+            if (!result.isSplit)
+              SizedBox(
+                width: double.infinity,
+                height: 46,
+                child: FilledButton.icon(
+                  onPressed: () => onShareVolume(
+                    volumes.isEmpty
+                        // 兼容旧记录（v0.11 只存单个 zip 路径）
+                        ? DeliveryVolume(path: result.zipPath, bytes: result.bytes)
+                        : volumes.first,
                   ),
+                  style: FilledButton.styleFrom(
+                    backgroundColor: AppTheme.green,
+                  ),
+                  icon: const Icon(Icons.ios_share, size: 18),
+                  label: const Text('发送交付包'),
                 ),
-              ],
-            ),
+              )
+            else ...[
+              // ── 多卷 ──
+              // 这句话必须说清楚，否则用户会以为 App 坏了：
+              // "为什么分了卷反而发不出去"。
+              Container(
+                width: double.infinity,
+                padding: const EdgeInsets.fromLTRB(10, 8, 10, 8),
+                decoration: BoxDecoration(
+                  color: AppTheme.card,
+                  borderRadius: BorderRadius.circular(8),
+                  border: Border.all(color: AppTheme.line),
+                ),
+                child: const Row(
+                  children: [
+                    Icon(Icons.info_outline, size: 15, color: AppTheme.textMuted),
+                    SizedBox(width: 7),
+                    Expanded(
+                      child: Text(
+                        '微信一次只收一个文件，请逐卷发送。'
+                        '每一卷都能独立解压。',
+                        style: TextStyle(
+                            fontSize: 11.5, color: AppTheme.textMain, height: 1.5),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(height: 8),
+              for (var i = 0; i < volumes.length; i++)
+                _VolumeRow(
+                  index: i + 1,
+                  total: volumes.length,
+                  volume: volumes[i],
+                  sent: sentVolumes.contains(volumes[i].path),
+                  onShare: () => onShareVolume(volumes[i]),
+                ),
+              const SizedBox(height: 4),
+              Align(
+                alignment: Alignment.centerLeft,
+                child: TextButton.icon(
+                  onPressed: onShareAll,
+                  icon: const Icon(Icons.drive_folder_upload_outlined, size: 17),
+                  label: const Text('一次发送全部（走网盘 / 邮件，不含微信）',
+                      style: TextStyle(fontSize: 12)),
+                ),
+              ),
+            ],
           ],
         ),
       ),
@@ -807,48 +963,79 @@ class _DoneCard extends StatelessWidget {
   }
 }
 
-/// 交付页的说明区（不含里程碑代号 —— 用户看到的必须是业务语言）。
-class _DeliverTips extends StatelessWidget {
-  const _DeliverTips();
+/// 一卷一行：文件名、体积、发送按钮。
+///
+/// 发过的显示「已发送」而不是继续"原样" —— 十几卷的交付包发出去发了一半，
+/// 中间接个电话回来就忘了发到第几卷，是最真实的事故现场。
+class _VolumeRow extends StatelessWidget {
+  const _VolumeRow({
+    required this.index,
+    required this.total,
+    required this.volume,
+    required this.sent,
+    required this.onShare,
+  });
+
+  final int index;
+  final int total;
+  final DeliveryVolume volume;
+  final bool sent;
+  final VoidCallback onShare;
 
   @override
   Widget build(BuildContext context) {
-    return Container(
-      padding: const EdgeInsets.all(13),
-      decoration: BoxDecoration(
-        color: AppTheme.amberBg,
-        borderRadius: BorderRadius.circular(9),
-        border: Border.all(color: AppTheme.amber.withValues(alpha: 0.28)),
-      ),
-      child: const Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
+    final mb = volume.bytes / (1024 * 1024);
+
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 6),
+      child: Row(
         children: [
-          Row(
-            children: [
-              Icon(Icons.info_outline, size: 16, color: AppTheme.amber),
-              SizedBox(width: 6),
-              Text(
-                '关于交付',
-                style: TextStyle(
-                  fontSize: 13,
-                  fontWeight: FontWeight.w700,
-                  color: AppTheme.amber,
-                ),
-              ),
-            ],
+          Icon(
+            sent ? Icons.check_circle : Icons.description_outlined,
+            size: 17,
+            color: sent ? AppTheme.green : AppTheme.textMuted,
           ),
-          SizedBox(height: 7),
-          Text(
-            '· 拍的照片原件永远不会被改名或移动，包里的是副本。\n'
-            '· 照片按「预检 / 监装」分开；预检按你指定的箱号分文件夹。\n'
-            '· 对上编码的用「序号_编码_张序」命名，对不上的保留原始文件名。\n'
-            '· 清单有缺口也能交付（缺口在 App 内查看，不写进包）。\n'
-            '· 缺口原因不用在现场填 —— 报告员线下确认更准确。',
-            style: TextStyle(
-              fontSize: 11.5,
-              color: AppTheme.navy,
-              height: 1.75,
+          const SizedBox(width: 8),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  volume.fileName,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontSize: 12.5,
+                    fontWeight: FontWeight.w600,
+                    color: sent ? AppTheme.textMuted : AppTheme.navy,
+                  ),
+                ),
+                Text(
+                  '第 $index / $total 卷 · ${mb.toStringAsFixed(1)} MB',
+                  style: const TextStyle(
+                      fontSize: 11, color: AppTheme.textMuted),
+                ),
+              ],
             ),
+          ),
+          SizedBox(
+            height: 34,
+            child: sent
+                ? OutlinedButton.icon(
+                    onPressed: onShare,
+                    icon: const Icon(Icons.replay, size: 15),
+                    label: const Text('已发送',
+                        style: TextStyle(fontSize: 12)),
+                  )
+                : FilledButton.icon(
+                    onPressed: onShare,
+                    style: FilledButton.styleFrom(
+                      backgroundColor: AppTheme.green,
+                      padding: const EdgeInsets.symmetric(horizontal: 10),
+                    ),
+                    icon: const Icon(Icons.ios_share, size: 15),
+                    label: const Text('发送', style: TextStyle(fontSize: 12)),
+                  ),
           ),
         ],
       ),
@@ -856,12 +1043,16 @@ class _DeliverTips extends StatelessWidget {
   }
 }
 
+/// 明细里的一行「标签 —— 值」。
+///
+/// 【2026-10-01】`alert` 参数曾用于「清单缺口」那一行（有缺口时数值转琥珀色）。
+/// 缺口随指派一起下线后没有任何调用方用得上，留着就是拿不到的假能力 ——
+/// 删掉。真要强调某一行时再加回来。
 class _Line extends StatelessWidget {
-  const _Line(this.label, this.value, {this.alert = false});
+  const _Line(this.label, this.value);
 
   final String label;
   final String value;
-  final bool alert;
 
   @override
   Widget build(BuildContext context) {
@@ -870,14 +1061,16 @@ class _Line extends StatelessWidget {
       child: Row(
         children: [
           Expanded(
-            child: Text(label, style: const TextStyle(fontSize: 13, color: AppTheme.textMuted)),
+            child: Text(label,
+                style: const TextStyle(
+                    fontSize: 13, color: AppTheme.textMuted)),
           ),
           Text(
             value,
-            style: TextStyle(
+            style: const TextStyle(
               fontSize: 13.5,
               fontWeight: FontWeight.w700,
-              color: alert ? AppTheme.amber : AppTheme.textMain,
+              color: AppTheme.textMain,
             ),
           ),
         ],
@@ -893,15 +1086,28 @@ class _Line extends StatelessWidget {
 class _OptionSwitch extends StatelessWidget {
   const _OptionSwitch({
     required this.title,
-    required this.subtitle,
     required this.value,
     required this.enabled,
     required this.onChanged,
+    this.subtitle,
+    this.hint,
     this.indent = false,
   });
 
   final String title;
-  final String subtitle;
+
+  /// 副标题。2026-10-01 起六项全部改为 null —— 它现在是**罕见产物**，
+  /// 真正该常态显示的是标题本身（见 [hint]）。
+  final String? subtitle;
+
+  /// 按住标题旁的 ⓘ 才看得到的完整解释。
+  ///
+  /// 交付页被"说明太多占太多空间"点名审查，根因就是这六项各自带了
+  /// 两三行副标题。它们是**选完之后**才关心的（`ᐧ自动分卷`到底分多大、
+  /// 压缩到什么画质），而人在现场要做的只是「勾上、点生成」。
+  /// 挪进 tooltip 后信息一条没丢，但常态下不占一行。
+  final String? hint;
+
   final bool value;
   final bool enabled;
   final ValueChanged<bool> onChanged;
@@ -918,25 +1124,68 @@ class _OptionSwitch extends StatelessWidget {
         contentPadding: const EdgeInsets.symmetric(horizontal: 8),
         value: value,
         onChanged: enabled ? onChanged : null,
-        title: Text(
-          title,
-          style: TextStyle(
-            fontSize: indent ? 13 : 13.5,
-            fontWeight: indent ? FontWeight.w500 : FontWeight.w600,
-            color: enabled ? AppTheme.textMain : AppTheme.textMuted,
-          ),
+        title: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Flexible(
+              child: Text(
+                title,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  fontSize: indent ? 13 : 13.5,
+                  fontWeight: indent ? FontWeight.w500 : FontWeight.w600,
+                  color: enabled ? AppTheme.textMain : AppTheme.textMuted,
+                ),
+              ),
+            ),
+            if (hint != null) ...[
+              const SizedBox(width: 4),
+              Tooltip(
+                message: hint!,
+                triggerMode: TooltipTriggerMode.tap,
+                child: const Icon(Icons.info_outline,
+                    size: 14, color: AppTheme.textMuted),
+              ),
+            ],
+          ],
         ),
-        subtitle: Text(
-          subtitle,
-          style: const TextStyle(
-            fontSize: 11.5,
-            color: AppTheme.textMuted,
-            height: 1.5,
-          ),
-        ),
+        // ⚠️ 没有 subtitle 时**必须传 null** —— 传 '' 会让 ListTile
+        // 照样留出副标题那一行（每份 Timing ~15px × 6 ≈ 90px 纯浪费）。
+        subtitle: subtitle == null
+            ? null
+            : Text(
+                subtitle!,
+                style: const TextStyle(
+                  fontSize: 11.5,
+                  color: AppTheme.textMuted,
+                  height: 1.5,
+                ),
+              ),
       ),
     );
   }
+}
+
+/// 一行成本低的小计数徽标（比 _Line 更省地方）。
+class _MiniChip extends StatelessWidget {
+  const _MiniChip({required this.text});
+
+  final String text;
+
+  @override
+  Widget build(BuildContext context) => Container(
+        padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+        decoration: BoxDecoration(
+          color: AppTheme.bg,
+          borderRadius: BorderRadius.circular(8),
+          border: Border.all(color: AppTheme.line),
+        ),
+        child: Text(
+          text,
+          style:
+              const TextStyle(fontSize: 11, color: AppTheme.textMuted),
+        ),
+      );
 }
 
 // ═══════════════════════════════════════════════════════════════

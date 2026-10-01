@@ -1,13 +1,21 @@
+/// [PhotoExif] 的规格说明（M2.1 / §5.3.1 规则 5 的输入质量）。
+///
+/// 核心主张：**EXIF 读不到绝不抛异常** —— 导入不能因为一张损坏的
+/// 照片失败；时间解析不出来就退化用文件修改时间，那是调用方的事。
+
+// 超时放宽到 2 分钟（库级注解 —— @Timeout 只能标 library/group/test，
+// 挂在 main() 上是 invalid_annotation_target）：全量测试时导出压测
+// （1000 张真打 ZIP）会把 CPU 吃满，本文件的用例被饿 30 秒就撞
+// flutter_test 默认超时 —— 2026-10-01 发版门禁就是挂在这一点上。
+@Timeout(Duration(minutes: 2))
+library;
+
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:g_tick_picture/data/fs/photo_exif.dart';
 import 'package:image/image.dart' as img;
 
-/// [PhotoExif] 的规格说明（M2.1 / §5.3.1 规则 5 的输入质量）。
-///
-/// 核心主张：**EXIF 读不到绝不抛异常** —— 导入不能因为一张损坏的
-/// 照片失败；时间解析不出来就退化用文件修改时间，那是调用方的事。
 void main() {
   late Directory tmp;
 
@@ -15,7 +23,19 @@ void main() {
     tmp = await Directory.systemTemp.createTemp('gt_exif_');
   });
   tearDown(() async {
-    if (tmp.existsSync()) await tmp.delete(recursive: true);
+    // 尽力而为的清理：Windows 上刚写完的文件可能仍被句柄/杀软索引
+    // 短暂占用（errno 32），立即删必报 PathAccessException ——
+    // 2026-10-01 发版 flaky 的根因。重试几轮，仍删不掉就放弃
+    // （留在 systemTemp 由系统回收，不值得为它红一次门禁）。
+    for (var i = 0; i < 5; i++) {
+      try {
+        if (!tmp.existsSync()) return;
+        await tmp.delete(recursive: true);
+        return;
+      } on FileSystemException {
+        await Future<void>.delayed(const Duration(milliseconds: 200));
+      }
+    }
   });
 
   /// 造一张带 EXIF 的 JPEG。

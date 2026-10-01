@@ -111,7 +111,7 @@ class _PhotoViewerPageState extends ConsumerState<PhotoViewerPage> {
         .deletePhoto(current.id);
 
     if (!mounted) return;
-    // 整理页的各流（待办 / 已指派 / 监装墙）靠 drift watch 自动刷新，
+    // 照片页的各流（组列表 / 监装墙）靠 drift watch 自动刷新，
     // 这里显式 invalidate 一次确保立刻重算，然后退回列表。
     ref.invalidate(openGroupsProvider(widget.projectId));
     ref.invalidate(assignedGroupsProvider(widget.projectId));

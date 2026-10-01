@@ -7,43 +7,35 @@ import 'package:go_router/go_router.dart';
 import '../../app/providers.dart';
 import '../../app/router.dart';
 import '../../app/theme.dart';
-import '../../domain/model/assigned_group.dart';
-import '../../domain/model/bulk_confirm_candidate.dart';
 import '../../domain/model/enums.dart';
 import '../../domain/model/open_group.dart';
 import '../../domain/model/project_summary.dart';
 import '../capture/import_actions.dart';
 import '../widgets/stage_progress.dart';
-import 'assign_sheet.dart';
-import 'gap_sheet.dart';
 import 'photo_viewer_page.dart';
 
 /// P3 · **照片**页（工作台底部导航第一项，2026-10-01 改名 + 合并采集）。
 ///
 /// ═══════════════════════════════════════════════════════════════
-/// 这一页现在同时管两件事：**往里加照片** 和 **把照片对上货品**。
+/// 这一页只管一件事：**把照片按「部类 → 箱号 → 组」摆好，然后交出去。**
 /// ═══════════════════════════════════════════════════════════════
 /// 2026-10-01 之前：拍照在「采集」Tab、对货品在「整理」Tab。问题是
 /// 「采集」Tab 里**只有一个**进相机的按钮 —— 为一个按钮占一条底部导航位
-/// 是纯浪费；而真正干活的「整理」页却拿不到相机，拍完还得先切 Tab。
-/// 现在合成一页，顶部常驻「拍照入库 / 相册导入」，下面是待处理与已指派。
+/// 是纯浪费。现在合成一页，顶部常驻「拍照入库 / 相册导入」。
 ///
 /// 相机本身**保留为独立全屏路由**（见 [_openCamera]）：取景必须占满整屏，
 /// 内嵌到列表上方只剩半屏，且相机生命周期会和列表刷新互相牵扯。
 ///
-/// 只显示剩下的：确认过的组从待办流消失，列表只会越来越短。
-/// 进页自动补一轮分组（幂等）——「现场随手清一段」回来，
-/// 新拍的照片已经在等着了，不需要任何手动刷新动作。
+/// 【指派已下线 · 2026-10-01】老板拍板「指派货品没用」，UI 层整条链路
+/// 一并拆除：卡片上的「指派货品」按钮、指派面板、「已指派」页签、
+/// 「一键确认」入口、「清单缺口」面板。
+/// 照片从此**不与货品关联** —— 组织维度只剩「部类 / 箱号 / 组」。
+/// AssignService 与 assignments、items 表**刻意保留**：
+///   ① 已交付过的项目留痕不能抹；② 日后要接回来不必重建 schema。
 ///
-/// 说明：OCR 建议功能已按老板 2026-09-29 决定移除（识别从未成功过），
-/// 归属改回纯手动指派；识别引擎 / 管道代码保留在 domain/ocr、domain/suggest，
-/// 日后要恢复只需重新接回入口。
-///
-/// P4 · 真机反馈（2026-09-24）新增「已指派」页签：v3.1「只显示缺口」
-/// 让已确认的组从待办流消失是对的（列表越干越短），但副作用是
-/// 指派错了的人**找不到那组照片在哪** —— 真机原话：
-/// 「在整理时，无法看到已经指派的照片，导致无法修改」。
-/// 修法是并行的第二条流（见 AssignedGroup），不动待办流的语义。
+/// 顶部高度是硬约束（老板 2026-10-01：「选项卡太多，分组空间不足」）：
+/// 常态只占「部类 Tab + 拍照条 + 一行状态」三段 ≈ 110px，
+/// 覆盖率 / 缺口那些装饰条全部撤掉。
 class OrganizePage extends ConsumerStatefulWidget {
   const OrganizePage({
     super.key,
@@ -62,14 +54,14 @@ class _OrganizePageState extends ConsumerState<OrganizePage> {
   bool _mergeMode = false;
   final _picked = <String>{};
 
-  /// 当前页签：0 = 待处理（默认，保持"只看缺口"），1 = 已指派。
-  int _viewIndex = 0;
-
   /// 当前部类：0 = 预检（默认），1 = 监装（老板 2026-09-27 拍板）。
   ///
-  /// 与 [_viewIndex] 是两层：部类回答"这批照片是什么"，页签回答
-  /// "预检这一段还剩什么没干"。监装没有待处理/已指派之分 ——
-  /// 它不与清单对应，也就没有"待办"。
+  /// 部类回答"这批照片是什么"：预检是货品，监装是装柜过程。
+  /// 监装不与清单对应，也不分箱 —— 它就是一张照片墙。
+  ///
+  /// 【曾是两层】这里原先还有一个「待处理 / 已指派」页签开关，
+  /// 2026-10-01 随指派下线一起删掉：照片不再"指派完成就从列表消失"，
+  /// 列表就是全部组，一眼看到底。
   int _sectionIndex = 0;
 
   @override
@@ -146,57 +138,6 @@ class _OrganizePageState extends ConsumerState<OrganizePage> {
         _picked.add(groupId);
       }
     });
-  }
-
-  Future<void> _assign(OpenGroup g) async {
-    await showAssignSheet(context, g, projectId: widget.projectId);
-  }
-
-  /// 一键确认高置信（§5.4 S3）：先弹可复核列表，人看完再执行。
-  Future<void> _bulkConfirm() async {
-    final messenger = ScaffoldMessenger.of(context);
-    final projectId = widget.projectId;
-
-    // 现算一份最新预览（provider 快照可能落后于刚完成的确认）。
-    final List<BulkConfirmCandidate> list;
-    try {
-      list = await ref.read(bulkConfirmPreviewProvider(projectId).future);
-    } catch (e) {
-      messenger.showSnackBar(SnackBar(content: Text('预览失败：$e')));
-      return;
-    }
-    if (!mounted) return;
-    if (list.isEmpty) {
-      messenger.showSnackBar(
-        const SnackBar(content: Text('目前没有可以一键确认的建议')),
-      );
-      return;
-    }
-
-    final confirmed = await showDialog<bool>(
-      context: context,
-      builder: (_) => _BulkConfirmDialog(candidates: list),
-    );
-    if (confirmed != true || !mounted) return;
-
-    final after = ScaffoldMessenger.of(context);
-    try {
-      final n = await ref
-          .read(assignServiceProvider)
-          .bulkConfirmHighConfidence(projectId);
-      after.showSnackBar(
-        SnackBar(content: Text('已批量确认 $n 组 —— 每一组都有决策记录可查')),
-      );
-    } on StateError {
-      after.showSnackBar(
-        const SnackBar(content: Text('部分货品刚被占用，未全部确认 —— 稍后刷新再看')),
-      );
-    } catch (e) {
-      after.showSnackBar(SnackBar(content: Text('批量确认失败：$e')));
-    } finally {
-      // 预览是 autoDispose 快照，执行后必须失效重算
-      ref.invalidate(bulkConfirmPreviewProvider(projectId));
-    }
   }
 
   /// 把一张照片移出组（长按缩略图）。它会落进新的独立组，仍在待办流里。
@@ -346,11 +287,8 @@ class _OrganizePageState extends ConsumerState<OrganizePage> {
   /// 给一个**待处理**组补照片：从相册选，或现场补拍。
   ///
   /// 两条路殊途同归：照片先照常入库（source=album 批次 / 相机批次），
-  /// 再由 [OrganizeRepository.attachPhotosToGroup] 挂进目标组 ——
+  /// 由 [OrganizeRepository.attachPhotosToGroup] 挂进目标组 ——
   /// 挂组是移动语义，即便自动分组抢先收走了照片也能搬回来。
-  ///
-  /// 只在待处理视图提供入口：已指派组不再收人（confirmGroup 按组回填
-  /// 照片 itemId，事后加进来的照片会漏出交付计划），要补先撤销归属。
   /// 打开全屏相机拍照入库（2026-10-01：采集 Tab 下线后的入口）。
   ///
   /// 相机**保留为独立全屏路由**而不是内嵌在本页：取景必须占满整屏 ——
@@ -437,68 +375,6 @@ class _OrganizePageState extends ConsumerState<OrganizePage> {
         duration: const Duration(seconds: 4),
       ));
     }
-  }
-
-  // ── 已指派视图（P4 · 真机反馈修复）──────────────────────────
-
-  /// 撤销一组的归属。确认弹窗是刻意的：撤销会把整组照片从
-  /// "已完成"退回"待处理"，误触一次就要重新指派一遍。
-  ///
-  /// 写入口仍然是 AssignService.revokeGroup（决策记录只吊销不删除，
-  /// "谁在什么时候改过什么"永远查得到 —— 架构规则 3）。
-  Future<void> _revoke(AssignedGroup g) async {
-    final ok = await showDialog<bool>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('撤销这组归属？'),
-        content: Text(
-          '第 ${g.seq} 组（${g.photoCount} 张）目前指派给 '
-          '「${g.itemCode}」。\n\n撤销后这组照片回到待处理列表，'
-          '可以重新指派。撤销记录会留痕，随时可查。',
-          style: const TextStyle(fontSize: 13.5, height: 1.6),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.of(ctx).pop(false),
-            child: const Text('取消'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.of(ctx).pop(true),
-            style: FilledButton.styleFrom(backgroundColor: AppTheme.accent),
-            child: const Text('撤销归属'),
-          ),
-        ],
-      ),
-    );
-    if (ok != true || !mounted) return;
-
-    final messenger = ScaffoldMessenger.of(context);
-    try {
-      await ref.read(assignServiceProvider).revokeGroup(g.groupId);
-      messenger.showSnackBar(
-        SnackBar(content: Text('已撤销 → ${g.itemCode}（回到待处理）')),
-      );
-    } catch (e) {
-      messenger.showSnackBar(SnackBar(content: Text('撤销失败：$e')));
-    }
-  }
-
-  /// 改派 = 撤销 + 立即打开指派面板。
-  ///
-  /// 两步合一步的原因：用户在已指派视图里点"改派"时意图已经明确
-  /// （这组指错了），让他"先撤销、再找到那组、再点指派"是三步冤枉路。
-  Future<void> _reassign(AssignedGroup g) async {
-    final messenger = ScaffoldMessenger.of(context);
-    try {
-      await ref.read(assignServiceProvider).revokeGroup(g.groupId);
-    } catch (e) {
-      messenger.showSnackBar(SnackBar(content: Text('撤销失败：$e')));
-      return;
-    }
-    if (!mounted) return;
-    // 撤销成功后组已回到待办流 —— 用纯展示的 OpenGroup 打开指派面板
-    //（面板只需要 groupId 和照片数，见 toOpenGroup 的注释）。
-    await showAssignSheet(context, g.toOpenGroup(), projectId: widget.projectId);
   }
 
   /// 拖拽合并（P4 诉求 2）：把 [draggedGroupId] 并进 [targetGroupId]。
@@ -668,31 +544,30 @@ class _OrganizePageState extends ConsumerState<OrganizePage> {
   @override
   Widget build(BuildContext context) {
     final groups = ref.watch(openGroupsProvider(widget.projectId));
-    final assigned = ref.watch(assignedGroupsProvider(widget.projectId));
-    final assignedCount = assigned.valueOrNull?.length ?? 0;
-    final bulk = ref.watch(bulkConfirmPreviewProvider(widget.projectId));
-    final bulkCount = bulk.valueOrNull?.length ?? 0;
     final s = widget.summary;
-    final isAssignedView = _viewIndex == 1;
+
+    // 状态条用的三个数**直接从列表算**，不再另开流。
+    // 指派下线后已没有"正视组/把组从列表移走"这回事 ——
+    // 列表就是全部，count 即真相（不用 summary 里的 groupPending 兜底了）。
+    final list = groups.valueOrNull ?? const <OpenGroup>[];
+    final photoCount =
+        list.fold<int>(0, (sum, g) => sum + g.photos.length);
+    final cartonCount = list
+        .where((g) => (g.carton ?? '').trim().isNotEmpty)
+        .length;
 
     return Column(
       children: [
-        Row(
-          children: [
-            Expanded(
-              child: _PartSwitch(
-                index: _sectionIndex,
-                onChanged: (i) => setState(() {
-                  _sectionIndex = i;
-                  if (_mergeMode) _exitMergeMode();
-                }),
-              ),
-            ),
-          ],
+        // ── ① 部类切换（预检 / 监装）──
+        _PartSwitch(
+          index: _sectionIndex,
+          onChanged: (i) => setState(() {
+            _sectionIndex = i;
+            if (_mergeMode) _exitMergeMode();
+          }),
         ),
 
-        // ── 主行动条：拍照入库 + 相册导入 ──
-        // 2026-10-01：采集 Tab 下线，拍照入口并进本页。
+        // ── ② 主行动条 / 监装提示 ──
         // 拍照是这一页最高频的动作，给最显眼的位置（实心 + 占 3/5 宽）；
         // 相册导入是补漏手段，次级样式。
         //
@@ -758,115 +633,80 @@ class _OrganizePageState extends ConsumerState<OrganizePage> {
             ),
           )
         else ...[
-        _CoverageHeader(
-          projectId: widget.projectId,
-          summary: s,
-          mergeMode: _mergeMode,
-          onToggleMerge: _mergeMode ? _exitMergeMode : _enterMergeMode,
-          viewIndex: _viewIndex,
-          onViewChanged: (i) => setState(() {
-            _viewIndex = i;
-            // 切页签 = 换一种工作模式，合并模式只在待处理里有意义
-            if (_mergeMode) _exitMergeMode();
-          }),
-          assignedCount: assignedCount,
-        ),
-        if (!isAssignedView)
-          ...[
-            // ── 一键确认入口（§5.4 S3：有可确认的组才出现）──
-            if (!_mergeMode && bulkCount > 0)
-              Padding(
-                padding: const EdgeInsets.fromLTRB(12, 8, 12, 0),
-                child: SizedBox(
-                  width: double.infinity,
-                  height: 44,
-                  child: FilledButton.tonalIcon(
-                    onPressed: _bulkConfirm,
-                    style: FilledButton.styleFrom(
-                      backgroundColor: AppTheme.green.withValues(alpha: 0.13),
-                      foregroundColor: AppTheme.green,
-                    ),
-                    icon: const Icon(Icons.done_all, size: 18),
-                    label: Text('一键确认 $bulkCount 组高置信建议'),
+          // ── ③ 一行状态：组数 · 张数 · 已分箱 + 合并入口 ──
+          // 取代原先的 _CoverageHeader（约 130px：页签 + 覆盖率标题 +
+          // 百分比 + 进度条 + 缺口行 + 提示文字）。指派下线后那些都没有
+          // 意义了 —— 这里只留人真正要看的三个数，一行 34px 收工。
+          _StatusStrip(
+            groupCount: list.length,
+            photoCount: photoCount,
+            cartonCount: cartonCount,
+            mergeMode: _mergeMode,
+            onToggleMerge: _mergeMode ? _exitMergeMode : _enterMergeMode,
+          ),
+          Expanded(
+            child: RefreshIndicator(
+                // P4 · 诉求 3 的手动兜底：万一自动补组因为某些原因没跟上，
+                // 下拉一下就能强制补一轮分组 + 重读待办流。
+                // 自动路径已由 openGroupsProvider 负责，这是"人的手指"这一层保险。
+                onRefresh: _manualRefresh,
+                child: groups.when(
+                  loading: () =>
+                      const Center(child: CircularProgressIndicator()),
+                  error: (e, st) => StageEmptyState(
+                    icon: Icons.error_outline,
+                    title: '组读取失败',
+                    hint: '$e',
                   ),
+                  data: (list) {
+                    if (list.isEmpty) {
+                      // 空态也要能下拉 —— 用 AlwaysScrollable 让它可滚动
+                      return ListView(
+                        physics: const AlwaysScrollableScrollPhysics(),
+                        children: [
+                          SizedBox(
+                            height: MediaQuery.of(context).size.height * 0.5,
+                            child: _AllDoneCard(summary: s),
+                          ),
+                        ],
+                      );
+                    }
+                    return ListView.builder(
+                      physics: const AlwaysScrollableScrollPhysics(),
+                      padding: const EdgeInsets.fromLTRB(12, 8, 12, 24),
+                      itemCount: list.length,
+                      itemBuilder: (_, i) {
+                        final g = list[i];
+                        return _GroupCard(
+                          group: g,
+                          mergeMode: _mergeMode,
+                          picked: _picked.contains(g.groupId),
+                          onPick: () => _togglePick(g.groupId),
+                          onAddPhotos: () => _addPhotosToGroup(g),
+                          onMoveOut: (photoId) => _moveOut(photoId),
+                          onOpenPhoto: (index) => _openViewer(g, index),
+                          onSetCarton: () => _setCarton(g),
+                          onMarkSupervision: () =>
+                              _markSupervision(g.groupId, g.seq),
+                          onDeletePhoto: (photoId) => _deletePhoto(photoId),
+                          onDeleteGroup: () =>
+                              _deleteGroup(g.groupId, g.seq),
+                          // 拖拽合并：拖到本卡片上就并入本组。
+                          // 合并模式下禁用（那时用的是"勾选 + 合并按钮"这套）。
+                          onDroppedOn:
+                              _mergeMode ? null : (draggedId) => _mergeByDrag(
+                                    draggedGroupId: draggedId,
+                                    targetGroupId: g.groupId,
+                                    allGroups: list,
+                                  ),
+                        );
+                      },
+                    );
+                  },
                 ),
               ),
-          ],
-        Expanded(
-          child: isAssignedView
-              ? _AssignedListView(
-                  projectId: widget.projectId,
-                  onRevoke: _revoke,
-                  onReassign: _reassign,
-                  onOpenPhoto: (g, index) =>
-                      _openViewer(g.toOpenGroup(), index),
-                  onDeleteGroup: (g) => _deleteGroup(g.groupId, g.seq),
-                  onDeletePhoto: (g, id) => _deletePhoto(id),
-                )
-              : RefreshIndicator(
-                  // P4 · 诉求 3 的手动兜底：万一自动补组因为某些原因没跟上，
-                  // 下拉一下就能强制补一轮分组 + 重读待办流。
-                  // 自动路径已由 openGroupsProvider 负责，这是"人的手指"这一层保险。
-                  onRefresh: _manualRefresh,
-                  child: groups.when(
-                    loading: () =>
-                        const Center(child: CircularProgressIndicator()),
-                    error: (e, st) => StageEmptyState(
-                      icon: Icons.error_outline,
-                      title: '待处理组读取失败',
-                      hint: '$e',
-                    ),
-                    data: (list) {
-                      if (list.isEmpty) {
-                        // 空态也要能下拉 —— 用 AlwaysScrollable 让它可滚动
-                        return ListView(
-                          physics: const AlwaysScrollableScrollPhysics(),
-                          children: [
-                            SizedBox(
-                              height:
-                                  MediaQuery.of(context).size.height * 0.5,
-                              child: _AllDoneCard(summary: s),
-                            ),
-                          ],
-                        );
-                      }
-                      return ListView.builder(
-                        physics: const AlwaysScrollableScrollPhysics(),
-                        padding: const EdgeInsets.fromLTRB(12, 8, 12, 24),
-                        itemCount: list.length,
-                        itemBuilder: (_, i) {
-                          final g = list[i];
-                          return _GroupCard(
-                            group: g,
-                            mergeMode: _mergeMode,
-                            picked: _picked.contains(g.groupId),
-                            onPick: () => _togglePick(g.groupId),
-                            onAssign: () => _assign(g),
-                            onAddPhotos: () => _addPhotosToGroup(g),
-                            onMoveOut: (photoId) => _moveOut(photoId),
-                            onOpenPhoto: (index) => _openViewer(g, index),
-                            onSetCarton: () => _setCarton(g),
-                            onMarkSupervision: () =>
-                                _markSupervision(g.groupId, g.seq),
-                            onDeletePhoto: (photoId) => _deletePhoto(photoId),
-                            onDeleteGroup: () =>
-                                _deleteGroup(g.groupId, g.seq),
-                            // 拖拽合并：拖到本卡片上就并入本组。
-                            // 合并模式下禁用（那时用的是"勾选 + 合并按钮"这套）。
-                            onDroppedOn:
-                                _mergeMode ? null : (draggedId) => _mergeByDrag(
-                                      draggedGroupId: draggedId,
-                                      targetGroupId: g.groupId,
-                                      allGroups: list,
-                                    ),
-                          );
-                        },
-                      );
-                    },
-                  ),
-                ),
-        ),
-        if (!isAssignedView && _mergeMode)
+            ),
+        if (_mergeMode)
           _MergeBar(
             pickedCount: _picked.length,
             onMerge: _merge,
@@ -877,195 +717,101 @@ class _OrganizePageState extends ConsumerState<OrganizePage> {
   }
 }
 
-// ═══════════════════════════════════════════════════════════════
-// 覆盖率仪表（§5.4 S5 —— 达标线看这里，缺口不阻塞交付）
-// ═══════════════════════════════════════════════════════════════
 
-class _CoverageHeader extends StatelessWidget {
-  const _CoverageHeader({
-    required this.projectId,
-    required this.summary,
+// ═══════════════════════════════════════════════════════════════
+// 一行状态条（2026-10-01 取代 _CoverageHeader）
+// ═══════════════════════════════════════════════════════════════
+//
+// 指派下线后，「清单覆盖率 / 已指派 / 清单缺口」这条挂 `itemId` 的装饰链
+// 整个失效 —— 没有写 itemId 的路径了，`itemDone` 永远停在 0，
+// 覆盖率会恒显示 0%，留着就是骗人。
+//
+// 照片现在的组织维度只剩「部类 → 箱号 → 组」，状态条也就只回答这三件事：
+// 几组、几张、几个指定了箱号。
+//
+// 高度是硬指标（老板 2026-10-01「选项卡太多，分组空间不足」）：34px 封顶，
+// 合并入口作为文字按钮并进同一行，不再单独占一行。
+class _StatusStrip extends StatelessWidget {
+  const _StatusStrip({
+    required this.groupCount,
+    required this.photoCount,
+    required this.cartonCount,
     required this.mergeMode,
     required this.onToggleMerge,
-    required this.viewIndex,
-    required this.onViewChanged,
-    this.assignedCount = 0,
   });
 
-  /// 打开清单缺口面板用（2026-10-01 概览 Tab 下线后搬来的那块）。
-  final String projectId;
-
-  final ProjectSummary summary;
+  final int groupCount;
+  final int photoCount;
+  final int cartonCount;
   final bool mergeMode;
   final VoidCallback onToggleMerge;
 
-  /// 当前页签（0 = 待处理，1 = 已指派）。
-  final int viewIndex;
-
-  /// 页签切换回调。
-  final ValueChanged<int> onViewChanged;
-
-  /// 已指派组数（页签上的计数）。
-  final int assignedCount;
-
   @override
   Widget build(BuildContext context) {
-    final s = summary;
+    final allCartoned = groupCount > 0 && cartonCount == groupCount;
 
-    return Container(
-      color: AppTheme.card,
-      padding: const EdgeInsets.fromLTRB(14, 10, 14, 10),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          // ── 页签：待处理 / 已指派（P4 · 真机反馈）──
-          // 已指派的组在待办流里不可见是"只看缺口"的设计，但人必须
-          // 有地方能看到并修改它们 —— 这个页签就是那个地方。
-          SizedBox(
-            height: 34,
-            child: SegmentedButton<int>(
-              segments: [
-                ButtonSegment(
-                  value: 0,
-                  icon: const Icon(Icons.inbox_outlined, size: 15),
-                  label: Text('待处理 ${s.groupPending} 组',
-                      style: const TextStyle(fontSize: 12.5)),
-                ),
-                ButtonSegment(
-                  value: 1,
-                  icon: const Icon(Icons.task_alt, size: 15),
-                  label: Text('已指派 $assignedCount 组',
-                      style: const TextStyle(fontSize: 12.5)),
-                ),
-              ],
-              selected: {viewIndex},
-              onSelectionChanged: (sel) => onViewChanged(sel.first),
-              style: ButtonStyle(
-                visualDensity: VisualDensity.compact,
-                side: WidgetStatePropertyAll(
-                  BorderSide(color: AppTheme.line.withValues(alpha: 0.8)),
-                ),
-                backgroundColor: WidgetStateProperty.resolveWith((states) =>
-                    states.contains(WidgetState.selected)
-                        ? AppTheme.accent.withValues(alpha: 0.13)
-                        : AppTheme.bg),
+    return SizedBox(
+      height: 34,
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 12),
+        child: Row(
+          children: [
+            Text(
+              '$groupCount 组',
+              style: const TextStyle(
+                fontSize: 12.5,
+                fontWeight: FontWeight.w700,
+                color: AppTheme.navy,
               ),
-              showSelectedIcon: false,
             ),
-          ),
-          const SizedBox(height: 8),
-          Row(
-            children: [
-              const Text(
-                '清单覆盖率',
+            const _Dot(),
+            Text('$photoCount 张',
+                style:
+                    const TextStyle(fontSize: 12.5, color: AppTheme.textMain)),
+            if (groupCount > 0) ...[
+              const _Dot(),
+              Text(
+                allCartoned ? '已全部分箱' : '已分箱 $cartonCount',
                 style: TextStyle(
-                  fontSize: 13,
-                  fontWeight: FontWeight.w700,
-                  color: AppTheme.navy,
+                  fontSize: 12.5,
+                  color: allCartoned ? AppTheme.green : AppTheme.amber,
                 ),
               ),
-              const SizedBox(width: 6),
-              const Tooltip(
-                message: '已有照片的货品 ÷ 清单货品。\n'
-                    '业务验收线 80%：缺口不阻塞交付。',
-                child: Icon(Icons.info_outline,
-                    size: 14, color: AppTheme.textMuted),
-              ),
-              const Spacer(),
-              if (s.itemTotal > 0) ...[
-                Text(
-                  '${((s.itemDone / s.itemTotal) * 100).toStringAsFixed(0)}%',
-                  style: TextStyle(
-                    fontSize: 15,
-                    fontWeight: FontWeight.w800,
-                    color: s.organizeProgress >= 0.8
-                        ? AppTheme.green
-                        : AppTheme.amber,
-                  ),
-                ),
-                const SizedBox(width: 8),
-                Text(
-                  '${s.itemDone}/${s.itemTotal} 件',
-                  style: const TextStyle(
-                      fontSize: 12, color: AppTheme.textMuted),
-                ),
-              ],
-              const SizedBox(width: 10),
-              // 合并只在待处理页签有意义（已指派组被架构禁止合并 ——
-              // 那会绕过决策记录），页签切走时入口一并收起。
-              // （分组方式设置入口已随「按时序分组」一起移除 ——
-              //  2026-09-29 拍板：一批一组，规则不再可配。）
-              if (viewIndex == 0)
-                TextButton.icon(
-                  onPressed: onToggleMerge,
-                  style: TextButton.styleFrom(
-                    padding: const EdgeInsets.symmetric(
-                        horizontal: 9, vertical: 4),
-                    minimumSize: Size.zero,
-                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                  ),
-                  icon: Icon(
-                    mergeMode ? Icons.close : Icons.merge,
-                    size: 16,
-                  ),
-                  label: Text(mergeMode ? '退出合并' : '合并',
-                      style: const TextStyle(fontSize: 12.5)),
-                ),
             ],
-          ),
-          if (s.itemTotal > 0) ...[
-            const SizedBox(height: 6),
-            ClipRRect(
-              borderRadius: BorderRadius.circular(4),
-              child: LinearProgressIndicator(
-                value: (s.itemDone / s.itemTotal).clamp(0.0, 1.0),
-                minHeight: 5,
-                backgroundColor: AppTheme.bg,
-                color: (s.itemDone / s.itemTotal) >= 0.8
-                    ? AppTheme.green
-                    : AppTheme.amber,
+            const Spacer(),
+            // 合并 / 退出合并。低频但必须有个固定落点 ——
+            // 长按拖拽也能合并，但那招要"发现"才用得上。
+            TextButton.icon(
+              onPressed: onToggleMerge,
+              style: TextButton.styleFrom(
+                padding: const EdgeInsets.symmetric(horizontal: 8),
+                minimumSize: Size.zero,
+                tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                foregroundColor:
+                    mergeMode ? AppTheme.accent : AppTheme.textMuted,
+              ),
+              icon: Icon(mergeMode ? Icons.close : Icons.merge, size: 15),
+              label: Text(
+                mergeMode ? '退出合并' : '合并',
+                style: const TextStyle(fontSize: 12.5),
               ),
             ),
           ],
-          const SizedBox(height: 5),
-          // ── 这一行可点 → 打开「清单缺口」面板 ──
-          // 概览 Tab 下线时，整页只有这块被留下（它是唯一能可靠回答
-          // "漏拍了哪件"的地方），并且出口直接是补拍，而不是看一眼就完。
-          GestureDetector(
-            behavior: HitTestBehavior.opaque,
-            onTap: s.itemTotal == 0
-                ? null
-                : () => showGapSheet(context, projectId: projectId),
-            child: Row(
-              children: [
-                Expanded(
-                  child: Text(
-                    s.itemTotal == 0
-                        ? '尚未导入清单 —— 也可以先整理，清单随时能补。'
-                        : '待处理 ${s.groupPending} 组 · 缺口 ${s.itemGap} 件'
-                            '（不阻塞交付 · 点这里看漏了哪件）',
-                    style: const TextStyle(
-                        fontSize: 11.5, color: AppTheme.textMuted),
-                  ),
-                ),
-                if (s.itemTotal > 0) ...[
-                  const SizedBox(width: 3),
-                  const Icon(Icons.chevron_right,
-                      size: 14, color: AppTheme.textMuted),
-                ],
-              ],
-            ),
-          ),
-          // 教一次就够了：长按卡片拖到另一张卡片上就能合并
-          const SizedBox(height: 2),
-          const Text(
-            '小提示：点照片看大图 · 长按卡片拖到另一张卡片上可合并',
-            style: TextStyle(fontSize: 11, color: AppTheme.textMuted),
-          ),
-        ],
+        ),
       ),
     );
   }
+}
+
+class _Dot extends StatelessWidget {
+  const _Dot();
+
+  @override
+  Widget build(BuildContext context) => const Padding(
+        padding: EdgeInsets.symmetric(horizontal: 6),
+        child: Text('·',
+            style: TextStyle(fontSize: 12.5, color: AppTheme.textMuted)),
+      );
 }
 
 // ═══════════════════════════════════════════════════════════════
@@ -1078,7 +824,6 @@ class _GroupCard extends StatelessWidget {
     required this.mergeMode,
     required this.picked,
     required this.onPick,
-    required this.onAssign,
     required this.onAddPhotos,
     required this.onMoveOut,
     required this.onOpenPhoto,
@@ -1093,9 +838,11 @@ class _GroupCard extends StatelessWidget {
   final bool mergeMode;
   final bool picked;
   final VoidCallback onPick;
-  final VoidCallback onAssign;
 
-  /// 「添加照片」—— 给本组补拍 / 补导（2026-09-30）。
+  /// 「补充照片」—— 给本组补拍 / 补导。
+  ///
+  /// 【2026-10-01】原「添加照片」。指派按钮取消后它独占次按钮整行，
+  /// 措辞改成"补充"更贴它的实际用途：往已有的一组里补几张。
   final VoidCallback onAddPhotos;
 
   final void Function(String photoId) onMoveOut;
@@ -1260,8 +1007,7 @@ class _GroupCard extends StatelessWidget {
                   },
                 ),
               ),
-              // 建议层已随 OCR 功能一并关闭（2026-09-29：OCR 识别从未成功过，
-              // 老板决定去掉）。归属改回纯手动指派，整理流程不受影响。
+              // （建议层 / 一键确认已随 OCR 与指派一并下线，2026-10-01。）
               const SizedBox(height: 9),
                 // ── 第一主按钮：指定箱号（2026-09-29 老板拍板）──
                 // 箱号是每组的主要操作，从角标 chip 升级为卡片第一主按钮。
@@ -1284,32 +1030,11 @@ class _GroupCard extends StatelessWidget {
                   ),
                 ),
                 const SizedBox(height: 6),
-                // ── 次按钮行（2026-09-30 弱化）：指派 + 添加照片 ──
-                // 指派货品从整行主按钮降为半宽描边按钮（老板 09-30：
-                // 不是常用功能），腾出的位置给「添加照片」—— 组内补拍
-                // / 补导是更高频的整理动作。
+                // ── 次按钮行 ──
+                // 2026-10-01：指派下线后这行只剩「添加照片」，两个半宽按钮
+                // 变成孤零零一个半宽 —— 索性让它占满整行，卡片也矮了一截。
                 Row(
                   children: [
-                    Expanded(
-                      child: SizedBox(
-                        height: 36,
-                        child: OutlinedButton.icon(
-                          onPressed: onAssign,
-                          style: OutlinedButton.styleFrom(
-                            foregroundColor: AppTheme.accent,
-                            side: BorderSide(
-                              color: AppTheme.accent.withValues(alpha: 0.4),
-                            ),
-                            padding: const EdgeInsets.symmetric(horizontal: 6),
-                          ),
-                          icon: const Icon(Icons.assignment_turned_in,
-                              size: 15),
-                          label: const Text('指派货品',
-                              style: TextStyle(fontSize: 12)),
-                        ),
-                      ),
-                    ),
-                    const SizedBox(width: 8),
                     Expanded(
                       child: SizedBox(
                         height: 36,
@@ -1324,7 +1049,7 @@ class _GroupCard extends StatelessWidget {
                           ),
                           icon: const Icon(Icons.add_photo_alternate_outlined,
                               size: 15),
-                          label: const Text('添加照片',
+                          label: const Text('补充照片',
                               style: TextStyle(fontSize: 12)),
                         ),
                       ),
@@ -1465,614 +1190,7 @@ class _DragFeedback extends StatelessWidget {
 }
 
 // ═══════════════════════════════════════════════════════════════
-// 已指派视图（P4 · 真机反馈修复：「无法看到已经指派的照片」）
-// ═══════════════════════════════════════════════════════════════
-
-/// 已指派列表：自己的流（[assignedGroupsProvider]）、自己的卡片。
-///
-/// 与待处理列表**共用缩略图组件与全屏查看页**，但动作完全不同：
-/// 待处理是"确认建议 / 手动指派"，这里是"撤销 / 改派"。
-/// 动作回调由页面 State 提供（撤销/改派都走 AssignService，
-/// UI 不写库 —— 架构规则 3），本组件只管数据流与展示。
-class _AssignedListView extends ConsumerWidget {
-  const _AssignedListView({
-    required this.projectId,
-    required this.onRevoke,
-    required this.onReassign,
-    required this.onOpenPhoto,
-    required this.onDeleteGroup,
-    required this.onDeletePhoto,
-  });
-
-  final String projectId;
-
-  /// 撤销归属（页面 State 里的 AssignService 调用）。
-  final void Function(AssignedGroup group) onRevoke;
-
-  /// 改派 = 撤销 + 立即打开指派面板。
-  final void Function(AssignedGroup group) onReassign;
-
-  /// 全屏查看第 [index] 张。
-  final void Function(AssignedGroup group, int index) onOpenPhoto;
-
-  /// 删除整组（M7）。
-  final void Function(AssignedGroup group) onDeleteGroup;
-
-  /// 删除组内某张照片（M7）。
-  final void Function(AssignedGroup group, String photoId) onDeletePhoto;
-
-  // ── 箱号 / 部类在本类内部闭环 ────────────────────────────
-  // 它们不碰归属，不需要页面 State 里那套 AssignService 调用，
-  // 所以直接在这里调仓储即可 —— 少传两个回调，少一层间接。
-
-  Future<void> _setCarton(
-    BuildContext context,
-    WidgetRef ref,
-    AssignedGroup g,
-  ) async {
-    final result = await showModalBottomSheet<String>(
-      context: context,
-      isScrollControlled: true,
-      shape: const RoundedRectangleBorder(
-        borderRadius: BorderRadius.vertical(top: Radius.circular(14)),
-      ),
-      builder: (ctx) => _CartonSheet(
-        projectId: projectId,
-        current: g.carton,
-        photoCount: g.photoCount,
-      ),
-    );
-    if (result == null || !context.mounted) return;
-
-    final messenger = ScaffoldMessenger.of(context);
-    try {
-      await ref
-          .read(organizeRepositoryProvider)
-          .setGroupCarton(g.groupId, result);
-      ref.invalidate(cartonsProvider(projectId));
-      if (!context.mounted) return;
-      messenger.showSnackBar(
-        SnackBar(
-          content: Text(result.isEmpty ? '已清除箱号' : '已归入「$result」箱'),
-          duration: const Duration(seconds: 2),
-        ),
-      );
-    } catch (e) {
-      messenger.showSnackBar(SnackBar(content: Text('设置失败：$e')));
-    }
-  }
-
-  Future<void> _markSupervision(
-    BuildContext context,
-    WidgetRef ref,
-    AssignedGroup g,
-  ) async {
-    final ok = await showDialog<bool>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('标为监装照片？'),
-        content: Text(
-          '第 ${g.seq} 组（已指派给 ${g.itemCode}）会被移到「监装」：\n\n'
-          '· 交付时进「监装」文件夹，用原始文件名\n'
-          '· 不再参与箱号分组\n\n'
-          '标错了可以在监装页改回预检。',
-          style: const TextStyle(fontSize: 13.5, height: 1.6),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.of(ctx).pop(false),
-            child: const Text('取消'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.of(ctx).pop(true),
-            style: FilledButton.styleFrom(backgroundColor: AppTheme.accent),
-            child: const Text('标为监装'),
-          ),
-        ],
-      ),
-    );
-    if (ok != true || !context.mounted) return;
-
-    final messenger = ScaffoldMessenger.of(context);
-    try {
-      await ref
-          .read(organizeRepositoryProvider)
-          .setGroupCategory(g.groupId, PhotoCategory.supervision);
-      if (!context.mounted) return;
-      messenger.showSnackBar(
-        const SnackBar(content: Text('已标为监装 —— 在「监装」页可以看到')),
-      );
-    } catch (e) {
-      messenger.showSnackBar(SnackBar(content: Text('标记失败：$e')));
-    }
-  }
-
-  @override
-  Widget build(BuildContext context, WidgetRef ref) {
-    final assigned = ref.watch(assignedGroupsProvider(projectId));
-
-    return assigned.when(
-      loading: () => const Center(child: CircularProgressIndicator()),
-      error: (e, st) => StageEmptyState(
-        icon: Icons.error_outline,
-        title: '已指派列表读取失败',
-        hint: '$e',
-      ),
-      data: (list) {
-        if (list.isEmpty) {
-          return ListView(
-            physics: const AlwaysScrollableScrollPhysics(),
-            children: [
-              SizedBox(
-                height: MediaQuery.of(context).size.height * 0.5,
-                child: const StageEmptyState(
-                  icon: Icons.task_alt,
-                  title: '还没有已指派的组',
-                  hint: '在「待处理」页签确认或指派后，会出现在这里。\n'
-                      '指错了随时可以在这里撤销或改派。',
-                ),
-              ),
-            ],
-          );
-        }
-
-        // ── 按箱号分组（老板 2026-09-27 拍板）──
-        //
-        // ⚠️ 分箱依据已改为 **group.carton（人指定的箱号）**，
-        //    不再看清单里写的 containerSummary：老板明确要求
-        //    「分组时，由用户输入或指定箱号，不依赖货品清单」。
-        //    清单箱号列仍然导入、仍然出现在 manifest 里，但不参与分箱。
-        //
-        // 一组箱号都没指定时保持平铺 —— 不给"还没整理"制造一个
-        // 装着所有组的「未标箱号」段头。组内保持确认时间倒序。
-        final hasCarton = list.any((g) => (g.carton ?? '').trim().isNotEmpty);
-        if (!hasCarton) {
-          return _flatAssignedList(context, ref, list);
-        }
-
-        final byCarton = <String, List<AssignedGroup>>{};
-        for (final g in list) {
-          byCarton
-              .putIfAbsent((g.carton ?? '').trim(), () => [])
-              .add(g);
-        }
-        final keys = byCarton.keys.toList()
-          ..sort((a, b) {
-            if (a.isEmpty) return 1; // 未标箱号排最后
-            if (b.isEmpty) return -1;
-            return a.compareTo(b);
-          });
-        final entries = <_AssignedEntry>[];
-        for (final k in keys) {
-          entries.add(_AssignedEntry.header(k));
-          for (final g in byCarton[k]!) {
-            entries.add(_AssignedEntry.group(g));
-          }
-        }
-
-        return ListView.builder(
-          physics: const AlwaysScrollableScrollPhysics(),
-          padding: const EdgeInsets.fromLTRB(12, 8, 12, 24),
-          itemCount: entries.length,
-          itemBuilder: (_, i) {
-            final e = entries[i];
-            final header = e.headerLabel;
-            if (header != null) {
-              return _CartonSectionHeader(
-                label: header,
-                groupCount: byCarton[header]?.length ?? 0,
-              );
-            }
-            final g = e.group!;
-            return _AssignedGroupCard(
-              group: g,
-              onRevoke: () => onRevoke(g),
-              onReassign: () => onReassign(g),
-              onOpenPhoto: (index) => onOpenPhoto(g, index),
-              onSetCarton: () => _setCarton(context, ref, g),
-              onMarkSupervision: () => _markSupervision(context, ref, g),
-              onDeleteGroup: () => onDeleteGroup(g),
-              onDeletePhoto: (id) => onDeletePhoto(g, id),
-            );
-          },
-        );
-      },
-    );
-  }
-
-  /// 原平铺布局（一组箱号都没指定时走这里，行为与旧版一致）。
-  ///
-  /// [ref] 与 [context] 从 build 传进来：本类里 ref 拿不到（它是 build
-  /// 的参数），而 context 在**非 build 方法**里也没有 —— 闭包要用的东西
-  /// 必须显式带过来，不能指望作用域。
-  Widget _flatAssignedList(
-    BuildContext context,
-    WidgetRef ref,
-    List<AssignedGroup> list,
-  ) {
-    return ListView.builder(
-      physics: const AlwaysScrollableScrollPhysics(),
-      padding: const EdgeInsets.fromLTRB(12, 8, 12, 24),
-      itemCount: list.length,
-      itemBuilder: (_, i) {
-        final g = list[i];
-        return _AssignedGroupCard(
-          group: g,
-          onRevoke: () => onRevoke(g),
-          onReassign: () => onReassign(g),
-          onOpenPhoto: (index) => onOpenPhoto(g, index),
-          onSetCarton: () => _setCarton(context, ref, g),
-          onMarkSupervision: () => _markSupervision(context, ref, g),
-          onDeleteGroup: () => onDeleteGroup(g),
-          onDeletePhoto: (id) => onDeletePhoto(g, id),
-        );
-      },
-    );
-  }
-}
-
-/// 已指派列表的扁平化条目：段头（箱号）或组卡片。
-///
-/// ListView.builder 需要"下标 → widget"的一维映射，而分组视图是
-/// 二维的（箱号 → 组）—— 折平成条目流是最省事的可懒加载做法。
-class _AssignedEntry {
-  const _AssignedEntry.header(this.headerLabel) : group = null;
-  const _AssignedEntry.group(this.group) : headerLabel = null;
-
-  final String? headerLabel;
-  final AssignedGroup? group;
-}
-
-/// 箱号段头：蓝色小字 + 组数。「未标箱号」段头带区分性灰字。
-class _CartonSectionHeader extends StatelessWidget {
-  const _CartonSectionHeader({
-    required this.label,
-    required this.groupCount,
-  });
-
-  /// 箱号汇总（如「箱A、箱B」）；空串 = 未标箱号。
-  final String label;
-  final int groupCount;
-
-  @override
-  Widget build(BuildContext context) {
-    final noCarton = label.isEmpty;
-    return Padding(
-      padding: const EdgeInsets.only(top: 10, bottom: 8),
-      child: Row(
-        children: [
-          Icon(
-            noCarton ? Icons.help_outline : Icons.inventory_2_outlined,
-            size: 14,
-            color: noCarton ? AppTheme.textMuted : AppTheme.blue,
-          ),
-          const SizedBox(width: 5),
-          Text(
-            noCarton ? '未标箱号' : label,
-            style: TextStyle(
-              fontSize: 12.5,
-              fontWeight: FontWeight.w800,
-              color: noCarton ? AppTheme.textMuted : AppTheme.blue,
-            ),
-          ),
-          const SizedBox(width: 6),
-          Text(
-            '$groupCount 组',
-            style: const TextStyle(
-                fontSize: 11.5, color: AppTheme.textMuted),
-          ),
-        ],
-      ),
-    );
-  }
-}
-
-/// 一张已指派的组卡片。
-///
-/// 视觉约定：绿勾 + 货品编码做主标识（和待处理卡片的"待办"感区分开），
-/// 撤销是低强调的文字按钮、改派是tonal按钮 —— 撤销是少见的操作，
-/// 不该和主动作抢视觉权重。
-class _AssignedGroupCard extends StatelessWidget {
-  const _AssignedGroupCard({
-    required this.group,
-    required this.onRevoke,
-    required this.onReassign,
-    required this.onOpenPhoto,
-    required this.onSetCarton,
-    required this.onMarkSupervision,
-    required this.onDeleteGroup,
-    required this.onDeletePhoto,
-  });
-
-  final AssignedGroup group;
-  final VoidCallback onRevoke;
-  final VoidCallback onReassign;
-  final void Function(int index) onOpenPhoto;
-
-  /// 改这组照片的箱号（**用户指定**，与归属无关）。
-  final VoidCallback onSetCarton;
-
-  final VoidCallback onMarkSupervision;
-
-  /// 删除整组（卡片右上角菜单「删除整组」，M7）。
-  final VoidCallback onDeleteGroup;
-
-  /// 删除这一张照片（缩略图右上角删除按钮，M7）。
-  final void Function(String photoId) onDeletePhoto;
-
-  @override
-  Widget build(BuildContext context) {
-    final g = group;
-    final n = g.photoCount;
-    final confirmed = DateTime.fromMillisecondsSinceEpoch(g.confirmedAtMs);
-    final ch = confirmed.hour.toString().padLeft(2, '0');
-    final cm = confirmed.minute.toString().padLeft(2, '0');
-
-    return Padding(
-      padding: const EdgeInsets.only(bottom: 9),
-      child: Card(
-        margin: EdgeInsets.zero,
-        elevation: 0,
-        shape: RoundedRectangleBorder(
-          borderRadius: BorderRadius.circular(11),
-          side: const BorderSide(color: AppTheme.line),
-        ),
-        child: Padding(
-          padding: const EdgeInsets.all(11),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              // ── 头行：组号 + 张数 + 归属时刻 ──
-              Row(
-                children: [
-                  const Icon(Icons.check_circle,
-                      size: 17, color: AppTheme.green),
-                  const SizedBox(width: 7),
-                  Text(
-                    '第 ${g.seq} 组',
-                    style: const TextStyle(
-                      fontSize: 13.5,
-                      fontWeight: FontWeight.w700,
-                      color: AppTheme.navy,
-                    ),
-                  ),
-                  const SizedBox(width: 7),
-                  Text(
-                    '$n 张',
-                    style: const TextStyle(
-                        fontSize: 12, color: AppTheme.textMain),
-                  ),
-                  const Spacer(),
-                  Text(
-                    '$ch:$cm 指派',
-                    style: const TextStyle(
-                        fontSize: 12, color: AppTheme.textMuted),
-                  ),
-                  // 删除整组入口（M7）
-                  PopupMenuButton<String>(
-                    tooltip: '更多',
-                    icon: const Icon(Icons.more_vert, size: 18),
-                    padding: EdgeInsets.zero,
-                    constraints:
-                        const BoxConstraints(minWidth: 28, minHeight: 28),
-                    onSelected: (v) {
-                      if (v == 'delete') onDeleteGroup();
-                    },
-                    itemBuilder: (_) => [
-                      const PopupMenuItem(
-                        value: 'delete',
-                        child: Row(
-                          children: [
-                            Icon(Icons.delete_outline,
-                                size: 18, color: AppTheme.red),
-                            SizedBox(width: 8),
-                            Text('删除整组',
-                                style: TextStyle(color: AppTheme.red)),
-                          ],
-                        ),
-                      ),
-                    ],
-                  ),
-                ],
-              ),
-              const SizedBox(height: 9),
-              // ── 归属条：指给了谁（绿底，与建议条同一套视觉语言）──
-              Container(
-                width: double.infinity,
-                padding: const EdgeInsets.fromLTRB(10, 7, 10, 7),
-                decoration: BoxDecoration(
-                  color: AppTheme.green.withValues(alpha: 0.08),
-                  borderRadius: BorderRadius.circular(8),
-                  border:
-                      Border.all(color: AppTheme.green.withValues(alpha: 0.45)),
-                ),
-                child: Row(
-                  children: [
-                    const Icon(Icons.assignment_turned_in,
-                        size: 15, color: AppTheme.green),
-                    const SizedBox(width: 6),
-                    Flexible(
-                      child: Text(
-                        g.itemCode,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: const TextStyle(
-                          fontSize: 12.5,
-                          fontWeight: FontWeight.w800,
-                          color: AppTheme.green,
-                          fontFamily: 'monospace',
-                        ),
-                      ),
-                    ),
-                    if (g.itemName != null && g.itemName!.isNotEmpty) ...[
-                      const SizedBox(width: 5),
-                      Flexible(
-                        child: Text(
-                          g.itemName!,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: const TextStyle(
-                              fontSize: 11.5, color: AppTheme.textMain),
-                        ),
-                      ),
-                    ],
-                  ],
-                ),
-              ),
-              const SizedBox(height: 9),
-              // ── 缩略图行（只读缩略图；点开进全屏看原图）──
-              SizedBox(
-                height: 74,
-                child: ListView.separated(
-                  scrollDirection: Axis.horizontal,
-                  itemCount: n,
-                  separatorBuilder: (_, __) => const SizedBox(width: 7),
-                  itemBuilder: (_, i) => _GroupThumb(
-                    thumbPath: g.photos[i].thumbPath,
-                    onTap: () => onOpenPhoto(i),
-                    onDelete: () => onDeletePhoto(g.photos[i].id),
-                  ),
-                ),
-              ),
-              const SizedBox(height: 8),
-              // ── 箱号 / 部类 ──
-              // 已指派之后仍然能改：箱号与归属是两件事 ——
-              // 知道它是哪件货，不等于知道它该进哪个箱的文件夹。
-              Row(
-                children: [
-                  _CartonChip(carton: g.carton, onTap: onSetCarton),
-                  const Spacer(),
-                  TextButton.icon(
-                    onPressed: onMarkSupervision,
-                    style: TextButton.styleFrom(
-                      minimumSize: Size.zero,
-                      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                      padding: const EdgeInsets.symmetric(
-                          horizontal: 8, vertical: 4),
-                    ),
-                    icon: const Icon(Icons.local_shipping_outlined,
-                        size: 15, color: AppTheme.textMuted),
-                    label: const Text(
-                      '标为监装',
-                      style:
-                          TextStyle(fontSize: 12, color: AppTheme.textMuted),
-                    ),
-                  ),
-                ],
-              ),
-              const SizedBox(height: 4),
-              // ── 动作行 ──
-              Row(
-                children: [
-                  Expanded(
-                    child: SizedBox(
-                      height: 40,
-                      child: FilledButton.tonalIcon(
-                        onPressed: onReassign,
-                        style: FilledButton.styleFrom(
-                          backgroundColor:
-                              AppTheme.accent.withValues(alpha: 0.10),
-                          foregroundColor: AppTheme.accent,
-                        ),
-                        icon: const Icon(Icons.swap_horiz, size: 17),
-                        label:
-                            const Text('改派', style: TextStyle(fontSize: 13)),
-                      ),
-                    ),
-                  ),
-                  const SizedBox(width: 9),
-                  TextButton(
-                    onPressed: onRevoke,
-                    style: TextButton.styleFrom(
-                      minimumSize: Size.zero,
-                      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                      padding: const EdgeInsets.symmetric(horizontal: 10),
-                    ),
-                    child: const Text(
-                      '撤销归属',
-                      style: TextStyle(
-                          fontSize: 12.5, color: AppTheme.textMuted),
-                    ),
-                  ),
-                ],
-              ),
-            ],
-          ),
-        ),
-      ),
-    );
-  }
-}
-
-// ═══════════════════════════════════════════════════════════════
-// 一键确认 · 可复核弹窗（§5.4 S3：必须先给用户看，再执行）
-// ═══════════════════════════════════════════════════════════════
-
-class _BulkConfirmDialog extends StatelessWidget {
-  const _BulkConfirmDialog({required this.candidates});
-
-  final List<BulkConfirmCandidate> candidates;
-
-  @override
-  Widget build(BuildContext context) {
-    return AlertDialog(
-      title: Text('确认 ${candidates.length} 组归属'),
-      content: SizedBox(
-        width: double.maxFinite,
-        height: 320,
-        child: ListView.builder(
-          itemCount: candidates.length,
-          itemBuilder: (_, i) {
-            final c = candidates[i];
-            return ListTile(
-              dense: true,
-              contentPadding: EdgeInsets.zero,
-              leading: SizedBox(
-                width: 20,
-                child: Text(
-                  '${i + 1}',
-                  style: const TextStyle(
-                      fontSize: 13, color: AppTheme.textMuted),
-                ),
-              ),
-              title: Text(
-                c.name.isEmpty ? c.code : '${c.code} · ${c.name}',
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: const TextStyle(
-                    fontSize: 13.5, fontWeight: FontWeight.w700),
-              ),
-              subtitle: Text(
-                '${c.photoCount} 张照片 · 置信度 '
-                '${(c.confidence * 100).toStringAsFixed(0)}%',
-                style: const TextStyle(
-                    fontSize: 11.5, color: AppTheme.textMuted),
-              ),
-              trailing: const Icon(Icons.check,
-                  size: 16, color: AppTheme.green),
-            );
-          },
-        ),
-      ),
-      actions: [
-        TextButton(
-          onPressed: () => Navigator.of(context).pop(false),
-          child: const Text('再看看'),
-        ),
-        FilledButton(
-          onPressed: () => Navigator.of(context).pop(true),
-          style: FilledButton.styleFrom(
-            backgroundColor: AppTheme.accent,
-          ),
-          child: Text('确认 ${candidates.length} 组'),
-        ),
-      ],
-    );
-  }
-}
-
-// ═══════════════════════════════════════════════════════════════
-// 缩略图 / 合并模式底栏 / 清零态（M3 原样保留）
+// 缩略图 / 合并模式底栏 / 清零态
 // ═══════════════════════════════════════════════════════════════
 
 class _GroupThumb extends StatelessWidget {
@@ -2212,21 +1330,20 @@ class _AllDoneCard extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final s = summary;
+    // 指派下线后不再有"缺口"这回事 —— 空态只回答"下一步干什么"，
+    // 不拿 itemGap / itemTotal 去讲一个已经没有人关心的话题。
     return Center(
       child: Padding(
         padding: const EdgeInsets.all(28),
         child: Column(
           mainAxisAlignment: MainAxisAlignment.center,
           children: [
-            Icon(
-              s.itemGap == 0 ? Icons.verified : Icons.check_circle_outline,
-              size: 52,
-              color: AppTheme.green,
-            ),
+            const Icon(Icons.photo_library_outlined,
+                size: 52, color: AppTheme.green),
             const SizedBox(height: 14),
-            const Text(
-              '待处理的都清完了',
-              style: TextStyle(
+            Text(
+              s.hasAnyPhoto ? '照片都归好组了' : '这个项目还没有照片',
+              style: const TextStyle(
                 fontSize: 16.5,
                 fontWeight: FontWeight.w800,
                 color: AppTheme.navy,
@@ -2234,9 +1351,9 @@ class _AllDoneCard extends StatelessWidget {
             ),
             const SizedBox(height: 7),
             Text(
-              s.itemGap == 0
-                  ? '清单 ${s.itemTotal} 件全部有照片，覆盖率 100%。'
-                  : '还有 ${s.itemGap} 件货品缺口 —— 不阻塞交付。',
+              s.hasAnyPhoto
+                  ? '每组都指定了箱号的话，就可以去「交付」出包了。'
+                  : '点上面的「拍照入库」开拍，或用「相册导入」把已有的照片拿进来。',
               textAlign: TextAlign.center,
               style: const TextStyle(
                 fontSize: 13,
@@ -2302,7 +1419,7 @@ class _PartSwitch extends StatelessWidget {
 
 /// 监装照片：一张照片墙，没有别的。
 ///
-/// 为什么不给它分组/指派/建议：监装照片与货品清单**无关**
+/// 为什么不给它分组/建议：监装照片与货品清单**无关**
 /// （老板拍板原话：「监装照片与货品清单无关，放一个文件夹即可」）。
 /// 任何"对应到哪件货"的入口出现在这里都是噪声 —— 它只需要被看见、
 /// 被数清楚，然后打包时整体进「监装」文件夹。
@@ -2419,7 +1536,7 @@ class _SupervisionWall extends ConsumerWidget {
 
   /// 打开监装照片的大图查看（09-30）。
   ///
-  /// 复用 [PhotoViewerPage]（与待处理/已指派组同一套交互：双指缩放、
+  /// 复用 [PhotoViewerPage]（与组卡片同一套交互：双指缩放、
   /// 左右翻页、右上角删除）。监装墙在 IndexedStack 下没有
   /// `_openViewer(OpenGroup, int)` 可用（那是 State 的方法，且参数语义
   /// 是"组"），所以这里是独立入口 —— 影子组在 build 时已备好。
@@ -2612,55 +1729,6 @@ class _SupervisionTile extends StatelessWidget {
 // ═══════════════════════════════════════════════════════════════
 // 箱号（用户指定）
 // ═══════════════════════════════════════════════════════════════
-
-/// 组卡片上的箱号入口。
-///
-/// 已指定 → 显示箱号（可点改）；没指定 → 显示「指定箱号」引导。
-/// 没指定的不显示占位横线 —— "空"要能被一眼看出来是待办，而不是噪声。
-class _CartonChip extends StatelessWidget {
-  const _CartonChip({required this.carton, required this.onTap});
-
-  final String? carton;
-  final VoidCallback onTap;
-
-  @override
-  Widget build(BuildContext context) {
-    final has = (carton ?? '').trim().isNotEmpty;
-    final c = has ? AppTheme.accent : AppTheme.textMuted;
-
-    return InkWell(
-      onTap: onTap,
-      borderRadius: BorderRadius.circular(14),
-      child: Container(
-        padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 5),
-        decoration: BoxDecoration(
-          color: c.withValues(alpha: has ? 0.12 : 0.06),
-          borderRadius: BorderRadius.circular(14),
-          border: Border.all(color: c.withValues(alpha: 0.35)),
-        ),
-        child: Row(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Icon(
-              has ? Icons.inventory_2 : Icons.add_box_outlined,
-              size: 14,
-              color: c,
-            ),
-            const SizedBox(width: 5),
-            Text(
-              has ? '箱号 $carton' : '指定箱号',
-              style: TextStyle(
-                fontSize: 12,
-                fontWeight: FontWeight.w600,
-                color: c,
-              ),
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-}
 
 /// 「指定箱号」面板：输入新箱号 + 选已用过的箱号 + 清除。
 ///

@@ -114,6 +114,21 @@ void main() {
     expect(pushed, contains('capture'));
   });
 
+  testWidgets('指派 UI 已彻底下线', (tester) async {
+    await tester.pumpWidget(buildApp());
+    await tester.pumpAndSettle();
+
+    // 卡片按钮、视图页签、一键确认入口一个都不该剩。
+    // 这几个词四处散落，靠人review 很容易漏掉某一个入口。
+    expect(find.text('指派货品'), findsNothing);
+    expect(find.text('待处理 0 组'), findsNothing);
+    expect(find.text('已指派 0 组'), findsNothing);
+    expect(find.textContaining('一键确认'), findsNothing);
+    expect(find.textContaining('清单缺口'), findsNothing);
+    // 取而代之的是一行紧凑状态条
+    expect(find.text('0 组'), findsOneWidget);
+  });
+
   testWidgets('切到「交付」后照片页不再占屏', (tester) async {
     await tester.pumpWidget(buildApp());
     await tester.pumpAndSettle();

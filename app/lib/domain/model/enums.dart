@@ -22,11 +22,15 @@ enum ProjectStatus {
   static ProjectStatus fromCode(String? c) => ProjectStatus.values
       .firstWhere((e) => e.code == c, orElse: () => ProjectStatus.collecting);
 
+  /// 【2026-10-01 措辞更新】以前是「采集中 / 整理中」—— 那是四段式导航
+  /// （概览/采集/整理/交付）时代的说法，现在采集与整理合并进了「照片」页，
+  /// 再叫「采集中」指的是已经不存在的页面。改成贴作业实际进展的说法。
+  /// code 一律不动 —— 那是落库的值，改了等于改数据。
   String get label => switch (this) {
-        ProjectStatus.collecting => '采集中',
-        ProjectStatus.organizing => '整理中',
+        ProjectStatus.collecting => '待拍照',
+        ProjectStatus.organizing => '待整理',
         ProjectStatus.delivering => '待交付',
-        ProjectStatus.done => '已完成',
+        ProjectStatus.done => '已交付',
       };
 }
 
