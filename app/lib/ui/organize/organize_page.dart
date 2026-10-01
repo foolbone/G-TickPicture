@@ -15,9 +15,21 @@ import '../../domain/model/project_summary.dart';
 import '../capture/import_actions.dart';
 import '../widgets/stage_progress.dart';
 import 'assign_sheet.dart';
+import 'gap_sheet.dart';
 import 'photo_viewer_page.dart';
 
-/// P3 · 整理工作台（M3 数据流 / §5.4）。
+/// P3 · **照片**页（工作台底部导航第一项，2026-10-01 改名 + 合并采集）。
+///
+/// ═══════════════════════════════════════════════════════════════
+/// 这一页现在同时管两件事：**往里加照片** 和 **把照片对上货品**。
+/// ═══════════════════════════════════════════════════════════════
+/// 2026-10-01 之前：拍照在「采集」Tab、对货品在「整理」Tab。问题是
+/// 「采集」Tab 里**只有一个**进相机的按钮 —— 为一个按钮占一条底部导航位
+/// 是纯浪费；而真正干活的「整理」页却拿不到相机，拍完还得先切 Tab。
+/// 现在合成一页，顶部常驻「拍照入库 / 相册导入」，下面是待处理与已指派。
+///
+/// 相机本身**保留为独立全屏路由**（见 [_openCamera]）：取景必须占满整屏，
+/// 内嵌到列表上方只剩半屏，且相机生命周期会和列表刷新互相牵扯。
 ///
 /// 只显示剩下的：确认过的组从待办流消失，列表只会越来越短。
 /// 进页自动补一轮分组（幂等）——「现场随手清一段」回来，
@@ -339,6 +351,27 @@ class _OrganizePageState extends ConsumerState<OrganizePage> {
   ///
   /// 只在待处理视图提供入口：已指派组不再收人（confirmGroup 按组回填
   /// 照片 itemId，事后加进来的照片会漏出交付计划），要补先撤销归属。
+  /// 打开全屏相机拍照入库（2026-10-01：采集 Tab 下线后的入口）。
+  ///
+  /// 相机**保留为独立全屏路由**而不是内嵌在本页：取景必须占满整屏 ——
+  /// 内嵌只剩半屏，且相机的生命周期（初始化 / 释放 / 前后台切换）会和
+  /// 列表的流刷新互相牵扯，风险明显更高。
+  ///
+  /// 组内补拍走另一条链路（[_addPhotosToGroup]，路由带 `?group=`），
+  /// 那条不变；这里是"往项目里加照片"的通用入口。
+  Future<void> _openCamera() async {
+    final projectId = widget.projectId;
+    await context.push(
+      '${AppRoutes.project}/$projectId/${AppRoutes.capture}',
+    );
+    if (!mounted) return;
+    // 拍完回来：照片入库时分好组，流推送本身会更新；这里再 invalidate
+    // 一次，是为了让"回来就能看见"这件事有确定反馈，而不是等下一次推送。
+    ref.invalidate(openGroupsProvider(projectId));
+    ref.invalidate(supervisionPhotosProvider(projectId));
+    ref.invalidate(projectSummaryProvider(projectId));
+  }
+
   Future<void> _addPhotosToGroup(OpenGroup g) async {
     final projectId = widget.projectId;
     final label = '第 ${g.seq} 组';
@@ -655,23 +688,67 @@ class _OrganizePageState extends ConsumerState<OrganizePage> {
                 }),
               ),
             ),
-            // 「从手机相册导入」—— 老板 2026-09-29 拍板从采集页移到整理页：
-            // 导入手机里已有的照片，目的就是"补进这批去对应货品"，
-            // 放在整理页（干这活的页面）比放在采集页（只管按快门）顺手。
-            // 导入成功后 openGroupsProvider 会自动重读，新照片直接进待处理。
-            TextButton.icon(
-              onPressed: () => runGalleryImport(context, ref, widget.projectId),
-              icon: const Icon(Icons.photo_library_outlined, size: 18),
-              label: const Text('从相册导入', style: TextStyle(fontSize: 12.5)),
-              style: TextButton.styleFrom(
-                foregroundColor: AppTheme.accent,
-                padding: const EdgeInsets.symmetric(horizontal: 8),
-                minimumSize: const Size(0, 36),
-                tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-              ),
-            ),
           ],
         ),
+
+        // ── 主行动条：拍照入库 + 相册导入 ──
+        // 2026-10-01：采集 Tab 下线，拍照入口并进本页。
+        // 拍照是这一页最高频的动作，给最显眼的位置（实心 + 占 3/5 宽）；
+        // 相册导入是补漏手段，次级样式。
+        //
+        // ⚠️ 只在**预检**部类下出现：入库的照片固定是预检（photos.category
+        // 默认 precheck），在监装部类下按快门会拍出"这里看不见的照片"。
+        // 监装照片的来源是：在预检里把整组标为监装 —— 见下面那行提示。
+        if (_sectionIndex == 0)
+          Padding(
+            padding: const EdgeInsets.fromLTRB(12, 8, 12, 2),
+            child: Row(
+              children: [
+                Expanded(
+                  flex: 3,
+                  child: SizedBox(
+                    height: 46,
+                    child: FilledButton.icon(
+                      onPressed: _openCamera,
+                      style: FilledButton.styleFrom(
+                        backgroundColor: AppTheme.accent,
+                      ),
+                      icon: const Icon(Icons.photo_camera, size: 19),
+                      label: const Text('拍照入库'),
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 8),
+                Expanded(
+                  flex: 2,
+                  child: SizedBox(
+                    height: 46,
+                    child: OutlinedButton.icon(
+                      // 导入手机里已有的照片 —— 目的就是"补进这批去对应货品"，
+                      // 放在干这活的页面最顺手。导入成功后待办流自动重读。
+                      onPressed: () =>
+                          runGalleryImport(context, ref, widget.projectId),
+                      icon: const Icon(Icons.photo_library_outlined, size: 18),
+                      label: const Text('相册导入'),
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          )
+        else
+          const Padding(
+            padding: EdgeInsets.fromLTRB(14, 8, 14, 4),
+            child: Text(
+              '监装照片在「预检」里拍 —— 拍完回到预检列表，'
+              '把整组标为监装即可。',
+              style: TextStyle(
+                fontSize: 11.5,
+                color: AppTheme.textMuted,
+                height: 1.5,
+              ),
+            ),
+          ),
         // 监装：一张照片墙就够（不与清单对应、不分箱、不指派）。
         if (_sectionIndex == 1)
           Expanded(
@@ -682,6 +759,7 @@ class _OrganizePageState extends ConsumerState<OrganizePage> {
           )
         else ...[
         _CoverageHeader(
+          projectId: widget.projectId,
           summary: s,
           mergeMode: _mergeMode,
           onToggleMerge: _mergeMode ? _exitMergeMode : _enterMergeMode,
@@ -805,6 +883,7 @@ class _OrganizePageState extends ConsumerState<OrganizePage> {
 
 class _CoverageHeader extends StatelessWidget {
   const _CoverageHeader({
+    required this.projectId,
     required this.summary,
     required this.mergeMode,
     required this.onToggleMerge,
@@ -812,6 +891,9 @@ class _CoverageHeader extends StatelessWidget {
     required this.onViewChanged,
     this.assignedCount = 0,
   });
+
+  /// 打开清单缺口面板用（2026-10-01 概览 Tab 下线后搬来的那块）。
+  final String projectId;
 
   final ProjectSummary summary;
   final bool mergeMode;
@@ -946,13 +1028,33 @@ class _CoverageHeader extends StatelessWidget {
             ),
           ],
           const SizedBox(height: 5),
-          Text(
-            s.itemTotal == 0
-                ? '尚未导入清单 —— 也可以先整理，清单随时能补。'
-                : '待处理 ${s.groupPending} 组 · 缺口 ${s.itemGap} 件'
-                    '（缺口不阻塞交付）',
-            style: const TextStyle(
-                fontSize: 11.5, color: AppTheme.textMuted),
+          // ── 这一行可点 → 打开「清单缺口」面板 ──
+          // 概览 Tab 下线时，整页只有这块被留下（它是唯一能可靠回答
+          // "漏拍了哪件"的地方），并且出口直接是补拍，而不是看一眼就完。
+          GestureDetector(
+            behavior: HitTestBehavior.opaque,
+            onTap: s.itemTotal == 0
+                ? null
+                : () => showGapSheet(context, projectId: projectId),
+            child: Row(
+              children: [
+                Expanded(
+                  child: Text(
+                    s.itemTotal == 0
+                        ? '尚未导入清单 —— 也可以先整理，清单随时能补。'
+                        : '待处理 ${s.groupPending} 组 · 缺口 ${s.itemGap} 件'
+                            '（不阻塞交付 · 点这里看漏了哪件）',
+                    style: const TextStyle(
+                        fontSize: 11.5, color: AppTheme.textMuted),
+                  ),
+                ),
+                if (s.itemTotal > 0) ...[
+                  const SizedBox(width: 3),
+                  const Icon(Icons.chevron_right,
+                      size: 14, color: AppTheme.textMuted),
+                ],
+              ],
+            ),
           ),
           // 教一次就够了：长按卡片拖到另一张卡片上就能合并
           const SizedBox(height: 2),

@@ -8,17 +8,20 @@ import '../ui/project/project_list_page.dart';
 
 /// 路由表。
 ///
-/// 结构（§4.1）：
+/// 结构（§4.1，2026-10-01 改）：
 ///   /                     项目列表（App 首页）
-///   /project/:id          项目工作台（三段式 Tab）
+///   /project/:id          项目工作台（两个 Tab：照片 / 交付）
 ///   /project/:id/import   清单导入向导
-///   /project/:id/capture  采集页（**全屏，不在 Tab 内**）
+///   /project/:id/capture  全屏相机（**不在 Tab 内**）
 ///
-/// 为什么采集页是独立路由而不是工作台里的 Tab：
+/// 为什么相机是独立路由而不是工作台里的 Tab：
 /// 它是**全屏相机**，必须能覆盖底部导航栏（沉浸式）。
 /// 放在 Tab 里会被 NavigationBar 占掉一条，取景范围变小，
 /// 而且底部手势区会和快门冲突。
-/// 整理 / 交付则保持为 Tab —— 那两阶段要"随时能跳走"。
+///
+/// 2026-10-01：工作台从「概览 / 采集 / 整理 / 交付」四个 Tab 收敛成
+/// 「照片 / 交付」两个 —— 拍照入口并进了照片页（见 OrganizePage），
+/// 但相机本身仍然是这条全屏路由。
 class AppRoutes {
   const AppRoutes._();
 

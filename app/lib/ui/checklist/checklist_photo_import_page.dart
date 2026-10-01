@@ -558,8 +558,8 @@ class _ChecklistPhotoImportPageState
         ),
         const SizedBox(height: 22),
         const _HintCard(
-          text: '货品已进入清单缺口视图 —— 回「采集」开拍即可，'
-              '整理页会自动把缺口列出来。',
+          text: '货品已进入清单缺口视图 —— 到「照片」页开拍即可，'
+              '点那里的「缺口 N 件」就能看到漏了哪件。',
         ),
         const SizedBox(height: 24),
         FilledButton(

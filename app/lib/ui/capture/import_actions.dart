@@ -120,7 +120,7 @@ Future<List<String>> importPaths(
     } catch (e) {
       if (!context.mounted) return ids;
       messenger.showSnackBar(SnackBar(
-        content: Text('照片已导入，但加入组失败：$e\n可在整理页手动合并。'),
+        content: Text('照片已导入，但加入组失败：$e\n可在「照片」页手动合并。'),
         duration: const Duration(seconds: 4),
       ));
       return ids;
@@ -166,7 +166,7 @@ Future<List<String>> importPaths(
         n > 0
             ? (intoGroupId != null
                 ? '已把 $n 张照片加入${groupLabel ?? '所选组'}。'
-                : '已导入 $n 张，它们会在整理页出现。')
+                : '已导入 $n 张，它们会在「照片」页出现。')
             : '没有导入成功 —— 可能这些图片已被删除或无法读取。',
       ),
       duration: const Duration(seconds: 3),
