@@ -44,7 +44,14 @@ __pycache__/
 9.13 5x40HQ/
 历史图片/
 标准产品库/
-productlib/
+# ⚠️ 必须带前导斜杠 —— 不带斜杠的 `productlib/` 会匹配**任意层级**的同名
+#    目录，把 tools/productlib/（8900 行源码）一起吞掉，git ls-files 命中 0。
+#    这里只要忽略根目录的数据目录。
+/productlib/
+# 一次性补丁/诊断脚本（下划线前缀）。已执行完，不入库 ——
+# 尤其 _patch_manual_link1.py 是对 products.js 做字符串替换的，
+# 留在版本里会被后人当成正常工具误跑。
+tools/productlib/_*.py
 PP-OCRv6_small_det_onnx/
 doc/PIDU9352234/
 
