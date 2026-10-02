@@ -24,6 +24,8 @@
 ## 进度
 - M1~M7、P1~P7、M5.1 完成；M5 交付：平铺+CSV、极简 PDF。
 - 09-29 三项变更：位置记忆 V2（id 主键）/整理页箱号升第一主按钮（监装收进溢出菜单）/按批次一组，全链验证绿。
+- 10-01 v0.14.0：指派 UI 全拆（Service/表保留）；照片页顶部压成 Tab+拍照条+一行状态；项目列表重写（搜索/排序/紧凑行/已交付折叠/滑动删除/多选，setStatus 首次启用）；交付页压缩；分卷与压缩解耦；分享改逐卷（share_plus ≥2 文件走 ACTION_SEND_MULTIPLE，微信不认）。
+- 测试 flaky 两坑：①Windows tearDown 删临时目录偶发 errno 32 → 重试+放弃；②@Timeout 只能标 library/group/test，库级写法 `@Timeout(...) library;`。全量测试时压测会饿穿 30s 默认超时。
 - 09-30 v0.11.0：打包卡死真根因（每文件一次 await）修复；交付包去对照表/清单缺口。
 - 09-30 v0.12.0：微信 1GB 限制 → 交付压缩（原生 2560/q85，原图直出/失败回退原图，**原图永不改写**）+ 500MB 自动分卷（可选开关，每卷含 manifest 独立可解压）。压缩参数在 PerfBridge.kt。
 - 10-01 v0.13.0：**工作台 4 Tab → 2（照片 / 交付）**。采集 Tab 下线（拍照入口
@@ -52,7 +54,10 @@ Flutter `D:\dev\flutter`；SDK `D:\dev\Android\SDK`；JDK21=AS jbr；doctor 全�
 8. 后台成功≠命令成功，必须核对产物时间戳。
 9. `.ps1` 必须 UTF-8 BOM、禁 cp936 外字符（用 `[ OK ] [WARN] [FAIL]`）；验证一律用 powershell.exe 5.1。
 10. 测试用 `ProjectPaths` 覆写时 tearDown 顺序：先删目录→再解覆写→最后关库。
-11. productlib 前端：main.js 必须侧效应 import 全部特性模块；一个符号只在一处 export；跨层回调走 core 钩子注册表。
+11. productlib 前端：main.js 必须侧效应 import 全部特性模块；一个符号只在一处 export；跨层回调走 core 钩子注册表。**代码在 `tools/productlib/`（不是 `productlib/`，后者只有 data/）**：6592 行 Python（store.py 是唯一写入口，关联只能走 store.link()，Web 层禁直接 INSERT links）+ 2331 行 ES module 前端 + 49 端点（routes/ 按 11 域拆）+ checks/ 4 个静态 + 4 个 CDP 实跑。启动 `python -m tools.productlib.server --port 8765`。共享底层复用 `tools/build_library.py` 不另写。🔴 `.gitignore` 的 `productlib/` 无前导斜杠，**同时吞掉 tools/productlib 源码**（git ls-files 命中 0），须改 `/productlib/`。
+15. **productlib 关联纪律**：自动关联只认 `mode=='exact'` 且 `score≥0.5`（token 匹配）/ 最终 `≥AUTO_LINK_THRESHOLD 0.70`（写 links）——**错关联比没关联危险**（召回时它会被当证据用出去）。`NO_LINK_KINDS`（packing_list/scene）绝不写关联。`govern_one` 与 `relink_due_to_checklist` 必须共用 `_match_token`，**禁止各写一份判定**（口径漂移是必然的）。
+16. **导入顺序无关**（10-02 修）：照片与清单谁先导都能自动关联。清单导入后自动跑 `relink_due_to_checklist()`，用**已落库**的 `ocr_tokens` + `vision_codes` 重匹配，**不重跑 OCR/多模态**。手工兜底 `POST /api/products/relink` / `cli.py relink` / 产品页「补关联」按钮。⚠️ 统计口径：`written` 必须是**净增**（before/after 集合差），不是写入次数 —— 两份清单的 `1000000119` 与 `1000000119.0` 归一后同码会覆盖而非新增。
+17. **编码归一化铁律（10-02）**：`_SEP_RE` **含小数点**，`normalize('1000000119.0')` = `10000001190`（多一个 0）。任何「去尾零」处理**必须在 normalize 之前**做，事后来不及。数字型编码的**两种形态都要进 `CodeIndex`**（`variants` 追加 + `__init__` 双建键），只改一侧会漏反向。`tools/verify_library.py` 查 `bindings` 表，**只适用 Flutter 侧 library.db**，productlib 用不了。
 12. 别信「0 项检查」的绿：新检查用探针验证真会失败；浏览器实跑监听 `Runtime.exceptionThrown`。
 13. **性能铁律（09-29 全 App 排查）**：①**导入路径绝不复制两遍** —— 原生临时目录放 `getExternalFilesDir(null)`（与 `ProjectPaths.filesRoot` 同根），Dart 侧 `rename` 移动，跨分区才回退 copy；②**批量查，别逐张查** —— MediaStore 逐张 query × 2N 是导入慢的隐形大头，用 `IN(...)` 分批 400；③**缩略图必须走原生** `PerfBridge.makeThumbs`（`inSampleSize` + RGB_565），`image` 包只能整图解码（实测 2.4MB 图 685ms/张）；④**重活过 `AsyncLimiter`**（并发按 `DeviceTier` 1/2/3，排队不丢）；⑤`build()` 里**禁同步 IO**（`existsSync`）与 O(n) 遍历，改缓存字段 + errorBuilder；⑥列表 `Image` 必给 `cacheWidth`；⑦耗时流程必须有进度（"没有进度"主观上等于卡死）；⑧**批量文件 IO 一律同步 + 放后台 isolate** —— 每个文件一次 `await`（`File.copy` / `openWrite().addStream` / `ZipFileEncoder.addFile`）在事件循环粗糙时要 **~100–184ms/次**（**与字节数无关**），1000 张=184s 且把 isolate 拖死；同步 `copySync` 只要 ~2ms/张，**不经过事件循环**所以免疫。打包链路 = 同步复制 + 同步 `ZipEncoder.addFile` + 后台 isolate（见 `flutter-perf-audit` 技能「大批量文件 IO：async 才是陷阱」整节）。
 14. **滚动定位三铁律（相册选择器血的教训）**：①位置在**滚动中**记录（dispose 时 controller 已 detach，offset 读到 0 → 存成第一张）；②GridView 是懒构建 Sliver，`maxScrollExtent` ≪ 真实内容高，jumpTo 会被静默 clamp —— 必须**逼近式**跳转（跳→等帧→补页→再跳）；③行高公式须与 GridView 严格一致（padding 别算两遍）。改这类功能先写 widget 测试复现（mock MethodChannel + `SharedPreferences.setMockInitialValues`，等待信号用 SnackBar 而非"offset 稳定"）。
