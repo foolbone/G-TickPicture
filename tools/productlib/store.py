@@ -1,0 +1,1979 @@
+# -*- coding: utf-8 -*-
+"""
+store.py -- 产品库数据访问层
+
+所有写操作集中在这里。理由与 APP 侧 `AssignService` 是唯一写归属入口
+同一条原则：**关联（links）只能从这里写入**，且每条都记 source 与 created_by。
+"""
+import json
+import os
+import re
+import sqlite3
+import sys
+import uuid
+from datetime import datetime
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import build_library as BL  # noqa: E402  复用已验证的归一化/匹配/清单解析
+
+from . import schema  # noqa: E402
+
+DEFAULT_DB = os.path.join(
+    os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
+    'productlib', 'data', 'productlib.db')
+
+DATA_DIR = os.path.join(
+    os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
+    'productlib', 'data')
+STANDARD_DIR = os.path.join(DATA_DIR, 'standard')   # 标准图资产目录
+
+
+def now_iso():
+    return datetime.now().isoformat(timespec='seconds')
+
+
+# 迁移只在每个库首次连接时执行一次，避免治理运行时每次请求都抢写锁。
+# ⚠️ 必须按 **库路径** 记，不能用单个全局 bool —— 进程内先后连两个不同
+#    库（测试的临时库 + 真实库，或将来多项目）时，第二个库会因开关已置
+#    True 而跳过建表，报 `no such table: products`。
+_schema_initialized = set()
+
+def connect(db_path=None):
+    db_path = db_path or DEFAULT_DB
+    os.makedirs(os.path.dirname(db_path), exist_ok=True)
+    con = sqlite3.connect(db_path, timeout=30)
+    con.row_factory = sqlite3.Row
+    # WAL + 长超时：治理任务写库时，查询请求最多等 30 秒而不是 5 秒就 500
+    con.execute('PRAGMA journal_mode=WAL')
+    con.execute('PRAGMA busy_timeout=30000')
+    key = os.path.abspath(db_path)
+    if key not in _schema_initialized:
+        con.executescript(schema.SCHEMA)
+        _migrate(con)
+        _schema_initialized.add(key)
+    return con
+
+
+def _migrate(con):
+    """老库增量迁移。CREATE IF NOT EXISTS 对已存在的表不生效，列在这里补。"""
+    cols = {r[1] for r in con.execute('PRAGMA table_info(products)')}
+    if 'review_state' not in cols:
+        # 存量产品来自清单导入/人工操作，视为已审核
+        con.execute("ALTER TABLE products ADD COLUMN review_state TEXT"
+                    " DEFAULT 'confirmed'")
+        con.commit()
+
+    pcols = {r[1] for r in con.execute('PRAGMA table_info(photos)')}
+    if 'manual_skip' not in pcols:
+        # 「跳过」是人工决策，老库补列后默认 0（未跳过）
+        con.execute('ALTER TABLE photos ADD COLUMN manual_skip INTEGER DEFAULT 0')
+        con.execute('ALTER TABLE photos ADD COLUMN skip_at TEXT')
+        con.execute('ALTER TABLE photos ADD COLUMN skip_by TEXT')
+        con.commit()
+    if 'vision_meta' not in pcols:
+        # 标签结构化提取：治理时从标识卡上读出的品名/规格/材质等
+        con.execute('ALTER TABLE photos ADD COLUMN vision_meta TEXT')
+        con.commit()
+    if 'photo_usage' not in pcols:
+        # 照片用途分类：监装 / 预检 / NULL
+        con.execute('ALTER TABLE photos ADD COLUMN photo_usage TEXT')
+        con.execute('CREATE INDEX IF NOT EXISTS idx_photos_usage ON photos(photo_usage)')
+        con.commit()
+    if 'carton_no' not in pcols:
+        # 箱号：标准采集格式 {柜号}/预检/{箱号}/照片.jpg 中自动提取
+        con.execute('ALTER TABLE photos ADD COLUMN carton_no TEXT')
+        con.execute('CREATE INDEX IF NOT EXISTS idx_photos_carton ON photos(carton_no)')
+        con.commit()
+
+    bcols = {r[1] for r in con.execute('PRAGMA table_info(batches)')}
+    if 'container_no' not in bcols:
+        # 柜号（批次号）：照片与清单共用同一柜号关联
+        con.execute('ALTER TABLE batches ADD COLUMN container_no TEXT')
+        con.execute('CREATE INDEX IF NOT EXISTS idx_batches_container ON batches(container_no)')
+        con.commit()
+
+    # product_batch 多对多表：老库从 products.source_batch 回填
+    con.execute('''CREATE TABLE IF NOT EXISTS product_batch (
+        code_norm TEXT NOT NULL, batch_id TEXT NOT NULL,
+        created_at TEXT NOT NULL, PRIMARY KEY (code_norm, batch_id))''')
+    con.execute('CREATE INDEX IF NOT EXISTS idx_pb_batch ON product_batch(batch_id)')
+    con.execute('CREATE INDEX IF NOT EXISTS idx_pb_code ON product_batch(code_norm)')
+    # 回填：把已有 products.source_batch 迁到 product_batch（只迁有值的）
+    con.execute('''INSERT OR IGNORE INTO product_batch(code_norm, batch_id, created_at)
+                   SELECT code_norm, source_batch, created_at FROM products
+                   WHERE source_batch IS NOT NULL AND source_batch != '' ''')
+    con.commit()
+
+
+# ═══════════════════════════════════════════════════════════════════
+# 产品（第 1 条：编码唯一标识 + 清单导入校验）
+# ═══════════════════════════════════════════════════════════════════
+
+class ProductError(Exception):
+    pass
+
+
+def validate_product(row):
+    """按 schema.PRODUCT_FIELDS 校验一行产品数据。
+
+    返回 (clean_dict, errors)。errors 非空则该行不应入库。
+    """
+    clean = {}
+    errors = []
+    for fname, cname, required, _desc in schema.PRODUCT_FIELDS:
+        v = BL._cell(row.get(fname))
+        clean[fname] = v
+        if required and not v:
+            errors.append('%s不能为空' % cname)
+
+    code = clean.get('code', '')
+    if code:
+        n = BL.normalize(code)
+        if len(n) < 4:
+            errors.append('编码太短（归一化后 %d 位，要求 ≥4）' % len(n))
+        if not re.search(r'\d', n):
+            errors.append('编码必须含数字（当前「%s」）' % code)
+        clean['code_norm'] = n
+    else:
+        clean['code_norm'] = ''
+    return clean, errors
+
+
+def upsert_products(con, rows, batch_id=None, replace=False):
+    """批量导入产品。
+
+    返回 (added, updated, errors)。
+
+    ⚠️ 同编码重复导入的行为必须明确：**默认合并（更新空字段），不是覆盖**。
+    实测同一批货在清单与报关单里各出现一次，字段互补（清单有英文品名、
+    报关单有中文描述）。覆盖会丢信息。
+
+    [replace]=True 时才整体覆盖 —— 仅用于"这份清单是权威源"的场景。
+    """
+    added = updated = 0
+    errors = []
+    ts = now_iso()
+    for i, raw in enumerate(rows, 1):
+        clean, errs = validate_product(raw)
+        if errs:
+            errors.append({'line': i, 'code': raw.get('code', ''), 'errors': errs})
+            continue
+        cn = clean['code_norm']
+        exist = con.execute('SELECT * FROM products WHERE code_norm=?', (cn,)).fetchone()
+        if exist is None:
+            con.execute(
+                'INSERT INTO products(code_norm,code,name,spec,unit,brand,material,'
+                'category,remark,review_state,source_batch,created_at,updated_at)'
+                ' VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)',
+                (cn, clean['code'], clean['name'], clean['spec'], clean['unit'],
+                 clean['brand'], clean['material'], clean['category'], clean['remark'],
+                 'confirmed', batch_id, ts, ts))
+            added += 1
+            # ⚠️ 必须 continue —— 新增行没有旧值可 merge。
+            #    漏了会掉进下面的 merge 分支读 exist[k] → TypeError。
+            #    走带 batch_id 的导入时 INSERT 后不 commit 就 return，
+            #    所以这行 bug 一直没被 import_checklist_file 触发。
+            continue
+        # 无论新增还是已存在，都记录产品↔批次关联（多对多，同一产品可在多个柜号出现）
+        if batch_id:
+            con.execute('INSERT OR IGNORE INTO product_batch(code_norm,batch_id,created_at)'
+                        ' VALUES (?,?,?)', (cn, batch_id, ts))
+        else:
+            if replace:
+                fields = {k: clean[k] for k in
+                          ('code', 'name', 'spec', 'unit', 'brand',
+                           'material', 'category', 'remark')}
+            else:
+                # 合并：新值非空才覆盖，空值保留旧的
+                fields = {}
+                for k in ('code', 'name', 'spec', 'unit', 'brand',
+                          'material', 'category', 'remark'):
+                    fields[k] = clean[k] if clean[k] else (exist[k] or '')
+            sets = ','.join('%s=?' % k for k in fields)
+            con.execute('UPDATE products SET %s,updated_at=? WHERE code_norm=?'
+                        % sets, (*fields.values(), ts, cn))
+            updated += 1
+    con.commit()
+    return added, updated, errors
+
+
+def import_checklist_file(con, path, batch_name=None, replace=False, container_no=None):
+    """从 xls/xlsx 导入产品清单。
+
+    复用 `build_library.parse_checklist`（已用真实清单验证过：表头自动定位、
+    NOTE 行跳过、箱号向下填充、数字型编码去尾零），再做字段规范校验。
+    """
+    items, meta = BL.parse_checklist(path)
+    merged = BL.merge_items(items)
+    bid = uuid.uuid4().hex[:12]
+    con.execute('INSERT INTO batches(id,kind,name,container_no,note,item_count,created_at)'
+                ' VALUES (?,?,?,?,?,?,?)',
+                (bid, 'checklist', batch_name or os.path.basename(path),
+                 container_no, json.dumps(meta, ensure_ascii=False), len(merged), now_iso()))
+    rows = []
+    for m in merged:
+        rows.append({
+            'code': m['code'],
+            'name': m.get('name', ''),
+            'spec': m.get('spec', ''),
+            'unit': '',
+            'brand': '',
+            'material': '',
+            'category': '',
+            # 箱号信息不丢 —— 它是复盘"整箱有没有拍到"的关键维度
+            'remark': ('箱号：%s' % m['container_summary']) if m.get('container_summary') else '',
+        })
+    added, updated, errors = upsert_products(con, rows, batch_id=bid, replace=replace)
+    recalc_product_counts(con)
+    return {
+        'batch_id': bid,
+        'parsed': len(merged),
+        'added': added,
+        'updated': updated,
+        'errors': errors,
+        'meta': meta,
+    }
+
+
+# ═══════════════════════════════════════════════════════════════════
+# 照片（第 2 条：批量上传）
+# ═══════════════════════════════════════════════════════════════════
+
+def add_photos(con, folder, batch_name=None, storage_dir=None, container_no=None, carton_map=None):
+    """把一个目录下的照片批量导入图片库。
+
+    [storage_dir]：若指定，照片**复制**到该目录（产品库自持文件）；
+                   为 None 则只记录原路径（原地引用，源目录不能被挪走）。
+
+    默认原地引用 —— 复制 900MB 的照片进仓库不是好主意，且源文件
+    本来就该被当作只读资产。只有"源目录是临时位置"时才用 storage_dir。
+    """
+    photos, groups, stats = BL.scan_photos(folder, verbose=False)
+    bid = uuid.uuid4().hex[:12]
+    ts = now_iso()
+    con.execute('INSERT INTO batches(id,kind,name,container_no,note,item_count,created_at)'
+                ' VALUES (?,?,?,?,?,?,?)',
+                (bid, 'photos', batch_name or os.path.basename(folder),
+                 container_no, json.dumps(stats, ensure_ascii=False), len(photos), now_iso()))
+
+    added = skipped = 0
+    for ph in photos:
+        pid = uuid.uuid4().hex[:12]
+        path = ph['path']
+        if storage_dir:
+            os.makedirs(storage_dir, exist_ok=True)
+            dst = os.path.join(storage_dir, ph['file'])
+            if not os.path.exists(dst):
+                import shutil
+                shutil.copy2(ph['path'], dst)
+            path = dst
+        try:
+            carton = (carton_map or {}).get(ph['file']) if carton_map else None
+            con.execute(
+                'INSERT INTO photos(id,file,path,batch_id,taken_at,time_src,bytes,'
+                'md5,is_dup,dup_of,group_idx,govern_state,created_at,carton_no)'
+                ' VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+                (pid, ph['file'], path, bid, ph['taken_at'].isoformat(),
+                 ph.get('time_src'), ph['bytes'], ph['md5'],
+                 1 if ph['dup_of'] else 0, ph['dup_of'], ph['group_idx'],
+                 'pending', ts, carton))
+            added += 1
+        except sqlite3.IntegrityError:
+            # file 唯一冲突 = 这张已经在库里了
+            skipped += 1
+    # 修正批次 item_count 为实际导入数；若全部重复则删除空批次
+    if added == 0:
+        con.execute('DELETE FROM batches WHERE id=?', (bid,))
+        con.commit()
+        return {'batch_id': None, 'added': 0, 'skipped': skipped, 'stats': stats,
+                'all_duplicate': True}
+    con.execute('UPDATE batches SET item_count=? WHERE id=?', (added, bid))
+    con.commit()
+    return {'batch_id': bid, 'added': added, 'skipped': skipped, 'stats': stats}
+
+
+def scan_standard_folder(root):
+    """扫描标准采集文件夹格式：{柜号}/预检/{箱号}/照片.jpg
+    返回 [(container_no, carton_no, full_path), ...]
+    支持根目录直接是柜号目录，或根目录下有多个柜号目录。
+    优先读取 manifest.json 获取箱号元数据。"""
+    import os, json
+    results = []
+    root = os.path.abspath(root)
+
+    # 收集所有柜号目录：根目录本身可能就是柜号目录，或根目录下有多个柜号目录
+    container_dirs = []
+    # 检查根目录是否包含 预检 子目录（根目录本身是柜号目录）
+    if os.path.isdir(os.path.join(root, '预检')):
+        container_dirs.append((os.path.basename(root), root))
+    else:
+        # 根目录下每个子目录如果包含 预检 子目录，就是柜号目录
+        for name in sorted(os.listdir(root)):
+            d = os.path.join(root, name)
+            if os.path.isdir(d) and os.path.isdir(os.path.join(d, '预检')):
+                container_dirs.append((name, d))
+
+    for container_no, cdir in container_dirs:
+        precheck_dir = os.path.join(cdir, '预检')
+        # 尝试读取 manifest.json（在柜号目录或根目录）
+        manifest = None
+        for mf in [os.path.join(cdir, 'manifest.json'), os.path.join(root, 'manifest.json')]:
+            if os.path.isfile(mf):
+                try:
+                    with open(mf, 'r', encoding='utf-8') as f:
+                        manifest = json.load(f)
+                    break
+                except Exception:
+                    pass
+
+        # 从 manifest 构建 fileName -> carton 映射
+        carton_by_file = {}
+        if manifest:
+            for item in manifest.get('unmatched', []):
+                fn = item.get('fileName', '')
+                carton = item.get('carton')
+                if fn and carton:
+                    # fileName 格式：预检/箱号/文件名，取最后一段作为文件名
+                    basename = os.path.basename(fn)
+                    carton_by_file[basename] = carton
+
+        # 遍历箱号目录
+        if os.path.isdir(precheck_dir):
+            for carton_name in sorted(os.listdir(precheck_dir)):
+                carton_dir = os.path.join(precheck_dir, carton_name)
+                if not os.path.isdir(carton_dir):
+                    continue
+                for fname in sorted(os.listdir(carton_dir)):
+                    if not fname.lower().endswith(('.jpg', '.jpeg', '.png', '.webp', '.bmp')):
+                        continue
+                    full = os.path.join(carton_dir, fname)
+                    carton = carton_by_file.get(fname, carton_name)
+                    results.append((container_no, carton, full))
+
+    return results
+
+
+def import_standard_folder(con, root, storage_dir=None):
+    """按标准采集格式导入照片：{柜号}/预检/{箱号}/照片.jpg
+    每个柜号创建一个批次，照片记录箱号。返回各柜号导入结果汇总。"""
+    import os
+    items = scan_standard_folder(root)
+    if not items:
+        return {'added': 0, 'containers': [], 'error': '未找到标准格式照片（期望 {柜号}/预检/{箱号}/照片.jpg）'}
+
+    # 按柜号分组
+    by_container = {}
+    for container_no, carton, full_path in items:
+        by_container.setdefault(container_no, []).append((carton, full_path))
+
+    total_added = 0
+    total_skipped = 0
+    container_results = []
+
+    for container_no in sorted(by_container.keys()):
+        photo_items = by_container[container_no]
+        # 构建 carton_map: file_basename -> carton_no
+        carton_map = {}
+        for carton, full_path in photo_items:
+            carton_map[os.path.basename(full_path)] = carton
+
+        # 临时目录：把所有照片路径传给 add_photos
+        # add_photos 接受 folder 参数，扫描目录下的照片。
+        # 标准格式照片分散在不同箱号目录，需要用一个特殊方式处理。
+        # 最简单：直接调用底层逻辑，逐个插入。
+        # 但 add_photos 内部用 BL.scan_photos(folder) 扫描。
+        # 我们改为：创建批次，然后直接插入照片记录。
+
+        from datetime import datetime
+        import hashlib
+        from PIL import Image
+
+        ts = datetime.now().isoformat(timespec='seconds')
+        bid = 'ph_' + hashlib.md5((container_no + ts).encode()).hexdigest()[:12]
+
+        # 检查是否已存在同柜号批次且有照片
+        existing = con.execute(
+            'SELECT id FROM batches WHERE container_no=? AND kind=?',
+            (container_no, 'photos')).fetchone()
+        if existing:
+            # 已有批次，检查是否有照片
+            cnt = con.execute('SELECT COUNT(*) FROM photos WHERE batch_id=?', (existing[0],)).fetchone()[0]
+            if cnt > 0:
+                container_results.append({
+                    'container_no': container_no,
+                    'added': 0, 'skipped': len(photo_items),
+                    'batch_id': existing[0],
+                    'all_duplicate': True,
+                    'note': '该柜号已导入过照片'
+                })
+                total_skipped += len(photo_items)
+                continue
+
+        # 创建批次
+        con.execute(
+            'INSERT INTO batches(id,kind,name,container_no,item_count,created_at) VALUES (?,?,?,?,?,?)',
+            (bid, 'photos', f'标准采集-{container_no}', container_no, len(photo_items), ts))
+
+        added = 0
+        skipped = 0
+        for carton, full_path in photo_items:
+            try:
+                with open(full_path, 'rb') as f:
+                    data = f.read()
+                md5 = hashlib.md5(data).hexdigest()
+                # 检查重复（按 md5）
+                dup = con.execute('SELECT id FROM photos WHERE md5=?', (md5,)).fetchone()
+                if dup:
+                    skipped += 1
+                    continue
+                # 读取图片尺寸
+                try:
+                    with Image.open(full_path) as img:
+                        w, h = img.size
+                except Exception:
+                    w, h = None, None
+                # 从文件名提取拍摄时间（格式：YYYYMMDD_HHMMSS_序号.jpg）
+                taken_at = None
+                basename = os.path.basename(full_path)
+                parts = basename.replace('.jpg', '').replace('.jpeg', '').replace('.png', '').split('_')
+                if len(parts) >= 2 and len(parts[0]) == 8 and len(parts[1]) == 6:
+                    try:
+                        taken_at = f"{parts[0][:4]}-{parts[0][4:6]}-{parts[0][6:8]}T{parts[1][:2]}:{parts[1][2:4]}:{parts[1][4:6]}"
+                    except Exception:
+                        pass
+                pid = 'p_' + hashlib.md5((full_path + ts).encode()).hexdigest()[:16]
+                con.execute(
+                    'INSERT INTO photos(id,file,path,batch_id,taken_at,time_src,bytes,md5,width,height,group_idx,govern_state,created_at,carton_no,photo_usage)'
+                    ' VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+                    (pid, basename, full_path, bid, taken_at, 'filename',
+                     len(data), md5, w, h, added, 'pending', ts, carton, 'precheck'))
+                added += 1
+            except Exception as e:
+                skipped += 1
+                continue
+
+        if added == 0:
+            con.execute('DELETE FROM batches WHERE id=?', (bid,))
+            con.commit()
+            container_results.append({
+                'container_no': container_no,
+                'added': 0, 'skipped': skipped,
+                'batch_id': None, 'all_duplicate': True
+            })
+        else:
+            con.execute('UPDATE batches SET item_count=? WHERE id=?', (added, bid))
+            con.commit()
+            container_results.append({
+                'container_no': container_no,
+                'added': added, 'skipped': skipped,
+                'batch_id': bid, 'all_duplicate': False
+            })
+        total_added += added
+        total_skipped += skipped
+
+    return {'added': total_added, 'skipped': total_skipped,
+            'containers': container_results, 'total_found': len(items)}
+
+
+def set_govern(con, photo_id, state, kind=None, kind_conf=None,
+               desc=None, codes=None, model=None, error=None, meta=None, usage=None):
+    con.execute(
+        'UPDATE photos SET govern_state=?,photo_kind=?,kind_conf=?,vision_desc=?,'
+        'vision_codes=?,vision_meta=?,vision_model=?,govern_error=?,govern_at=?,'
+        'photo_usage=COALESCE(?, photo_usage) WHERE id=?',
+        (state, kind, kind_conf, desc,
+         json.dumps(codes, ensure_ascii=False) if codes else None,
+         json.dumps(meta, ensure_ascii=False) if meta else None,
+         model, error, now_iso(), usage, photo_id))
+
+
+def add_tokens(con, photo_id, tokens):
+    ts = now_iso()
+    con.execute('DELETE FROM ocr_tokens WHERE photo_id=?', (photo_id,))
+    for t in tokens:
+        con.execute('INSERT INTO ocr_tokens(photo_id,raw_text,confidence,created_at)'
+                    ' VALUES (?,?,?,?)',
+                    (photo_id, t.get('t') or t.get('raw_text', ''),
+                     t.get('c') or t.get('confidence', 0.0), ts))
+    con.commit()
+
+
+# ═══════════════════════════════════════════════════════════════════
+# 关联（第 3、4 条：自动 + 手动）—— 唯一写入口
+# ═══════════════════════════════════════════════════════════════════
+
+def link(con, code_norm, photo_id, source, confidence=None,
+         evidence=None, created_by='system'):
+    """建立关联。**唯一的写入口**。
+
+    手动关联必须传 created_by（人），自动关联记 'system'。
+    这样将来能回答"这条对应关系是谁认定的"。
+
+    兜底归一化：调用方传来的可能是原始字面值（如 CodeIndex.best 返回的
+    原始 code、用户手输），这里统一 normalize —— links.code_norm 必须与
+    products.code_norm 同一形态，否则 JOIN 落空、关联"消失"。
+    """
+    code_norm = BL.normalize(code_norm)
+    ts = now_iso()
+    con.execute(
+        'INSERT OR REPLACE INTO links(code_norm,photo_id,source,confidence,'
+        'evidence,created_at,created_by) VALUES (?,?,?,?,?,?,?)',
+        (code_norm, photo_id, source, confidence, evidence, ts, created_by))
+    recalc_product_counts(con)
+    return True
+
+
+def unlink(con, code_norm, photo_id):
+    cur = con.execute('DELETE FROM links WHERE code_norm=? AND photo_id=?',
+                      (code_norm, photo_id))
+    con.commit()
+    recalc_product_counts(con)
+    return cur.rowcount
+
+
+def clear_auto_links(con, batch_id=None):
+    """删除自动关联（auto_ocr / auto_vision），保留人工关联。
+
+    [batch_id]：只清该照片批次的自动关联。按批次重新治理时**必须**传 ——
+    否则会把其它批次的 auto links 也清掉，而那些照片不在本次重算范围，
+    关联丢了就没人补回来。人工关联是老板点的，任何情况都不碰。
+    """
+    if batch_id:
+        cur = con.execute(
+            "DELETE FROM links WHERE source LIKE 'auto_%' AND photo_id IN"
+            ' (SELECT id FROM photos WHERE batch_id=?)', (batch_id,))
+    else:
+        cur = con.execute("DELETE FROM links WHERE source LIKE 'auto_%'")
+    con.commit()
+    recalc_product_counts(con)
+    return cur.rowcount
+
+
+def recalc_product_counts(con):
+    """重算每个产品的图片数。
+
+    ⚠️ 口径与 verify_library.py 的 A4 一脉相承：
+       photo_count = 全部关联（含人工）
+       auto_count  = 自动关联数
+       manual_count= 人工关联数
+    全部由 links 现算，不手工维护 —— 手工维护的计数一定会漂移。
+    """
+    con.execute('UPDATE products SET photo_count=0,auto_count=0,manual_count=0')
+    for r in con.execute('SELECT code_norm,source,COUNT(*) n FROM links GROUP BY code_norm,source'):
+        if r['source'] == 'manual':
+            col = 'manual_count'
+        else:
+            col = 'auto_count'
+        con.execute('UPDATE products SET %s=%s+? WHERE code_norm=?' % (col, col),
+                    (r['n'], r['code_norm']))
+    con.execute('UPDATE products SET photo_count=auto_count+manual_count')
+    con.commit()
+
+
+# ═══════════════════════════════════════════════════════════════════
+# 查询
+# ═══════════════════════════════════════════════════════════════════
+
+def list_products(con, keyword=None, only_with_photos=None,
+                 only_without_standard=None, limit=200, offset=0,
+                 sort='code', container_no=None):
+    # has_standard：该产品是否做过标准图 —— 前端列表打「标」角标（G1）
+    # cand_count：未关联照片中读码匹配到本产品编码的数量 —— 列表提醒「可能有关联照片」
+    sql = ('SELECT p.*, EXISTS(SELECT 1 FROM standard_images si'
+           ' WHERE si.code_norm = p.code_norm) AS has_standard,'
+           ' (SELECT COUNT(*) FROM photos ph'
+           ' WHERE ph.id NOT IN (SELECT photo_id FROM links)'
+           ' AND ph.is_dup=0 AND ph.vision_codes LIKE \'%"\' || p.code || \'"%\')'
+           ' + (SELECT COUNT(DISTINCT ot.photo_id) FROM ocr_tokens ot'
+           ' WHERE ot.photo_id NOT IN (SELECT photo_id FROM links)'
+           ' AND ot.raw_text = p.code) AS cand_count,'
+           ' (SELECT GROUP_CONCAT(DISTINCT b.container_no) FROM ('
+           '  SELECT b2.container_no FROM product_batch pb2'
+           '  JOIN batches b2 ON b2.id=pb2.batch_id'
+           '  WHERE pb2.code_norm=p.code_norm AND b2.container_no IS NOT NULL'
+           '  UNION'
+           '  SELECT b3.container_no FROM links l3'
+           '  JOIN photos ph3 ON ph3.id=l3.photo_id'
+           '  JOIN batches b3 ON b3.id=ph3.batch_id'
+           '  WHERE l3.code_norm=p.code_norm AND b3.container_no IS NOT NULL'
+           ' ) b) AS container_list'
+           ' FROM products p WHERE 1=1')
+    args = []
+    if keyword:
+        k = BL.normalize(keyword)
+        sql += ' AND (code_norm LIKE ? OR name LIKE ?)'
+        args += ['%%%s%%' % k, '%%%s%%' % keyword]
+    if only_with_photos:
+        sql += ' AND photo_count > 0'
+    elif only_with_photos is False:
+        sql += ' AND photo_count = 0'
+    if only_without_standard:
+        sql += ' AND has_standard = 0'
+    if container_no:
+        sql += (' AND (p.code_norm IN (SELECT pb.code_norm FROM product_batch pb'
+                ' JOIN batches b ON b.id=pb.batch_id WHERE b.container_no=?)'
+                ' OR p.code_norm IN (SELECT l.code_norm FROM links l'
+                ' JOIN photos ph ON ph.id=l.photo_id'
+                ' JOIN batches b ON b.id=ph.batch_id WHERE b.container_no=?))')
+        args += [container_no, container_no]
+    if sort == 'gap':
+        # 缺口优先：没照片的排最前 → 有照片但没标准图的其次 → 其余按编码
+        sql += ' ORDER BY (photo_count>0) ASC, has_standard ASC, code_norm'
+    else:
+        sql += ' ORDER BY code_norm'
+    sql += ' LIMIT ? OFFSET ?'
+    args += [limit, offset]
+    return con.execute(sql, args).fetchall()
+
+
+def count_products(con, keyword=None, only_with_photos=None,
+                   only_without_standard=None, container_no=None):
+    """与 list_products 完全相同的过滤条件，只数总数（分页用）。"""
+    sql = 'SELECT COUNT(*) FROM products p WHERE 1=1'
+    args = []
+    if keyword:
+        k = BL.normalize(keyword)
+        sql += ' AND (code_norm LIKE ? OR name LIKE ?)'
+        args += ['%%%s%%' % k, '%%%s%%' % keyword]
+    if only_with_photos:
+        sql += ' AND photo_count > 0'
+    elif only_with_photos is False:
+        sql += ' AND photo_count = 0'
+    if only_without_standard:
+        sql += (' AND NOT EXISTS(SELECT 1 FROM standard_images si'
+                ' WHERE si.code_norm = p.code_norm)')
+    if container_no:
+        sql += (' AND (p.code_norm IN (SELECT pb.code_norm FROM product_batch pb'
+                ' JOIN batches b ON b.id=pb.batch_id WHERE b.container_no=?)'
+                ' OR p.code_norm IN (SELECT l.code_norm FROM links l'
+                ' JOIN photos ph ON ph.id=l.photo_id'
+                ' JOIN batches b ON b.id=ph.batch_id WHERE b.container_no=?))')
+        args += [container_no, container_no]
+    return con.execute(sql, args).fetchone()[0]
+
+
+def product_photos(con, code_norm):
+    """第 5 条：一个产品的所有预检采集图片。"""
+    return con.execute(
+        'SELECT p.*, l.source, l.confidence, l.evidence, l.created_by AS link_by'
+        ' FROM links l JOIN photos p ON p.id = l.photo_id'
+        ' WHERE l.code_norm=? ORDER BY p.taken_at', (code_norm,)).fetchall()
+
+
+def product_photos_grouped(con, code_norm):
+    """产品照片 + 批次视角：哪些批次有图、哪些批次没图。
+
+    「整箱拍没拍全」的答案就在这里 —— 缺的批次列出来，不用人去对。
+    """
+    items = product_photos(con, code_norm)
+    # sqlite3.Row 没有 .get()，只能用下标取值（photos 表必有 batch_id 列）
+    have = {r['batch_id'] for r in items if r['batch_id']}
+    allb = con.execute(
+        "SELECT id, name, kind, created_at FROM batches WHERE kind='photos'"
+        ' ORDER BY created_at').fetchall()
+    batches = [dict(b) for b in allb]
+    missing = [b for b in batches if b['id'] not in have]
+    return items, batches, missing
+
+
+def unlinked_photos(con, limit=60, offset=0, exclude_kinds=()):
+    """第 4 条：未被关联的照片（人工关联工作台的数据源）。
+
+    [exclude_kinds]：这些分类不进工作台。比如 packing_list（物料清单）是参考文档，
+    本就不该关联产品，放进工作台只会污染人工认领队列。
+    """
+    sql = ('SELECT * FROM photos WHERE id NOT IN (SELECT photo_id FROM links)'
+           ' AND is_dup=0 AND COALESCE(manual_skip,0)=0')
+    args = []
+    if exclude_kinds:
+        ph = ','.join('?' * len(exclude_kinds))
+        sql += ' AND photo_kind NOT IN (%s)' % ph
+        args += list(exclude_kinds)
+    sql += ' ORDER BY govern_state, taken_at LIMIT ? OFFSET ?'
+    args += [limit, offset]
+    return con.execute(sql, args).fetchall()
+
+
+def set_photo_skip(con, photo_id, skip=True, by='user'):
+    """人工标注时「这张不关联」→ 持久记住，不再回待认领队列。
+
+    与 links 无关：跳过的是照片本身（场景照/糊的/认不出），
+    不是「不关联某个编码」。撤销即回到队列。
+    """
+    cur = con.execute(
+        'UPDATE photos SET manual_skip=?, skip_at=?, skip_by=? WHERE id=?',
+        (1 if skip else 0, now_iso() if skip else None,
+         by if skip else None, photo_id))
+    con.commit()
+    return cur.rowcount
+
+
+def set_photo_usage(con, photo_id, usage, by='user'):
+    """设置单张照片的用途分类（监装/预检/空=清除）。"""
+    usage = (usage or '').strip() or None
+    if usage and usage not in schema.PHOTO_USAGES:
+        raise ValueError('用途只能是：%s' % ' / '.join(schema.PHOTO_USAGES.keys()))
+    cur = con.execute('UPDATE photos SET photo_usage=? WHERE id=?', (usage, photo_id))
+    con.commit()
+    return cur.rowcount
+
+
+def set_batch_usage(con, batch_id, usage, by='user'):
+    """批量设置一个照片批次下所有照片的用途分类。"""
+    usage = (usage or '').strip() or None
+    if usage and usage not in schema.PHOTO_USAGES:
+        raise ValueError('用途只能是：%s' % ' / '.join(schema.PHOTO_USAGES.keys()))
+    cur = con.execute('UPDATE photos SET photo_usage=? WHERE batch_id=?', (usage, batch_id))
+    con.commit()
+    return cur.rowcount
+
+
+def skipped_photos(con, limit=60, offset=0):
+    """已被跳过的照片（供「撤销跳过」查看）。"""
+    return con.execute(
+        'SELECT * FROM photos WHERE COALESCE(manual_skip,0)=1'
+        ' ORDER BY skip_at DESC LIMIT ? OFFSET ?', (limit, offset)).fetchall()
+
+
+def update_product_fields(con, code_norm, fields):
+    """内联编辑产品字段（品名/规格/材质等）。
+
+    只允许更新 PRODUCT_FIELDS 里的非必填业务字段 + remark；
+    编码不可改（改了等于换一件货）。
+    """
+    editable = {'name', 'spec', 'unit', 'brand', 'material', 'category', 'remark'}
+    sets, args = [], []
+    for k, v in fields.items():
+        if k in editable:
+            sets.append('%s=?' % k)
+            args.append(v)
+    if not sets:
+        return 0
+    sets.append('updated_at=?')
+    args += [now_iso(), code_norm]
+    cur = con.execute('UPDATE products SET %s WHERE code_norm=?' % ','.join(sets),
+                      args)
+    con.commit()
+    return cur.rowcount
+
+
+def stats(con):
+    d = {}
+    d['products'] = con.execute('SELECT COUNT(*) FROM products').fetchone()[0]
+    d['confirmed'] = con.execute(
+        "SELECT COUNT(*) FROM products WHERE review_state='confirmed'").fetchone()[0]
+    d['photos'] = con.execute('SELECT COUNT(*) FROM photos').fetchone()[0]
+    d['links'] = con.execute('SELECT COUNT(*) FROM links').fetchone()[0]
+    d['with_photos'] = con.execute(
+        'SELECT COUNT(*) FROM products WHERE photo_count>0').fetchone()[0]
+    d['pending'] = con.execute(
+        "SELECT COUNT(*) FROM photos WHERE govern_state='pending'").fetchone()[0]
+    # 未关联计数排除 NO_LINK_KINDS（物料清单/场景照本就不该关联，
+    # 计入会虚高"待认领"，误导人工工作量）。
+    if schema.NO_LINK_KINDS:
+        nk = ','.join('?' * len(schema.NO_LINK_KINDS))
+        d['unlinked'] = con.execute(
+            'SELECT COUNT(*) FROM photos WHERE id NOT IN (SELECT photo_id FROM links)'
+            ' AND is_dup=0 AND photo_kind NOT IN (%s)' % nk,
+            list(schema.NO_LINK_KINDS)).fetchone()[0]
+    else:
+        d['unlinked'] = con.execute(
+            'SELECT COUNT(*) FROM photos WHERE id NOT IN (SELECT photo_id FROM links)'
+            ' AND is_dup=0').fetchone()[0]
+    d['by_kind'] = {r['photo_kind'] or 'unknown': r['n'] for r in con.execute(
+        'SELECT photo_kind, COUNT(*) n FROM photos GROUP BY photo_kind')}
+    d['by_source'] = {r['source']: r['n'] for r in con.execute(
+        'SELECT source, COUNT(*) n FROM links GROUP BY source')}
+    return d
+
+
+def batches_stats(con, kind='photos'):
+    """批次一等公民视图：每个批次的照片量与治理/关联进度。
+
+    [kind]：'photos'=照片批次（预检批次页主视角）；None=全部（含清单导入批次）。
+    逐批查询而不是一条大 SQL —— 批次数量是个位数～两位数，可读性优先。
+    """
+    if kind:
+        brows = con.execute('SELECT * FROM batches WHERE kind=? ORDER BY created_at DESC',
+                            (kind,)).fetchall()
+    else:
+        brows = con.execute('SELECT * FROM batches ORDER BY created_at DESC').fetchall()
+    out = []
+    for b in brows:
+        bid = b['id']
+        n = lambda sql, args=(bid,): con.execute(sql, args).fetchone()[0]  # noqa: E731
+        d = dict(b)
+        d['total'] = n('SELECT COUNT(*) FROM photos WHERE batch_id=?')
+        d['unique'] = n('SELECT COUNT(*) FROM photos WHERE batch_id=? AND is_dup=0')
+        d['dup'] = d['total'] - d['unique']
+        d['pending'] = n("SELECT COUNT(*) FROM photos WHERE batch_id=?"
+                         " AND govern_state='pending' AND is_dup=0")
+        d['failed'] = n("SELECT COUNT(*) FROM photos WHERE batch_id=?"
+                        " AND govern_state='failed' AND is_dup=0")
+        d['done'] = n("SELECT COUNT(*) FROM photos WHERE batch_id=?"
+                      " AND govern_state IN ('done','skipped') AND is_dup=0")
+        # 已关联：该批次中至少挂上一个产品的唯一照片数
+        d['linked'] = con.execute(
+            'SELECT COUNT(DISTINCT l.photo_id) FROM links l'
+            ' JOIN photos p ON p.id=l.photo_id WHERE p.batch_id=?',
+            (bid,)).fetchone()[0]
+        out.append(d)
+    return out
+
+
+def _q_filter(q):
+    """照片关键词检索的 SQL 片段 —— **统一入口，治理与分组共用**。
+
+    跨四列：文件名 / 大模型描述 / 大模型提取的编码 / **已关联的产品编码**。
+    最后一列最关键：「把某个编码的照片找出来」是主要用法，
+    而编码不存在于 photos 表，必须 JOIN links。
+
+    ⚠️ 之前 /api/photos 与 /api/photos/groups 各写一份 LIKE，
+       结果加编码检索只改了一处 —— 切到分组视图搜索结果就不一样了。
+       两处口径必须同源，抽出来是唯一办法。
+
+    归一化：老板常从清单复制带分隔符的编码（`100 0000 119`），
+    库里存 `1000000119`，所以原样与归一化各试一次。
+    """
+    import build_library as BLM
+    qn = BLM.normalize(q)
+    terms = [q] if (not qn or qn == q) else [q, qn]
+    parts, args = [], []
+    for t in terms:
+        parts.append(
+            '(p.file LIKE ? OR p.vision_desc LIKE ? OR p.vision_codes LIKE ?'
+            ' OR EXISTS (SELECT 1 FROM links l2 WHERE l2.photo_id=p.id'
+            '   AND l2.code_norm LIKE ?))')
+        like = '%%%s%%' % t
+        args += [like, like, like, like]
+    return ' AND (' + ' OR '.join(parts) + ')', args
+
+
+def photo_groups(con, state='', kind='', batch='', unlinked=0, q='',
+                 usage='', limit=30, offset=0):
+    """按 (batch_id, group_idx) 聚合照片，返回组列表。
+
+    筛选条件匹配到的照片 → 找到它们所属的组 → 返回这些组的**全部**照片
+    （展开后能看到同组上下文，这是分组视图的核心价值）。
+    group_idx 为 NULL 的照片各自单独成组（老数据 / 未分组）。
+
+    每组带语义摘要：分类分布、读到的编码、已关联的产品编码 ——
+    "这组拍的是哪个产品"一眼可判，比逐张网格强。
+    """
+    # 1. 匹配筛选的照片（只取 id + 分组字段，轻量）
+    sql = 'SELECT id, batch_id, group_idx FROM photos p WHERE 1=1'
+    args = []
+    if state:
+        sql += ' AND p.govern_state=?'; args.append(state)
+    if kind:
+        sql += ' AND p.photo_kind=?'; args.append(kind)
+    if batch:
+        sql += ' AND p.batch_id=?'; args.append(batch)
+    if usage:
+        if usage == '_unset':
+            sql += ' AND p.photo_usage IS NULL'
+        else:
+            sql += ' AND p.photo_usage=?'; args.append(usage)
+    if unlinked:
+        sql += ' AND p.id NOT IN (SELECT photo_id FROM links) AND p.is_dup=0'
+    if q:
+        frag, qargs = _q_filter(q)
+        sql += frag
+        args += qargs
+    matched = con.execute(sql, args).fetchall()
+    if not matched:
+        return {'total': 0, 'items': []}
+
+    def _gkey(r):
+        bid = r['batch_id'] or ''
+        gidx = r['group_idx']
+        # NULL → 用 id 做唯一键，各自成组
+        return (bid, gidx if gidx is not None else 'u:' + r['id'])
+
+    keys = {_gkey(r) for r in matched}
+
+    # 2. 这些组的全部照片（含同组内未直接匹配筛选的照片）
+    cond, cargs = [], []
+    for bid, gidx in keys:
+        if isinstance(gidx, str) and gidx.startswith('u:'):
+            cond.append('(p.batch_id IS ? AND p.id=?)')
+            cargs += [bid if bid else None, gidx[2:]]
+        else:
+            cond.append('(p.batch_id IS ? AND p.group_idx=?)')
+            cargs += [bid if bid else None, gidx]
+    rows = con.execute(
+        'SELECT p.* FROM photos p WHERE ' + ' OR '.join(cond)
+        + ' ORDER BY p.taken_at', cargs).fetchall()
+
+    # 所有组内照片的 links（一次查，避免 N+1）
+    pids = [r['id'] for r in rows]
+    link_map = {}
+    if pids:
+        ph = ','.join('?' * len(pids))
+        for l in con.execute(
+                'SELECT photo_id, code_norm FROM links WHERE photo_id IN (%s)' % ph,
+                pids):
+            link_map.setdefault(l['photo_id'], []).append(l['code_norm'])
+
+    # 3. 聚合
+    groups = {}
+    order = []
+    for r in rows:
+        key = _gkey(r)
+        if key not in groups:
+            groups[key] = []
+            order.append(key)
+        groups[key].append(r)
+    # 按组内首张拍摄时间排序
+    order.sort(key=lambda k: groups[k][0]['taken_at'] or '')
+
+    total = len(order)
+    page = order[offset:offset + limit]
+
+    items = []
+    for key in page:
+        phs = groups[key]
+        cover = phs[0]
+        kinds = {}
+        codes_set = set()
+        linked_set = set()
+        for p in phs:
+            k = p['photo_kind'] or 'unknown'
+            kinds[k] = kinds.get(k, 0) + 1
+            try:
+                cs = json.loads(p['vision_codes']) if p['vision_codes'] else []
+                if isinstance(cs, list):
+                    codes_set.update(cs)
+            except Exception:
+                pass
+            for cn in link_map.get(p['id'], []):
+                linked_set.add(cn)
+        items.append({
+            'key': key[0] + ':' + str(key[1]),
+            'batch_id': key[0] or None,
+            'group_idx': key[1] if not isinstance(key[1], str) else None,
+            'count': len(phs),
+            'cover_id': cover['id'],
+            'cover_thumb': '/thumb/%s' % cover['id'],
+            'kinds': kinds,
+            'codes': sorted(codes_set),
+            'linked_codes': sorted(linked_set),
+            'taken_from': phs[0]['taken_at'],
+            'taken_to': phs[-1]['taken_at'],
+            'photos': [{
+                'id': p['id'], 'thumb': '/thumb/%s' % p['id'],
+                'full': '/img/%s' % p['id'], 'file': p['file'],
+                'photo_kind': p['photo_kind'], 'govern_state': p['govern_state'],
+                'vision_codes': p['vision_codes'], 'vision_desc': p['vision_desc'],
+                'taken_at': p['taken_at'],
+                'size_mb': round((p['bytes'] or 0) / 1048576, 2),
+                'nlink': len(link_map.get(p['id'], [])),
+                'is_dup': p['is_dup'],
+            } for p in phs],
+        })
+    return {'total': total, 'items': items}
+
+
+# ═══════════════════════════════════════════════════════════════════
+# 发现新产品（图片库识别 → 人工确认 → 写入产品库）
+#
+# 与「人工关联工作台」互补的两条人工闭环：
+#   · 工作台：照片 → 已有产品（关联）
+#   · 本模块：照片读出但库内没有的编码 → 确认为新产品（入库 + 顺手关联）
+# ═══════════════════════════════════════════════════════════════════
+
+# 编码形态：与 vision._CODE_RE 同一条规则（1-9 开头、8~14 位数字、末尾 0~3 字母）。
+# 独立定义以避免 store → vision 依赖；改规则时两处同步。
+_LOOKS_CODE_RE = re.compile(r'^[1-9]\d{7,14}[A-Za-z]{0,3}$')
+_PREFIX_RE = re.compile(r'^(编码|物料|料号|编号|物品编码|ITEM|NO\.?|PART|PARTS)[:：\-]?\s*',
+                        re.IGNORECASE)
+
+
+def looks_like_code(s):
+    """返回 (是否像产品编码, 清洗后的串)。清洗规则与 vision._clean_codes 一致。"""
+    s = str(s or '').strip().upper()
+    s = _PREFIX_RE.sub('', s)
+    s = s.replace(' ', '').replace('　', '').replace('，', '').replace(',', '')
+    return bool(_LOOKS_CODE_RE.match(s)), s
+
+
+def discovered_products(con, ocr_min_conf=0.85, min_conf=0.60, max_photos=12, batch_id=None):
+    """聚合「照片里读出、但产品库里没有」的疑似新产品编码。
+
+    来源两路：
+      A. 多模态读码 vision_codes（治理时已过 vision._clean_codes 形态过滤，质量高）
+      B. OCR token（噪声大：仅收 confidence≥ocr_min_conf 且形态像编码的）
+
+    排除：
+      · 已存在于 products（那就不叫"新产品"）
+      · packing_list / scene 来源照片（清单是参考文档、场景照无产品信息）
+      · 用户已忽略的（discover_ignore 表）
+
+    返回按置信度降序的 list[dict]。
+    """
+    existing = {r['code_norm'] for r in con.execute('SELECT code_norm FROM products')}
+    agg = {}   # code_norm -> 聚合字典
+
+    def add(norm, raw, conf, src, photo_id):
+        d = agg.get(norm)
+        if d is None:
+            agg[norm] = {'code': norm, 'raw': raw, 'sample': raw,
+                         '_conf': conf, 'sources': {src}, 'photo_ids': [photo_id]}
+            return
+        d['sources'].add(src)
+        if photo_id not in d['photo_ids'] and len(d['photo_ids']) < max_photos:
+            d['photo_ids'].append(photo_id)
+        if conf > d['_conf']:
+            d['_conf'] = conf
+            d['raw'] = raw
+
+    # A. 多模态读码
+    sql_a = ("SELECT id,photo_kind,kind_conf,vision_codes FROM photos"
+             " WHERE vision_codes IS NOT NULL"
+             " AND vision_codes NOT IN ('', '[]')"
+             " AND id NOT IN (SELECT photo_id FROM links)")
+    args_a = []
+    if batch_id:
+        sql_a += " AND batch_id=?"
+        args_a.append(batch_id)
+    for r in con.execute(sql_a, args_a):
+        if r['photo_kind'] in schema.NO_LINK_KINDS or r['photo_kind'] == 'scene':
+            continue
+        try:
+            codes = json.loads(r['vision_codes'])
+        except Exception:
+            continue
+        if not isinstance(codes, list):
+            continue
+        kc = r['kind_conf'] or 0.9
+        kc = max(0.5, min(1.0, float(kc)))
+        conf = schema.SCORE_VISION_CODE * kc
+        for c in codes:
+            ok, s = looks_like_code(c)
+            if not ok:
+                continue
+            n = BL.normalize(s)
+            if not n or n in existing:
+                continue
+            add(n, s, conf, 'vision', r['id'])
+
+    # B. 高置信 OCR token
+    sql_b = ('SELECT p.id pid, p.photo_kind, t.raw_text, t.confidence'
+             ' FROM ocr_tokens t JOIN photos p ON p.id = t.photo_id'
+             ' WHERE p.id NOT IN (SELECT photo_id FROM links)')
+    args_b = []
+    if batch_id:
+        sql_b += " AND p.batch_id=?"
+        args_b.append(batch_id)
+    for t in con.execute(sql_b, args_b):
+        if t['photo_kind'] in schema.NO_LINK_KINDS or t['photo_kind'] == 'scene':
+            continue
+        ok, s = looks_like_code(t['raw_text'])
+        if not ok:
+            continue
+        conf = float(t['confidence'] or 0)
+        if conf < ocr_min_conf:
+            continue
+        n = BL.normalize(s)
+        if not n or n in existing:
+            continue
+        add(n, s, min(0.95, conf) * 0.9, 'ocr', t['pid'])   # OCR 噪声大，打折
+
+    ignored = {r['code_norm'] for r in con.execute('SELECT code_norm FROM discover_ignore')}
+    out = []
+    for d in agg.values():
+        if d['code'] in ignored:
+            continue
+        conf = d['_conf'] + (0.03 if len(d['sources']) > 1 else 0)   # 双来源小加成
+        if conf < min_conf:
+            continue
+        out.append({'code': d['code'], 'raw': d['raw'], 'sample': d['sample'],
+                    'confidence': round(min(0.99, conf), 3),
+                    'sources': sorted(d['sources']),
+                    'photo_count': len(d['photo_ids']),
+                    'photo_ids': d['photo_ids']})
+    out.sort(key=lambda x: (-x['confidence'], -x['photo_count']))
+    return out
+
+
+def confirm_product(con, code, name='', spec='', photo_ids=None, by='user'):
+    """把一个人工确认的新编码写入产品库，并顺手把来源照片关联上。
+
+    返回 {'code_norm', 'linked'}。编码不合法抛 ProductError。
+    """
+    photo_ids = [p for p in (photo_ids or []) if p]
+    clean, errs = validate_product({'code': code, 'name': name or '', 'spec': spec or ''})
+    if errs:
+        raise ProductError('；'.join(errs))
+    cn = clean['code_norm']
+    ts = now_iso()
+    con.execute(
+        'INSERT OR IGNORE INTO products(code_norm,code,name,spec,remark,'
+        'review_state,source_batch,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?)',
+        (cn, clean['code'], clean['name'], clean['spec'],
+         '照片识别发现（%d 张来源照片）' % len(photo_ids), 'confirmed',
+         'from_photo', ts, ts))
+    linked = 0
+    for pid in photo_ids:
+        cur = con.execute(
+            'INSERT OR REPLACE INTO links(code_norm,photo_id,source,confidence,'
+            'evidence,created_at,created_by) VALUES (?,?,?,?,?,?,?)',
+            (cn, pid, 'manual', 0.90, '照片识别发现的新产品', ts, by))
+        linked += cur.rowcount
+    recalc_product_counts(con)
+    return {'code_norm': cn, 'linked': linked}
+
+
+def ignore_discovery(con, code_norm):
+    """把一个候选编码拉黑 —— 之后不再出现在发现列表。"""
+    con.execute('INSERT OR IGNORE INTO discover_ignore(code_norm,created_at) VALUES (?,?)',
+                (BL.normalize(code_norm), now_iso()))
+    con.commit()
+
+
+def count_ignored(con):
+    return con.execute('SELECT COUNT(*) FROM discover_ignore').fetchone()[0]
+
+
+# ═══════════════════════════════════════════════════════════════════
+# 合并建议（场景 5：清单编码 ↔ 图片识别编码 两边都有时，人工裁决合并）
+# ═══════════════════════════════════════════════════════════════════
+
+def merge_suggestions(con, max_photos=24):
+    """按产品聚合「照片读出编码 ↔ 库内产品」但照片尚未关联的建议。
+
+    视角与人工关联工作台互补：
+      · 工作台：这张照片该归谁（照片视角，逐张处理）
+      · 这里：  这个产品有哪些照片证据建议合并进来（产品视角，整单裁决）
+    清单是权威来源之一，图片识别是另一来源；两边都有时由人拍板。
+
+    exact（归一化完全相等）已在治理时自动关联、不在此列；
+    这里主要是 prefix/edit1/edit2 模糊命中 —— 恰是「读出来像但不敢自动写」的那批。
+    """
+    idx = BL.CodeIndex([(r['code'], r['name'], r['spec'])
+                        for r in con.execute('SELECT code,name,spec FROM products')])
+    kinds = list(schema.NO_LINK_KINDS) + ['scene']
+    not_in = ' AND (photo_kind IS NULL OR photo_kind NOT IN (%s))' % ','.join('?' * len(kinds))
+    rows = con.execute(
+        'SELECT * FROM photos WHERE id NOT IN (SELECT photo_id FROM links)'
+        ' AND is_dup=0' + not_in + ' ORDER BY taken_at', kinds).fetchall()
+
+    sugg = {}
+
+    def add(p, code_norm, raw, mode, score, src):
+        d = sugg.setdefault(code_norm, {'exact': [], 'fuzzy': []})
+        item = {'photo_id': p['id'], 'file': p['file'], 'taken_at': p['taken_at'],
+                'raw': raw, 'mode': mode, 'score': round(score, 3), 'src': src}
+        (d['exact'] if mode == 'exact' else d['fuzzy']).append(item)
+
+    for p in rows:
+        # 多模态读码
+        try:
+            codes = json.loads(p['vision_codes']) if p['vision_codes'] else []
+        except Exception:
+            codes = []
+        for cc in (codes if isinstance(codes, list) else []):
+            m = idx.best(str(cc), 0.95)
+            if m:
+                add(p, m[0], str(cc), m[3], m[2], 'vision')
+        # OCR token
+        for t in con.execute(
+                'SELECT raw_text,confidence FROM ocr_tokens WHERE photo_id=?'
+                ' ORDER BY confidence DESC LIMIT 40', (p['id'],)):
+            txt = (t['raw_text'] or '').strip()
+            if len(txt) < BL.MATCH_MIN_TOKEN_LEN:
+                continue
+            m = idx.best(txt, float(t['confidence'] or 0))
+            if m:
+                add(p, m[0], txt[:40], m[3], m[2], 'ocr')
+
+    # 权威 code/name/code_norm 以库内产品为准（idx.best 返回的是原始 code，
+    # 不是 code_norm —— 回查必须 code_norm OR code 双路，否则大小写不一致时漏）
+    out = []
+    for cn, d in sugg.items():
+        row = con.execute('SELECT code_norm,code,name FROM products'
+                          ' WHERE code_norm=? OR code=?', (cn, cn)).fetchone()
+        if not row:
+            continue
+        d.update({'code_norm': row['code_norm'], 'code': row['code'],
+                  'name': row['name']})
+        d['photo_count'] = len(d['exact']) + len(d['fuzzy'])
+        out.append(d)
+    out.sort(key=lambda d: (-(len(d['exact']) > 0), -d['photo_count']))
+    return out
+
+
+def product_candidates(con, code_norm, max_photos=24):
+    """指定产品编码的候选未关联照片（读出来像但还没关联的）。
+
+    与 merge_suggestions 同一条匹配逻辑，但只查一个产品 —— 用于产品库右栏
+    「可能关联的图片」提示：选中产品时，下方列出可能属于它但尚未关联的照片，
+    一键即可关联。
+    """
+    p = con.execute('SELECT code_norm,code,name,spec FROM products'
+                    ' WHERE code_norm=? OR code=?', (code_norm, code_norm)).fetchone()
+    if not p:
+        return []
+    cn = p['code_norm']
+    idx = BL.CodeIndex([(p['code'], p['name'], p['spec'])])
+    kinds = list(schema.NO_LINK_KINDS) + ['scene']
+    not_in = ' AND (photo_kind IS NULL OR photo_kind NOT IN (%s))' % ','.join('?' * len(kinds))
+    rows = con.execute(
+        'SELECT * FROM photos WHERE id NOT IN (SELECT photo_id FROM links)'
+        ' AND is_dup=0' + not_in + ' ORDER BY taken_at', kinds).fetchall()
+
+    out = []
+    for ph in rows:
+        matches = []
+        try:
+            codes = json.loads(ph['vision_codes']) if ph['vision_codes'] else []
+        except Exception:
+            codes = []
+        for cc in (codes if isinstance(codes, list) else []):
+            m = idx.best(str(cc), 0.95)
+            if m:
+                matches.append({'raw': str(cc), 'mode': m[3],
+                                'score': round(m[2], 3), 'src': 'vision'})
+        for t in con.execute(
+                'SELECT raw_text,confidence FROM ocr_tokens WHERE photo_id=?'
+                ' ORDER BY confidence DESC LIMIT 40', (ph['id'],)):
+            txt = (t['raw_text'] or '').strip()
+            if len(txt) < BL.MATCH_MIN_TOKEN_LEN:
+                continue
+            m = idx.best(txt, float(t['confidence'] or 0))
+            if m:
+                matches.append({'raw': txt[:40], 'mode': m[3],
+                                'score': round(m[2], 3), 'src': 'ocr'})
+        if matches:
+            matches.sort(key=lambda x: -x['score'])
+            out.append({
+                'photo_id': ph['id'], 'file': ph['file'],
+                'taken_at': ph['taken_at'], 'photo_kind': ph['photo_kind'],
+                'thumb': '/thumb/%s' % ph['id'], 'full': '/img/%s' % ph['id'],
+                'best_match': matches[0],
+                'all_matches': matches[:6],
+            })
+    out.sort(key=lambda x: (-(x['best_match']['mode'] == 'exact'),
+                            -x['best_match']['score']))
+    return out[:max_photos]
+
+
+def confirm_merge(con, code_norm, photo_ids, by='user'):
+    """人工确认合并建议：把照片批量关联到该产品（source=manual，可追溯）。"""
+    n = 0
+    for pid in (photo_ids or []):
+        if not con.execute('SELECT id FROM photos WHERE id=?', (pid,)).fetchone():
+            continue
+        link(con, code_norm, pid, source='manual', confidence=1.0,
+             evidence='合并建议人工确认', created_by=by)
+        n += 1
+    return {'code_norm': code_norm, 'linked': n}
+
+
+# ═══════════════════════════════════════════════════════════════════
+# 标准图（场景 4 的"标准格式"：人工裁剪/编辑后的标准资产）
+# ═══════════════════════════════════════════════════════════════════
+
+def add_standard_image(con, code_norm, src_photo_id, kind, jpg_bytes,
+                       width=None, height=None, by='user'):
+    """保存一张标准图：文件落 STANDARD_DIR，记录挂产品+源照片。"""
+    if kind not in schema.PHOTO_KINDS:
+        kind = 'unknown'
+    os.makedirs(STANDARD_DIR, exist_ok=True)
+    sid = uuid.uuid4().hex[:12]
+    fp = os.path.join(STANDARD_DIR, sid + '.jpg')
+    with open(fp, 'wb') as f:
+        f.write(jpg_bytes)
+    con.execute(
+        'INSERT INTO standard_images(id,code_norm,src_photo_id,kind,file,'
+        'width,height,created_at,created_by) VALUES (?,?,?,?,?,?,?,?,?)',
+        (sid, code_norm, src_photo_id, kind, fp, width, height, now_iso(), by))
+    con.commit()
+    return {'id': sid, 'file': fp, 'code_norm': code_norm, 'kind': kind}
+
+
+def standard_images(con, code_norm):
+    """某产品的全部标准图（按时间升序；同秒内按插入顺序）。"""
+    return con.execute(
+        'SELECT * FROM standard_images WHERE code_norm=? ORDER BY created_at, rowid',
+        (code_norm,)).fetchall()
+
+
+def standard_for_photo(con, photo_id):
+    """某源照片最新的一张标准图（导出时替代原图用）。
+    created_at 只有秒级精度，同秒多次保存用 rowid 定先后。"""
+    return con.execute(
+        'SELECT * FROM standard_images WHERE src_photo_id=?'
+        ' ORDER BY created_at DESC, rowid DESC LIMIT 1', (photo_id,)).fetchone()
+
+
+def delete_standard_image(con, sid):
+    """删除标准图（记录 + 文件）。"""
+    r = con.execute('SELECT file FROM standard_images WHERE id=?', (sid,)).fetchone()
+    if not r:
+        return 0
+    con.execute('DELETE FROM standard_images WHERE id=?', (sid,))
+    con.commit()
+    try:
+        if r['file'] and os.path.exists(r['file']):
+            os.remove(r['file'])
+    except OSError:
+        pass
+    return 1
+
+
+# ═══════════════════════════════════════════════════════════════════
+# 标准库落盘（场景 4：人工审核确认的产品库 → 本地目录）
+# ═══════════════════════════════════════════════════════════════════
+
+# 文件名里的类别标识（与 schema.PHOTO_KINDS 对应，取人可读的中文）
+KIND_FILE_LABEL = {
+    'label': '标识卡', 'product': '产品', 'packaging': '包装',
+    'packing_list': '清单', 'scene': '场景', 'unknown': '照片',
+}
+
+_BAD_FN = re.compile(r'[\\/:*?"<>|]')
+
+
+def export_standard(con, out_dir):
+    """把已审核（confirmed）产品的全部关联照片复制到 out_dir。
+
+    命名：{产品编码}_{类别}[_n].jpg —— 第 1 张不带序号，同类第 2 张起加 _n；
+    按 taken_at 排序保证重复导出文件名稳定（幂等，同名覆盖）。
+    附 standard_index.csv（utf-8-sig，Excel 直开不乱码）。
+    复制不移动，源照片库不动。
+    """
+    import shutil
+    import csv
+    os.makedirs(out_dir, exist_ok=True)
+    prods = con.execute(
+        "SELECT * FROM products WHERE review_state='confirmed' AND photo_count>0"
+        ' ORDER BY code_norm').fetchall()
+    n_photos = 0
+    missing = []
+    csv_rows = []
+    for p in prods:
+        photos = [r for r in product_photos(con, p['code_norm']) if not r['is_dup']]
+        photos.sort(key=lambda r: (r['taken_at'] or '', r['id']))
+        counters = {}
+        for r in photos:
+            # 图源优先级：该照片做过标准图 → 用标准图；否则回退原图
+            std = standard_for_photo(con, r['id'])
+            if std:
+                src_path, kind, origin = std['file'], std['kind'], '标准图'
+            else:
+                src_path, kind, origin = r['path'], (r['photo_kind'] or 'unknown'), '原图'
+            lbl = KIND_FILE_LABEL.get(kind, '照片')
+            counters[lbl] = counters.get(lbl, 0) + 1
+            stem = '%s_%s' % (_BAD_FN.sub('_', p['code']), lbl)
+            if counters[lbl] > 1:
+                stem += '_%d' % counters[lbl]
+            dst = os.path.join(out_dir, stem + '.jpg')
+            if not os.path.exists(src_path or ''):
+                missing.append(r['id'])
+                continue
+            shutil.copy2(src_path, dst)
+            n_photos += 1
+            csv_rows.append([p['code'], p['name'] or '', p['spec'] or '',
+                             stem + '.jpg', lbl, r['source'] or '',
+                             r['confidence'], r['taken_at'] or '', origin])
+    with open(os.path.join(out_dir, 'standard_index.csv'), 'w',
+              newline='', encoding='utf-8-sig') as f:
+        w = csv.writer(f)
+        w.writerow(['产品编码', '品名', '规格', '文件名', '照片类别',
+                    '关联来源', '置信度', '拍摄时间', '图源'])
+        w.writerows(csv_rows)
+    return {'products': len(prods), 'photos': n_photos,
+            'missing': len(missing), 'dir': out_dir}
+
+
+# ═══════════════════════════════════════════════════════════════════
+# 报告素材（大整合第 2 定位点：预检结果快速匹配）
+#
+# 输入一份货品编码清单 → 从产品标准库 + 指定照片批次里
+# 给每个货品检索可用照片，并给出建议（标准图 > 最新 > 高清）。
+# 报告写作要的是"每个货品一张拿得出手的图"，所以默认只导建议采用的那张。
+# ═══════════════════════════════════════════════════════════════════
+
+def report_lookup(con, codes, batch_ids=None, per_code=24,
+                  std_only=False, std_prefer=True):
+    """按编码清单检索报告素材。
+
+    [codes]：编码列表（原始字面值即可，内部归一化）。
+    [batch_ids]：只在这些照片批次里找；空 = 全库找。
+    [std_only]：只返回做过标准图的照片。
+    [std_prefer]：标准图在排序中加权（默认 True，关掉后标准图不加权）。
+    返回 list[dict]，顺序与输入一致 —— 缺口（库内无此编码或无照片）原样
+    占位返回，**不静默丢弃**：报告里"哪个货品没图"和"有图"同样重要。
+
+    每张候选带标签与理由（G3）：
+      标准图 +0.40 / 最新 +0.15 / 高清(同组 bytes 最大) +0.10 / 近标准图 +0.12。
+    「近标准参考图」仅当该产品已做过标准图时启用（2026-09-27 拍板）：
+      pHash 汉明距离与该产品最新标准图比较，最小且 ≤32/64 才标。
+    score 最高者为 recommended（建议采用）；平分取拍摄时间新的。
+    """
+    bset = [b for b in (batch_ids or []) if b]
+    std_bonus = 0.40 if std_prefer else 0.0
+    out = []
+    for raw in codes:
+        c = str(raw or '').strip()
+        if not c:
+            continue
+        nrm = BL.normalize(c)
+        p = con.execute('SELECT * FROM products WHERE code_norm=? OR code=?',
+                        (nrm, c)).fetchone()
+        if not p:
+            out.append({'input': c, 'found': False, 'reason': '库内无此编码',
+                        'code': c, 'photos': []})
+            continue
+        photos = [r for r in product_photos(con, p['code_norm']) if not r['is_dup']]
+        if bset:
+            photos = [r for r in photos if r['batch_id'] in bset]
+        if std_only:
+            photos = [r for r in photos if standard_for_photo(con, r['id'])]
+        if not photos:
+            reason = '编码在库但'
+            if std_only and not bset:
+                reason += '没有做过标准图的照片'
+            elif bset and std_only:
+                reason += '所选批次内没有做过标准图的照片'
+            elif bset:
+                reason += '所选批次内无照片'
+            else:
+                reason += '没有关联照片'
+            out.append({'input': c, 'found': False, 'reason': reason,
+                        'code': p['code'], 'code_norm': p['code_norm'],
+                        'name': p['name'], 'spec': p['spec'], 'photos': []})
+            continue
+
+        ref = standard_ref(con, p['code_norm'])
+        ref_hash = _phash(ref) if ref else None
+
+        max_taken = max((r['taken_at'] or '') for r in photos)
+        max_bytes = max((r['bytes'] or 0) for r in photos)
+        items = []
+        for r in photos:
+            tags, score, reasons = [], 0.50, []
+            if standard_for_photo(con, r['id']):
+                tags.append('标准图')
+                score += std_bonus
+                if std_prefer:
+                    reasons.append('做过标准图，导出优先')
+            if (r['taken_at'] or '') and r['taken_at'] == max_taken:
+                tags.append('最新')
+                score += 0.15
+                reasons.append('该货品最新拍摄（%s）' % (r['taken_at'] or '')[:10])
+            if (r['bytes'] or 0) and r['bytes'] == max_bytes:
+                tags.append('高清')
+                score += 0.10
+                reasons.append('同组中分辨率最高')
+            items.append({
+                'photo_id': r['id'], 'file': r['file'], 'taken_at': r['taken_at'],
+                'kind': r['photo_kind'] or 'unknown', 'batch_id': r['batch_id'],
+                'bytes': r['bytes'], 'source': r['source'],
+                'confidence': r['confidence'], 'tags': tags,
+                'score': round(min(0.99, score), 3), 'recommended': False,
+                'reasons': reasons or ['备选'],
+            })
+        items.sort(key=lambda x: (-x['score'], x['taken_at'] or '', x['file']))
+        # G3：与参考标准图最接近的一张（距离最小且 ≤32 才算像，完全不像不硬标）
+        if ref_hash is not None:
+            best_i, best_d = -1, 65
+            for i, it in enumerate(items):
+                d = _phash_dist(ref_hash, _phash_by_id(con, it['photo_id']))
+                if d is not None and d < best_d:
+                    best_i, best_d = i, d
+            if 0 <= best_i and best_d <= 32:
+                it = items[best_i]
+                it['tags'].append('近标准图')
+                it['score'] = round(min(0.99, it['score'] + 0.12), 3)
+                it['reasons'].insert(0, '与标准参考图最接近（差异 %d/64）' % best_d)
+                items.sort(key=lambda x: (-x['score'], x['taken_at'] or '', x['file']))
+        items[0]['recommended'] = True
+        out.append({
+            'input': c, 'found': True,
+            'code': p['code'], 'code_norm': p['code_norm'],
+            'name': p['name'], 'spec': p['spec'],
+            'photo_count': len(items),
+            'photos': items[:per_code],
+        })
+    return out
+
+
+def report_export(con, out_dir, codes, batch_ids=None, all_photos=False,
+                  long_edge=1600, picks=None):
+    """报告素材落盘：{序号}_{编码}/ 子文件夹 + report_index.csv + report.html。
+
+    默认每个货品只导建议采用的那张（报告素材的典型用法）；
+    [all_photos]=True 时把检索到的全部照片按建议分排序导出。
+    [long_edge]：导出图长边上限（等比缩、JPEG q85，2026-09-27 拍板默认 1600）；
+                 0 = 原图。
+    [picks]：{编码: photo_id} 人工在检索结果里指定的采用照（G4 一键替换），
+             优先于 recommended；CSV 状态记「人工指定」。
+    [G5] 同时生成 report.html：单文件、内嵌缩略图、可打印（Ctrl-P 出 PDF）。
+    缺口货品不建文件夹，只在 CSV 与报告里记一行状态，一眼看清缺什么。
+    """
+    import csv
+    os.makedirs(out_dir, exist_ok=True)
+    results = report_lookup(con, codes, batch_ids=batch_ids)
+    pmap = {}
+    for k, v in (picks or {}).items():
+        if v:
+            pmap[BL.normalize(str(k))] = str(v)
+    csv_rows = []
+    n_files = 0
+    seq = 0
+    html_items = []
+    miss_rows = []
+    for r in results:
+        if not r['found']:
+            csv_rows.append([r['input'], r.get('code', ''), r.get('name', ''),
+                             r.get('spec', ''), '缺口', 0, '', '', '', '',
+                             r['reason']])
+            miss_rows.append((r['input'], r.get('reason', '')))
+            continue
+        seq += 1
+        safe = _BAD_FN.sub('_', r['code'])
+        sub = os.path.join(out_dir, '%03d_%s' % (seq, safe))
+        os.makedirs(sub, exist_ok=True)
+        pick_id = pmap.get(r['code_norm'])
+        if all_photos:
+            picked = list(r['photos'])
+        else:
+            chosen = next((x for x in r['photos'] if x['photo_id'] == pick_id),
+                          None) if pick_id else None
+            if chosen is None:
+                chosen = next(x for x in r['photos'] if x['recommended'])
+            picked = [chosen]
+        b64_map = {}
+        for i, ph in enumerate(picked, 1):
+            std = standard_for_photo(con, ph['photo_id'])
+            row = con.execute('SELECT path FROM photos WHERE id=?',
+                              (ph['photo_id'],)).fetchone()
+            src = std['file'] if std else (row['path'] if row else None)
+            if not src or not os.path.exists(src):
+                continue
+            lbl = ''.join(ph['tags']) or '照片'
+            fn = '%02d_%s.jpg' % (i, lbl)
+            dst = os.path.join(sub, fn)
+            w, h = _copy_image(src, dst, long_edge)
+            n_files += 1
+            is_pick = bool(pick_id and ph['photo_id'] == pick_id)
+            state = '人工指定' if is_pick else ('采用' if ph['recommended'] else '备选')
+            csv_rows.append([
+                '%03d' % seq, r['code'], r['name'] or '', r['spec'] or '',
+                state, len(r['photos']),
+                '%03d_%s/%s' % (seq, safe, fn),
+                ph['taken_at'] or '', '/'.join(ph['tags']),
+                ('%dx%d' % (w, h)) if w else '',
+                _batch_name(con, ph['batch_id'])])
+            b = _thumb_b64(dst, 320, 75)
+            if b:
+                b64_map[ph['photo_id']] = b
+        # G5 报告数据：main = 采用照（人工指定优先于 top1）；alts = 其余前 3
+        main_ph = (next((x for x in picked if x['photo_id'] == pick_id), None)
+                   if pick_id else None)
+        if main_ph is None:
+            main_ph = next((x for x in picked if x['recommended']), None)
+        main_b64, alts = None, []
+        if main_ph and b64_map.get(main_ph['photo_id']):
+            main_b64 = (b64_map[main_ph['photo_id']], main_ph)
+        for x in picked:
+            if x is main_ph:
+                continue
+            b = b64_map.get(x['photo_id'])
+            if b and len(alts) < 3:
+                alts.append((b, x))
+        html_items.append((seq, r, main_b64, alts))
+    with open(os.path.join(out_dir, 'report_index.csv'), 'w',
+              newline='', encoding='utf-8-sig') as f:
+        w = csv.writer(f)
+        w.writerow(['序号', '产品编码', '品名', '规格', '状态', '可用照片数',
+                    '文件', '拍摄时间', '照片标签', '尺寸', '来源批次/缺口原因'])
+        w.writerows(csv_rows)
+    html_path = _write_report_html(out_dir, html_items, miss_rows,
+                                   len(results), batch_ids)
+    return {'codes': len(results), 'matched': sum(1 for r in results if r['found']),
+            'missing': sum(1 for r in results if not r['found']),
+            'files': n_files, 'dir': out_dir, 'report_html': html_path}
+
+
+def _batch_name(con, batch_id):
+    if not batch_id:
+        return ''
+    r = con.execute('SELECT name FROM batches WHERE id=?', (batch_id,)).fetchone()
+    return r['name'] if r else batch_id
+
+
+# ── 报告素材的支撑工具（G2/G3/G5）──────────────────────────────────
+
+def standard_ref(con, code_norm):
+    """该产品最新的标准图文件路径 —— 「近标准参考图」的比较基准（G3）。
+    没有标准图或文件缺失返回 None，调用方据此跳过该标签。"""
+    r = con.execute('SELECT file FROM standard_images WHERE code_norm=?'
+                    ' ORDER BY created_at DESC, rowid DESC LIMIT 1', (code_norm,)).fetchone()
+    return r['file'] if r and r['file'] and os.path.exists(r['file']) else None
+
+
+_PHASH_CACHE = {}   # photo_id -> 64bit hash（进程内缓存；server 常驻时二次检索零开销）
+_DCT_COS = None
+
+
+def _dct_cos():
+    """32 点 DCT-II 余弦表（只取前 8 个低频系数）。惰性初始化。"""
+    global _DCT_COS
+    if _DCT_COS is None:
+        import math
+        N, K = 32, 8
+        _DCT_COS = [[math.cos(math.pi * (2 * n + 1) * k / (2 * N)) for k in range(K)]
+                    for n in range(N)]
+    return _DCT_COS
+
+
+def _phash(path):
+    """64-bit 感知哈希：32x32 灰度 → 行/列分离 DCT 取 8x8 低频 → 中位数符号位。
+
+    ⚠️ 只用于「近标准图」提示排序（G3），不参与任何自动决策 ——
+    同物不同摄通常 <20，不同物 >30，阈值 32 是宽松提示不是判定。
+    JPEG 用 draft() 快速降采样解码（原图 3072x4096 全解码约 1s，draft 后 ~100ms）。
+    失败返回 None（调用方跳过，不阻塞检索）。
+    """
+    try:
+        from PIL import Image
+        with Image.open(path) as im:
+            im.draft('L', (64, 64))
+            im = im.convert('L').resize((32, 32), Image.LANCZOS)
+            px = list(im.getdata())
+        cos = _dct_cos()
+        N, K = 32, 8
+        rows = [[sum(px[y * N + n] * cos[n][k] for n in range(N)) for k in range(K)]
+                for y in range(N)]
+        coef = [[sum(rows[y][k] * cos[y][j] for y in range(N)) for k in range(K)]
+                for j in range(K)]
+        vals = [coef[j][k] for j in range(K) for k in range(K)]
+        srt = sorted(vals)
+        med = (srt[31] + srt[32]) / 2.0
+        h = 0
+        for v in vals:
+            h = (h << 1) | (1 if v > med else 0)
+        return h
+    except Exception:  # noqa: BLE001  坏图/不支持格式 → 无信号
+        return None
+
+
+def _phash_dist(a, b):
+    if a is None or b is None:
+        return None
+    return bin(a ^ b).count('1')
+
+
+def _phash_by_id(con, photo_id):
+    if photo_id in _PHASH_CACHE:
+        return _PHASH_CACHE[photo_id]
+    r = con.execute('SELECT path FROM photos WHERE id=?', (photo_id,)).fetchone()
+    h = _phash(r['path']) if r and r['path'] and os.path.exists(r['path']) else None
+    _PHASH_CACHE[photo_id] = h
+    return h
+
+
+def _copy_image(src, dst, long_edge):
+    """复制一张图（[long_edge]>0 时等比压缩为 JPEG q85），返回 (w,h)。
+
+    压缩失败回退原样复制 —— 素材完整性优先于体积优化。"""
+    import shutil
+    try:
+        from PIL import Image
+    except ImportError:
+        shutil.copy2(src, dst)
+        return (0, 0)
+    if not long_edge or long_edge <= 0:
+        shutil.copy2(src, dst)
+        try:
+            with Image.open(dst) as im:
+                return im.size
+        except Exception:  # noqa: BLE001
+            return (0, 0)
+    try:
+        with Image.open(src) as im:
+            im = im.convert('RGB')
+            w, h = im.size
+            if max(w, h) > long_edge:
+                rr = long_edge / float(max(w, h))
+                im = im.resize((max(1, int(w * rr)), max(1, int(h * rr))), Image.LANCZOS)
+            im.save(dst, 'JPEG', quality=85)
+            return im.size
+    except Exception:  # noqa: BLE001
+        shutil.copy2(src, dst)
+        try:
+            with Image.open(dst) as im:
+                return im.size
+        except Exception:  # noqa: BLE001
+            return (0, 0)
+
+
+def _thumb_b64(path, long_edge=320, quality=75):
+    """生成内嵌报告用的 JPEG base64。失败返回 None。"""
+    import base64
+    import io
+    try:
+        from PIL import Image
+        with Image.open(path) as im:
+            im = im.convert('RGB')
+            w, h = im.size
+            if max(w, h) > long_edge:
+                rr = long_edge / float(max(w, h))
+                im = im.resize((max(1, int(w * rr)), max(1, int(h * rr))), Image.LANCZOS)
+            buf = io.BytesIO()
+            im.save(buf, 'JPEG', quality=quality)
+        return base64.b64encode(buf.getvalue()).decode('ascii')
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _write_report_html(out_dir, html_items, miss_rows, n_total, batch_ids):
+    """生成单文件可打印报告（G5，2026-09-27 拍板）。
+
+    html_items: [(seq, lookup结果, (main_b64, photo)|None, [(b64, photo), ...])]
+    打印友好（@media print 分页控制），浏览器 Ctrl-P 直接出 PDF。
+    返回文件路径；一个货品图都没有时也写文件（含缺口表），不留空悬念。
+    """
+    from datetime import datetime as _dt
+    items_html = []
+    for seq, r, main, alts in html_items:
+        code_h = esc_h('%03d · %s' % (seq, r['code']))
+        nm = ' · '.join(x for x in (r.get('name'), r.get('spec')) if x)
+        body = ''
+        if main:
+            b64, ph = main
+            body += ('<div class="main"><img src="data:image/jpeg;base64,%s">'
+                     '<div class="cap">建议采用 · 标签 %s · 拍摄 %s</div></div>'
+                     % (b64, esc_h('/'.join(ph['tags']) or '—'),
+                        esc_h((ph['taken_at'] or '').replace('T', ' ')[:16])))
+        else:
+            body += '<div class="cap">导出文件缺失，图片未嵌入</div>'
+        if alts:
+            figs = ''.join(
+                '<figure><img src="data:image/jpeg;base64,%s"><figcaption>%s</figcaption></figure>'
+                % (b64, esc_h('/'.join(p['tags']) or '备选'))
+                for b64, p in alts)
+            body += '<div class="alts-title">备选</div><div class="alts">%s</div>' % figs
+        items_html.append('<div class="item"><div class="hd"><span class="code">%s</span>'
+                          '<span class="nm">%s</span></div>%s</div>'
+                          % (code_h, esc_h(nm), body))
+    miss_html = ''
+    if miss_rows:
+        rows = ''.join('<tr class="miss"><td>%s</td><td>%s</td></tr>'
+                       % (esc_h(a), esc_h(b)) for a, b in miss_rows)
+        miss_html = ('<h2>缺口（%d）</h2><table><thead><tr><th style="width:220px">编码</th>'
+                     '<th>原因</th></tr></thead><tbody>%s</tbody></table>'
+                     % (len(miss_rows), rows))
+    html = REPORT_HTML_TMPL % dict(
+        date=_dt.now().strftime('%Y-%m-%d %H:%M'),
+        n_total=n_total, n_ok=len(html_items), n_miss=len(miss_rows),
+        batch_txt=esc_h('指定 %d 个批次' % len(batch_ids)) if batch_ids else '全部批次',
+        items='\n'.join(items_html), miss=miss_html)
+    fp = os.path.join(out_dir, 'report.html')
+    with open(fp, 'w', encoding='utf-8') as f:
+        f.write(html)
+    return fp
+
+
+def esc_h(s):
+    return (str(s or '').replace('&', '&amp;').replace('<', '&lt;')
+            .replace('>', '&gt;').replace('"', '&quot;'))
+
+
+REPORT_HTML_TMPL = """<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="utf-8">
+<title>预检报告素材 · %(date)s</title>
+<style>
+body{margin:0;background:#0e1a2b;color:#1f2328;font:14px/1.6 -apple-system,"Segoe UI","Microsoft YaHei",sans-serif}
+.sheet{background:#fff;max-width:900px;margin:24px auto;padding:32px 40px;border-radius:10px}
+h1{font-size:20px;margin:0 0 4px}
+.meta{color:#6b7280;font-size:13px;margin-bottom:20px;padding-bottom:12px;border-bottom:2px solid #0e1a2b}
+.item{padding:14px 0;border-bottom:1px solid #eef0f3;page-break-inside:avoid}
+.item .hd .code{font-family:Consolas,monospace;font-size:15px;font-weight:600}
+.item .hd .nm{color:#6b7280;margin-left:10px;font-size:13px}
+.main{margin-top:10px}.main img{max-width:100%%;max-height:420px;border:1px solid #e3e6ea;border-radius:6px}
+.cap{font-size:12px;color:#6b7280;margin-top:4px}
+.alts-title{font-size:12px;color:#9aa1ab;margin-top:10px}
+.alts{display:flex;gap:10px;flex-wrap:wrap}
+.alts figure{margin:0;width:170px}
+.alts img{width:100%%;height:120px;object-fit:cover;border:1px solid #e3e6ea;border-radius:6px}
+.alts figcaption{font-size:11px;color:#9aa1ab;margin-top:2px}
+h2{font-size:15px;margin:24px 0 8px}
+table{width:100%%;border-collapse:collapse;font-size:13px}
+th,td{padding:7px 10px;border-bottom:1px solid #eef0f3;text-align:left}
+th{background:#f6f7f9}
+tr.miss td{color:#b42318;background:#fffafa}
+@media print{body{background:#fff}.sheet{margin:0;padding:10px 0;max-width:none;border:0}img{max-height:380px}}
+</style></head><body><div class="sheet">
+<h1>预检报告素材</h1>
+<div class="meta">生成时间 %(date)s · 货品 %(n_total)s 项：命中 %(n_ok)s · 缺口 %(n_miss)s · 检索范围 %(batch_txt)s</div>
+%(items)s
+%(miss)s
+</div></body></html>
+"""
+
+
+# ═══════════════════════════════════════════════════════════════════
+# 柜号（批次号）关联：清单批次列表 + 某批次的产品编码
+# ═══════════════════════════════════════════════════════════════════
+
+def list_checklist_batches(con):
+    """返回所有清单导入批次（含柜号、产品数、导入时间），按时间倒序。"""
+    rows = con.execute(
+        'SELECT b.id, b.name, b.container_no, b.item_count, b.created_at,'
+        ' (SELECT COUNT(*) FROM product_batch pb WHERE pb.batch_id=b.id) AS product_count'
+        ' FROM batches b WHERE b.kind=? ORDER BY b.created_at DESC',
+        ('checklist',)).fetchall()
+    return [dict(r) for r in rows]
+
+
+def products_by_batch(con, batch_id):
+    """返回某个清单批次下的所有产品编码（用于检索页加载货品清单）。
+
+    从 product_batch 多对多表查询，确保同一产品在多个柜号出现时，
+    每个柜号的清单都能正确返回该产品。
+    """
+    rows = con.execute(
+        'SELECT p.code_norm, p.code, p.name, p.spec FROM product_batch pb'
+        ' JOIN products p ON p.code_norm=pb.code_norm'
+        ' WHERE pb.batch_id=? ORDER BY p.code_norm',
+        (batch_id,)).fetchall()
+    return [dict(r) for r in rows]
+
+
+def batches_by_container(con, container_no):
+    """按柜号查找所有批次（照片+清单），用于同一柜号的跨类型关联。"""
+    rows = con.execute(
+        'SELECT * FROM batches WHERE container_no=? ORDER BY kind, created_at',
+        (container_no,)).fetchall()
+    return [dict(r) for r in rows]
+
+
+def delete_product(con, code_norm):
+    """删除一个产品，级联清理关联、标准图、批次关联。
+
+    返回删除的产品数（0=不存在，1=成功）。
+    ⚠️ 不删除原照片（照片是独立资产，可能关联其他产品）。
+    """
+    prod = con.execute('SELECT code_norm FROM products WHERE code_norm=?',
+                       (code_norm,)).fetchone()
+    if not prod:
+        return 0
+    # 1. 删除标准图文件
+    stds = con.execute('SELECT file FROM standard_images WHERE code_norm=?',
+                       (code_norm,)).fetchall()
+    for s in stds:
+        try:
+            if s['file'] and os.path.exists(s['file']):
+                os.remove(s['file'])
+        except Exception:  # noqa: BLE001
+            pass
+    con.execute('DELETE FROM standard_images WHERE code_norm=?', (code_norm,))
+    # 2. 删除关联
+    con.execute('DELETE FROM links WHERE code_norm=?', (code_norm,))
+    # 3. 删除批次关联
+    con.execute('DELETE FROM product_batch WHERE code_norm=?', (code_norm,))
+    # 4. 删除产品
+    con.execute('DELETE FROM products WHERE code_norm=?', (code_norm,))
+    con.commit()
+    recalc_product_counts(con)
+    return 1
+
+
+def product_origins(con, code_norm):
+    """返回产品的来源信息：来源类型 + 关联的柜号列表。
+
+    来源类型：
+    - 'from_photo'：照片新发现确认（source_batch == 'from_photo'）
+    - 'checklist'：清单导入
+    - 'unknown'：其他/未知
+
+    柜号列表：
+    - 清单导入的产品：从 product_batch → batches 关联查询
+    - 照片新发现确认的产品：从关联照片所在的照片批次获取柜号
+      （导入照片时输入的柜号）
+    """
+    prod = con.execute(
+        'SELECT source_batch FROM products WHERE code_norm=?', (code_norm,)).fetchone()
+    if not prod:
+        return None
+    sb = prod['source_batch'] or ''
+    if sb == 'from_photo':
+        source_type = 'from_photo'
+    elif sb:
+        source_type = 'checklist'
+    else:
+        source_type = 'unknown'
+
+    if source_type == 'from_photo':
+        # 照片新发现确认：柜号来自关联照片所在的照片批次
+        rows = con.execute(
+            'SELECT DISTINCT b.id, b.name, b.container_no, b.created_at'
+            ' FROM links l'
+            ' JOIN photos p ON p.id = l.photo_id'
+            ' JOIN batches b ON b.id = p.batch_id'
+            ' WHERE l.code_norm=? AND b.kind=?'
+            ' ORDER BY b.created_at DESC',
+            (code_norm, 'photos')).fetchall()
+    else:
+        # 清单导入：从 product_batch 多对多表查
+        rows = con.execute(
+            'SELECT b.id, b.name, b.container_no, b.created_at'
+            ' FROM product_batch pb'
+            ' JOIN batches b ON b.id = pb.batch_id'
+            ' WHERE pb.code_norm=? ORDER BY b.created_at DESC',
+            (code_norm,)).fetchall()
+    containers = [dict(r) for r in rows]
+    return {'source_type': source_type, 'containers': containers}
+
+
+def product_group_siblings(con, code_norm):
+    """该产品已关联照片的同组其他未关联照片。
+
+    拍照时同货品连拍：一张标签特写 + 一张全景图，同一批次(batch_id)内
+    group_idx 相同。当产品关联了其中一张时，自动推荐同组其他照片供人工确认关联。
+
+    ⚠️ 同组必须同时限定 batch_id + group_idx：group_idx 是每次导入从 0 开始的
+    局部索引，不限定批次会导致不同日期/批次的照片被误判为同组。
+
+    返回：[{photo_id, file, taken_at, photo_kind, thumb, full, group_idx, batch_id,
+            linked_photo_ids（同组中已关联到本产品的照片id）}, ...]
+    """
+    # 1. 该产品已关联的照片及其 (batch_id, group_idx)
+    linked = con.execute(
+        'SELECT l.photo_id, p.batch_id, p.group_idx FROM links l'
+        ' JOIN photos p ON p.id = l.photo_id'
+        ' WHERE l.code_norm=? AND p.group_idx IS NOT NULL AND p.group_idx != ?',
+        (code_norm, '')).fetchall()
+    if not linked:
+        return []
+    # 用 (batch_id, group_idx) 元组作为组标识，避免跨批次混组
+    group_keys = list({(r['batch_id'], r['group_idx']) for r in linked})
+    linked_ids = {r['photo_id'] for r in linked}
+    # 2. 同组所有照片（排除已关联到本产品的）—— 必须同时匹配 batch_id + group_idx
+    cond = ' OR '.join(['(batch_id=? AND group_idx=?)'] * len(group_keys))
+    params = [v for key in group_keys for v in key] + [code_norm]
+    rows = con.execute(
+        'SELECT * FROM photos WHERE (%s)'
+        ' AND id NOT IN (SELECT photo_id FROM links WHERE code_norm=?)'
+        ' AND is_dup=0 ORDER BY batch_id, group_idx, taken_at' % cond,
+        params).fetchall()
+    # 3. 组装输出，标注同组中已关联的照片id
+    group_to_linked = {}
+    for r in linked:
+        key = (r['batch_id'], r['group_idx'])
+        group_to_linked.setdefault(key, []).append(r['photo_id'])
+    out = []
+    for ph in rows:
+        key = (ph['batch_id'], ph['group_idx'])
+        out.append({
+            'photo_id': ph['id'], 'file': ph['file'],
+            'taken_at': ph['taken_at'], 'photo_kind': ph['photo_kind'],
+            'thumb': '/thumb/%s' % ph['id'], 'full': '/img/%s' % ph['id'],
+            'group_idx': ph['group_idx'], 'batch_id': ph['batch_id'],
+            'linked_photo_ids': group_to_linked.get(key, []),
+        })
+    return out

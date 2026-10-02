@@ -1,0 +1,329 @@
+# -*- coding: utf-8 -*-
+"""照片：导入文件夹/上传/列表/批次/原图与缩略图
+
+由 server.py 按业务域切出，逻辑未改。
+"""
+import json
+import os
+import shutil
+import time
+import uuid
+from datetime import datetime
+
+from fastapi import APIRouter, File, Form, HTTPException, UploadFile
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
+
+# deps 放最前：它负责 sys.path 引导
+from tools.productlib.deps import (  # noqa: F401
+    DATA_DIR, ROOT, THUMB_DIR, UPLOAD_DIR, WEB_DIR,
+    _GOVERN, _LOCK, _photo_out, _run_govern, con,
+)
+from tools.productlib import pipeline, schema, store, vision
+
+router = APIRouter()
+
+# ═══════════════════════════════════════════════════════════════════
+# 第 2 条：照片批量上传
+# ═══════════════════════════════════════════════════════════════════
+
+@router.post('/api/photos/import-folder')
+def api_import_folder(payload: dict):
+    """从本机目录导入（900MB 的照片走这条路，不要走网页上传）。
+
+    body: {folder: 'D:/...', name: '批次名', container_no: '柜号'}
+    """
+    folder = (payload.get('folder') or '').strip()
+    if not folder or not os.path.isdir(folder):
+        raise HTTPException(400, '目录不存在：%s' % folder)
+    c = con()
+    try:
+        return store.add_photos(c, folder, batch_name=payload.get('name'),
+                                container_no=(payload.get('container_no') or '').strip() or None)
+    finally:
+        c.close()
+
+
+@router.post('/api/photos/import-standard')
+def api_import_standard(payload: dict):
+    """按标准采集格式导入：{柜号}/预检/{箱号}/照片.jpg
+    自动识别柜号和箱号，每个柜号创建一个批次。
+    body: {folder: 'D:/预检图片'}
+    """
+    folder = (payload.get('folder') or '').strip()
+    if not folder or not os.path.isdir(folder):
+        raise HTTPException(400, '目录不存在：%s' % folder)
+    c = con()
+    try:
+        return store.import_standard_folder(c, folder)
+    finally:
+        c.close()
+
+
+@router.post('/api/photos/import-auto')
+def api_import_auto(payload: dict):
+    """自动识别格式导入 —— 老板只要选一个目录，不用判断该点哪个按钮。
+
+    先按标准采集格式 `{柜号}/预检/{箱号}/照片.jpg` 探测：
+      命中 → 走标准导入（每个柜号一个批次、记录箱号）
+      未命中 → 走普通目录导入（整目录一个批次，柜号用手填的或目录名）
+
+    ⚠️ 探测用 scan_standard_folder 而不是自己再写一份目录判断 ——
+       格式规则只能有一个真源，写两份必然漂移。
+
+    body: {folder: 'D:/...', container_no: '柜号（仅普通格式时用）'}
+    返回统一结构：{mode: 'standard'|'plain', ...各模式自己的字段}
+    """
+    folder = (payload.get('folder') or '').strip()
+    if not folder or not os.path.isdir(folder):
+        raise HTTPException(400, '目录不存在：%s' % folder)
+    c = con()
+    try:
+        # 探测：能扫到标准格式照片就走标准路径
+        try:
+            probe = store.scan_standard_folder(folder)
+        except Exception:  # noqa: BLE001
+            probe = []
+        if probe:
+            r = store.import_standard_folder(c, folder)
+            r['mode'] = 'standard'
+            return r
+        r = store.add_photos(c, folder,
+                             container_no=(payload.get('container_no') or '').strip() or None)
+        r['mode'] = 'plain'
+        return r
+    finally:
+        c.close()
+
+
+@router.post('/api/photos/upload')
+def api_upload(files: list[UploadFile] = File(...), name: str = Form(''),
+               container_no: str = Form('')):
+    """网页批量上传。文件先落盘到 uploads/，再走与目录导入同一条扫描逻辑 ——
+    MD5 去重、EXIF 时间、分组全部复用，不存在两套口径。"""
+    bid = uuid.uuid4().hex[:8]
+    dst_dir = os.path.join(UPLOAD_DIR, bid)
+    os.makedirs(dst_dir, exist_ok=True)
+    saved = 0
+    for f in files:
+        fn = os.path.basename(f.filename or '')
+        if not fn:
+            continue
+        dst = os.path.join(dst_dir, fn)
+        i = 1
+        while os.path.exists(dst):
+            stem, ext = os.path.splitext(fn)
+            dst = os.path.join(dst_dir, '%s_%d%s' % (stem, i, ext))
+            i += 1
+        with open(dst, 'wb') as o:
+            shutil.copyfileobj(f.file, o)
+        saved += 1
+    if saved == 0:
+        raise HTTPException(400, '没有收到任何文件')
+    c = con()
+    try:
+        r = store.add_photos(c, dst_dir, batch_name=name or '网页上传 %s' % bid,
+                             container_no=container_no.strip() or None)
+        r['saved'] = saved
+        return r
+    finally:
+        c.close()
+
+
+@router.get('/api/photos')
+def api_photos(state: str = '', kind: str = '', unlinked: int = 0,
+               batch: str = '', q: str = '', usage: str = '',
+               limit: int = 60, offset: int = 0):
+    c = con()
+    try:
+        sql = ('SELECT p.*, (SELECT COUNT(*) FROM links l WHERE l.photo_id=p.id) AS nlink'
+               ' FROM photos p WHERE 1=1')
+        args = []
+        if state:
+            sql += ' AND p.govern_state=?'
+            args.append(state)
+        if kind:
+            sql += ' AND p.photo_kind=?'
+            args.append(kind)
+        if batch:
+            sql += ' AND p.batch_id=?'
+            args.append(batch)
+        if usage:
+            if usage == '_unset':
+                sql += ' AND p.photo_usage IS NULL'
+            else:
+                sql += ' AND p.photo_usage=?'
+                args.append(usage)
+        if unlinked:
+            sql += ' AND p.id NOT IN (SELECT photo_id FROM links) AND p.is_dup=0'
+        if q:
+            # 复用 store._q_filter —— 与分组视图同一套口径，
+            # 否则「切到分组视图后搜索结果不一样」这种 bug 必然发生。
+            frag, qargs = store._q_filter(q)
+            sql += frag
+            args += qargs
+        total = c.execute(
+            'SELECT COUNT(*) FROM (%s)' % sql.replace('SELECT p.*,', 'SELECT p.id,', 1),
+            args).fetchone()[0]
+        sql += ' ORDER BY p.taken_at LIMIT ? OFFSET ?'
+        args += [limit, offset]
+        rows = c.execute(sql, args).fetchall()
+        return {'total': total, 'items': [_photo_out(c, r) for r in rows]}
+    finally:
+        c.close()
+
+
+@router.get('/api/batches')
+def api_batches(kind: str = 'photos'):
+    """批次列表 + 每批次的照片/治理/关联进度。预检批次页的数据源。"""
+    c = con()
+    try:
+        return {'items': store.batches_stats(c, kind=kind or None)}
+    finally:
+        c.close()
+
+
+@router.get('/api/photos/groups')
+def api_photo_groups(state: str = '', kind: str = '', unlinked: int = 0,
+                     batch: str = '', q: str = '', usage: str = '',
+                     limit: int = 30, offset: int = 0):
+    """按 (batch_id, group_idx) 聚合的照片组视图。
+
+    筛选条件匹配到的照片 → 返回其所属组的全部照片。
+    每组带分类分布、读到的编码、已关联产品等语义摘要。
+    用于"分组聚类"视图：同货品连拍聚成一组，点开看整组。
+    """
+    c = con()
+    try:
+        return store.photo_groups(c, state=state, kind=kind, batch=batch,
+                                  unlinked=unlinked, q=q, usage=usage,
+                                  limit=limit, offset=offset)
+    finally:
+        c.close()
+
+
+@router.get('/api/photos/{pid}')
+def api_photo(pid: str):
+    c = con()
+    try:
+        r = c.execute('SELECT * FROM photos WHERE id=?', (pid,)).fetchone()
+        if not r:
+            raise HTTPException(404, '照片不存在')
+        out = _photo_out(c, r)
+        out['tokens'] = [dict(t) for t in c.execute(
+            'SELECT raw_text,confidence FROM ocr_tokens WHERE photo_id=?'
+            ' ORDER BY confidence DESC LIMIT 60', (pid,))]
+        out['links'] = [dict(l) for l in c.execute(
+            'SELECT l.*, p.name FROM links l LEFT JOIN products p ON p.code_norm=l.code_norm'
+            ' WHERE l.photo_id=?', (pid,))]
+        # 同组其他照片：同一批次(batch_id)内 group_idx 相同 = 同一次连拍
+        # ⚠️ 必须同时限定 batch_id：group_idx 是每次导入从 0 开始的局部索引，
+        #    不限定批次会导致不同日期/批次的照片被误判为同组。
+        gid = r['group_idx']
+        bid = r['batch_id']
+        if gid is not None and str(gid) != '' and bid:
+            gr = c.execute(
+                'SELECT * FROM photos WHERE batch_id=? AND group_idx=? AND id!=? AND is_dup=0'
+                ' ORDER BY taken_at', (bid, gid, pid)).fetchall()
+            out['group_photos'] = [_photo_out(c, x) for x in gr]
+        else:
+            out['group_photos'] = []
+        return out
+    finally:
+        c.close()
+
+
+@router.patch('/api/photos/{pid}/usage')
+def api_set_photo_usage(pid: str, payload: dict):
+    """设置单张照片的用途分类（监装/预检/空=清除）。"""
+    c = con()
+    try:
+        n = store.set_photo_usage(c, pid, payload.get('usage', ''), by=payload.get('by', 'user'))
+        if n == 0:
+            raise HTTPException(404, '照片不存在')
+        return {'ok': True, 'usage': payload.get('usage', '') or None}
+    finally:
+        c.close()
+
+
+@router.post('/api/batches/{bid}/usage')
+def api_set_batch_usage(bid: str, payload: dict):
+    """批量设置一个照片批次下所有照片的用途分类。"""
+    c = con()
+    try:
+        n = store.set_batch_usage(c, bid, payload.get('usage', ''), by=payload.get('by', 'user'))
+        return {'ok': True, 'updated': n, 'usage': payload.get('usage', '') or None}
+    finally:
+        c.close()
+
+@router.get('/thumb/{pid}')
+def thumb(pid: str):
+    """缩略图 —— 首次生成后落盘缓存。原图 3072x4096，不缓存必卡。"""
+    tp = os.path.join(THUMB_DIR, '%s.jpg' % pid)
+    if os.path.exists(tp):
+        return FileResponse(tp, media_type='image/jpeg')
+    c = con()
+    try:
+        r = c.execute('SELECT path FROM photos WHERE id=?', (pid,)).fetchone()
+    finally:
+        c.close()
+    if not r or not os.path.exists(r['path']):
+        raise HTTPException(404, '文件不在磁盘上：%s' % (r['path'] if r else pid))
+    try:
+        from PIL import Image
+        im = Image.open(r['path'])
+        im.thumbnail((360, 360))
+        if im.mode != 'RGB':
+            im = im.convert('RGB')
+        im.save(tp, 'JPEG', quality=72)
+    except Exception as e:  # noqa: BLE001
+        raise HTTPException(500, '缩略图生成失败：%s' % e)
+    return FileResponse(tp, media_type='image/jpeg')
+
+
+@router.get('/img/{pid}')
+def img(pid: str):
+    c = con()
+    try:
+        r = c.execute('SELECT path FROM photos WHERE id=?', (pid,)).fetchone()
+    finally:
+        c.close()
+    if not r or not os.path.exists(r['path']):
+        raise HTTPException(404, '文件不在磁盘上')
+    return FileResponse(r['path'], media_type='image/jpeg')
+
+# ═══════════════════════════════════════════════════════════════════
+# 目录浏览（供前端"选择目录"弹窗使用）
+# ═══════════════════════════════════════════════════════════════════
+
+@router.get('/api/browse')
+def api_browse(path: str = ''):
+    """浏览本地目录，返回子目录列表。path 为空时返回盘符列表（Windows）。"""
+    if not path or path == '/':
+        # Windows：列出可用盘符
+        items = []
+        for letter in 'ABCDEFGHIJKLMNOPQRSTUVWXYZ':
+            d = letter + ':\\'
+            try:
+                if os.path.isdir(d):
+                    items.append({'name': d, 'path': d, 'is_dir': True})
+            except Exception:
+                pass
+        return {'current': '', 'parent': None, 'items': items}
+    path = os.path.abspath(path)
+    if not os.path.isdir(path):
+        raise HTTPException(404, '目录不存在：' + path)
+    items = []
+    try:
+        for name in sorted(os.listdir(path)):
+            full = os.path.join(path, name)
+            try:
+                if os.path.isdir(full) and not name.startswith('.') and not name.startswith('$'):
+                    items.append({'name': name, 'path': full, 'is_dir': True})
+            except Exception:
+                pass
+    except PermissionError:
+        pass
+    parent = os.path.dirname(path)
+    if parent == path:
+        parent = None  # 已到盘符根目录
+    return {'current': path, 'parent': parent, 'items': items}

@@ -164,11 +164,50 @@ def _apply_confusables(s):
     return ''.join(buf)
 
 
+def _strip_numeric_tail(raw):
+    """整数值的数字文本去掉小数点与尾零：`1000000119.0` → `1000000119`。
+
+    ⚠️ 必须在 normalize() **之前**调用。`_SEP_RE` 里含 `\\.`，
+       normalize 会把 `1000000119.0` 直接压成 `10000001190`（尾部多一个 0），
+       与另一份文件里的文本型 `1000000119` 对不上 —— 这正是 `_cell()`
+       文档里描述的假差异陷阱，只是它只在读表时处理，照片 OCR 出的
+       **文本**没人管。
+
+    只在「整个串就是数字」时才动（_NUM_TEXT_RE），所以：
+      · 编码 `1000000119.0` → `1000000119`（真编码，要匹配）；
+      · 规格 `1.20` → `1.2`、`1.5` 原样（本来就是数值，不是编码）；
+      · 混合串 `A1000000119.0B` 不动（不是纯数字，不确定就不猜）。
+    不用 int() 转换 —— 长编码超过 2^53 会丢精度。
+    """
+    s = to_half_width(str(raw).strip()).upper()
+    if not _NUM_TEXT_RE.match(s):
+        return s
+    if '.' not in s:
+        return s
+    head, _, tail = s.partition('.')
+    if not tail:
+        return s
+    stripped = tail.rstrip('0')
+    if not stripped:
+        # 全是 0（`100.` / `100.000`）→ 整数，去掉点
+        return head
+    return head + stripped
+
+
 def variants(raw):
     """匹配变体。第一个永远是原样归一化结果。"""
     basic = normalize(raw)
+    out = [basic]
+    # 数字尾零形态是**独立变体**，不替换 basic：
+    # 清单里可能真有个编码就叫 `1000000119.0`，
+    # 原样必须先试（exact 优先），补形态只作兜底。
+    alt = normalize(_strip_numeric_tail(raw))
+    if alt and alt != basic:
+        out.append(alt)
     fixed = _apply_confusables(basic)
-    return [basic] if fixed == basic else [basic, fixed]
+    if fixed not in out:
+        out.append(fixed)
+    return out
 
 
 def levenshtein(a, b, cap=MATCH_MAX_EDIT):
@@ -204,6 +243,17 @@ class CodeIndex:
         for code, name, spec in entries:
             self._all.append((code, name, spec))
             self._index.setdefault(normalize(code), (code, name, spec))
+            # 🔴 数字型编码的**两种形态**都要进索引，不能只存 normalize 结果。
+            # `_SEP_RE` 含 `\.`，所以 normalize('1000000119.0') = '10000001190'，
+            # 而照片 OCR 出的文本 `1000000119` 归一后是 '1000000119' ——
+            # 两者对不上，exact 匹配退化成 edit1（0.817 分，够不着
+            # AUTO_LINK_THRESHOLD 0.70 之外的自动关联门槛口径）。
+            # 真实场景：xls 里 Model Number 列是数字型、报关单料号列是文本型，
+            # 同一批货两个形态都存在（PIDU9352234 实测）。
+            # 两侧都归一去尾零后建键，谁先来谁为准。
+            alt = normalize(_strip_numeric_tail(code))
+            if alt:
+                self._index.setdefault(alt, (code, name, spec))
 
     def __len__(self):
         return len(self._all)

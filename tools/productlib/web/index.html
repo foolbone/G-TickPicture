@@ -1,0 +1,528 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>集刻 · 产品库</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%232563eb'/%3E%3Cpath d='M9 21V11h3.2l4.8 6.4V11H20v10h-3.2L12 14.6V21H9z' fill='%23fff'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="/static/app.css">
+</head>
+<body>
+
+<header>
+  <div class="hrow">
+    <div class="brand">集刻 · 产品库<small>历史预检照片复用</small></div>
+    <nav>
+      <button data-tab="home" class="on">概览</button>
+      <button data-tab="batches">预检照片库</button>
+      <button data-tab="review">新产品确认</button>
+      <button data-tab="products">标准产品库</button>
+      <button data-tab="report">预检照片检索</button>
+      <button data-tab="set">设置</button>
+    </nav>
+    <div class="spacer"></div>
+    <span class="pill" id="topStat">加载中…</span>
+    <span class="pill" id="visionPill">多模态：检查中</span>
+  </div>
+</header>
+
+<main>
+  <!-- ════ 概览 ════ -->
+  <section id="tab-home" class="on">
+    <div class="cards" id="cards"></div>
+
+    <div class="panel">
+      <div class="phead"><h3>快速开始<span class="sub">按预检作业顺序走完这五步</span></h3></div>
+      <div class="row">
+        <button class="btn" data-go="batches">① 导入预检照片</button>
+        <button class="btn ghost" data-go="batches">② 跑治理</button>
+        <button class="btn ghost" data-go="review">③ 审核入库</button>
+        <button class="btn ghost" data-go="report">④ 检索匹配</button>
+        <button class="btn ghost" data-go="report">⑤ 生成报告</button>
+        <span class="spacer"></span>
+        <a class="faint" href="#" data-go="products">或先维护标准库 →</a>
+      </div>
+    </div>
+
+    <div class="panel">
+      <div class="phead"><h3>批次统计<span class="sub">每次导入是一个批次，治理与检索都以批次为单位</span></h3></div>
+      <div class="cards" id="batchCards"></div>
+      <div class="scroller" style="margin-top:10px;max-height:220px">
+        <table>
+          <thead><tr><th>批次</th><th style="width:130px">导入时间</th><th style="width:110px">照片（唯一/重复）</th>
+            <th style="width:170px">治理进度</th><th style="width:70px">已关联</th></tr></thead>
+          <tbody id="homeBatchBody"></tbody>
+        </table>
+      </div>
+      <div class="empty sm" id="homeBatchEmpty" style="display:none">
+        <div class="ec">🗂️</div><div class="et">还没有批次</div><div class="es">去「预检照片入库」导入第一批照片</div></div>
+    </div>
+
+    <div class="panel">
+      <div class="phead"><h3>系统说明<span class="sub">这套工具解决什么问题、怎么用</span></h3></div>
+      <div class="intro">
+        <p><b>集刻 · 产品库</b>是预检监装照片的<b>事后治理与复用工具</b>：把现场拍的大量照片自动分类、读码、关联到产品编码，
+          形成可检索的标准产品库，后续同编码的货可以直接复用历史照片，不用重拍。</p>
+        <div class="flow">
+          <div class="fstep"><div class="fn">1</div><div class="ft">导入照片</div>
+            <div class="fd">目录或网页上传，自动 MD5 去重、按 EXIF 时间分组，一次导入 = 一个批次。</div></div>
+          <div class="fstep"><div class="fn">2</div><div class="ft">跑治理</div>
+            <div class="fd">多模态分类（标识卡/产品/包装/清单/场景）→ OCR 读码 → 精确编码自动关联，模糊的进人工。</div></div>
+          <div class="fstep"><div class="fn">3</div><div class="ft">人工标注</div>
+            <div class="fd">认领模糊候选、确认新产品、合并裁决；标签上的品名/规格可提取后填充到产品信息。</div></div>
+          <div class="fstep"><div class="fn">4</div><div class="ft">标准产品库</div>
+            <div class="fd">每个产品的历史照片按批次归集，可裁剪标准图，一眼看出哪些批次没拍到。</div></div>
+          <div class="fstep"><div class="fn">5</div><div class="ft">检索与报告</div>
+            <div class="fd">粘贴货品编码 → 检索历史照片与标准图 → 导出素材包或整库落盘交付。</div></div>
+        </div>
+        <p class="muted" style="margin-top:10px">设计原则：自动关联只认高置信精确匹配，错关联比没关联危险；没配多模态 API 时降级为 OCR+启发式，功能变弱但不会不能用。</p>
+      </div>
+    </div>
+  </section>
+
+  <!-- ════ 产品（左右分栏）════ -->
+  <section id="tab-products">
+    <div class="split" id="pSplit">
+      <div class="panel">
+        <div class="phead">
+          <h3>产品清单</h3>
+          <span class="spacer"></span>
+          <input type="text" id="pImportContainer" placeholder="导入柜号" style="width:120px" title="导入清单时指定柜号（批次号），与照片批次统一">
+          <button class="btn sm" id="pImport">导入清单</button>
+          <button class="btn ghost sm" id="pTmpl" title="下载货品清单导入模板">模板</button>
+          <button class="btn ghost sm" id="pRelink" title="把已拍照但还没关联上的货品，用当前产品清单重新匹配一次。<br>照片先于清单导入时自动关联会落空，用这个补回来。<br>不重跑识别、不调多模态，只用已存的识别结果重新匹配。">补关联</button>
+          <button class="btn ghost sm" id="pLayout" title="切换布局：上下（表格全宽 + 详情全宽）/ 左右（对照浏览）">布局：上下</button>
+          <input type="file" id="pFile" accept=".xls,.xlsx" hidden>
+        </div>
+        <div class="row" style="margin-bottom:8px;gap:6px">
+          <input type="text" id="pQ" placeholder="搜编码 / 品名（回车搜索）" style="min-width:160px;flex:1">
+          <select id="pContainer" style="width:140px" title="按柜号筛选产品">
+            <option value="">全部柜号</option>
+          </select>
+          <select id="pHas" style="width:100px">
+            <option value="">全部状态</option>
+            <option value="yes">有照片</option>
+            <option value="no">无照片</option>
+            <option value="nostd">无标准图</option>
+          </select>
+          <select id="pSort" style="width:90px" title="缺口优先 = 没照片的排最前">
+            <option value="gap">缺口优先</option>
+            <option value="code">按编码</option>
+          </select>
+        </div>
+        <div class="scroller">
+          <table>
+            <thead><tr>
+              <th style="width:150px">编码</th><th>品名</th><th style="width:130px">规格</th>
+              <th style="width:55px">照片</th><th style="width:60px">标准图</th><th style="width:90px">柜号</th>
+            </tr></thead>
+            <tbody id="pBody"></tbody>
+          </table>
+          <div class="empty" id="pEmpty" style="display:none">
+            <div class="ec">📦</div>
+            <div class="et">没有匹配的产品</div>
+            <div class="es">换个关键词试试，或先把产品清单导入进来</div>
+            <div class="eb"><button class="btn sm" id="pImport2">导入产品清单</button></div>
+          </div>
+        </div>
+        <div class="pager" id="pPager">
+          <button id="pgPrev">‹ 上一页</button>
+          <span class="pginfo" id="pgInfo">—</span>
+          <button id="pgNext">下一页 ›</button>
+        </div>
+      </div>
+
+      <div class="panel" id="pDetail">
+        <div style="display:flex;align-items:center;gap:10px;margin-bottom:10px">
+          <h3 id="pTitle" style="margin:0;flex:1">点左侧产品 → 这里显示它的所有预检采集图片</h3>
+          <button class="btn ghost sm" id="pDelete" style="display:none" title="删除此产品（不删除原照片）">删除产品</button>
+        </div>
+        <div class="pscroll" id="pShots"></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ════ 预检照片入库 ════ -->
+  <section id="tab-batches">
+    <div class="panel">
+      <div class="phead"><h3>导入照片<span class="sub">选一个目录即可 —— 自动识别是不是标准采集格式</span></h3></div>
+      <div class="row">
+        <input type="text" id="fFolder" placeholder="本机照片目录，如 D:/G-TickPicture/doc/PIDU9352234"
+               style="flex:1;min-width:280px">
+        <button class="btn ghost sm" id="fPickDir" style="margin-left:6px">选择目录</button>
+        <input type="text" id="fContainer" placeholder="柜号（可选，如 PCIU9352234）" style="width:200px" title="柜号即批次号，与产品清单的柜号统一。标准采集格式会自动从目录名识别柜号，这里填的只在普通目录导入时生效">
+        <button class="btn" id="fImport">导入</button>
+        <input type="file" id="fFiles" multiple accept="image/*" hidden>
+        <button class="btn ghost" id="fPick">选择文件（可多选）</button>
+      </div>
+      <div class="faint" style="margin-top:6px" id="fPickInfo">
+        自动识别两种格式：① 标准采集格式 <code>{柜号}/预检/{箱号}/照片.jpg</code> → 每个柜号一个批次，自动记录柜号与箱号；
+        ② 普通照片目录 → 整目录一个批次。都会做 MD5 去重、按 EXIF 时间排序分组（45 秒间隔 / 每组上限 12 张）。
+      </div>
+    </div>
+
+    <!-- 治理：默认收起 —— 它是低频操作，不该在照片库页面占大半屏 -->
+    <div class="panel fold" id="govPanel">
+      <div class="phead" id="govHead" style="cursor:pointer;user-select:none">
+        <span class="farrow" id="govArrow">▶</span>
+        <h3>治理<span class="sub">分类 → 分路 → 关联</span></h3>
+        <span class="spacer"></span>
+        <span class="tag" id="govBadge">—</span>
+        <button class="btn ghost sm" id="bOpen" title="批次明细收在这里 —— 主线保持「导入 → 治理 → 浏览」三步">照片批次 · <b id="bOpenN">0</b></button>
+      </div>
+      <div class="foldbody" id="govBody" style="display:none">
+      <div class="row">
+        <select id="gBatch" style="min-width:220px">
+          <option value="">全部批次</option>
+        </select>
+        <button class="btn" id="gRun">开始治理</button>
+        <button class="btn ghost" id="gRetry" title="只把所选范围内治理失败的照片重置为待治理并重跑，不清关联">重试失败</button>
+        <button class="btn ghost" id="gReset" style="display:none" title="重置所选范围（批次或全部）后重跑">重新治理（重跑所选范围）</button>
+        <label class="faint"><input type="checkbox" id="gVision" checked> 用多模态（未配 key 自动降级）</label>
+        <label class="faint"><input type="checkbox" id="gOcr" checked> 跑 OCR</label>
+        <input type="text" id="gLimit" placeholder="只跑前 N 张（留空=全部）" style="width:170px">
+      </div>
+      <div class="row">
+        <span class="faint" id="gHint"></span>
+        <span class="spacer"></span>
+        <span class="faint" id="gResetHint" style="display:none;color:var(--warn)">
+          所选范围已全部治理过。刚配好多模态或改了规则后，用「重新治理」按新配置重算。
+        </span>
+      </div>
+      <div class="bar"><i id="gBar"></i></div>
+      <div class="faint" id="gText">加载中…</div>
+      </div>
+    </div>
+
+    <div class="panel">
+      <div class="phead"><h3>照片浏览<span class="sub">按批次 / 状态 / 分类筛选</span></h3></div>
+      <div class="row">
+        <select id="fBatch" style="min-width:200px"><option value="">全部批次</option></select>
+        <select id="fState">
+          <option value="">全部状态</option>
+          <option value="pending">待治理</option>
+          <option value="done">已治理</option>
+          <option value="skipped">已跳过（场景照）</option>
+          <option value="failed">失败</option>
+        </select>
+        <select id="fKind"><option value="">全部分类</option></select>
+        <select id="fUsage">
+          <option value="">全部用途</option>
+          <option value="监装">监装照片</option>
+          <option value="预检">预检照片</option>
+          <option value="_unset">未分类</option>
+        </select>
+        <label class="faint"><input type="checkbox" id="fUnlinked"> 只看未关联</label>
+        <input type="text" id="fQ" placeholder="搜编码 / 描述 / 文件名" style="min-width:220px"
+               title="同时搜四处：文件名、大模型描述、大模型提取的编码、已关联的产品编码">
+        <button class="btn" id="fSearch">筛选</button>
+        <span class="spacer"></span>
+        <span class="faint" id="fTotal"></span>
+        <span class="seg" id="shotView"
+              title="紧凑：只缩略图 + 分类角标；详情：信息常显；分组：同货品连拍聚成一组，点开看整组">
+          <button data-v="compact">紧凑</button>
+          <button data-v="full">详情</button>
+          <button data-v="group">分组</button>
+        </span>
+      </div>
+    </div>
+
+    <div class="grid" id="shots"></div>
+    <div class="empty" id="shotsEmpty" style="display:none">
+      <div class="ec">🖼️</div>
+      <div class="et">没有符合条件的照片</div>
+      <div class="es">放宽筛选（批次 / 类型 / 状态 / 关键词）再试</div>
+      <div class="eb"><button class="btn sm ghost" data-go="batches">去导入照片</button></div>
+    </div>
+    <div class="row" style="margin-top:14px">
+      <button class="btn ghost" id="moreBtn" style="display:none">加载更多</button>
+    </div>
+  </section>
+
+  <!-- ════ 新产品确认 ════ -->
+  <section id="tab-review">
+    <div class="rtabs" id="revTabs">
+      <div class="rt on" data-rt="dc">新产品确认 <span class="n" id="rtDc">—</span></div>
+    </div>
+
+    <div id="rt-dc">
+    <div class="panel">
+      <div class="phead">
+        <h3>发现新产品<span class="sub">照片里读出、但产品库里没有的编码，确认后入库</span></h3>
+        <span class="spacer"></span>
+        <select id="dcBatchFilter" style="min-width:200px;margin-right:8px" title="按柜号批次筛选候选">
+          <option value="">全部批次</option>
+        </select>
+        <span class="tag" id="dcCount">—</span>
+        <button class="btn ghost sm" id="dcBatch">全部确认入库</button>
+        <button class="btn sm" id="dcReload">刷新候选</button>
+      </div>
+      <div class="batchbar" id="dcBar" style="display:none">
+        <span class="cnt" id="dcSelCnt"></span>
+        <button class="btn sm" id="dcBatchDo">确认选中</button>
+        <button class="btn ghost sm" id="dcBatchIgnore">忽略选中</button>
+      </div>
+      <div class="faint" style="margin:8px 0" id="dcHint"></div>
+    </div>
+    <div id="dcList"></div>
+    <div class="empty" id="dcEmpty" style="display:none">
+      <div class="ec">🔍</div>
+      <div class="et">没有新产品候选</div>
+      <div class="es">照片里读出的编码都已在产品库，或这个批次还没跑治理</div>
+      <div class="eb"><button class="btn sm ghost" data-go="batches">去跑治理</button></div>
+    </div>
+    </div><!-- /rt-dc -->
+  </section>
+
+  <!-- ════ 预检照片检索 ════ -->
+  <section id="tab-report">
+   <div class="split2">
+    <!-- 左：配置常驻 -->
+    <div class="col-l">
+    <div class="panel">
+      <div class="phead">
+        <h3>货品清单<span class="sub">粘贴编码、上传清单表，或按柜号加载已导入的清单</span></h3>
+        <span class="spacer"></span>
+        <span class="tag" id="rpCodeCount">0 个编码</span>
+      </div>
+      <div class="row" style="margin-bottom:8px">
+        <select id="rpChecklistBatch" style="min-width:240px" title="按柜号选择已导入的产品清单，一键加载全部编码">
+          <option value="">按柜号加载清单…</option>
+        </select>
+        <button class="btn ghost sm" id="rpLoadBatch">加载</button>
+      </div>
+      <!-- 宽度撑满 + 高度固定，与上方 select 行、下方按钮行左右对齐 -->
+      <textarea id="rpText" rows="6" placeholder="粘贴编码，每行一个，如：&#10;103011013388A&#10;103011013389B"></textarea>
+      <div class="row" style="margin-top:8px">
+        <button class="btn sm" id="rpParse">解析文本</button>
+        <button class="btn ghost sm" id="rpImport">从清单表提取</button>
+        <input type="file" id="rpFile" accept=".xls,.xlsx" hidden>
+        <span class="spacer"></span>
+        <button class="btn ghost sm" id="rpClear">清空</button>
+      </div>
+      <div class="rp-codes-wrap">
+        <div class="rp-codes" id="rpCodes"><div class="empty sm"><div class="ec">📋</div><div class="et">还没有编码</div><div class="es">粘贴后点「解析文本」，或从清单表提取</div></div></div>
+      </div>
+    </div>
+
+    <div class="panel">
+      <div class="phead">
+        <h3>检索范围<span class="sub">不勾选批次 = 全库检索</span></h3>
+        <span class="spacer"></span>
+        <button class="btn ghost sm" id="rpBatchAll">全选</button>
+        <button class="btn ghost sm" id="rpBatchNone">清空</button>
+        <button class="btn sm" id="rpBatchLatest" title="只选最新导入的批次">只选最新</button>
+      </div>
+      <div class="row" style="margin-bottom:8px">
+        <label class="faint"><input type="checkbox" id="rpStdOnly" title="只返回做过标准图的照片"> 只看标准图</label>
+        <label class="faint"><input type="checkbox" id="rpStdPrefer" checked title="标准图在结果中排最前（默认开启）"> 优先标准图</label>
+      </div>
+      <div class="rp-batches" id="rpBatches"><span class="faint">加载批次中…</span></div>
+      <div class="row" style="margin-top:12px">
+        <button class="btn" id="rpGo">开始检索</button>
+      </div>
+      <div class="faint" style="margin-top:6px" id="rpHint">检索同时给每张照片打建议标签与理由：标准图 / 最新 / 高清 / 近标准图，并标出建议采用的一张。</div>
+    </div>
+    </div><!-- /col-l -->
+
+    <!-- 右：结果实时渲染 -->
+    <div class="col-r">
+    <div id="rpResult"></div>
+    <div class="empty" id="rpEmpty" style="display:none">
+      <div class="ec">📋</div>
+      <div class="et">还没有检索结果</div>
+      <div class="es">左边粘贴 / 导入货品编码，选好批次后点「开始检索」</div>
+    </div>
+
+    <div class="panel" id="rpExportPanel" style="display:none">
+      <div class="phead"><h3>导出检索素材包<span class="sub">{序号}_{编码}/ 子文件夹 + report_index.csv + report.html</span></h3></div>
+      <div class="row">
+        <input type="text" id="rpDir" placeholder="导出目录，如 D:\检索素材_0927" style="flex:1;min-width:280px">
+        <button class="btn ghost sm" id="rpPickDir" style="margin-left:6px">选择目录</button>
+        <button class="btn" id="rpExport">导出</button>
+      </div>
+      <div class="row" style="margin-top:8px">
+        <label class="faint"><input type="checkbox" id="rpAll"> 导出全部检索到的照片（默认只导采用的那张）</label>
+        <span class="faint">长边</span>
+        <select id="rpLong" style="width:150px">
+          <option value="1600" selected>1600（推荐）</option>
+          <option value="2048">2048</option>
+          <option value="0">原图（不压缩）</option>
+        </select>
+      </div>
+      <div class="faint" style="margin-top:8px" id="rpExpMsg"></div>
+    </div>
+    </div><!-- /col-r -->
+   </div><!-- /split2 -->
+  </section>
+
+  <!-- ════ 设置 ════ -->
+  <section id="tab-set">
+    <div class="panel">
+      <div class="phead"><h3>多模态大模型<span class="sub">选配 —— 没配也能用，只是分类退化为启发式</span></h3></div>
+      <div class="row">
+        <input type="text" id="vBase" placeholder="API Base，如 https://api.openai.com/v1" style="flex:1;min-width:320px">
+        <input type="text" id="vModel" placeholder="模型名，如 gpt-4o-mini">
+      </div>
+      <div class="row">
+        <input type="password" id="vKey" placeholder="API Key" style="flex:1;min-width:320px">
+        <button class="btn" id="vSave">保存</button>
+        <button class="btn ghost" id="vTest">拿一张照片试调</button>
+      </div>
+      <div class="faint" id="vMsg"></div>
+      <div class="faint" style="margin-top:10px">
+        ⚠ 本机没有视觉模型 API key，这条调用路径<b>未经真实 API 验证</b>。配好 key 后请先点「试调」。
+      </div>
+    </div>
+
+    <div class="panel">
+      <div class="phead"><h3>标准库自动落盘<span class="sub">系统自动完成，无需手动操作</span></h3></div>
+      <div class="row">
+        <input type="text" id="stdExpDir" placeholder="落盘目录" style="flex:1;min-width:240px">
+        <button class="btn ghost sm" id="stdPickDir" style="margin-left:6px">选择目录</button>
+        <button class="btn" id="stdExpRun">立即落盘</button>
+      </div>
+      <div class="faint" style="margin-top:8px" id="stdExpMsg"></div>
+      <div class="faint" style="margin-top:4px">
+        每次治理完成后系统自动将已确认产品的照片复制到上方目录，命名：{产品编码}_{标识卡|产品|包装}[_n].jpg，附 standard_index.csv 对照表。做过标准图的产品导出标准图。
+      </div>
+    </div>
+
+    <div class="panel">
+      <div class="phead"><h3>产品数据规范<span class="sub">直接读自 schema</span></h3></div>
+      <div class="scroller">
+        <table><thead><tr><th style="width:120px">字段</th><th style="width:90px">中文名</th>
+          <th style="width:80px">必填</th><th>说明</th></tr></thead>
+          <tbody id="fieldsBody"></tbody></table>
+      </div>
+    </div>
+
+    <div class="panel">
+      <div class="phead"><h3>照片分类字典</h3></div>
+      <div class="scroller">
+        <table><thead><tr><th style="width:160px">分类</th><th>含义</th></tr></thead>
+          <tbody id="kindsBody"></tbody></table>
+      </div>
+    </div>
+
+    <div class="panel">
+      <div class="phead"><h3>已跳过的照片<span class="sub">人工标注时点了「跳过」的 —— 可撤销，撤销后回到待认领队列</span></h3>
+        <span class="spacer"></span>
+        <span class="faint" id="skTotal"></span>
+        <button class="btn ghost sm" id="skReload">刷新</button>
+      </div>
+      <div class="scroller" style="max-height:320px">
+        <table><thead><tr><th>文件</th><th style="width:150px">跳过时间</th>
+          <th style="width:100px">操作</th></tr></thead>
+          <tbody id="skBody"></tbody></table>
+        <div id="skEmpty" style="display:none"></div>
+      </div>
+    </div>
+  </section>
+</main>
+
+<!-- ════ 照片批次抽屉：主线不堆批次表，需要时从「治理」面板呼出 ════ -->
+<div id="bMask"></div>
+<div id="bDrawer" class="bdrawer">
+  <div class="bdh">
+    <b>照片批次</b>
+    <span class="faint" id="bTotal"></span>
+    <span class="spacer"></span>
+    <button class="btn ghost sm" id="bReload">刷新</button>
+    <button class="btn ghost sm" id="bClose">关闭</button>
+  </div>
+  <div class="bdb">
+    <table>
+      <thead><tr>
+        <th>批次</th><th style="width:150px">导入时间</th>
+        <th style="width:110px">照片（唯一/重复）</th>
+        <th style="width:180px">治理进度</th>
+        <th style="width:70px">已关联</th><th style="width:150px">操作</th>
+      </tr></thead>
+      <tbody id="bBody"></tbody>
+    </table>
+    <div class="empty" id="bEmpty" style="display:none">
+      <div class="ec">🗂️</div>
+      <div class="et">还没有照片批次</div>
+      <div class="es">一次导入即成为一个批次；治理与检索都以批次为单位</div>
+      <div class="eb"><button class="btn sm" id="bEmptyImport">去导入照片</button></div>
+    </div>
+  </div>
+</div>
+
+<div id="busy"><div class="t" id="busyT">处理中…</div><div class="bar indet"><i></i></div><div class="d" id="busyD"></div></div>
+
+<div id="mask">
+  <span class="close">&times;</span>
+  <div class="mask-bar">
+    <button class="btn ghost sm" id="maskRotL" title="逆时针旋转 90°">↺ 左旋</button>
+    <button class="btn ghost sm" id="maskRotR" title="顺时针旋转 90°">↻ 右旋</button>
+    <button class="btn ghost sm" id="maskZoomIn" title="放大">＋</button>
+    <button class="btn ghost sm" id="maskZoomOut" title="缩小">－</button>
+    <button class="btn ghost sm" id="maskReset" title="重置旋转与缩放">重置</button>
+    <button class="btn sm" id="maskToDetail" style="display:none" title="关掉大图，打开这张照片的详情页">打开详情</button>
+    <span class="faint" id="maskInfo"></span>
+  </div>
+  <img id="maskImg" src="">
+  <div class="cap" id="maskCap"></div>
+</div>
+
+<div id="drawer">
+  <div class="dh">
+    <button class="btn ghost sm" id="dwPrev" title="上一张（← 键）">‹ 上一张</button>
+    <button class="btn ghost sm" id="dwNext" title="下一张（→ 键）">下一张 ›</button>
+    <span class="faint" id="dwPos"></span>
+    <span class="spacer"></span>
+    <span class="faint" id="dwFile"></span>
+    <span class="x" id="dwClose">&times;</span>
+  </div>
+  <div class="db" id="dwBody"></div>
+</div>
+
+<div id="stdEd">
+  <div class="std-top">
+    <span class="t">标准图编辑</span>
+    <span class="faint" id="stdSug"></span>
+    <span class="spacer"></span>
+    <label class="faint">比例</label>
+    <select id="stdRatio">
+      <option value="0">自由</option>
+      <option value="1">1:1</option>
+      <option value="1.3333">4:3</option>
+      <option value="0.75">3:4</option>
+    </select>
+    <label class="faint">放大镜</label>
+    <select id="stdZoomSel">
+      <option value="2" selected>2x</option>
+      <option value="3">3x</option>
+      <option value="4">4x</option>
+      <option value="0">关</option>
+    </select>
+    <button class="btn ghost sm" id="stdRotL">旋转 90°</button>
+    <button class="btn ghost sm" id="stdReset">重置选框</button>
+    <button class="btn" id="stdSave">保存标准图</button>
+    <button class="btn ghost" id="stdClose">关闭</button>
+  </div>
+  <div class="std-stage">
+    <canvas id="stdCanvas"></canvas>
+    <div id="stdZoom" title="放大镜：跟随鼠标，辅助精确对齐裁剪边">
+      <canvas id="stdZoomCv" width="160" height="160"></canvas>
+      <span class="zl" id="stdZoomLv">2x</span>
+    </div>
+  </div>
+  <div class="std-bottom">
+    <span class="faint">拖四角/边缘调选框，框内拖动移动，框外点击重拉。</span>
+    <span class="spacer"></span>
+    <span class="muted">产品编码</span>
+    <input type="text" id="stdCode" placeholder="产品编码" style="min-width:200px">
+    <span class="muted">类别</span>
+    <select id="stdKind"></select>
+    <span class="faint" id="stdMsg"></span>
+  </div>
+</div>
+
+<div id="toast"></div>
+
+<script type="module" src="/static/js/main.js"></script>
+</body>
+</html>

@@ -1,0 +1,245 @@
+// batches.js —— 由 index.html 内联脚本拆分而来，逻辑未改
+import { $, $$, api, post, patch, del, esc, toast, emptyHtml, busy, go, onTab, onEscape, revTab, setRevCount, kindCls, kindName, kindChip, kindBadge, KIND_LABELS } from './core.js';
+import { loadCurrent, loadKinds } from './photos.js';
+import { loadStats } from './home.js';
+
+/* 治理 */
+let gTimer = null;
+let _batchItems = [];
+
+/* 治理面板折叠：默认收起 —— 它是低频操作，不该在照片库占大半屏。
+   ⚠️ 但治理**进行中必须自动展开**：进度条藏在折叠里，老板会以为卡死了
+   （"没有进度"主观上等于卡死 —— 这是全 App 排查过的老教训）。 */
+const GOV_FOLD_KEY = 'govFold';
+function setGovFold(open){
+  const body = $('#govBody'), arrow = $('#govArrow');
+  if(body) body.style.display = open ? '' : 'none';
+  if(arrow) arrow.textContent = open ? '▼' : '▶';
+  try{ localStorage.setItem(GOV_FOLD_KEY, open ? '1' : '0'); }catch(e){}
+}
+function initGovFold(){
+  let open = false;                       // 默认收起
+  try{ open = localStorage.getItem(GOV_FOLD_KEY) === '1'; }catch(e){}
+  setGovFold(open);
+  const head = $('#govHead');
+  if(head) head.onclick = e=>{
+    // 点批次按钮不算折叠切换（它有自己的 onclick，这里别抢）
+    if(e.target.closest('#bOpen')) return;
+    const body = $('#govBody');
+    setGovFold(!body || body.style.display === 'none');
+  };
+}
+initGovFold();
+function refreshGovernHint(){
+  const bid = $('#gBatch').value;
+  const b = _batchItems.find(x=>x.id===bid);
+  const pending = bid ? (b? b.pending : 0)
+    : _batchItems.reduce((a,x)=>a+(x.pending||0), 0);
+  const failed = bid ? (b? b.failed : 0)
+    : _batchItems.reduce((a,x)=>a+(x.failed||0), 0);
+  $('#gHint').textContent = bid
+    ? ('所选批次：' + (b? (b.unique+' 张唯一 · 待治理 '+b.pending+' · 失败 '+b.failed+' · 已关联 '+b.linked) : '未知'))
+    : ('全部批次：待治理 ' + pending + ' 张 · 失败 ' + failed + ' 张');
+  const allDone = _batchItems.length>0 && pending===0;
+  const gReset = $('#gReset');
+  if(gReset) gReset.style.display = allDone ? 'inline-block' : 'none';
+  const gResetHint = $('#gResetHint');
+  if(gResetHint) gResetHint.style.display = allDone ? 'block' : 'none';
+  // 有失败照片时才显示「重试失败」
+  const gRetry = $('#gRetry');
+  if(gRetry) gRetry.style.display = failed>0 ? 'inline-block' : 'none';
+  // 收起时在标题上给摘要 —— 不展开也能知道"还有多少没治理"
+  const badge = $('#govBadge');
+  if(badge){
+    if(pending > 0){
+      badge.textContent = '待治理 ' + pending;
+      badge.className = 'tag warn';
+    }else if(failed > 0){
+      badge.textContent = '失败 ' + failed;
+      badge.className = 'tag err';
+    }else{
+      badge.textContent = '已全部治理';
+      badge.className = 'tag ok';
+    }
+  }
+}
+async function loadGovernInfo(){
+  try{
+    const s = await api('/api/stats');
+    if(!gTimer) $('#gText').textContent = '待治理 ' + s.pending + ' / 共 ' + s.photos + ' 张'
+      + (s.vision_enabled ? ' · 多模态已启用（' + s.vision_model + '）'
+                          : ' · 多模态未配置（降级运行）');
+  }catch(e){}
+  refreshGovernHint();
+  resumeGovern();
+}
+function resumeGovern(){
+  if(gTimer) return;
+  api('/api/govern/status').then(s=>{
+    // 进来时治理正在跑 → 展开面板，让进度可见
+    if(s && s.running){ setGovFold(true); gTimer = setInterval(pollGovern, 1000); pollGovern(); }
+  }).catch(()=>{});
+}
+$('#gRun').onclick = async ()=>{
+  const lim = parseInt($('#gLimit').value)||null;
+  const bid = $('#gBatch').value;
+  try{
+    const r = await post('/api/govern',{limit:lim, batch_id:bid,
+      use_vision:$('#gVision').checked, use_ocr:$('#gOcr').checked});
+    if(!r.started) return toast(r.reason,'err');
+    gTimer = setInterval(pollGovern, 1000);
+    setGovFold(true);          // 进度条要看得见，否则像卡死
+    toast('治理已启动'+(bid?'（仅所选批次）':'（全部待治理）')
+          +(r.vision_enabled?'':'（多模态未配置，降级运行）'));
+  }catch(e){ toast('启动失败：'+e.message,'err'); }
+};
+$('#gBatch').onchange = refreshGovernHint;
+$('#gReset').onclick = async ()=>{
+  const bid = $('#gBatch').value;
+  const b = _batchItems.find(x=>x.id===bid);
+  const scopeName = bid ? ('批次「'+(b? b.name : bid)+'」') : '全部照片';
+  const n = bid ? (b? b.unique : 0) : (await api('/api/stats')).photos;
+  const cost = (await api('/api/stats')).vision_enabled
+    ? ('多模态已启用：每张约 2 次调用、10 秒上下，全量约 ' + Math.max(1, Math.round(n*10/60)) + ' 分钟，按你的 API 计费。')
+    : '当前未配多模态，将按降级规则重跑（很快）。';
+  if(!confirm('把' + scopeName + '（' + n + ' 张）重置为待治理并重新跑？\n'
+      + '· OCR 结果有缓存，这部分秒级\n'
+      + '· ' + cost + '\n'
+      + '· 范围内的自动关联会清掉重算；人工关联不受影响')) return;
+  try{
+    const r = await post('/api/govern',{reset:true, batch_id:bid,
+      use_vision:$('#gVision').checked, use_ocr:$('#gOcr').checked});
+    if(!r.started) return toast(r.reason,'err');
+    gTimer = setInterval(pollGovern, 1000);
+    setGovFold(true);
+    const gResetHint = $('#gResetHint'); if(gResetHint) gResetHint.style.display = 'none';
+    toast('重新治理已启动（' + scopeName + '，' + n + ' 张）');
+  }catch(e){ toast('启动失败：'+e.message,'err'); }
+};
+/* 重试失败：只把所选范围内 failed 的照片重置为 pending 再跑，不清关联 */
+$('#gRetry').onclick = async ()=>{
+  const bid = $('#gBatch').value;
+  const b = _batchItems.find(x=>x.id===bid);
+  const n = bid ? (b? b.failed : 0)
+    : _batchItems.reduce((a,x)=>a+(x.failed||0), 0);
+  if(!n) return toast('所选范围没有失败的照片','err');
+  const scopeName = bid ? ('批次「'+(b? b.name : bid)+'」') : '全部批次';
+  if(!confirm('重试' + scopeName + '的 ' + n + ' 张失败照片？\n'
+      + '· 只重跑失败的，已完成/已跳过的不动\n'
+      + '· 不会清掉任何关联（失败照片本来就没产生关联）')) return;
+  try{
+    const r = await post('/api/govern',{retry_failed:true, batch_id:bid,
+      use_vision:$('#gVision').checked, use_ocr:$('#gOcr').checked});
+    if(!r.started) return toast(r.reason,'err');
+    gTimer = setInterval(pollGovern, 1000);
+    setGovFold(true);
+    toast('重试失败已启动（' + scopeName + '，' + n + ' 张）');
+  }catch(e){ toast('启动失败：'+e.message,'err'); }
+};
+async function pollGovern(){
+  const s = await api('/api/govern/status');
+  const pct = s.total? Math.round(s.done/s.total*100) : 0;
+  $('#gBar').style.width = pct+'%';
+  $('#gText').textContent = s.running
+    ? ('治理中 '+s.done+'/'+s.total+'（'+pct+'%）· 已自动关联 '+s.linked+' 条 · 当前：'+s.file)
+    : (s.error ? ('失败：'+s.error)
+      : (s.result ? ('完成：治理 '+s.result.done+' 张，自动关联 '+s.result.linked+
+          ' 条，跳过 '+s.result.skipped+' 张，耗时 '+s.result.seconds+' 秒')
+        : '未开始'));
+  if(!s.running){
+    clearInterval(gTimer); gTimer=null;
+    loadStats(); loadGovernInfo(); loadBatches();
+    if(s.error) toast('治理失败：'+s.error,'err');
+    else if(s.result){
+      if(s.result.done === 0){
+        $('#gText').textContent = '没有待治理的照片 —— 全部已治理过。'
+          + '刚配好多模态或改了规则，想按新配置重算请点「重新治理」。';
+        toast('没有待治理的照片（全部已治理过）。想按新配置重算请点「重新治理」');
+      }else{
+        toast('治理完成：'+s.result.done+' 张，自动关联 '+s.result.linked+' 条','ok');
+      }
+    }
+  }
+}
+
+/* ── 预检批次表 ── */
+/* ── 照片批次抽屉：主线只留「导入 → 治理 → 浏览」，批次单独呼出 ── */
+function openBatches(){ $('#bDrawer').classList.add('on'); $('#bMask').classList.add('on'); loadBatches(); }
+function closeBatches(){ $('#bDrawer').classList.remove('on'); $('#bMask').classList.remove('on'); }
+$('#bOpen').onclick       = openBatches;
+$('#bReload').onclick     = loadBatches;
+$('#bClose').onclick      = closeBatches;
+$('#bMask').onclick       = closeBatches;
+onEscape(closeBatches);      // Esc 关批次抽屉（与 core 的钩子配合，不反向依赖 drawer）
+$('#bEmptyImport').onclick = ()=>{ closeBatches(); window.scrollTo(0,0); };
+
+async function loadBatches(){
+  let d;
+  try{ d = await api('/api/batches'); }
+  catch(e){ return; }
+  _batchItems = d.items;
+  $('#bTotal').textContent = _batchItems.length? ('共 '+_batchItems.length+' 个批次') : '';
+  const bn = $('#bOpenN'); if(bn) bn.textContent = _batchItems.length;
+  $('#bEmpty').style.display = _batchItems.length? 'none':'block';
+  $('#bBody').innerHTML = _batchItems.map(b=>{
+    const done = b.unique - b.pending - b.failed;
+    const prog = b.unique? Math.round(done/b.unique*100) : 0;
+    const progTag = b.pending===0 && b.failed===0 && b.unique>0
+      ? '<span class="tag ok">完成</span>'
+      : '<span class="tag '+(b.pending?'warn':'')+'">'+done+'/'+b.unique+'</span>';
+    const fails = b.failed? ' <span class="tag err">失败 '+b.failed+'</span>' : '';
+    return '<tr>'+
+      '<td>'+esc(b.name||b.id)+'<div class="faint">'+b.id+'</div></td>'+
+      '<td class="faint">'+(b.created_at||'').replace('T',' ').slice(0,16)+'</td>'+
+      '<td>'+b.unique+' <span class="faint">/ '+b.total+'</span></td>'+
+      '<td>'+progTag+fails+' <div class="bar" style="margin:2px 0 0"><i style="width:'+prog+'%"></i></div></td>'+
+      '<td>'+(b.linked||0)+'</td>'+
+      '<td><button class="btn ghost sm" data-b-view="'+b.id+'">查看</button> '+
+        '<button class="btn sm" data-b-gov="'+b.id+'"'+(b.pending?'':' disabled')+'>治理</button> '+
+        (b.failed? '<button class="btn ghost sm" data-b-retry="'+b.id+'">重试失败</button> ' : '')+
+        '<button class="btn ghost sm" data-b-regov="'+b.id+'">重跑</button></td>'+
+    '</tr>';
+  }).join('');
+  $$('#bBody [data-b-view]').forEach(el=>el.onclick=()=>{
+    $('#fBatch').value = el.dataset.bView;
+    loadCurrent(true);
+    closeBatches();          // 切到主线的照片浏览，抽屉让位
+  });
+  $$('#bBody [data-b-gov]').forEach(el=>el.onclick=()=>govBatch(el.dataset.bGov, false));
+  $$('#bBody [data-b-retry]').forEach(el=>el.onclick=()=>govBatch(el.dataset.bRetry, false, true));
+  $$('#bBody [data-b-regov]').forEach(el=>el.onclick=()=>govBatch(el.dataset.bRegov, true));
+  for(const selId of ['#gBatch','#fBatch']){
+    const sel = $(selId);
+    const cur = sel.value;
+    sel.innerHTML = '<option value="">'+(selId==='#gBatch'?'全部批次':'全部批次')+'</option>'
+      + _batchItems.map(b=>'<option value="'+b.id+'">'+esc(b.name||b.id)+'（'+b.unique+'）</option>').join('');
+    if([].some.call(sel.options, o=>o.value===cur)) sel.value = cur;
+  }
+  refreshGovernHint();
+}
+async function govBatch(bid, reset, retry_failed){
+  const b = _batchItems.find(x=>x.id===bid);
+  const n = b? (reset? b.unique : (retry_failed? b.failed : b.pending)) : 0;
+  if(!n) return toast(reset? '该批次没有照片' : (retry_failed? '该批次没有失败的照片' : '该批次没有待治理照片'));
+  if(reset && !confirm('把批次「'+(b.name||bid)+'」的 '+n+' 张照片重置为待治理并重跑？\n'
+      + '该批次的自动关联会清掉重算；人工关联不受影响。')) return;
+  if(retry_failed && !confirm('重试批次「'+(b.name||bid)+'」的 '+n+' 张失败照片？\n'
+      + '只重跑失败的，已完成/已跳过的不动；不会清掉任何关联。')) return;
+  try{
+    const r = await post('/api/govern',{batch_id:bid, reset:!!reset,
+      retry_failed:!!retry_failed,
+      use_vision:$('#gVision').checked, use_ocr:$('#gOcr').checked});
+    if(!r.started) return toast(r.reason,'err');
+    $('#gBatch').value = bid;
+    gTimer = setInterval(pollGovern, 1000);
+    setGovFold(true);
+    toast((reset?'重新治理':(retry_failed?'重试失败':'治理'))+'已启动：批次「'+(b.name||bid)+'」（'+n+' 张）');
+  }catch(e){ toast('启动失败：'+e.message,'err'); }
+}
+
+export { gTimer, pollGovern, closeBatches, govBatch, openBatches, _batchItems, loadGovernInfo, loadBatches, resumeGovern, refreshGovernHint, setGovFold };
+
+export function getBatchItems(){ return _batchItems; }
+export function setBatchItems(arr){ _batchItems = arr; }
+onTab('batches', loadBatches);
+onTab('batches', loadGovernInfo);

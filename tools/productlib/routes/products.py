@@ -1,0 +1,384 @@
+# -*- coding: utf-8 -*-
+"""产品清单：列表/详情/照片/导入/字段/跳过
+
+由 server.py 按业务域切出，逻辑未改。
+"""
+import json
+import os
+import shutil
+import time
+import uuid
+from datetime import datetime
+
+from fastapi import APIRouter, File, Form, HTTPException, UploadFile
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
+
+# deps 放最前：它负责 sys.path 引导
+from tools.productlib.deps import (  # noqa: F401
+    DATA_DIR, ROOT, THUMB_DIR, UPLOAD_DIR, WEB_DIR,
+    _GOVERN, _LOCK, _photo_out, _run_govern, con,
+)
+from tools.productlib import pipeline, schema, store, vision
+
+router = APIRouter()
+
+# ═══════════════════════════════════════════════════════════════════
+# 第 1 条：产品清单
+# ═══════════════════════════════════════════════════════════════════
+
+@router.get('/api/products')
+def api_products(q: str = '', has: str = '', sort: str = 'code',
+                 limit: int = 200, offset: int = 0, container: str = ''):
+    """[has]: '' 全部 / 'yes' 有照片 / 'no' 无照片 / 'nostd' 未做标准图
+    [sort]: 'code' 按编码（默认）/ 'gap' 缺口优先（没照片→没标准图排前）
+    [container]: 按柜号筛选（通过 product_batch 或 links→photos→batches 关联）"""
+    c = con()
+    try:
+        only = None
+        only_std = None
+        if has == 'yes':
+            only = True
+        elif has == 'no':
+            only = False
+        elif has == 'nostd':
+            only_std = True
+        cont = (container or '').strip() or None
+        rows = store.list_products(c, keyword=q or None,
+                                   only_with_photos=only,
+                                   only_without_standard=only_std,
+                                   sort=('gap' if sort == 'gap' else 'code'),
+                                   limit=limit, offset=offset,
+                                   container_no=cont)
+        total = store.count_products(c, keyword=q or None,
+                                     only_with_photos=only,
+                                     only_without_standard=only_std,
+                                     container_no=cont)
+        return {'items': [dict(r) for r in rows], 'total': total}
+    finally:
+        c.close()
+
+
+@router.get('/api/products/template')
+def api_product_template():
+    """下载货品清单导入模板（xlsx），含表头说明 + 示例数据。"""
+    import io
+    try:
+        from openpyxl import Workbook
+        from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
+    except ImportError:
+        raise HTTPException(500, 'openpyxl 未安装，无法生成模板')
+    wb = Workbook()
+    # ── Sheet1: 模板 ──
+    ws = wb.active
+    ws.title = '货品清单'
+    headers = ['编码（必填）', '品名', '规格', '数量', '箱号']
+    examples = [
+        ['105025023334C', '不锈钢法兰', 'DN50 PN16', 10, 'C-01'],
+        ['213010003118', '橡胶垫片', 'φ80×3mm', 50, 'C-01'],
+        ['101065103007B', '六角螺栓', 'M12×40 8.8级', 200, 'C-02'],
+    ]
+    # 表头样式
+    hdr_font = Font(bold=True, color='FFFFFF', size=11)
+    hdr_fill = PatternFill('solid', fgColor='4472C4')
+    hdr_align = Alignment(horizontal='center', vertical='center')
+    thin = Side(style='thin', color='B0B0B0')
+    border = Border(left=thin, right=thin, top=thin, bottom=thin)
+    for col, h in enumerate(headers, 1):
+        cell = ws.cell(row=1, column=col, value=h)
+        cell.font = hdr_font
+        cell.fill = hdr_fill
+        cell.alignment = hdr_align
+        cell.border = border
+    # 示例数据
+    for ri, row in enumerate(examples, 2):
+        for ci, v in enumerate(row, 1):
+            cell = ws.cell(row=ri, column=ci, value=v)
+            cell.border = border
+            cell.alignment = Alignment(vertical='center')
+    # 列宽
+    widths = [20, 24, 22, 10, 12]
+    for i, w in enumerate(widths, 1):
+        ws.column_dimensions[chr(64 + i)].width = w
+    # 编码列设为文本格式，避免长数字变科学计数
+    for row in ws.iter_rows(min_row=2, max_row=1000, min_col=1, max_col=1):
+        for cell in row:
+            cell.number_format = '@'
+
+    # ── Sheet2: 填写说明 ──
+    ws2 = wb.create_sheet('填写说明')
+    notes = [
+        ['货品清单导入模板 — 填写说明', ''],
+        ['', ''],
+        ['列名', '说明'],
+        ['编码（必填）', '产品编码/料号/型号，支持中英文表头自动识别（Model No、Part Number、物料编码、料号等）'],
+        ['品名', '产品名称/描述（Description、Name、品名等均可识别）'],
+        ['规格', '规格型号（Spec、Specification、规格等均可识别）'],
+        ['数量', '数量（Qty、Quantity、数量等均可识别），选填'],
+        ['箱号', '箱号/托盘号（Carton、Container、箱号、Pallet等均可识别），选填，用于复盘整箱是否拍到'],
+        ['', ''],
+        ['注意事项', ''],
+        ['1', '编码列必须有，其他列可选'],
+        ['2', '表头不要求在第1行，系统会在前15行自动定位表头'],
+        ['3', '编码列请设为"文本"格式，避免长数字编码被 Excel 转成科学计数法或丢精度'],
+        ['4', '支持 .xls 和 .xlsx 格式'],
+        ['5', '同一编码在多行出现会自动合并，箱号会汇总'],
+        ['6', '导入时请填写柜号，与照片批次的柜号统一，便于检索时按柜号加载清单'],
+    ]
+    title_font = Font(bold=True, size=14, color='1F4E79')
+    note_hdr_font = Font(bold=True, size=11)
+    for ri, (a, b) in enumerate(notes, 1):
+        ca = ws2.cell(row=ri, column=1, value=a)
+        cb = ws2.cell(row=ri, column=2, value=b)
+        if ri == 1:
+            ca.font = title_font
+        elif a in ('列名', '注意事项'):
+            ca.font = note_hdr_font
+            cb.font = note_hdr_font
+    ws2.column_dimensions['A'].width = 18
+    ws2.column_dimensions['B'].width = 80
+
+    buf = io.BytesIO()
+    wb.save(buf)
+    buf.seek(0)
+    from urllib.parse import quote
+    fname = quote('货品清单导入模板.xlsx')
+    return Response(content=buf.getvalue(),
+                    media_type='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+                    headers={'Content-Disposition': "attachment; filename*=UTF-8''%s" % fname})
+
+@router.get('/api/products/{code}')
+def api_product(code: str):
+    c = con()
+    try:
+        r = c.execute('SELECT * FROM products WHERE code_norm=? OR code=?',
+                      (code, code)).fetchone()
+        if not r:
+            raise HTTPException(404, '产品不存在')
+        out = dict(r)
+        # 来源信息：清单导入 / 照片新发现确认 + 关联柜号列表
+        out['origins'] = store.product_origins(c, r['code_norm'])
+        return out
+    finally:
+        c.close()
+
+
+@router.get('/api/products/{code}/photos')
+def api_product_photos(code: str):
+    """第 5 条：一个产品的所有预检采集图片。"""
+    c = con()
+    try:
+        p = c.execute('SELECT code_norm FROM products WHERE code_norm=? OR code=?',
+                      (code, code)).fetchone()
+        if not p:
+            raise HTTPException(404, '产品不存在')
+        rows, batches, missing = store.product_photos_grouped(c, p['code_norm'])
+        # G1：该产品做过标准图的「源照片」id 集 —— 前端照片卡据此打「标」角标
+        std_ids = [r['src_photo_id'] for r in c.execute(
+            'SELECT DISTINCT src_photo_id FROM standard_images WHERE code_norm=?',
+            (p['code_norm'],)).fetchall()]
+        return {
+            'code': p['code_norm'],
+            'items': [_photo_out(c, r) for r in rows],
+            'standard_photo_ids': std_ids,
+            # 批次视角：右栏按批次分组 + 列出「哪些批次没图」
+            'batches': batches,
+            'missing_batches': missing,
+        }
+    finally:
+        c.close()
+
+
+@router.get('/api/products/{code}/candidates')
+def api_product_candidates(code: str):
+    """该产品编码的候选未关联照片。
+
+    包含两类推荐：
+    - items：读码匹配到的候选照片（「可能关联的图片」）
+    - group_siblings：已关联照片的同组其他照片（标签特写+全景图连拍，
+      强语义推荐，优先展示）
+    """
+    c = con()
+    try:
+        p = c.execute('SELECT code_norm FROM products WHERE code_norm=? OR code=?',
+                      (code, code)).fetchone()
+        if not p:
+            raise HTTPException(404, '产品不存在')
+        cn = p['code_norm']
+        items = store.product_candidates(c, cn)
+        siblings = store.product_group_siblings(c, cn)
+        return {'items': items, 'total': len(items),
+                'group_siblings': siblings, 'sibling_total': len(siblings)}
+    finally:
+        c.close()
+
+
+
+@router.post('/api/products/import')
+def api_import_checklist(file: UploadFile = File(...), replace: bool = Form(False),
+                         container_no: str = Form('')):
+    """上传 xls/xlsx 清单。字段规范校验在 store.validate_product 里。"""
+    ext = os.path.splitext(file.filename or '')[1].lower()
+    if ext not in ('.xls', '.xlsx'):
+        raise HTTPException(400, '只支持 .xls / .xlsx（当前：%s）' % (ext or '无扩展名'))
+    dst_dir = os.path.join(UPLOAD_DIR, 'checklist')
+    os.makedirs(dst_dir, exist_ok=True)
+    dst = os.path.join(dst_dir, '%s_%s' % (uuid.uuid4().hex[:8], file.filename))
+    with open(dst, 'wb') as f:
+        shutil.copyfileobj(file.file, f)
+
+    c = con()
+    try:
+        r = store.import_checklist_file(c, dst, batch_name=file.filename,
+                                         replace=replace,
+                                         container_no=container_no.strip() or None)
+        # 补关联：照片先于清单导入时，自动关联已经全部落空
+        # （索引建自 products 表，导入顺序反了就一条也匹配不上，
+        #   且照片 govern_state 已是 done，重跑治理扫不到它们）。
+        # 这里用新清单把已落库的 OCR token / 多模态码重匹配一遍 ——
+        # 不重跑识别、不花 API 钱，照片/清单任一顺序导入都能自动关联。
+        try:
+            r['relink'] = pipeline.relink_due_to_checklist(c)
+        except Exception as e:  # noqa: BLE001
+            # 补关联失败**不能**让清单导入失败 —— 清单已经进库了，
+            # 关联可以之后单独重试。错误原样带回，前端要能看见。
+            r['relink_error'] = str(e)[:200]
+        return r
+    except Exception as e:  # noqa: BLE001
+        raise HTTPException(500, '清单解析失败：%s' % e)
+    finally:
+        c.close()
+
+
+@router.post('/api/products/relink')
+def api_relink(limit: int = 0):
+    """手动补关联：把已治理但没关联上的照片，用当前产品库重匹配一遍。
+
+    什么时候需要手动点：
+      · 照片先导、清单后导（自动触发过，这里可再补一次兜底）；
+      · 手工补了/改了产品编码，希望把已有照片挂上去；
+      · 调了归一化或纠偏规则，想重算一遍（只补缺失，不动已有的）。
+    只补**没有自动关联**的照片，人工关联永不动。
+    """
+    c = con()
+    try:
+        return pipeline.relink_due_to_checklist(c, limit=limit or None)
+    except Exception as e:  # noqa: BLE001
+        raise HTTPException(500, '补关联失败：%s' % e)
+    finally:
+        c.close()
+
+
+@router.get('/api/checklist-batches')
+def api_checklist_batches():
+    """所有清单导入批次（含柜号、产品数、时间），用于检索页按柜号加载清单。"""
+    c = con()
+    try:
+        return {'items': store.list_checklist_batches(c)}
+    finally:
+        c.close()
+
+
+@router.get('/api/batches/{bid}/products')
+def api_batch_products(bid: str):
+    """某个清单批次下的所有产品编码，用于检索页一键加载货品清单。"""
+    c = con()
+    try:
+        return {'items': store.products_by_batch(c, bid)}
+    finally:
+        c.close()
+
+
+@router.delete('/api/products/{code}')
+def api_delete_product(code: str):
+    """删除一个产品，级联清理关联、标准图、批次关联。不删除原照片。"""
+    import build_library as BL
+    cn = BL.normalize(code)
+    c = con()
+    try:
+        n = store.delete_product(c, cn)
+        if n == 0:
+            raise HTTPException(404, '产品不存在')
+        return {'ok': True, 'deleted': cn}
+    finally:
+        c.close()
+
+
+@router.post('/api/products')
+def api_add_product(payload: dict):
+    """手工补录单个产品（清单里没有、但照片上出现了的编码）。"""
+    c = con()
+    try:
+        added, updated, errors = store.upsert_products(c, [payload], replace=False)
+        if errors:
+            raise HTTPException(400, errors[0]['errors'])
+        return {'added': added, 'updated': updated}
+    finally:
+        c.close()
+
+
+@router.patch('/api/products/{code}')
+def api_update_product(code: str, payload: dict):
+    """内联编辑产品字段（品名 / 规格 / 材质 …）。
+
+    编码不可改 —— 改了等于换一件货。只接受 PRODUCT_FIELDS 里的业务字段。
+    """
+    c = con()
+    try:
+        p = c.execute('SELECT code_norm FROM products WHERE code_norm=? OR code=?',
+                      (code, code)).fetchone()
+        if not p:
+            raise HTTPException(404, '产品不存在')
+        n = store.update_product_fields(c, p['code_norm'], payload)
+        if not n:
+            raise HTTPException(400, '没有可更新的字段（编码不可改）')
+        r = c.execute('SELECT * FROM products WHERE code_norm=?',
+                      (p['code_norm'],)).fetchone()
+        return {'ok': True, 'product': dict(r)}
+    finally:
+        c.close()
+
+
+@router.post('/api/photos/skip')
+def api_photo_skip(payload: dict):
+    """人工标注时的「跳过」—— 持久记忆，不再回待认领队列。
+
+    body: {photo_id, skip(默认 true), by}
+    skip=false 即撤销跳过（照片回到待认领队列）。
+    """
+    pid = (payload.get('photo_id') or '').strip()
+    if not pid:
+        raise HTTPException(400, '缺少 photo_id')
+    skip = bool(payload.get('skip', True))
+    c = con()
+    try:
+        if not c.execute('SELECT 1 FROM photos WHERE id=?', (pid,)).fetchone():
+            raise HTTPException(404, '照片不存在')
+        store.set_photo_skip(c, pid, skip=skip,
+                             by=(payload.get('by') or 'user'))
+        return {'ok': True, 'photo_id': pid, 'skip': skip}
+    finally:
+        c.close()
+
+
+@router.get('/api/photos/skipped')
+def api_photos_skipped(limit: int = 60, offset: int = 0):
+    """已跳过的照片（撤销入口的数据源）。"""
+    c = con()
+    try:
+        rows = store.skipped_photos(c, limit=limit, offset=offset)
+        total = c.execute(
+            'SELECT COUNT(*) FROM photos WHERE COALESCE(manual_skip,0)=1').fetchone()[0]
+        return {'total': total, 'items': [_photo_out(c, r) for r in rows]}
+    finally:
+        c.close()
+
+
+@router.get('/api/fields')
+def api_fields():
+    """产品数据规范 —— 界面上的表头与提示直接取自这里，不二次抄写。"""
+    return {
+        'fields': [{'name': n, 'label': l, 'required': r, 'desc': d}
+                   for n, l, r, d in schema.PRODUCT_FIELDS],
+        'kinds': schema.PHOTO_KINDS,
+        'sources': schema.LINK_SOURCES,
+    }
