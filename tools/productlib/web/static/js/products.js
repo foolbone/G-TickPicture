@@ -1,5 +1,5 @@
 // products.js —— 由 index.html 内联脚本拆分而来，逻辑未改
-import { $, $$, api, post, patch, del, esc, toast, emptyHtml, busy, go, onTab, revTab, setRevCount, kindCls, kindName, kindChip, kindBadge, KIND_LABELS } from './core.js';
+import { $, $$, api, post, patch, del, esc, toast, emptyHtml, busy, go, onTab, onEscape, revTab, setRevCount, kindCls, kindName, kindChip, kindBadge, KIND_LABELS } from './core.js';
 import { shotCard, bindShots } from './photos.js';
 import { openDrawer, setDrawerList } from './drawer.js';
 import { loadStats } from './home.js';
@@ -48,6 +48,7 @@ async function loadProducts(reset){
   });
 }
 async function openProduct(code){
+  openProductDrawer();   // 先滑出抽屉再取数，体感更快
   const [d, prod, cand] = await Promise.all([
     api('/api/products/'+encodeURIComponent(code)+'/photos'),
     api('/api/products/'+encodeURIComponent(code)).catch(()=>null),
@@ -309,34 +310,23 @@ async function openProduct(code){
   });
 }
 
-/* ── 布局切换：上下（默认）/ 左右 ──
-   左右分栏时左侧表格被压得很窄（编码列 150px + 品名 + 柜号就撑爆了），
-   右侧详情也没空间展开。默认改成上下：表格全宽、详情全宽，
-   两块都拿到完整宽度。需要对照浏览时可切回左右。 */
-const P_LAYOUT_KEY = 'pLayout';
-function setPLayout(mode){
-  const box = $('#pSplit');
-  if(!box) return;
-  const stack = mode === 'stack';
-  box.classList.toggle('stack', stack);
-  box.classList.toggle('split', !stack);
-  const btn = $('#pLayout');
-  if(btn) btn.textContent = '布局：' + (stack ? '上下' : '左右');
-  try{ localStorage.setItem(P_LAYOUT_KEY, stack ? 'stack' : 'split'); }catch(e){}
+/* ── 产品详情抽屉 ──
+   左右分栏（表格被压窄）与上下堆叠（点一下要滚到屏幕另一头）都不理想，
+   最终方案：列表全宽，详情从右侧滑出盖上来 —— 关掉回到列表原位，
+   翻页/搜索/滚动位置一个不丢。 */
+function openProductDrawer(){
+  $('#pDetail').classList.add('on');
+  $('#pMask').classList.add('on');
 }
-function initPLayout(){
-  let mode = 'stack';                     // 默认上下
-  try{ mode = localStorage.getItem(P_LAYOUT_KEY) || 'stack'; }catch(e){}
-  setPLayout(mode);
-  const btn = $('#pLayout');
-  if(btn) btn.onclick = ()=>{
-    const box = $('#pSplit');
-    setPLayout(box && box.classList.contains('stack') ? 'split' : 'stack');
-  };
+function closeProductDrawer(){
+  $('#pDetail').classList.remove('on');
+  $('#pMask').classList.remove('on');
 }
-initPLayout();
+$('#pDetailClose').onclick = closeProductDrawer;
+$('#pMask').onclick = closeProductDrawer;
+onEscape(closeProductDrawer);
 
-export { pPage, openProduct, P_PAGE, loadProducts };
+export { pPage, openProduct, P_PAGE, loadProducts, closeProductDrawer };
 
 /* ── 产品列表工具栏 + 清单导入（产品库自己的控件，别放 drawer.js）── */
 if($('#pSearch')) $('#pSearch').onclick = ()=>loadProducts(true);
@@ -416,9 +406,7 @@ $('#pDelete').onclick = async ()=>{
   try{
     await del('/api/products/'+encodeURIComponent(code));
     toast('已删除：'+code, 'ok');
-    $('#pDelete').style.display = 'none';
-    $('#pTitle').textContent = '点左侧产品 → 这里显示它的所有预检采集图片';
-    $('#pShots').innerHTML = '';
+    closeProductDrawer();     // 产品没了，抽屉回去
     loadStats();
     loadProducts(true);
   }catch(e){ toast('删除失败：'+e.message, 'err'); }

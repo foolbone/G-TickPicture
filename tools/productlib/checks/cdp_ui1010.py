@@ -118,20 +118,32 @@ async def main():
         ph = await js("document.querySelector('#fQ')?.placeholder||''")
         chk('一、4 检索框覆盖编码/描述/文件名', '编码' in ph and '描述' in ph, ph)
 
-        # ═══ 三、1 产品库布局 ═══
+        # ═══ 三、1 产品库：全宽表格 + 大抽屉详情（10-04 重构） ═══
         await js("document.querySelector('nav button[data-tab=products]').click()")
         await asyncio.sleep(2)
         await drain()
-        isStack = await js("document.querySelector('#pSplit')?.classList.contains('stack')")
-        chk('三、1 默认上下布局', isStack is True, isStack)
-        btnTxt = await js("document.querySelector('#pLayout')?.textContent||''")
-        chk('三、1 布局按钮显示当前是上下', '上下' in btnTxt, btnTxt)
-        await js("document.querySelector('#pLayout').click()")
+        noSplit = await js("!document.querySelector('#pSplit') && !document.querySelector('#pLayout')")
+        chk('三、1 旧 split/stack 布局已移除', noSplit is True, noSplit)
+        tblWide = await js("""(()=>{
+            const t=document.querySelector('#tab-products table');
+            if(!t) return null;
+            return Math.round(t.getBoundingClientRect().width);
+        })()""")
+        chk('三、1 列表表格全宽（>900px）', bool(tblWide) and tblWide > 900, tblWide)
+        drawerOff = await js("!document.querySelector('#pDetail').classList.contains('on')")
+        chk('三、1 详情抽屉初始关闭', drawerOff is True, drawerOff)
+        # 点行 → 抽屉滑出
+        await js("document.querySelector('#pBody tr')?.click()")
+        await asyncio.sleep(3)
+        await drain()
+        drawerOn = await js("document.querySelector('#pDetail').classList.contains('on')")
+        chk('三、1 点产品行抽屉滑出', drawerOn is True, drawerOn)
+        dw = await js("Math.round(document.querySelector('#pDetail').getBoundingClientRect().width)")
+        chk('三、1 抽屉宽度 ≥ 1100', bool(dw) and dw >= 1100, dw)
+        await js("document.querySelector('#pDetailClose').click()")
         await asyncio.sleep(0.6)
-        isSplit = await js("document.querySelector('#pSplit')?.classList.contains('split')")
-        chk('三、1 可切换回左右', isSplit is True, isSplit)
-        await js("document.querySelector('#pLayout').click()")   # 切回上下
-        await asyncio.sleep(0.6)
+        drawerOff2 = await js("!document.querySelector('#pDetail').classList.contains('on')")
+        chk('三、1 关闭按钮可关抽屉', drawerOff2 is True, drawerOff2)
 
         # ═══ 三、2 手动关联已移除 ═══
         hasManual = await js("!!document.querySelector('#manualLinkToggle')")
@@ -170,6 +182,39 @@ async def main():
             chk('三、3 待确认区（只有一块，跳过并排校验）', True, rowInfo)
         else:
             chk('三、3 同组待确认与可能关联并排同排', rowInfo.get('sameRow') is True, rowInfo)
+
+        # ═══ 二、5 + 10-04：已关联照片不显示「建议关联」 ═══
+        # 在抽屉里点一张已关联的照片 → 不该出现 #dwCands
+        noCands = await js("""(()=>{
+            const img=document.querySelector('#pShots .shot[data-id]');
+            if(!img) return null;
+            img.click();
+            return true;
+        })()""")
+        await asyncio.sleep(2.5)
+        await drain()
+        st = await js("""(()=>{
+            const links=[...document.querySelectorAll('#dwBody .linkrow .un')].length;
+            const cands=!!document.querySelector('#dwCands');
+            return {links, cands};
+        })()""")
+        if st and st['links'] > 0:
+            chk('二、5 已关联照片不渲染建议关联', st['cands'] is False, st)
+        else:
+            chk('二、5（抽屉里没点到已关联照片，跳过）', True, st)
+
+        # ═══ 10-04：大图查看器不被抽屉遮挡 ═══
+        # 抽屉开着 → 点 dwImg 开 mask → mask 的 z-index 必须 > drawer 的
+        zi = await js("""(()=>{
+            const m=document.querySelector('#mask'), d=document.querySelector('#drawer');
+            const zm=parseInt(getComputedStyle(m).zIndex)||0;
+            const zd=parseInt(getComputedStyle(d).zIndex)||0;
+            return {zm, zd, ok: zm>zd};
+        })()""")
+        chk('10-04 mask z-index 高于抽屉（大图不被遮挡）',
+            bool(zi) and zi['ok'] is True, zi)
+        await js("document.querySelector('#drawer .x').click()")
+        await asyncio.sleep(0.5)
 
         # ═══ 四、1 检索页输入框 ═══
         await js("document.querySelector('nav button[data-tab=report]').click()")

@@ -201,10 +201,15 @@ async function openDrawer(pid){
   }
   html += '</div>';
 
-  html += '<div class="dsec"><h4>建议关联<span class="sub">只给高置信度的编码命中</span></h4>'+
-    '<div id="dwCands">读取中…</div>'+
-    '<div class="row" style="margin-top:8px"><input type="text" id="dwCode" placeholder="手输编码后回车关联" style="flex:1">'+
-    '<button class="btn sm" id="dwLink">关联</button></div></div>';
+  // 建议关联：**已关联产品的照片不再显示**（老板 10-04 要求）。
+  // 已经确认归属的照片，候选列表只会带来干扰和误点；
+  // 要改关联就先在上方「已关联产品」里解除，候选自然回来。
+  if(links.length === 0){
+    html += '<div class="dsec"><h4>建议关联<span class="sub">只给高置信度的编码命中</span></h4>'+
+      '<div id="dwCands">读取中…</div>'+
+      '<div class="row" style="margin-top:8px"><input type="text" id="dwCode" placeholder="手输编码后回车关联" style="flex:1">'+
+      '<button class="btn sm" id="dwLink">关联</button></div></div>';
+  }
 
   $('#dwFile').textContent = p.file;
   $('#dwBody').innerHTML = html;
@@ -275,12 +280,16 @@ async function openDrawer(pid){
     try{ await del('/api/links',{code:u.dataset.un, photo_id:pid}); toast('已解除','ok'); openDrawer(pid); loadStats(); }
     catch(e){ toast('解除失败：'+e.message,'err'); }
   });
-  $('#dwLink').onclick = ()=>doDrawerLink(pid);
-  $('#dwCode').onkeydown = e=>{ if(e.key==='Enter') doDrawerLink(pid); };
+  // 关联输入框：只在「建议关联」区块渲染时存在（已关联的照片不渲染）
+  const linkBtn = $('#dwLink');
+  const codeInput = $('#dwCode');
+  if(linkBtn) linkBtn.onclick = ()=>doDrawerLink(pid);
+  if(codeInput) codeInput.onkeydown = e=>{ if(e.key==='Enter') doDrawerLink(pid); };
   const stdBtn = $('#dwStd');
   if(stdBtn) stdBtn.onclick = ()=>openStdEditor(pid, kind, links.length?links[0].code_norm:'');
   if(stdAllowed && firstProd) loadDwStdList(firstProd, pid);
 
+  if(!$('#dwCands')) return;   // 已关联照片：建议关联区块整体不渲染，也别去请求候选
   try{
     const cs = await api('/api/photos/'+pid+'/candidates');
     const box = $('#dwCands');

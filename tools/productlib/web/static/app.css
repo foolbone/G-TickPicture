@@ -224,13 +224,21 @@ td.code{font-family:ui-monospace,Consolas,monospace;font-size:12px}
 .split .scroller{overflow:auto;flex:1}
 @media(max-width:900px){.split{grid-template-columns:1fr}.split>.panel{max-height:none;overflow:auto}}
 
-/* ── 产品库「上下」布局（默认）──
-   左右分栏把表格压到 36%（编码列一撑就横向滚动），详情也展不开。
-   改成上下：两块各拿满宽。表格限高让它自己滚，页面不无限拉长。 */
-.stack{display:block}
-.stack > .panel{margin:0 0 var(--sp4);max-height:none}
-.stack > .panel:first-child .scroller{max-height:46vh;overflow:auto}
-.stack #pDetail .pscroll{max-height:none;overflow:visible}
+/* ── 产品详情大抽屉 ──
+   左右分栏（表格被压窄）与上下堆叠（点一下要滚到屏幕另一头）都不是最优。
+   最终方案：列表全宽，详情从右侧滑出盖上来（94vw），关掉回到列表原位 ——
+   列表的翻页/搜索/滚动位置一个都不丢。模式与照片批次抽屉一致。 */
+#pMask{position:fixed;inset:0;background:rgba(15,23,42,.28);z-index:55;display:none}
+#pMask.on{display:block}
+.pdrawer{position:fixed;right:0;top:0;bottom:0;width:min(1150px,94vw);z-index:60;
+  background:var(--panel);border-left:1px solid var(--line);
+  box-shadow:var(--shadow-lg);transform:translateX(100%);
+  transition:transform .25s ease;display:flex;flex-direction:column}
+.pdrawer.on{transform:none}
+.pdrawer .pdh{display:flex;align-items:center;gap:10px;padding:12px 16px;
+  border-bottom:1px solid var(--line);flex-wrap:wrap}
+.pdrawer .pdh b{font-size:14px}
+.pdrawer .pscroll{overflow:auto;flex:1;min-height:0;padding:14px 16px}
 
 /* ── 待确认区：同组待确认 + 可能关联 并排 ──
    原来上下排列，第二块被推到屏幕外，等于看不见。 */
@@ -369,7 +377,10 @@ td.code{font-family:ui-monospace,Consolas,monospace;font-size:12px}
 
 /* ── 弹窗 ── */
 #mask{display:none;position:fixed;inset:0;background:rgba(15,18,22,.72);
-  z-index:50;align-items:center;justify-content:center;padding:24px}
+  z-index:70;align-items:center;justify-content:center;padding:24px}
+/* ⚠️ z-index 70：必须高于照片详情抽屉 #drawer(55) / 批次抽屉(60) ——
+   抽屉开着时点照片看大图，mask 要盖在抽屉**上面**，
+   否则大图被抽屉挡住一半（10-04 老板截图报的 bug）。低于标准图编辑器 80。 */
 #mask.on{display:flex}
 #mask img{max-width:96vw;max-height:92vh;border-radius:6px;background:#000}
 #mask .close{position:absolute;right:20px;top:16px;color:#fff;font-size:28px;cursor:pointer}

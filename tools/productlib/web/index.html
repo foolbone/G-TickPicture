@@ -80,64 +80,56 @@
     </div>
   </section>
 
-  <!-- ════ 产品（左右分栏）════ -->
+  <!-- ════ 标准产品库：全宽表格 + 点行弹出大抽屉详情 ════
+       左右分栏（表格窄）和上下堆叠（要滚来滚去）都不是最优 ——
+       表格保持全宽看列表、翻页、搜索；详情用 94vw 大抽屉盖上来，
+       关掉就回到原来的列表位置，上下文不丢。 -->
   <section id="tab-products">
-    <div class="split" id="pSplit">
-      <div class="panel">
-        <div class="phead">
-          <h3>产品清单</h3>
-          <span class="spacer"></span>
-          <input type="text" id="pImportContainer" placeholder="导入柜号" style="width:120px" title="导入清单时指定柜号（批次号），与照片批次统一">
-          <button class="btn sm" id="pImport">导入清单</button>
-          <button class="btn ghost sm" id="pTmpl" title="下载货品清单导入模板">模板</button>
-          <button class="btn ghost sm" id="pRelink" title="把已拍照但还没关联上的货品，用当前产品清单重新匹配一次。<br>照片先于清单导入时自动关联会落空，用这个补回来。<br>不重跑识别、不调多模态，只用已存的识别结果重新匹配。">补关联</button>
-          <button class="btn ghost sm" id="pLayout" title="切换布局：上下（表格全宽 + 详情全宽）/ 左右（对照浏览）">布局：上下</button>
-          <input type="file" id="pFile" accept=".xls,.xlsx" hidden>
-        </div>
-        <div class="row" style="margin-bottom:8px;gap:6px">
-          <input type="text" id="pQ" placeholder="搜编码 / 品名（回车搜索）" style="min-width:160px;flex:1">
-          <select id="pContainer" style="width:140px" title="按柜号筛选产品">
-            <option value="">全部柜号</option>
-          </select>
-          <select id="pHas" style="width:100px">
-            <option value="">全部状态</option>
-            <option value="yes">有照片</option>
-            <option value="no">无照片</option>
-            <option value="nostd">无标准图</option>
-          </select>
-          <select id="pSort" style="width:90px" title="缺口优先 = 没照片的排最前">
-            <option value="gap">缺口优先</option>
-            <option value="code">按编码</option>
-          </select>
-        </div>
-        <div class="scroller">
-          <table>
-            <thead><tr>
-              <th style="width:150px">编码</th><th>品名</th><th style="width:130px">规格</th>
-              <th style="width:55px">照片</th><th style="width:60px">标准图</th><th style="width:90px">柜号</th>
-            </tr></thead>
-            <tbody id="pBody"></tbody>
-          </table>
-          <div class="empty" id="pEmpty" style="display:none">
-            <div class="ec">📦</div>
-            <div class="et">没有匹配的产品</div>
-            <div class="es">换个关键词试试，或先把产品清单导入进来</div>
-            <div class="eb"><button class="btn sm" id="pImport2">导入产品清单</button></div>
-          </div>
-        </div>
-        <div class="pager" id="pPager">
-          <button id="pgPrev">‹ 上一页</button>
-          <span class="pginfo" id="pgInfo">—</span>
-          <button id="pgNext">下一页 ›</button>
+    <div class="panel">
+      <div class="phead">
+        <h3>产品清单</h3>
+        <span class="spacer"></span>
+        <input type="text" id="pImportContainer" placeholder="导入柜号" style="width:120px" title="导入清单时指定柜号（批次号），与照片批次统一">
+        <button class="btn sm" id="pImport">导入清单</button>
+        <button class="btn ghost sm" id="pTmpl" title="下载货品清单导入模板">模板</button>
+        <button class="btn ghost sm" id="pRelink" title="把已拍照但还没关联上的货品，用当前产品清单重新匹配一次。<br>照片先于清单导入时自动关联会落空，用这个补回来。<br>不重跑识别、不调多模态，只用已存的识别结果重新匹配。">补关联</button>
+        <input type="file" id="pFile" accept=".xls,.xlsx" hidden>
+      </div>
+      <div class="row" style="margin-bottom:8px;gap:6px">
+        <input type="text" id="pQ" placeholder="搜编码 / 品名（回车搜索）" style="min-width:160px;flex:1">
+        <select id="pContainer" style="width:140px" title="按柜号筛选产品">
+          <option value="">全部柜号</option>
+        </select>
+        <select id="pHas" style="width:100px">
+          <option value="">全部状态</option>
+          <option value="yes">有照片</option>
+          <option value="no">无照片</option>
+          <option value="nostd">无标准图</option>
+        </select>
+        <select id="pSort" style="width:90px" title="缺口优先 = 没照片的排最前">
+          <option value="gap">缺口优先</option>
+          <option value="code">按编码</option>
+        </select>
+      </div>
+      <div class="scroller" style="max-height:calc(100vh - 320px)">
+        <table>
+          <thead><tr>
+            <th style="width:150px">编码</th><th>品名</th><th style="width:130px">规格</th>
+            <th style="width:55px">照片</th><th style="width:60px">标准图</th><th style="width:90px">柜号</th>
+          </tr></thead>
+          <tbody id="pBody"></tbody>
+        </table>
+        <div class="empty" id="pEmpty" style="display:none">
+          <div class="ec">📦</div>
+          <div class="et">没有匹配的产品</div>
+          <div class="es">换个关键词试试，或先把产品清单导入进来</div>
+          <div class="eb"><button class="btn sm" id="pImport2">导入产品清单</button></div>
         </div>
       </div>
-
-      <div class="panel" id="pDetail">
-        <div style="display:flex;align-items:center;gap:10px;margin-bottom:10px">
-          <h3 id="pTitle" style="margin:0;flex:1">点左侧产品 → 这里显示它的所有预检采集图片</h3>
-          <button class="btn ghost sm" id="pDelete" style="display:none" title="删除此产品（不删除原照片）">删除产品</button>
-        </div>
-        <div class="pscroll" id="pShots"></div>
+      <div class="pager" id="pPager">
+        <button id="pgPrev">‹ 上一页</button>
+        <span class="pginfo" id="pgInfo">—</span>
+        <button id="pgNext">下一页 ›</button>
       </div>
     </div>
   </section>
@@ -420,6 +412,18 @@
     </div>
   </section>
 </main>
+
+<!-- ════ 产品详情抽屉：点产品行滑出，关掉回到列表原位 ════ -->
+<div id="pMask"></div>
+<div id="pDetail" class="pdrawer">
+  <div class="pdh">
+    <b id="pTitle">点产品行 → 这里显示它的所有预检采集图片</b>
+    <span class="spacer"></span>
+    <button class="btn ghost sm" id="pDelete" style="display:none" title="删除此产品（不删除原照片）">删除产品</button>
+    <button class="btn ghost sm" id="pDetailClose">关闭</button>
+  </div>
+  <div class="pscroll" id="pShots"></div>
+</div>
 
 <!-- ════ 照片批次抽屉：主线不堆批次表，需要时从「治理」面板呼出 ════ -->
 <div id="bMask"></div>
