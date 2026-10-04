@@ -574,6 +574,21 @@ def recalc_product_counts(con):
 # 查询
 # ═══════════════════════════════════════════════════════════════════
 
+def _cand_filter_sql(alias=''):
+    """候选照片的通用过滤条件：排除重复件 + 不参与自动关联的类型。
+
+    列表的「N 待关」计数与详情的候选区**必须共用这一条**。口径不一致的
+    表现很坑人：表格写着「1 待关」，点开详情却一张都没有 —— 真因是那些
+    照片是装箱单（packing_list），列表 SQL 没排除，进详情又被
+    NO_LINK_KINDS 滤掉了。装箱单上印着整箱所有编码，拿它去关联会把
+    一件货连到几十个产品上，所以两边都不算它。
+    """
+    kinds = list(schema.NO_LINK_KINDS) + ['scene']
+    a = (alias + '.') if alias else ''
+    return ('%sis_dup=0 AND (%sphoto_kind IS NULL OR %sphoto_kind NOT IN (%s))'
+            % (a, a, a, ','.join("'%s'" % k for k in kinds)))
+
+
 def list_products(con, keyword=None, only_with_photos=None,
                  only_without_standard=None, limit=200, offset=0,
                  sort='code', container_no=None):
@@ -583,9 +598,12 @@ def list_products(con, keyword=None, only_with_photos=None,
            ' WHERE si.code_norm = p.code_norm) AS has_standard,'
            ' (SELECT COUNT(*) FROM photos ph'
            ' WHERE ph.id NOT IN (SELECT photo_id FROM links)'
-           ' AND ph.is_dup=0 AND ph.vision_codes LIKE \'%"\' || p.code || \'"%\')'
+           ' AND ' + _cand_filter_sql('ph') +
+           ' AND ph.vision_codes LIKE \'%"\' || p.code || \'"%\')'
            ' + (SELECT COUNT(DISTINCT ot.photo_id) FROM ocr_tokens ot'
+           ' JOIN photos ph2 ON ph2.id = ot.photo_id'
            ' WHERE ot.photo_id NOT IN (SELECT photo_id FROM links)'
+           ' AND ' + _cand_filter_sql('ph2') +
            ' AND ot.raw_text = p.code) AS cand_count,'
            ' (SELECT GROUP_CONCAT(DISTINCT b.container_no) FROM ('
            '  SELECT b2.container_no FROM product_batch pb2'
@@ -1216,11 +1234,10 @@ def product_candidates(con, code_norm, max_photos=24):
         return []
     cn = p['code_norm']
     idx = BL.CodeIndex([(p['code'], p['name'], p['spec'])])
-    kinds = list(schema.NO_LINK_KINDS) + ['scene']
-    not_in = ' AND (photo_kind IS NULL OR photo_kind NOT IN (%s))' % ','.join('?' * len(kinds))
+    # 过滤条件与列表的「N 待关」计数同源（_cand_filter_sql），不许各写一份
     rows = con.execute(
         'SELECT * FROM photos WHERE id NOT IN (SELECT photo_id FROM links)'
-        ' AND is_dup=0' + not_in + ' ORDER BY taken_at', kinds).fetchall()
+        ' AND ' + _cand_filter_sql() + ' ORDER BY taken_at').fetchall()
 
     out = []
     for ph in rows:

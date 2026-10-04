@@ -7,6 +7,11 @@ import { loadStats } from './home.js';
 /* ── 产品 ── */
 const P_PAGE = 50;
 let pPage = 0;
+let pCodes = [];    // 当前页的编码顺序 —— 抽屉「上一个/下一个」靠它走
+let pTotal = 0, pPages = 1;
+let pSel = '';      // 当前打开的产品（翻页/重渲染后要把高亮补回去）
+let pDraft = {};    // 字段编辑的已保存值快照 —— 判断「有没有未保存改动」用它比
+
 async function loadProducts(reset){
   if(reset) pPage = 0;
   const q = $('#pQ').value.trim(), has = $('#pHas').value;
@@ -17,6 +22,8 @@ async function loadProducts(reset){
     +'&limit='+P_PAGE+'&offset='+(pPage*P_PAGE));
   const rows = d.items, total = d.total||0;
   const pages = Math.max(1, Math.ceil(total/P_PAGE));
+  pTotal = total; pPages = pages;
+  pCodes = rows.map(r=>r.code_norm);
   $('#pgInfo').textContent = '第 '+(pPage+1)+' / '+pages+' 页 · 共 '+total+' 条';
   $('#pgPrev').disabled = pPage<=0;
   $('#pgNext').disabled = pPage>=pages-1;
@@ -28,7 +35,7 @@ async function loadProducts(reset){
       ? '<span class="tag warn" title="有 '+p.cand_count+' 张候选照片待关联">'+p.cand_count+'待关</span>'
       : '';
     // 柜号：从 origins 或批次关联获取（列表接口暂不返回，留空占位）
-    return '<tr data-code="'+esc(p.code_norm)+'">'+
+    return '<tr data-code="'+esc(p.code_norm)+'"'+(p.code_norm===pSel?' class="sel"':'')+'>'+
       '<td class="code" title="'+esc(p.code)+'">'+esc(p.code)+'</td>'+
       '<td title="'+esc(p.name||'')+'">'+esc(p.name||'<span class="faint">未命名</span>')+'</td>'+
       '<td class="faint" title="'+esc(p.spec||'')+'" style="font-size:12px">'+
@@ -41,14 +48,50 @@ async function loadProducts(reset){
         (p.container_list ? esc(p.container_list.split(',')[0]) + (p.container_list.includes(',')?'…':'') : '<span style="opacity:.4">—</span>')+
       '</td></tr>';
   }).join('');
-  $$('#pBody tr').forEach(tr=>tr.onclick=()=>{
-    $$('#pBody tr').forEach(x=>x.classList.remove('sel'));
-    tr.classList.add('sel');
-    openProduct(tr.dataset.code);
-  });
+  $$('#pBody tr').forEach(tr=>tr.onclick=()=>{ selectProduct(tr.dataset.code); });
+}
+
+/* 选中（并打开）一个产品：抽屉状态、列表高亮、位置显示三处一起走，
+   翻页/搜索后回来还是同一个。 */
+function selectProduct(code){
+  pSel = code;
+  $$('#pBody tr').forEach(x=>x.classList.toggle('sel', x.dataset.code===code));
+  openProduct(code);
+}
+
+/* 抽屉里的「上一个 / 下一个」：走当前列表的顺序，走到页边界自动翻页。
+   有未保存的字段修改时先拦一下 —— 无声丢改动比多问一句难受得多。 */
+async function gotoProduct(delta){
+  if(!pCodes.length) return;
+  const i = pCodes.indexOf(pSel);
+  if(i < 0) return;
+  if(!confirmLeave()) return;
+  let ni = i + delta;
+  if(ni < 0){
+    if(pPage <= 0){ toast('已经是第一个','ok'); return; }
+    pPage--; await loadProducts(false); ni = pCodes.length - 1;
+  }else if(ni >= pCodes.length){
+    if(pPage >= pPages-1){ toast('已经是最后一个','ok'); return; }
+    pPage++; await loadProducts(false); ni = 0;
+  }
+  const code = pCodes[ni];
+  if(!code) return;
+  selectProduct(code);
+  const tr = $$('#pBody tr').find(t=>t.dataset.code===code);
+  if(tr) tr.scrollIntoView({block:'nearest'});
+}
+
+/* 字段编辑：有没有改动 / 能不能离开 —— 保存前离开要问，别静默丢。 */
+function pendingEdit(){
+  return $$('#pShots [data-pf]').some(i => (i.value||'') !== (pDraft[i.dataset.pf]||''));
+}
+function confirmLeave(){
+  if(!pendingEdit()) return true;
+  return confirm('有未保存的字段修改。\n\n离开将丢失这些修改，确定吗？');
 }
 async function openProduct(code){
   openProductDrawer();   // 先滑出抽屉再取数，体感更快
+  pSel = code;
   const [d, prod, cand] = await Promise.all([
     api('/api/products/'+encodeURIComponent(code)+'/photos'),
     api('/api/products/'+encodeURIComponent(code)).catch(()=>null),
@@ -57,15 +100,20 @@ async function openProduct(code){
   const stdSet = new Set(d.standard_photo_ids||[]);
   // 标题区给足信息：编码 + 品名/规格 + 各类计数，一眼判断这个产品的素材齐不齐
   const _f = prod || {};
-  const _miss = (d.missing_batches||[]).length;
   const _cands = (cand.items||[]).length + (cand.group_siblings||[]).length;
   $('#pTitle').innerHTML = '<span class="code">'+esc(code)+'</span>'+
     (_f.name? ' <span class="muted">'+esc(_f.name)+'</span>' : '')+
     (_f.spec? ' <span class="faint">'+esc(_f.spec)+'</span>' : '')+
     ' <span class="tag ok">'+d.items.length+' 张照片</span>'+
     (stdSet.size? ' <span class="tag ok">'+stdSet.size+' 张标准图</span>' : '')+
-    (_cands? ' <span class="tag warn">'+_cands+' 张待确认</span>' : '')+
-    (_miss? ' <span class="tag err">'+_miss+' 个批次未拍到</span>' : '');
+    (_cands? ' <span class="tag warn">'+_cands+' 张待确认</span>' : '');
+  // 位置：「第 n / 总数 条 + 第 n / m 个」—— 切换产品时不至于不知道走到哪了
+  const _pi = pCodes.indexOf(code);
+  if($('#pPos')) $('#pPos').textContent = _pi>=0
+    ? ('第 '+(pPage*P_PAGE+_pi+1)+' / '+pTotal+' 条')
+    : '';
+  if($('#pPrev')) $('#pPrev').disabled = (_pi<=0 && pPage<=0);
+  if($('#pNext')) $('#pNext').disabled = (_pi>=pCodes.length-1 && pPage>=pPages-1);
   // 显示删除按钮并绑定
   const delBtn = $('#pDelete');
   if(delBtn){
@@ -97,17 +145,22 @@ async function openProduct(code){
       '<div class="origin-line"><span class="origin-label">涉及箱号</span>'+cartonHtml+'</div>'+
       '</div>';
   }
-  // ② 产品字段内联编辑（品名/规格/材质 —— 直接决定语义匹配质量）
+  // ② 产品字段编辑（品名/规格/材质 —— 直接决定语义匹配质量）
+  //    改成「改完点保存」：原来失焦即存，改错了没法撤、也不知道到底存没存。
+  //    编辑条是 sticky 的，滚到哪都能看见保存按钮。
   const f = prod || {};
+  pDraft = { name: f.name||'', spec: f.spec||'', material: f.material||'' };
   const editRow = '<div class="pedit">'+
     '<span class="faint">字段：</span>'+
     [['name','品名'],['spec','规格'],['material','材质']].map(([k,label])=>
       '<label class="pef">'+label+
-      '<input type="text" data-pf="'+k+'" data-code="'+esc(code)+'"'+
-      ' value="'+esc(f[k]||'')+'" placeholder="未填写"></label>').join('')+
+      '<input type="text" data-pf="'+k+'" value="'+esc(pDraft[k])+'" placeholder="未填写"></label>').join('')+
+    '<button class="btn sm" id="peSave" disabled>保存修改</button>'+
+    '<button class="btn sm ghost" id="peReset" disabled>还原</button>'+
     '<span class="faint" id="peMsg"></span></div>';
 
-  // ② 按批次分组 + 列出「哪些批次没图」
+  // ② 按批次分组（「哪些批次没拍到」的提示已按老板要求移除 —— 那是噪音，
+  //    真要核对整箱拍没拍全，看照片数和箱号就够）
   const groups = {};
   d.items.forEach(p=>{ const k = p.batch_id||'_none'; (groups[k]=groups[k]||[]).push(p); });
   const batchName = id => {
@@ -120,15 +173,6 @@ async function openProduct(code){
       ' <span class="faint">· '+groups[k].length+' 张</span></div>'+
       '<div class="grid">'+groups[k].map(p=>shotCard(p, true, stdSet)).join('')+'</div></div>';
   });
-  const miss = d.missing_batches||[];
-  if(miss.length){
-    html += '<div class="bmiss" id="bMissBox">'+
-      '<div class="bmiss-summary"><span class="bmiss-arrow">▶</span>'+
-      '<span class="tag warn">'+miss.length+' 个批次未拍到</span>'+
-      '<span class="faint">点击展开查看</span></div>'+
-      '<div class="bmiss-detail">'+miss.map(b=>esc(b.name||b.id)).join('、')+
-      '<br><span style="opacity:.7">这些批次里没有该产品的照片，整箱是否拍全以此为准</span></div></div>';
-  }
   const hasCandidates = (cand.items||[]).length > 0 || (cand.group_siblings||[]).length > 0;
   if(!d.items.length){
     if(hasCandidates){
@@ -217,10 +261,42 @@ async function openProduct(code){
 
   $('#pShots').innerHTML = html;
   bindShots('#pShots');
-  // 警告框折叠/展开
-  const missBox = $('#bMissBox');
-  if(missBox) missBox.onclick = ()=> missBox.classList.toggle('open');
   // 注：手动关联照片面板已按老板要求移除（10-02）
+
+  // 字段编辑：改完点「保存」，没点之前不算数（回车 = 保存）
+  const peInputs = $$('#pShots [data-pf]');
+  function peSync(){
+    const dirty = pendingEdit();
+    const s = $('#peSave'), r = $('#peReset'), m = $('#peMsg');
+    if(s) s.disabled = !dirty;
+    if(r) r.disabled = !dirty;
+    if(m) m.textContent = dirty? '有未保存的修改' : '';
+  }
+  async function peSave(){
+    const payload = {};
+    peInputs.forEach(i=>{
+      const k = i.dataset.pf, v = (i.value||'').trim();
+      if(v !== (pDraft[k]||'')) payload[k] = v;
+    });
+    if(!Object.keys(payload).length) return;
+    try{
+      await patch('/api/products/'+encodeURIComponent(code), payload);
+      peInputs.forEach(i=>{ pDraft[i.dataset.pf] = (i.value||''); });
+      peSync();
+      if($('#peMsg')) $('#peMsg').textContent = '已保存';
+      toast('已保存','ok');
+      loadProducts(false);   // 列表里的品名同步刷新（不重置页码）
+    }catch(e){ toast('保存失败：'+e.message,'err'); }
+  }
+  peInputs.forEach(i=>{
+    i.oninput = peSync;
+    i.onkeydown = e=>{ if(e.key==='Enter'){ e.preventDefault(); peSave(); } };
+  });
+  if($('#peSave')) $('#peSave').onclick = peSave;
+  if($('#peReset')) $('#peReset').onclick = ()=>{
+    peInputs.forEach(i=>{ i.value = pDraft[i.dataset.pf]||''; });
+    peSync();
+  };
 
   // 候选照片点击看大图
   $$('#pShots .cand-thumb').forEach(im=>im.onclick=()=>{
@@ -297,17 +373,6 @@ async function openProduct(code){
     }catch(e){ toast('批量关联失败：'+e.message,'err'); }
   };
 
-  // 内联编辑：失焦即存（编码不可改）
-  $$('#pShots [data-pf]').forEach(inp=>{
-    inp.onchange = async ()=>{
-      const code = inp.dataset.code, k = inp.dataset.pf, v = inp.value.trim();
-      try{
-        await patch('/api/products/'+encodeURIComponent(code), {[k]:v});
-        $('#peMsg').textContent = '已保存';
-        setTimeout(()=>{ if($('#peMsg')) $('#peMsg').textContent=''; }, 2000);
-      }catch(e){ toast('保存失败：'+e.message,'err'); }
-    };
-  });
 }
 
 /* ── 产品详情抽屉 ──
@@ -318,15 +383,28 @@ function openProductDrawer(){
   $('#pDetail').classList.add('on');
   $('#pMask').classList.add('on');
 }
-function closeProductDrawer(){
+/* force=true 用于「产品已删除」这种必须关的场景 —— 那时没得商量。
+   正常关闭（按钮 / 遮罩 / Esc）都要先过 confirmLeave。 */
+function closeProductDrawer(force){
+  if(!force && !confirmLeave()) return;
   $('#pDetail').classList.remove('on');
   $('#pMask').classList.remove('on');
 }
-$('#pDetailClose').onclick = closeProductDrawer;
-$('#pMask').onclick = closeProductDrawer;
-onEscape(closeProductDrawer);
+$('#pDetailClose').onclick = ()=>closeProductDrawer();
+$('#pMask').onclick = ()=>closeProductDrawer();
+onEscape(()=>closeProductDrawer());
+if($('#pPrev')) $('#pPrev').onclick = ()=>gotoProduct(-1);
+if($('#pNext')) $('#pNext').onclick = ()=>gotoProduct(1);
+// 键盘：抽屉开着且焦点不在输入框里时，↑← 上一个、↓→ 下一个
+document.addEventListener('keydown', e=>{
+  if(!$('#pDetail').classList.contains('on')) return;
+  const t = e.target;
+  if(t && (t.tagName==='INPUT' || t.tagName==='TEXTAREA' || t.isContentEditable)) return;
+  if(e.key==='ArrowUp' || e.key==='ArrowLeft'){ e.preventDefault(); gotoProduct(-1); }
+  else if(e.key==='ArrowDown' || e.key==='ArrowRight'){ e.preventDefault(); gotoProduct(1); }
+});
 
-export { pPage, openProduct, P_PAGE, loadProducts, closeProductDrawer };
+export { pPage, openProduct, P_PAGE, loadProducts, closeProductDrawer, selectProduct, gotoProduct };
 
 /* ── 产品列表工具栏 + 清单导入（产品库自己的控件，别放 drawer.js）── */
 if($('#pSearch')) $('#pSearch').onclick = ()=>loadProducts(true);
@@ -406,7 +484,8 @@ $('#pDelete').onclick = async ()=>{
   try{
     await del('/api/products/'+encodeURIComponent(code));
     toast('已删除：'+code, 'ok');
-    closeProductDrawer();     // 产品没了，抽屉回去
+    pSel = '';
+    closeProductDrawer(true);   // 产品没了，抽屉直接关（不用问未保存改动）
     loadStats();
     loadProducts(true);
   }catch(e){ toast('删除失败：'+e.message, 'err'); }
