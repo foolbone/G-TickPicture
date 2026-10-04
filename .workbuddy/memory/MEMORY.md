@@ -25,6 +25,7 @@
 - M1~M7、P1~P7、M5.1 完成；M5 交付：平铺+CSV、极简 PDF。
 - 09-29 三项变更：位置记忆 V2（id 主键）/整理页箱号升第一主按钮（监装收进溢出菜单）/按批次一组，全链验证绿。
 - 10-01 v0.14.0：指派 UI 全拆（Service/表保留）；照片页顶部压成 Tab+拍照条+一行状态；项目列表重写（搜索/排序/紧凑行/已交付折叠/滑动删除/多选，setStatus 首次启用）；交付页压缩；分卷与压缩解耦；分享改逐卷（share_plus ≥2 文件走 ACTION_SEND_MULTIPLE，微信不认）。
+- **10-04 v0.15.0 照片查重**（老板「同组间和不同组间照片不能重复，显眼位置提示」）：`photos.content_hash`（文件大小+前64KB的SHA-256前8字节，**不全文件读** ——1200张=2.9GB IO）；schema 3→4 **只加列不回填**，进页时 `backfillHashes` 分批 20 张、**有失败就停**；拍照路径 `unawaited` 不拖快门、导入路径 `await` 整批；顶部橙色横幅 + 底部面板（原图并排/跨组标注/保留最早/一键删冗余，**刻意不自动删**）；监装部类下不显示。**NULL = "还没算过"不是"不重复"**，判重 SQL 必须带 `IS NOT NULL`。
 - 测试 flaky 两坑：①Windows tearDown 删临时目录偶发 errno 32 → 重试+放弃；②@Timeout 只能标 library/group/test，库级写法 `@Timeout(...) library;`。全量测试时压测会饿穿 30s 默认超时。
 - 09-30 v0.11.0：打包卡死真根因（每文件一次 await）修复；交付包去对照表/清单缺口。
 - 09-30 v0.12.0：微信 1GB 限制 → 交付压缩（原生 2560/q85，原图直出/失败回退原图，**原图永不改写**）+ 500MB 自动分卷（可选开关，每卷含 manifest 独立可解压）。压缩参数在 PerfBridge.kt。
@@ -63,14 +64,18 @@ Flutter `D:\dev\flutter`；SDK `D:\dev\Android\SDK`；JDK21=AS jbr；doctor 全�
 12. 别信「0 项检查」的绿：新检查用探针验证真会失败；浏览器实跑监听 `Runtime.exceptionThrown`。
 13. **性能铁律（09-29 全 App 排查）**：①**导入路径绝不复制两遍** —— 原生临时目录放 `getExternalFilesDir(null)`（与 `ProjectPaths.filesRoot` 同根），Dart 侧 `rename` 移动，跨分区才回退 copy；②**批量查，别逐张查** —— MediaStore 逐张 query × 2N 是导入慢的隐形大头，用 `IN(...)` 分批 400；③**缩略图必须走原生** `PerfBridge.makeThumbs`（`inSampleSize` + RGB_565），`image` 包只能整图解码（实测 2.4MB 图 685ms/张）；④**重活过 `AsyncLimiter`**（并发按 `DeviceTier` 1/2/3，排队不丢）；⑤`build()` 里**禁同步 IO**（`existsSync`）与 O(n) 遍历，改缓存字段 + errorBuilder；⑥列表 `Image` 必给 `cacheWidth`；⑦耗时流程必须有进度（"没有进度"主观上等于卡死）；⑧**批量文件 IO 一律同步 + 放后台 isolate** —— 每个文件一次 `await`（`File.copy` / `openWrite().addStream` / `ZipFileEncoder.addFile`）在事件循环粗糙时要 **~100–184ms/次**（**与字节数无关**），1000 张=184s 且把 isolate 拖死；同步 `copySync` 只要 ~2ms/张，**不经过事件循环**所以免疫。打包链路 = 同步复制 + 同步 `ZipEncoder.addFile` + 后台 isolate（见 `flutter-perf-audit` 技能「大批量文件 IO：async 才是陷阱」整节）。
 14. **滚动定位三铁律（相册选择器血的教训）**：①位置在**滚动中**记录（dispose 时 controller 已 detach，offset 读到 0 → 存成第一张）；②GridView 是懒构建 Sliver，`maxScrollExtent` ≪ 真实内容高，jumpTo 会被静默 clamp —— 必须**逼近式**跳转（跳→等帧→补页→再跳）；③行高公式须与 GridView 严格一致（padding 别算两遍）。改这类功能先写 widget 测试复现（mock MethodChannel + `SharedPreferences.setMockInitialValues`，等待信号用 SnackBar 而非"offset 稳定"）。
+15. **加 provider 前先查谁在构建这个页面**（10-04 查重）：往页面塞新的 `FutureProvider`（或任何 loading 态带 `CircularProgressIndicator` 的 widget），**已有** widget 测试会挂在 `pumpAndSettle timed out` —— 一条挂 8 秒、像 flaky 而不像真错。根因：脚手架只 override 自己关心的 provider，新 provider 真去开库/走通道，loading 转圈让帧永不静止。改结构前 `grep -rln "providers.dart" test/` 一次补齐。
+16. **探针必须改对行**（10-04 教训）：验证 `AND x IS NOT NULL` 时把 PROBE 注释加在**下一行**的 `GROUP BY` 上，跑完仍 `All tests passed` —— 等于假探针，什么都没验证。判据：**必须出现 `-N` 且失败用例名正是预期那条**；仍全绿先怀疑探针没改到点上。
+17. **"还没查完"绝不等于"没问题"**：任何"核查类"功能（查重/校验/扫描），未完成态不许渲染成"无问题"的结论态 —— 那比不提示更糟，用户会以为已经查过了。且**未计算 ≠ 无结果**（NULL 行绝不参与判重/判等）。10-04 查重的横幅首帧就踩了这个坑：provider 在飞时 count=0，渲染成橙色「发现 0 张重复照片」。
 
 ## 开放问题（需老板）
 真实清单/标签照片/作业记录；产品库「按组批量关联」。
 
 ## 版本管理（2026-09-29 建立，仓库此前零 commit）
 - 规则在 `RELEASE.md`，变更记录在 `CHANGELOG.md`（Keep a Changelog 风格），发版唯一入口 `tools/release.ps1 -Bump patch|minor|major|none`。
+- **工作区有别的会话成果时必须加 `-CommitPaths 'app,CHANGELOG.md'`**（10-04 新增参数）：脚本末尾默认 `git add -A` 一条 squash，会把工作区**所有**改动吞进 `chore(release): vX.Y.Z` —— 本仓库 `tools/productlib/` 常处于这种状态。限定路径后剩余改动留在工作区并 `[WARN]` 列出（⚠️ 那个快照取自 add 之后 commit 之前，会把自己刚 add 的文件也列成"未纳入"，属误报，以 `git show --stat` 为准）。
 - 版本号 `MAJOR.MINOR.PATCH+BUILD`，**pubspec 是唯一真源**（`android/local.properties` 由构建生成，别手改别入库）。versionCode 严格递增。升位：修复=PATCH，新功能/性能优化=MINOR，schema 或交付格式不兼容=MAJOR，一次发布取最高档。⚠️ 本仓库 MAJOR 的实际含义是 `0.x→1.0.0` **正式上线**（不是 0.10→0.11！）；**交付包内容增删**不升 MAJOR，先例：v0.10.1 去 PDF 联系表=PATCH、v0.11.0 去对照表/缺口=MINOR。
-- 当前版本 **v0.11.0+12**（tag `v0.11.0`）。
+- 当前版本 **v0.15.0+16**（tag `v0.15.0`，commit `6c798d0`，APK 86,071,621 B）。
 - 六道门禁：analyze 无 issue / test 全绿 / 架构 PASS / build 成功**且核对产物时间戳** / CHANGELOG 有该版本条目 / 版本号已升。全部由脚本强制。
 - 已发布 tag **不可移动**；发错就升一位重发（Android 不允许降级安装）。
 - 签名密钥不入库：`keys/*.jks`、`android/key.properties`（含明文密码）均在 .gitignore。新机器发版需自备，见 RELEASE.md 第九节。
