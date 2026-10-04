@@ -371,8 +371,15 @@ document.addEventListener('keydown', e=>{
   else if(e.key === 'ArrowRight'){ e.preventDefault(); drawerGo(1); }
 });
 
-// Esc 关抽屉（关批次抽屉由 batches.js 自己注册，互不反向依赖）
-onEscape(()=>{ $('#drawer').classList.remove('on'); $('#mask').classList.remove('on'); $('#stdEd').classList.remove('on'); });
+/* Esc 逐层关：大图 → 标准图编辑器 → 照片详情，**关掉一层就算消费掉这次 Esc**。
+   原来是一把全关（三个一起 remove），连带把下面开着的层也一起关了。 */
+onEscape(()=>{
+  if($('#mask').classList.contains('on')){
+    $('#mask').classList.remove('on'); resetViewer(); return true;
+  }
+  if($('#stdEd').classList.contains('on')){ $('#stdEd').classList.remove('on'); return true; }
+  if($('#drawer').classList.contains('on')){ $('#drawer').classList.remove('on'); return true; }
+}, 50);   // prio 50：比产品/批次抽屉(10)高，Esc 先关照片详情这一层
 
 /* 大图 → 详情：关掉遮罩再开抽屉（两个浮层不叠着开） */
 $('#maskToDetail').onclick = ()=>{

@@ -72,12 +72,24 @@ function setRevCount(id, n){
   if(el){ el.textContent = n; el.className = 'n' + (n>0? ' hot':''); }
 }
 
-/* Esc 关闭钩子：各层自己注册「我怎么关」，避免 drawer 反向依赖 batches 成环 */
+/* Esc 关闭钩子：各层自己注册「我怎么关」，避免 drawer 反向依赖 batches 成环。
+   ⚠️ 两条规矩（10-04）：
+     1) **逆序执行** —— 后注册的通常是更上层的浮层，先关它；
+     2) 处理器 **return true 表示「这次 Esc 我消费了」**，后面的层不再关。
+   没有这两条时一次 Esc 会把照片详情和它下面的产品抽屉一起关掉 ——
+   老板在抽屉里看照片按一下 Esc，产品详情也没了，得重新点开。 */
 const ESC_HANDLERS = [];
-export function onEscape(fn){ ESC_HANDLERS.push(fn); }
+/* prio 越大越先关（= 越上层的浮层）。⚠️ 别指望注册顺序：photos.js 与
+   drawer.js 互相 import，模块真正执行的先后跟 main.js 里的 import 写法不是
+   一回事 —— 实测 drawer 的钩子会排在 products 前面，光靠「逆序执行」会把
+   产品抽屉先关掉、照片详情留在屏幕上。所以上层浮层必须显式给高 prio。 */
+export function onEscape(fn, prio=10){ ESC_HANDLERS.push({fn, prio}); }
 document.addEventListener('keydown', e=>{
   if(e.key !== 'Escape') return;
-  ESC_HANDLERS.forEach(fn=>{ try{ fn(); }catch(err){ console.error(err); } });
+  const layers = [...ESC_HANDLERS].sort((a, b)=> b.prio - a.prio);
+  for(const h of layers){
+    try{ if(h.fn() === true) break; }catch(err){ console.error(err); }
+  }
 });
 
 /* 导入 / 长任务进度覆盖层（通用，从 photos 段提到 core） */

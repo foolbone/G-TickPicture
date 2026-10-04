@@ -392,7 +392,9 @@ function closeProductDrawer(force){
 }
 $('#pDetailClose').onclick = ()=>closeProductDrawer();
 $('#pMask').onclick = ()=>closeProductDrawer();
-onEscape(()=>closeProductDrawer());
+onEscape(()=>{   // 只在自己开着时关，关了就消费掉这次 Esc（别再往下关批次抽屉）
+  if($('#pDetail').classList.contains('on')){ closeProductDrawer(); return true; }
+});
 if($('#pPrev')) $('#pPrev').onclick = ()=>gotoProduct(-1);
 if($('#pNext')) $('#pNext').onclick = ()=>gotoProduct(1);
 // 键盘：抽屉开着且焦点不在输入框里时，↑← 上一个、↓→ 下一个

@@ -170,7 +170,9 @@ $('#bOpen').onclick       = openBatches;
 $('#bReload').onclick     = loadBatches;
 $('#bClose').onclick      = closeBatches;
 $('#bMask').onclick       = closeBatches;
-onEscape(closeBatches);      // Esc 关批次抽屉（与 core 的钩子配合，不反向依赖 drawer）
+onEscape(()=>{   // 只在自己开着时关（Esc 逐层关，关了就消费这次按键）
+  if($('#bDrawer').classList.contains('on')){ closeBatches(); return true; }
+});
 $('#bEmptyImport').onclick = ()=>{ closeBatches(); window.scrollTo(0,0); };
 
 async function loadBatches(){

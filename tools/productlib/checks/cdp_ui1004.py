@@ -44,6 +44,12 @@ print('后端返回产品数：%d' % len(items))
 cand_codes = [r['code'] for r in items if (r.get('cand_count') or 0) > 0]
 print('后端 cand_count>0 的产品：%d 个 -> %s' % (len(cand_codes), cand_codes[:6]))
 
+# 一个确定有照片的产品（用来验「点照片开详情」不会被产品抽屉盖住）
+api_has = http_json('http://127.0.0.1:8765/api/products?has=yes&limit=1&sort=code',
+                    retries=3, timeout=25)
+photo_code = ((api_has or {}).get('items') or [{}])[0].get('code', '')
+print('用于验照片详情的产品：%s' % photo_code)
+
 shutil.rmtree(TMP, ignore_errors=True)
 os.makedirs(TMP, exist_ok=True)
 proc = subprocess.Popen(
@@ -210,7 +216,52 @@ async def main():
             chk('3 已还原为原品名（不污染数据）', (p2 or {}).get('name') == oldName,
                 {'expect': oldName, 'got': (p2 or {}).get('name')})
 
+        # ═══ 5 产品抽屉里点照片 → 照片详情不能被产品抽屉盖住 ═══
+        if photo_code:
+            await js("(()=>{const q=document.querySelector('#pQ');q.value='%s';"
+                     "q.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true}));})()"
+                     % photo_code)
+            await asyncio.sleep(3)
+            await drain()
+            await js("document.querySelector('#pBody tr')?.click()")
+            await asyncio.sleep(4.5)
+            await drain()
+            await js("(()=>{const s=document.querySelector('#pShots .shot[data-id]');"
+                     "if(s){s.click(); return true;} return null;})()")
+            await asyncio.sleep(3)
+            await drain()
+            zid = await js("""(()=>{
+                const d=document.querySelector('#drawer'), p=document.querySelector('#pDetail');
+                if(!d.classList.contains('on')) return {on:false};
+                const zd=parseInt(getComputedStyle(d).zIndex)||0;
+                const zp=parseInt(getComputedStyle(p).zIndex)||0;
+                const r=d.getBoundingClientRect();
+                const x=r.left+Math.round(r.width/2), y=r.top+200;
+                const el=document.elementFromPoint(x,y);
+                return {on:true, zd, zp, okZ: zd>zp,
+                        hit: !!(el && d.contains(el)),
+                        tag: el? (el.tagName+'.'+String(el.className).slice(0,24)) : null};
+            })()""")
+            chk('5 产品抽屉里点照片开得出照片详情', bool(zid) and zid.get('on') is True, zid)
+            chk('5 照片详情层级高于产品抽屉', bool(zid) and zid.get('okZ') is True, zid)
+            chk('5 照片详情真的可见（该点命中的是它，不是产品抽屉）',
+                bool(zid) and zid.get('hit') is True, zid)
+            # Esc 应该只关最上面这层
+            await js("window.confirm = ()=>true;")
+            await cmd('Input.dispatchKeyEvent', {'type': 'keyDown', 'key': 'Escape',
+                                                 'code': 'Escape', 'windowsVirtualKeyCode': 27})
+            await asyncio.sleep(1.5)
+            await drain()
+            after = await js("({drawer: document.querySelector('#drawer').classList.contains('on'),"
+                             " pdetail: document.querySelector('#pDetail').classList.contains('on')})")
+            chk('5 Esc 只关照片详情这层，产品抽屉还在',
+                after.get('drawer') is False and after.get('pdetail') is True, after)
+
         # ═══ 3b 有未保存改动时离开要问 ═══
+        if not await js("document.querySelector('#pDetail').classList.contains('on')"):
+            await js("document.querySelector('#pBody tr')?.click()")
+            await asyncio.sleep(4)
+            await drain()
         await js("""(()=>{const i=document.querySelector('#pShots [data-pf=spec]');
             i.value='未保存就跑'; i.dispatchEvent(new Event('input',{bubbles:true}));})()""")
         await asyncio.sleep(0.4)
