@@ -69,7 +69,21 @@ version: MAJOR.MINOR.PATCH+BUILD     例：0.7.0+6
 | `-Bump patch\|minor\|major\|none` | 升哪一位（默认 `patch`）；`none` = 只重建不升版 |
 | `-SkipBuild` | 跳过构建与门禁，只改版本号 + commit + tag（**紧急 tag 用，禁止用于对外发版**） |
 | `-SkipGates` | 跳过门禁 1–3，仍构建（**同样禁止用于对外发版**） |
+| `-AllowDirty` | 放行"工作区不干净"这道检查（配合 `-CommitPaths` 用，见下） |
+| `-CommitPaths 'a,b,c'` | 只把这些路径纳入发布提交（相对仓库根）。**工作区里有别的会话的成果时必用** |
 | `-WhatIf` | 预演：打印将执行的动作，不改任何文件。首次用某个 bump 前先跑一遍 |
+
+> **为什么要有 `-CommitPaths`**：脚本末尾默认是 `git add -A` + 一条
+> `chore(release): vX.Y.Z`。这意味着工作区里**任何**未提交改动都会被这条
+> 提交吞进去 —— 包括别的会话留下的成果（本仓库的 `tools/productlib/` 经常
+> 处于这种状态）。混进去之后，那批改动的来龙去脉就再也说不清了。
+> 限定路径后，没被列出的改动会**留在工作区**，脚本还会把它们列出来提醒你。
+
+```powershell
+# 工作区里有别的会话的未提交成果时
+.\tools\release.ps1 -Bump minor -AllowDirty -CommitPaths 'app,CHANGELOG.md,tools/release.ps1'
+#→ 8/8 阶段会 [WARN] 列出未纳入本次提交的剩余改动
+```
 
 > 门禁失败中断后直接重跑即可 —— 脚本会比对工作区版本与 `HEAD` 版本，
 > 不一致就判定为续跑，**沿用已改的版本号不再升位**（不会把 0.7.0 推成 0.8.0）。
