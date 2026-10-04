@@ -739,7 +739,7 @@ class Item extends DataClass implements Insertable<Item> {
   ///   · [qty] 累加（3 + 5 = 8）
   ///   · 各行的箱号在此**汇总成列表**，用 `、` 连接
   ///
-  /// 存文本而不是关联表：箱号只用于**显示与对照表**，
+  /// 存文本而不是关联表：箱号只用于**显示**，
   /// 没有任何按箱查询的需求（预检是"按货品"作业，不是"按箱"）。
   /// 为它建一张表只会增加连接与迁移成本。
   ///
@@ -751,7 +751,7 @@ class Item extends DataClass implements Insertable<Item> {
   ///
   /// 用于两件事：
   ///   1. 导入校验报告里说明"编码 X 由 3 行合并而来"，让人能回原表核对；
-  ///   2. 对照表里体现"这件货分布在几个箱"。
+  ///   2. manifest 里体现"这件货分布在几个箱"。
   /// 默认 1 = 清单里正常的单行货品。
   final int sourceLineCount;
 
@@ -2542,6 +2542,12 @@ class $PhotosTable extends Photos with TableInfo<$PhotosTable, Photo> {
   late final GeneratedColumn<String> sharpnessFlag = GeneratedColumn<String>(
       'sharpness_flag', aliasedName, true,
       type: DriftSqlType.string, requiredDuringInsert: false);
+  static const VerificationMeta _contentHashMeta =
+      const VerificationMeta('contentHash');
+  @override
+  late final GeneratedColumn<String> contentHash = GeneratedColumn<String>(
+      'content_hash', aliasedName, true,
+      type: DriftSqlType.string, requiredDuringInsert: false);
   static const VerificationMeta _createdAtMeta =
       const VerificationMeta('createdAt');
   @override
@@ -2566,6 +2572,7 @@ class $PhotosTable extends Photos with TableInfo<$PhotosTable, Photo> {
         category,
         ocrState,
         sharpnessFlag,
+        contentHash,
         createdAt
       ];
   @override
@@ -2655,6 +2662,12 @@ class $PhotosTable extends Photos with TableInfo<$PhotosTable, Photo> {
           sharpnessFlag.isAcceptableOrUnknown(
               data['sharpness_flag']!, _sharpnessFlagMeta));
     }
+    if (data.containsKey('content_hash')) {
+      context.handle(
+          _contentHashMeta,
+          contentHash.isAcceptableOrUnknown(
+              data['content_hash']!, _contentHashMeta));
+    }
     if (data.containsKey('created_at')) {
       context.handle(_createdAtMeta,
           createdAt.isAcceptableOrUnknown(data['created_at']!, _createdAtMeta));
@@ -2702,6 +2715,8 @@ class $PhotosTable extends Photos with TableInfo<$PhotosTable, Photo> {
           .read(DriftSqlType.string, data['${effectivePrefix}ocr_state'])!,
       sharpnessFlag: attachedDatabase.typeMapping
           .read(DriftSqlType.string, data['${effectivePrefix}sharpness_flag']),
+      contentHash: attachedDatabase.typeMapping
+          .read(DriftSqlType.string, data['${effectivePrefix}content_hash']),
       createdAt: attachedDatabase.typeMapping
           .read(DriftSqlType.int, data['${effectivePrefix}created_at'])!,
     );
@@ -2753,6 +2768,18 @@ class Photo extends DataClass implements Insertable<Photo> {
 
   /// 画质标记：blur / exposure / reasonable（P2 才用）
   final String? sharpnessFlag;
+
+  /// ★ 内容指纹（2026-10-04 老板「同一组内、不同组间的照片不能重复」）。
+  ///
+  /// 形态是「文件大小 + 前 64KB 的摘要」拼成的短串，**不是全文件哈希** ——
+  /// 1200 张 × 2.4MB 全读一遍是 2.9GB IO，现场等不起；而同一张图无论
+  /// 从相册选几次、经几次微信转发，**文件字节完全不变**，读头 64KB
+  /// 就足以认出来。真正的重复一张不漏，可见的编辑/重压（同一场景两张
+  /// 略不同的图）不会被误判 —— 宁可漏报也不错报。
+  ///
+  /// **NULL = 还没算过**（不是"没有重复"）。老照片在 v4 迁移后一律 NULL，
+  /// 由 backfillHashes 分批补算；补算前照片页不显示重复提示。
+  final String? contentHash;
   final int createdAt;
   const Photo(
       {required this.id,
@@ -2771,6 +2798,7 @@ class Photo extends DataClass implements Insertable<Photo> {
       required this.category,
       required this.ocrState,
       this.sharpnessFlag,
+      this.contentHash,
       required this.createdAt});
   @override
   Map<String, Expression> toColumns(bool nullToAbsent) {
@@ -2805,6 +2833,9 @@ class Photo extends DataClass implements Insertable<Photo> {
     if (!nullToAbsent || sharpnessFlag != null) {
       map['sharpness_flag'] = Variable<String>(sharpnessFlag);
     }
+    if (!nullToAbsent || contentHash != null) {
+      map['content_hash'] = Variable<String>(contentHash);
+    }
     map['created_at'] = Variable<int>(createdAt);
     return map;
   }
@@ -2837,6 +2868,9 @@ class Photo extends DataClass implements Insertable<Photo> {
       sharpnessFlag: sharpnessFlag == null && nullToAbsent
           ? const Value.absent()
           : Value(sharpnessFlag),
+      contentHash: contentHash == null && nullToAbsent
+          ? const Value.absent()
+          : Value(contentHash),
       createdAt: Value(createdAt),
     );
   }
@@ -2861,6 +2895,7 @@ class Photo extends DataClass implements Insertable<Photo> {
       category: serializer.fromJson<String>(json['category']),
       ocrState: serializer.fromJson<String>(json['ocrState']),
       sharpnessFlag: serializer.fromJson<String?>(json['sharpnessFlag']),
+      contentHash: serializer.fromJson<String?>(json['contentHash']),
       createdAt: serializer.fromJson<int>(json['createdAt']),
     );
   }
@@ -2884,6 +2919,7 @@ class Photo extends DataClass implements Insertable<Photo> {
       'category': serializer.toJson<String>(category),
       'ocrState': serializer.toJson<String>(ocrState),
       'sharpnessFlag': serializer.toJson<String?>(sharpnessFlag),
+      'contentHash': serializer.toJson<String?>(contentHash),
       'createdAt': serializer.toJson<int>(createdAt),
     };
   }
@@ -2905,6 +2941,7 @@ class Photo extends DataClass implements Insertable<Photo> {
           String? category,
           String? ocrState,
           Value<String?> sharpnessFlag = const Value.absent(),
+          Value<String?> contentHash = const Value.absent(),
           int? createdAt}) =>
       Photo(
         id: id ?? this.id,
@@ -2924,6 +2961,7 @@ class Photo extends DataClass implements Insertable<Photo> {
         ocrState: ocrState ?? this.ocrState,
         sharpnessFlag:
             sharpnessFlag.present ? sharpnessFlag.value : this.sharpnessFlag,
+        contentHash: contentHash.present ? contentHash.value : this.contentHash,
         createdAt: createdAt ?? this.createdAt,
       );
   Photo copyWithCompanion(PhotosCompanion data) {
@@ -2946,6 +2984,8 @@ class Photo extends DataClass implements Insertable<Photo> {
       sharpnessFlag: data.sharpnessFlag.present
           ? data.sharpnessFlag.value
           : this.sharpnessFlag,
+      contentHash:
+          data.contentHash.present ? data.contentHash.value : this.contentHash,
       createdAt: data.createdAt.present ? data.createdAt.value : this.createdAt,
     );
   }
@@ -2969,6 +3009,7 @@ class Photo extends DataClass implements Insertable<Photo> {
           ..write('category: $category, ')
           ..write('ocrState: $ocrState, ')
           ..write('sharpnessFlag: $sharpnessFlag, ')
+          ..write('contentHash: $contentHash, ')
           ..write('createdAt: $createdAt')
           ..write(')'))
         .toString();
@@ -2992,6 +3033,7 @@ class Photo extends DataClass implements Insertable<Photo> {
       category,
       ocrState,
       sharpnessFlag,
+      contentHash,
       createdAt);
   @override
   bool operator ==(Object other) =>
@@ -3013,6 +3055,7 @@ class Photo extends DataClass implements Insertable<Photo> {
           other.category == this.category &&
           other.ocrState == this.ocrState &&
           other.sharpnessFlag == this.sharpnessFlag &&
+          other.contentHash == this.contentHash &&
           other.createdAt == this.createdAt);
 }
 
@@ -3033,6 +3076,7 @@ class PhotosCompanion extends UpdateCompanion<Photo> {
   final Value<String> category;
   final Value<String> ocrState;
   final Value<String?> sharpnessFlag;
+  final Value<String?> contentHash;
   final Value<int> createdAt;
   final Value<int> rowid;
   const PhotosCompanion({
@@ -3052,6 +3096,7 @@ class PhotosCompanion extends UpdateCompanion<Photo> {
     this.category = const Value.absent(),
     this.ocrState = const Value.absent(),
     this.sharpnessFlag = const Value.absent(),
+    this.contentHash = const Value.absent(),
     this.createdAt = const Value.absent(),
     this.rowid = const Value.absent(),
   });
@@ -3072,6 +3117,7 @@ class PhotosCompanion extends UpdateCompanion<Photo> {
     this.category = const Value.absent(),
     this.ocrState = const Value.absent(),
     this.sharpnessFlag = const Value.absent(),
+    this.contentHash = const Value.absent(),
     required int createdAt,
     this.rowid = const Value.absent(),
   })  : id = Value(id),
@@ -3098,6 +3144,7 @@ class PhotosCompanion extends UpdateCompanion<Photo> {
     Expression<String>? category,
     Expression<String>? ocrState,
     Expression<String>? sharpnessFlag,
+    Expression<String>? contentHash,
     Expression<int>? createdAt,
     Expression<int>? rowid,
   }) {
@@ -3118,6 +3165,7 @@ class PhotosCompanion extends UpdateCompanion<Photo> {
       if (category != null) 'category': category,
       if (ocrState != null) 'ocr_state': ocrState,
       if (sharpnessFlag != null) 'sharpness_flag': sharpnessFlag,
+      if (contentHash != null) 'content_hash': contentHash,
       if (createdAt != null) 'created_at': createdAt,
       if (rowid != null) 'rowid': rowid,
     });
@@ -3140,6 +3188,7 @@ class PhotosCompanion extends UpdateCompanion<Photo> {
       Value<String>? category,
       Value<String>? ocrState,
       Value<String?>? sharpnessFlag,
+      Value<String?>? contentHash,
       Value<int>? createdAt,
       Value<int>? rowid}) {
     return PhotosCompanion(
@@ -3159,6 +3208,7 @@ class PhotosCompanion extends UpdateCompanion<Photo> {
       category: category ?? this.category,
       ocrState: ocrState ?? this.ocrState,
       sharpnessFlag: sharpnessFlag ?? this.sharpnessFlag,
+      contentHash: contentHash ?? this.contentHash,
       createdAt: createdAt ?? this.createdAt,
       rowid: rowid ?? this.rowid,
     );
@@ -3215,6 +3265,9 @@ class PhotosCompanion extends UpdateCompanion<Photo> {
     if (sharpnessFlag.present) {
       map['sharpness_flag'] = Variable<String>(sharpnessFlag.value);
     }
+    if (contentHash.present) {
+      map['content_hash'] = Variable<String>(contentHash.value);
+    }
     if (createdAt.present) {
       map['created_at'] = Variable<int>(createdAt.value);
     }
@@ -3243,6 +3296,7 @@ class PhotosCompanion extends UpdateCompanion<Photo> {
           ..write('category: $category, ')
           ..write('ocrState: $ocrState, ')
           ..write('sharpnessFlag: $sharpnessFlag, ')
+          ..write('contentHash: $contentHash, ')
           ..write('createdAt: $createdAt, ')
           ..write('rowid: $rowid')
           ..write(')'))
@@ -4447,7 +4501,7 @@ class Delivery extends DataClass implements Insertable<Delivery> {
   final String projectId;
   final int createdAt;
 
-  /// includeRaw / includePdf / includeManifest / includeUnused
+  /// includeRaw / includeManifest / includeUnused / groupByCarton
   final String optionsJson;
   final String? zipPath;
   final String? pdfPath;
@@ -5928,6 +5982,8 @@ abstract class _$AppDatabase extends GeneratedDatabase {
   late final $ItemPhotoExtrasTable itemPhotoExtras =
       $ItemPhotoExtrasTable(this);
   late final $AppSettingsTable appSettings = $AppSettingsTable(this);
+  late final Index photosContentHash = Index('photos_content_hash',
+      'CREATE INDEX photos_content_hash ON photos (content_hash)');
   @override
   Iterable<TableInfo<Table, Object?>> get allTables =>
       allSchemaEntities.whereType<TableInfo<Table, Object?>>();
@@ -5943,7 +5999,8 @@ abstract class _$AppDatabase extends GeneratedDatabase {
         deliveries,
         uploadTasks,
         itemPhotoExtras,
-        appSettings
+        appSettings,
+        photosContentHash
       ];
 }
 
@@ -8131,6 +8188,7 @@ typedef $$PhotosTableCreateCompanionBuilder = PhotosCompanion Function({
   Value<String> category,
   Value<String> ocrState,
   Value<String?> sharpnessFlag,
+  Value<String?> contentHash,
   required int createdAt,
   Value<int> rowid,
 });
@@ -8151,6 +8209,7 @@ typedef $$PhotosTableUpdateCompanionBuilder = PhotosCompanion Function({
   Value<String> category,
   Value<String> ocrState,
   Value<String?> sharpnessFlag,
+  Value<String?> contentHash,
   Value<int> createdAt,
   Value<int> rowid,
 });
@@ -8271,6 +8330,9 @@ class $$PhotosTableFilterComposer
 
   ColumnFilters<String> get sharpnessFlag => $composableBuilder(
       column: $table.sharpnessFlag, builder: (column) => ColumnFilters(column));
+
+  ColumnFilters<String> get contentHash => $composableBuilder(
+      column: $table.contentHash, builder: (column) => ColumnFilters(column));
 
   ColumnFilters<int> get createdAt => $composableBuilder(
       column: $table.createdAt, builder: (column) => ColumnFilters(column));
@@ -8410,6 +8472,9 @@ class $$PhotosTableOrderingComposer
       column: $table.sharpnessFlag,
       builder: (column) => ColumnOrderings(column));
 
+  ColumnOrderings<String> get contentHash => $composableBuilder(
+      column: $table.contentHash, builder: (column) => ColumnOrderings(column));
+
   ColumnOrderings<int> get createdAt => $composableBuilder(
       column: $table.createdAt, builder: (column) => ColumnOrderings(column));
 
@@ -8504,6 +8569,9 @@ class $$PhotosTableAnnotationComposer
 
   GeneratedColumn<String> get sharpnessFlag => $composableBuilder(
       column: $table.sharpnessFlag, builder: (column) => column);
+
+  GeneratedColumn<String> get contentHash => $composableBuilder(
+      column: $table.contentHash, builder: (column) => column);
 
   GeneratedColumn<int> get createdAt =>
       $composableBuilder(column: $table.createdAt, builder: (column) => column);
@@ -8634,6 +8702,7 @@ class $$PhotosTableTableManager extends RootTableManager<
             Value<String> category = const Value.absent(),
             Value<String> ocrState = const Value.absent(),
             Value<String?> sharpnessFlag = const Value.absent(),
+            Value<String?> contentHash = const Value.absent(),
             Value<int> createdAt = const Value.absent(),
             Value<int> rowid = const Value.absent(),
           }) =>
@@ -8654,6 +8723,7 @@ class $$PhotosTableTableManager extends RootTableManager<
             category: category,
             ocrState: ocrState,
             sharpnessFlag: sharpnessFlag,
+            contentHash: contentHash,
             createdAt: createdAt,
             rowid: rowid,
           ),
@@ -8674,6 +8744,7 @@ class $$PhotosTableTableManager extends RootTableManager<
             Value<String> category = const Value.absent(),
             Value<String> ocrState = const Value.absent(),
             Value<String?> sharpnessFlag = const Value.absent(),
+            Value<String?> contentHash = const Value.absent(),
             required int createdAt,
             Value<int> rowid = const Value.absent(),
           }) =>
@@ -8694,6 +8765,7 @@ class $$PhotosTableTableManager extends RootTableManager<
             category: category,
             ocrState: ocrState,
             sharpnessFlag: sharpnessFlag,
+            contentHash: contentHash,
             createdAt: createdAt,
             rowid: rowid,
           ),

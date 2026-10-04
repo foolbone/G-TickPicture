@@ -12,6 +12,7 @@ import '../../domain/model/open_group.dart';
 import '../../domain/model/project_summary.dart';
 import '../capture/import_actions.dart';
 import '../widgets/stage_progress.dart';
+import 'duplicate_sheet.dart';
 import 'photo_viewer_page.dart';
 
 /// P3 · **照片**页（工作台底部导航第一项，2026-10-01 改名 + 合并采集）。
@@ -556,6 +557,12 @@ class _OrganizePageState extends ConsumerState<OrganizePage> {
         .where((g) => (g.carton ?? '').trim().isNotEmpty)
         .length;
 
+    // 重复照片报告（2026-10-04）。provider 内部会先把缺失的指纹补算完，
+    // 所以 loading 期间显示「正在核查」而不是隐藏横幅 ——
+    // 藏起来等于骗人说"没问题"。
+    final dupState = ref.watch(duplicateReportProvider(widget.projectId));
+    final dup = dupState.valueOrNull;
+
     return Column(
       children: [
         // ── ① 部类切换（预检 / 监装）──
@@ -633,7 +640,22 @@ class _OrganizePageState extends ConsumerState<OrganizePage> {
             ),
           )
         else ...[
-          // ── ③ 一行状态：组数 · 张数 · 已分箱 + 合并入口 ──
+          // ── ③ 重复照片横幅（2026-10-04「照片不能重复」）──
+          // 位置在拍照条**之下**、状态条之上：横幅要显眼，但压住
+          // 顶部那三个数字的注意力没意义 —— 数字是"信息"，重复是"警报"。
+          // 监装部类下不显示（监装墙是流水，不存在"重复"这个业务概念）。
+          DuplicateBanner(
+            loading: dupState.isLoading,
+            duplicateCount: dup?.redundantTotal ?? 0,
+            onScanning: dup?.pendingCount ?? 0,
+            onOpen: () {
+              final sets = dup?.sets ?? const [];
+              if (sets.isEmpty) return;
+              showDuplicateSheet(context, ref,
+                  projectId: widget.projectId, sets: sets);
+            },
+          ),
+          // ── ④ 一行状态：组数 · 张数 · 已分箱 + 合并入口 ──
           // 取代原先的 _CoverageHeader（约 130px：页签 + 覆盖率标题 +
           // 百分比 + 进度条 + 缺口行 + 提示文字）。指派下线后那些都没有
           // 意义了 —— 这里只留人真正要看的三个数，一行 34px 收工。

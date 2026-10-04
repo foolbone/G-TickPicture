@@ -88,6 +88,13 @@ abstract interface class CaptureService {
   /// 补完由调用方 invalidate 刷新即可见。
   Future<int> backfillThumbnails(String projectId);
 
+  /// 补算本项目缺失的内容指纹，返回补上的张数。
+  ///
+  /// 指纹是**重复照片提示**的唯一依据（老板 2026-10-04「照片不能重复」）。
+  /// v4 迁移只加列不回填，所以老照片一律 NULL，由这个方法分批补算；
+  /// 补算完成前 UI 显示「正在核查」而不是「无重复」。
+  Future<int> backfillHashes(String projectId);
+
   /// 暂停当前批次（释放相机，保留 session 与计数）。
   Future<void> pauseSession();
 

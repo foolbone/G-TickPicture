@@ -133,6 +133,11 @@ Future<List<String>> importPaths(
   ref.invalidate(projectPhotoCountProvider(projectId));
   ref.invalidate(latestThumbsProvider(projectId));
 
+  // 查重报告要重算（2026-10-04）：导入是最容易产生重复的入口
+  // （同一张图被选了两次）。不刷新的话用户导完看不到橙色横幅，
+  // 要等下次进页面才发现 —— 那就等于没提示。
+  ref.invalidate(duplicateReportProvider(projectId));
+
   // 主动补齐刚导入照片的缩略图（2026-09-30「从相册导入后组内缩略图
   // 显示不出来」根因修复）：
   // 整理页 initState 的 backfill 在 IndexedStack 下进项目时就跑完了，

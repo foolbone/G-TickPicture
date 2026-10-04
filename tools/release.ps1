@@ -23,6 +23,14 @@
 .PARAMETER AllowDirty
   允许工作区有未提交改动（默认要求干净）。
 
+.PARAMETER CommitPaths
+  只把指定路径纳入发布提交（相对仓库根，逗号分隔）。
+  默认是 `git add -A`，会把工作区**所有**改动都塞进发布 commit。
+  什么时候需要：工作区里躺着别的会话的未提交成果（如 tools/productlib 的
+  UI 改造），那批不该被一个 `chore(release): vX.Y.Z` 吞掉 ——
+  混进去之后那批改动的来龙去脉就再也说不清了。
+  例：`-CommitPaths 'app,CHANGELOG.md,.workbuddy/memory'`
+
 .EXAMPLE
   .\tools\release.ps1 -Bump minor -WhatIf
   .\tools\release.ps1 -Bump minor
@@ -34,7 +42,8 @@ param(
 
   [switch] $SkipBuild,
   [switch] $SkipGates,
-  [switch] $AllowDirty
+  [switch] $AllowDirty,
+  [string] $CommitPaths = ''
 )
 
 $ErrorActionPreference = 'Stop'
@@ -221,7 +230,22 @@ if ($SkipBuild) {
 # ── 9. commit + tag ─────────────────────────────────────────
 Say '=== 8/8 提交并打标签 ==='
 if ($PSCmdlet.ShouldProcess('git', "commit + tag $tag")) {
-  & git -C $root add -A
+  # 限定路径时只 add 那些路径，剩下的改动**留在工作区**（不被吞进发布 commit）
+  if ($CommitPaths) {
+    foreach ($p in ($CommitPaths -split ',')) {
+      $q = $p.Trim()
+      if (-not $q) { continue }
+      & git -C $root add -A -- $q
+      if ($LASTEXITCODE -ne 0) { Fail "git add 失败: $q" }
+    }
+    $left = & git -C $root status --porcelain
+    if ($left) {
+      Warn "以下改动**未**纳入本次发布提交，仍在工作区："
+      foreach ($l in $left) { Warn "  $l" }
+    }
+  } else {
+    & git -C $root add -A
+  }
   & git -C $root commit -q -m "chore(release): $tag"
   if ($LASTEXITCODE -ne 0) { Fail 'git commit 失败' }
   Ok "已提交: chore(release): $tag"

@@ -182,6 +182,12 @@ class PhotoGroups extends Table {
 // 5. 照片
 // ─────────────────────────────────────────────────────────────
 
+/// 查重是「按 content_hash 分组数 > 1」，没索引就是全表扫（上千张照片
+/// 的项目每次进页面都全扫一遍 = 卡）。
+///
+/// 用注解而不是 `get indexes` 覆写 —— drift 2.31 的表类上没有这个覆写点，
+/// 写了会报 `override_on_non_overriding_member`。
+@TableIndex(name: 'photos_content_hash', columns: {#contentHash})
 class Photos extends Table {
   TextColumn get id => text()();
   TextColumn get projectId => text().references(Projects, #id)();
@@ -223,6 +229,18 @@ class Photos extends Table {
 
   /// 画质标记：blur / exposure / reasonable（P2 才用）
   TextColumn get sharpnessFlag => text().nullable()();
+
+  /// ★ 内容指纹（2026-10-04 老板「同一组内、不同组间的照片不能重复」）。
+  ///
+  /// 形态是「文件大小 + 前 64KB 的摘要」拼成的短串，**不是全文件哈希** ——
+  /// 1200 张 × 2.4MB 全读一遍是 2.9GB IO，现场等不起；而同一张图无论
+  /// 从相册选几次、经几次微信转发，**文件字节完全不变**，读头 64KB
+  /// 就足以认出来。真正的重复一张不漏，可见的编辑/重压（同一场景两张
+  /// 略不同的图）不会被误判 —— 宁可漏报也不错报。
+  ///
+  /// **NULL = 还没算过**（不是"没有重复"）。老照片在 v4 迁移后一律 NULL，
+  /// 由 backfillHashes 分批补算；补算前照片页不显示重复提示。
+  TextColumn get contentHash => text().nullable()();
 
   IntColumn get createdAt => integer()();
 

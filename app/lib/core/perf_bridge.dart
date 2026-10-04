@@ -199,4 +199,29 @@ class PerfBridge {
       return const [];
     }
   }
+
+  /// 批量算内容指纹（查重专用，2026-10-04）。
+  ///
+  /// 返回与 [paths] 等长、按下标对齐；`null` = 该文件读不到。
+  /// **失败返回全 null 列表而不是空列表** —— 这里与 [makeThumbs] 的口径
+  /// 故意不同：查重是"宁可不提示、不可错提示"，通道一挂返回空列表会被
+  /// 误读成"整批都没算过"而反复重试；返回 null 则调用方按"这张失败"
+  /// 记账，下轮只补这一张。
+  static Future<List<String?>> hashFiles(List<String> paths) async {
+    if (paths.isEmpty) return const [];
+    try {
+      final res = await _channel.invokeListMethod<Object?>(
+        'hashFiles',
+        {'paths': paths},
+      );
+      if (res == null || res.length != paths.length) {
+        return List<String?>.filled(paths.length, null);
+      }
+      return [for (final row in res) row as String?];
+    } on PlatformException catch (_) {
+      return List<String?>.filled(paths.length, null);
+    } catch (_) {
+      return List<String?>.filled(paths.length, null);
+    }
+  }
 }

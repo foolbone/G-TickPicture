@@ -9,6 +9,7 @@ import '../../core/async_limiter.dart';
 import '../../core/constants.dart';
 import '../../core/device_tier.dart';
 import '../../core/logger.dart';
+import '../../core/perf_bridge.dart';
 import '../../data/fs/photo_exif.dart';
 import '../../data/fs/photo_file_sink.dart';
 import '../../data/fs/project_paths.dart';
@@ -351,6 +352,11 @@ class CameraCaptureService implements CaptureService {
       //    —— 它排 ③ 后面，失败静默（GalleryService 纪律 2）。
       unawaited(_toGallery(projectId, w.filePath, takenAt));
 
+      // ⑤ 内容指纹（查重用，2026-10-04）：同样不 await。
+      //    刚拍完的文件在页缓存里，读 64KB 是微秒级；等它算完只会
+      //    让快门下一张迟到。失败留 NULL —— backfillHashes 会补。
+      unawaited(_hashOne(photoId, w.filePath));
+
       return photoId;
     } on CameraException catch (e) {
       Log.w('Capture', 'takePicture failed: ${e.code} / ${e.description}');
@@ -406,6 +412,58 @@ class CameraCaptureService implements CaptureService {
     } catch (e) {
       Log.w('Capture', 'enrich failed for $photoId :: $e');
     }
+  }
+
+  /// 给一张照片算内容指纹并回填（查重依据，2026-10-04）。
+  ///
+  /// 失败**不上报也不抛出**，只留 NULL —— 指纹只影响"提不提示重复"，
+  /// 绝不能因为它失败就让一次快门白按。
+  Future<void> _hashOne(String photoId, String srcPath) async {
+    try {
+      final r = await PerfBridge.hashFiles([srcPath]);
+      final h = r.isEmpty ? null : r.first;
+      if (h == null || h.isEmpty) return;
+      await _repo.patchContentHash(photoId, h);
+    } catch (e) {
+      Log.w('Capture', 'hash failed for $photoId :: $e');
+    }
+  }
+
+  /// 补算本项目缺失的内容指纹，返回补上的张数。
+  ///
+  /// 为什么需要：**v4 迁移只加列不回填**（老项目上千张，升级时同步算
+  /// 会把升级卡死几分钟）。所以老照片一律 content_hash = NULL，
+  /// 由这个方法在进照片页时后台分批补。
+  ///
+  /// 形状照抄 [backfillThumbnails]：分批 20 张、一次原生往返、
+  /// **有失败就停**（那些张仍是 NULL，不停会死循环）。
+  @override
+  Future<int> backfillHashes(String projectId) async {
+    var done = 0;
+    const batchSize = 20;
+    while (true) {
+      final missing = await _repo.photosMissingHash(projectId, limit: batchSize);
+      if (missing.isEmpty) break;
+
+      final hashes = await PerfBridge.hashFiles([
+        for (final p in missing) p.filePath,
+      ]);
+      var failed = false;
+      for (var i = 0; i < missing.length; i++) {
+        final h = i < hashes.length ? hashes[i] : null;
+        if (h == null || h.isEmpty) {
+          failed = true; // 文件读不到 —— 停在这批，下轮再来
+          continue;
+        }
+        await _repo.patchContentHash(missing[i].id, h);
+        done++;
+      }
+
+      if (failed) break;
+      if (missing.length < batchSize) break;
+    }
+    if (done > 0) Log.i('Capture', 'backfilled $done content hashes');
+    return done;
   }
 
   /// 补齐本项目缺失的缩略图，返回补上的张数。
@@ -744,6 +802,24 @@ class CameraCaptureService implements CaptureService {
     // insertPhotos 返回的就是入库照片 id（与 batch 顺序一致）
     final ids = await _repo.insertPhotos(projectId, batch);
     await _repo.endSession(session);
+
+    // 内容指纹（查重，2026-10-04）：**一次原生往返算整批**。
+    // 这里 await 而不是 unawaited：导入本来就跑在进度对话框里（≥8 张），
+    // 而"导完就知道有没有重复"是刚需（用户最可能就是在这一步重复选了图）。
+    // 不走 unawaited 是刻意的 —— 那会引入测试竞态（见下面 backfill 的说明），
+    // 且 hashFiles 内部已吞掉全部异常，这里再兜一层，绝不让指纹失败影响导入。
+    try {
+      final hashes = await PerfBridge.hashFiles([
+        for (final p in batch) p.filePath,
+      ]);
+      for (var i = 0; i < ids.length && i < hashes.length; i++) {
+        final h = hashes[i];
+        if (h == null || h.isEmpty) continue;
+        await _repo.patchContentHash(ids[i], h);
+      }
+    } catch (e) {
+      Log.w('Capture', 'hash batch failed :: $e');
+    }
 
     // 不在这里主动跑 backfillThumbnails（2026-09-30 修法）：
     // ① 整理页 initState 已经无条件跑一次 backfill，用户进页就有；

@@ -31,7 +31,7 @@ class AppDatabase extends _$AppDatabase {
   AppDatabase.forTesting(super.e);
 
   @override
-  int get schemaVersion => 3;
+  int get schemaVersion => 4;
 
   @override
   MigrationStrategy get migration => MigrationStrategy(
@@ -57,6 +57,21 @@ class AppDatabase extends _$AppDatabase {
             await m.addColumn(photos, photos.category);
             await m.addColumn(photoGroups, photoGroups.category);
             await m.addColumn(photoGroups, photoGroups.carton);
+          }
+          // v3 → v4（老板 2026-10-04「照片不能重复」）：
+          //   · photos.content_hash —— 内容指纹，查重的唯一依据。
+          //
+          // **只加列不回填**：老照片一律 NULL（= 还没算过，不是"不重复"）。
+          // 现场项目动辄上千张，迁移里同步算指纹会把升级卡死几分钟；
+          // 交给 backfillHashes 在进照片页时后台分批补算，补算完才开始提示。
+          if (from < 4) {
+            await m.addColumn(photos, photos.contentHash);
+            // 索引名与 tables.dart 的 @TableIndex 必须一致，否则
+            // 全新库（createAll 建的）与迁移库（这里建的）结构会漂。
+            // 第二参是**列名字符串**（Index 的构造签名要 name，不是 Column）。
+            await m.createIndex(
+              Index('photos_content_hash', 'content_hash'),
+            );
           }
         },
         beforeOpen: (details) async {

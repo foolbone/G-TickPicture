@@ -2,6 +2,7 @@ import 'package:drift/drift.dart';
 import 'package:uuid/uuid.dart';
 
 import '../../core/constants.dart';
+import '../../domain/model/duplicate_photos.dart';
 import '../../domain/model/enums.dart';
 import '../../domain/model/gallery_photo.dart';
 import '../../domain/model/photo_thumb.dart';
@@ -383,5 +384,100 @@ class CaptureRepository {
     final i = path.lastIndexOf('/');
     final name = i < 0 ? path : path.substring(i + 1);
     return name.isEmpty ? '$path.jpg' : name;
+  }
+
+  // ─────────────────────────────────────────────────────────
+  // 重复照片查重（2026-10-04）
+  // ─────────────────────────────────────────────────────────
+
+  /// 回填一张照片的内容指纹。
+  Future<void> patchContentHash(String photoId, String hash) async {
+    await (_db.update(_db.photos)..where((t) => t.id.equals(photoId))).write(
+      PhotosCompanion(contentHash: Value(hash)),
+    );
+  }
+
+  /// 一次取一小批还没算指纹的照片，供后台补算（抄 photosMissingThumb
+  /// 的形状：分批 + 索引走 seq，避免全表扫）。
+  Future<List<Photo>> photosMissingHash(String projectId, {int limit = 20}) =>
+      (_db.select(_db.photos)
+            ..where((t) => t.projectId.equals(projectId) &
+                t.contentHash.isNull())
+            ..orderBy([(t) => OrderingTerm.asc(t.seq)])
+            ..limit(limit))
+          .get();
+
+  /// 指纹覆盖率：已算 / 未算。用于「正在核查 N 张」的提示。
+  Future<({int hashed, int pending})> hashCoverage(String projectId) async {
+    final row = await _db.customSelect(
+      'SELECT COUNT(*) AS total, '
+      'SUM(CASE WHEN content_hash IS NULL THEN 1 ELSE 0 END) AS pending '
+      'FROM photos WHERE project_id = ?',
+      variables: [Variable.withString(projectId)],
+      readsFrom: {_db.photos},
+    ).getSingle();
+    final total = row.read<int>('total');
+    final pending = row.read<int?>('pending') ?? 0;
+    return (hashed: total - pending, pending: pending);
+  }
+
+  /// 查项目内的重复照片。
+  ///
+  /// 一条 SQL 搞定（`GROUP BY content_hash HAVING COUNT(*) > 1`），
+  /// 不把上千张照片全捞到内存里再分组 —— 项目动辄 1200 张，
+  /// 全捞 = 1200 个对象 + 一次全表传输。
+  ///
+  /// 判重只认**非 NULL** 的指纹：NULL 是"还没算过"，把它当同一组
+  /// 会把"没算过"的所有照片误报成彼此重复。
+  Future<List<DuplicateSetWithGroups>> findDuplicates(String projectId) async {
+    // ① 哪些指纹重复了
+    final dupHashes = await _db.customSelect(
+      'SELECT content_hash AS h FROM photos '
+      'WHERE project_id = ? AND content_hash IS NOT NULL '
+      'GROUP BY content_hash HAVING COUNT(*) > 1',
+      variables: [Variable.withString(projectId)],
+      readsFrom: {_db.photos},
+    ).get();
+    if (dupHashes.isEmpty) return const [];
+
+    final hashes = [for (final r in dupHashes) r.read<String>('h')];
+
+    // ② 这些指纹下的照片（含组归属 + seq 供"保留最早" + 缩略图路径）
+    final rows = await _db.customSelect(
+      'SELECT id, content_hash AS h, COALESCE(group_id, \'\') AS g, seq, '
+      'thumb_path AS t FROM photos WHERE project_id = ? '
+      'AND content_hash IS NOT NULL ORDER BY seq ASC',
+      variables: [Variable.withString(projectId)],
+      readsFrom: {_db.photos},
+    ).get();
+
+    final wanted = hashes.toSet();
+    final byHash =
+        <String, List<({String id, String group, int seq, String? thumb})>>{};
+    for (final r in rows) {
+      final h = r.read<String>('h');
+      if (!wanted.contains(h)) continue;
+      (byHash[h] ??= []).add((
+        id: r.read<String>('id'),
+        group: r.read<String>('g'),
+        seq: r.read<int>('seq'),
+        thumb: r.read<String?>('t'),
+      ));
+    }
+
+    return [
+      for (final entry in byHash.entries)
+        () {
+          final items = entry.value; // 已按 seq ASC 排好
+          return DuplicateSetWithGroups(
+            hash: entry.key,
+            photoIds: [for (final it in items) it.id],
+            // rows 已 ORDER BY seq ASC，first 就是最早那张
+            earliestPhotoId: items.first.id,
+            groupIds: [for (final it in items) it.group],
+            thumbPaths: [for (final it in items) it.thumb],
+          );
+        }(),
+    ];
   }
 }

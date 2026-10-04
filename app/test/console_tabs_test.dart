@@ -7,6 +7,7 @@ import 'package:g_tick_picture/app/providers.dart';
 import 'package:g_tick_picture/domain/model/assigned_group.dart';
 import 'package:g_tick_picture/domain/model/bulk_confirm_candidate.dart';
 import 'package:g_tick_picture/domain/model/delivery_readiness.dart';
+import 'package:g_tick_picture/domain/model/duplicate_photos.dart';
 import 'package:g_tick_picture/domain/model/enums.dart';
 import 'package:g_tick_picture/domain/model/open_group.dart';
 import 'package:g_tick_picture/domain/model/project_summary.dart';
@@ -82,6 +83,13 @@ void main() {
               photoConfirmed: 0,
               photoUnused: 0,
             ),
+          ),
+          // 查重横幅（2026-10-04）同理：它是 FutureProvider，不覆写就会
+          // 真去跑 backfillHashes 走原生通道，而 loading 态的
+          // CircularProgressIndicator 永远在转 → pumpAndSettle 必超时。
+          // 空报告 = 无重复、横幅收起，不影响本测试验的是导航骨架。
+          duplicateReportProvider.overrideWith(
+            (ref, id) async => const DuplicateReport.empty(),
           ),
         ],
         child: MaterialApp.router(routerConfig: buildRouter()),

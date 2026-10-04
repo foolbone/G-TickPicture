@@ -5,6 +5,7 @@ import 'package:drift/drift.dart' show Variable;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import '../core/logger.dart';
 import '../data/db/database.dart';
 import '../data/db/integrity_checks.dart';
 import '../data/fs/project_paths.dart';
@@ -27,6 +28,7 @@ import '../domain/model/assigned_group.dart';
 import '../domain/model/bulk_confirm_candidate.dart';
 import '../domain/model/delivery_plan.dart';
 import '../domain/model/delivery_readiness.dart';
+import '../domain/model/duplicate_photos.dart';
 import '../domain/model/item_with_shot.dart';
 import '../domain/model/open_group.dart';
 import '../domain/model/photo_thumb.dart';
@@ -525,3 +527,37 @@ final projectPhotoCountProvider = StreamProvider.family<int, String>(
       ref.watch(captureRepositoryProvider).watchPhotoCount(projectId),
 );
 
+
+// ═══════════════════════════════════════════════════════════════
+// 重复照片提示（2026-10-04 老板「同一组内、不同组间的照片不能重复」）
+// ═══════════════════════════════════════════════════════════════
+
+/// 项目内的重复照片报告：重复集 + 指纹补算进度。
+///
+/// **不是 StreamProvider** —— 指纹补算是分批推进的"一次性收敛"过程，
+/// 中间态（已算 300 / 未算 900）对用户没有意义，UI 只需要最终结论
+/// 与一个粗粒度的百分比。所以用 AsyncProvider，刷新靠显式 invalidate。
+///
+/// [DuplicateReport.isScanning] 为 true 时 UI 显示「正在核查 N 张」，
+/// **不许显示「无重复」** —— 没算完就说没重复是骗人。
+final duplicateReportProvider =
+    FutureProvider.family<DuplicateReport, String>((ref, projectId) async {
+  // ① 先把缺失的指纹补算完（分批，见 CaptureService.backfillHashes）。
+  //    补算不出来（文件丢了）的会一直留在 pending 里 —— 那时
+  //    isScanning 恒为 true，UI 会一直显示"正在核查"。
+  //    这是刻意的：宁可一直核查，也不谎报无重复。
+  try {
+    await ref.read(captureServiceProvider).backfillHashes(projectId);
+  } catch (e) {
+    Log.w('Dup', 'backfill failed :: $e');
+  }
+
+  final repo = ref.watch(captureRepositoryProvider);
+  final sets = await repo.findDuplicates(projectId);
+  final cov = await repo.hashCoverage(projectId);
+  return DuplicateReport(
+    sets: sets,
+    hashedCount: cov.hashed,
+    pendingCount: cov.pending,
+  );
+});

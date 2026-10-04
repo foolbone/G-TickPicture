@@ -14,7 +14,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import java.io.File
+import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.security.MessageDigest
 import kotlin.math.max
 import kotlin.math.roundToInt
 
@@ -80,6 +82,26 @@ class PerfBridge(private val context: Context) : MethodChannel.MethodCallHandler
                     } catch (t: Throwable) {
                         android.util.Log.e(TAG, "compressPhotos failed", t)
                         postError(result, "COMPRESS_ERROR", t.message ?: t.javaClass.simpleName)
+                    }
+                }
+            }
+
+            // 批量内容指纹（2026-10-04「照片不能重复」查重）。
+            // 入参 paths: [String]，出参 hashes: [String|null]（按下标对齐，
+            // null = 文件读不到）。**只读头 64KB**，见 hashFiles 的注释。
+            "hashFiles" -> {
+                val paths = call.argument<List<String>>("paths")
+                if (paths.isNullOrEmpty()) {
+                    result.error("BAD_ARGS", "paths 必填", null)
+                    return
+                }
+                scope.launch {
+                    try {
+                        val out = hashFiles(paths)
+                        postResult(result) { out }
+                    } catch (t: Throwable) {
+                        android.util.Log.e(TAG, "hashFiles failed", t)
+                        postError(result, "HASH_ERROR", t.message ?: t.javaClass.simpleName)
                     }
                 }
             }
@@ -299,6 +321,54 @@ class PerfBridge(private val context: Context) : MethodChannel.MethodCallHandler
         }
     }
 
+    /**
+     * 批量算内容指纹，用于「同一张照片是否重复」查重。
+     *
+     * **只读文件头 64KB，不读全文件**：一个项目上千张、每张 2~5MB，
+     * 全读一遍是数 GB 的 IO，现场等不起（这是本方法存在的理由）。
+     * 同一张图无论从相册选几次、经几次微信转发，**文件字节完全不变**，
+     * 头 64KB 足以把它认出来。
+     *
+     * 指纹 = `size:摘要前16位`。带上 size 是因为纯摘要理论上可能撞，
+     * 而两张大小相同、头 64KB 摘要也相同的图在现实中基本不存在 ——
+     * 宁可漏报不错报。
+     *
+     * 串行执行（与 [makeThumbs] 同理）：这里 IO 密集但极轻，
+     * 并发只会让低配机的随机 IO 更乱。
+     */
+    private fun hashFiles(paths: List<String>): List<String?> {
+        val out = ArrayList<String?>(paths.size)
+        for (p in paths) {
+            out.add(hashFile(p))
+        }
+        return out
+    }
+
+    private fun hashFile(path: String): String? {
+        return try {
+            val f = File(path)
+            if (!f.exists() || !f.isFile) return null
+            val len = f.length()
+            if (len <= 0L) return null
+            FileInputStream(f).use { input ->
+                val buf = ByteArray(HEAD_BYTES)
+                var read = 0
+                while (read < buf.size) {
+                    val n = input.read(buf, read, buf.size - read)
+                    if (n <= 0) break
+                    read += n
+                }
+                if (read <= 0) return null
+                val md = MessageDigest.getInstance("SHA-256")
+                md.update(buf, 0, read)
+                "$len:" + md.digest().take(8).joinToString("") { "%02x".format(it) }
+            }
+        } catch (_: Throwable) {
+            // 读不到就是 null（Dart 侧当成"还没算过"，下轮补算时再试）
+            null
+        }
+    }
+
     private fun postResult(result: MethodChannel.Result, block: () -> Any?) {
         mainHandler.post { result.success(block()) }
     }
@@ -309,5 +379,8 @@ class PerfBridge(private val context: Context) : MethodChannel.MethodCallHandler
 
     private companion object {
         const val TAG = "PerfBridge"
+
+        /** 指纹只读文件头这么多字节 —— 够认同一张图，又不至于读成 IO 灾难。 */
+        const val HEAD_BYTES = 64 * 1024
     }
 }
