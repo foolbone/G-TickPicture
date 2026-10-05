@@ -7,6 +7,55 @@
 
 ---
 
+## [0.15.1] - 2026-10-05
+
+版本串 `0.15.1+17`（versionCode 17）。**紧急修复：v0.15.0 装上后 App 完全打不开**
+（项目列表整个读不出来）。纯修复 → 升 PATCH。
+
+### 修复
+
+- **数据库迁移砖化：App 打不开**（v0.15.0 新增的 v3→v4 迁移引入）。真机症状：
+  项目列表页显示
+  `⚠ 加载项目失败 (code 1) / duplicate column name: content_hash, SQL logic error (code 1)`，
+  `Causing statement: ALTER TABLE "photos" ADD COLUMN "content_hash" TEXT NULL;`。
+  点多少次重试都不会好 —— 这是**永久性卡死**，只能清数据。
+  - **根因**（读 drift 2.31 源码逐行确认，不是猜的）：`onUpgrade` **不在事务里**
+    （`db_base.dart` 的 `beforeOpen` 直接 `await`，无 transaction 包裹），
+    而 `user_version` 是在 `beforeOpen` 返回**之后**才写（`engines.dart`
+    `_runMigrations` 注释原话 "We only update the schema version after migrations ran"）。
+    两者叠加产生致命中间态：**DDL 已落盘、版本号还是旧的**。
+    只要迁移执行到一半被中断（用户杀进程 / 系统回收 / 崩溃 / 后一步 `createIndex` 抛错），
+    下次启动就重跑同一条 ALTER，撞「列已存在」。
+  - **修法 = 迁移幂等 + 自愈**：所有 `addColumn` 走 `_addColumnIfMissing`
+    （先用 `PRAGMA table_info` 探测，已存在就跳过），`createIndex` 前先用
+    `sqlite_master` 探测索引是否存在。于是「半迁移库」重开时能自动补齐
+    缺的那一步并把版本号写到 4 —— **用户装上 0.15.1 无需清数据即可恢复**。
+  - **同时修掉被掩盖的第二个 bug**：`Index(entityName, stmt)` 第二参是
+    **完整的 CREATE INDEX 语句**而非列名，v0.15.0 误传裸列名
+    `content_hash`，drift 把它当整条 SQL 执行 →
+    `near "content_hash": syntax error`。它在真机上被 `duplicate column`
+    盖住了，列幂等之后才暴露出来。两处一并修正。
+- `photos.category` / `photo_groups.category` / `photo_groups.carton` /
+  `items.container_summary` / `items.source_line_count` 这 5 处历史
+  `addColumn` 同样改为幂等包装 —— 同一个坑，任何一次中断都会重演。
+
+### 测试
+
+- 新增 `test/migration_idempotency_test.dart`（9 条），逐条构造那个中间态：
+  事故库重开不抛 / 版本号补齐到 4 / 缺失索引被补建 / 列不重复出现 /
+  连开三次不退化 / v3 正常升级 / 全新库 onCreate / v1 老库连跳 v4 / 数据不丢。
+- **探针证据**（把 `_addColumnIfMissing` 的探测临时拆掉）：
+  `+3 -6`，6 条变红，报错逐字复现真机现场
+  `Causing statement: ALTER TABLE "photos" ADD COLUMN "content_hash" TEXT NULL;`
+  —— 证明测试真的在守护这个缺陷，不是恒绿。
+- 顺带记下一条测试纪律：drift 的 `beforeOpen` 在**第一次查询**时触发，
+  所以「打开库看一眼现状」这个动作本身就是一次迁移。
+  造种子/探查现状必须用 `NativeDatabase(..., enableMigrations: false)`
+  的裸连接，否则断言函数自己就是被测行为的触发者
+  （我就被这个坑了两轮，探针一度红在种子上而不是产品上）。
+
+---
+
 ## [0.15.0] - 2026-10-04
 
 版本串 `0.15.0+16`（versionCode 16）。老板新需求：**「同一组间照片和不同分组间的

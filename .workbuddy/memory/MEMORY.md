@@ -69,6 +69,7 @@ Flutter `D:\dev\flutter`；SDK `D:\dev\Android\SDK`；JDK21=AS jbr；doctor 全�
 15. **加 provider 前先查谁在构建这个页面**（10-04 查重）：往页面塞新的 `FutureProvider`（或任何 loading 态带 `CircularProgressIndicator` 的 widget），**已有** widget 测试会挂在 `pumpAndSettle timed out` —— 一条挂 8 秒、像 flaky 而不像真错。根因：脚手架只 override 自己关心的 provider，新 provider 真去开库/走通道，loading 转圈让帧永不静止。改结构前 `grep -rln "providers.dart" test/` 一次补齐。
 16. **探针必须改对行**（10-04 教训）：验证 `AND x IS NOT NULL` 时把 PROBE 注释加在**下一行**的 `GROUP BY` 上，跑完仍 `All tests passed` —— 等于假探针，什么都没验证。判据：**必须出现 `-N` 且失败用例名正是预期那条**；仍全绿先怀疑探针没改到点上。
 17. **"还没查完"绝不等于"没问题"**：任何"核查类"功能（查重/校验/扫描），未完成态不许渲染成"无问题"的结论态 —— 那比不提示更糟，用户会以为已经查过了。且**未计算 ≠ 无结果**（NULL 行绝不参与判重/判等）。10-04 查重的横幅首帧就踩了这个坑：provider 在飞时 count=0，渲染成橙色「发现 0 张重复照片」。
+18. **drift 迁移铁律（10-05 砖化事故）**：①`onUpgrade` **不在事务里**（`db_base.dart` 的 `beforeOpen` 直接 await），`user_version` 在 `beforeOpen` **返回之后**才写（`engines.dart` 注释："We only update the schema version after migrations ran"）→ 迁移执行到一半被中断（杀进程/回收/崩溃/后一步抛错）就留下「**DDL 已落盘、版本号还是旧的**」，下次启动重跑同一条 ALTER → `duplicate column name` **永久性打不开，重试一万次也不行**。所以**所有 `addColumn` 必须幂等**（`_hasColumn` 走 `PRAGMA table_info` 探测，已存在就跳过）、`createIndex` 前查 `sqlite_master`，让半迁移库重开时自愈。②`Index(entityName, stmt)` 第二参是**完整的 CREATE INDEX 语句**，不是列名 —— 写错 drift 把裸串当整条 SQL 执行，报 `near "xxx": syntax error`。③测试写迁移种子/探查现状**必须用 `NativeDatabase(f, enableMigrations: false)` 裸连接**：`beforeOpen` 在**第一次查询**时触发，"打开库看一眼"本身就是一次迁移，用默认连接会让自己成为被测行为的触发者（种子手工 ADD COLUMN 撞上迁移刚加的列 → 探针红在种子上，看着像产品有 bug）。另：Dart 局部函数**不能前向引用**，探查函数要排在 seed 之前。
 
 ## 开放问题（需老板）
 真实清单/标签照片/作业记录；产品库「按组批量关联」。
