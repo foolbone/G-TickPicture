@@ -1529,33 +1529,43 @@ def report_lookup(con, codes, batch_ids=None, per_code=24,
             out.append({'input': c, 'found': False, 'reason': '库内无此编码',
                         'code': c, 'photos': []})
             continue
-        photos = [r for r in product_photos(con, p['code_norm']) if not r['is_dup']]
-        if bset:
-            photos = [r for r in photos if r['batch_id'] in bset]
+        # ⚠️ base = 不受批次限制的全库结果；scoped = 加上所选批次后的结果。
+        #    两者必须分开算 —— 以前只算一个，导致「全库根本没有照片」和
+        #    「照片在别的批次」都报成「所选批次内无照片」，老板据此以为数据丢了
+        #    （实际标准产品页能看见，因为它从不按批次过滤）。10-05。
+        base = [r for r in product_photos(con, p['code_norm']) if not r['is_dup']]
         if std_only:
-            photos = [r for r in photos if standard_for_photo(con, r['id'])]
-        if not photos:
-            reason = '编码在库但'
-            if std_only and not bset:
-                reason += '没有做过标准图的照片'
-            elif bset and std_only:
-                reason += '所选批次内没有做过标准图的照片'
-            elif bset:
-                reason += '所选批次内无照片'
+            base = [r for r in base if standard_for_photo(con, r['id'])]
+        scoped = [r for r in base if r['batch_id'] in bset] if bset else base
+        if not scoped:
+            if not base:
+                # 真缺口：全库都没有 —— 别把锅甩给批次
+                reason = '编码在库但没有' + ('做过标准图的照片' if std_only else '关联照片')
+                out.append({'input': c, 'found': False, 'reason': reason,
+                            'code': p['code'], 'code_norm': p['code_norm'],
+                            'name': p['name'], 'spec': p['spec'], 'photos': []})
             else:
-                reason += '没有关联照片'
-            out.append({'input': c, 'found': False, 'reason': reason,
-                        'code': p['code'], 'code_norm': p['code_norm'],
-                        'name': p['name'], 'spec': p['spec'], 'photos': []})
+                # 假缺口：照片在，只是不在所选批次里 —— 说清楚在哪、多少张
+                cnt = {}
+                for r in base:
+                    cnt[r['batch_id']] = cnt.get(r['batch_id'], 0) + 1
+                others = [{'id': b or '', 'name': _batch_name(con, b), 'n': n}
+                          for b, n in sorted(cnt.items(), key=lambda x: -x[1])]
+                reason = '所选批次内无照片（其他 %d 个批次共 %d 张）' % (
+                    len(others), len(base))
+                out.append({'input': c, 'found': False, 'reason': reason,
+                            'code': p['code'], 'code_norm': p['code_norm'],
+                            'name': p['name'], 'spec': p['spec'], 'photos': [],
+                            'other_batches': others, 'other_count': len(base)})
             continue
 
         ref = standard_ref(con, p['code_norm'])
         ref_hash = _phash(ref) if ref else None
 
-        max_taken = max((r['taken_at'] or '') for r in photos)
-        max_bytes = max((r['bytes'] or 0) for r in photos)
+        max_taken = max((r['taken_at'] or '') for r in scoped)
+        max_bytes = max((r['bytes'] or 0) for r in scoped)
         items = []
-        for r in photos:
+        for r in scoped:
             tags, score, reasons = [], 0.50, []
             if standard_for_photo(con, r['id']):
                 tags.append('标准图')

@@ -408,6 +408,11 @@ td.code{font-family:ui-monospace,Consolas,monospace;font-size:12px}
 .rp-item.miss{border-color:#f3c9c5;background:#fffafa}
 .rp-item .hd{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
 .rp-item .hd .code{font-family:ui-monospace,Consolas,monospace;font-size:14px;font-weight:600}
+/* 假缺口说明行：照片在别的批次 —— 光说「无照片」会让人以为数据丢了 */
+.rp-why{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-top:8px;
+  padding:8px 10px;border-radius:8px;background:var(--panel-2);
+  border:1px dashed var(--line-2);font-size:13px;color:var(--muted)}
+.rp-why b{color:var(--text);font-weight:600}
 .rp-shots{display:flex;flex-wrap:wrap;gap:10px;margin-top:10px}
 .rp-shot{width:158px;border:1px solid var(--line-2);border-radius:8px;
   overflow:hidden;background:#fff;position:relative;cursor:zoom-in}

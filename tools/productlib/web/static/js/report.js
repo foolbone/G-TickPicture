@@ -133,15 +133,31 @@ function renderRpResult(r){
   _lastRp = r;
   // 缺口置顶：导出前先看清缺什么，命中的排在后面
   const sorted = (r.items||[]).slice().sort((a,b)=>(a.found?1:0)-(b.found?1:0));
-  const nMiss = (r.items||[]).filter(x=>!x.found).length;
-  $('#rpResult').innerHTML =
-    (nMiss? '<div class="rpgap"><span class="tag err">'+nMiss+' 个缺口</span>'+
-       '<span class="faint">这些货品没检索到照片 —— 已置顶。可先在「新产品确认」补照片或补编码，再导出。</span></div>' : '')
-    + sorted.map(it=>{
+  // 缺口分两类，不能混着说：真缺口（全库没照片）vs 假缺口（照片在别的批次）。
+  // 以前统一报「所选批次内无照片」，老板据此以为数据丢了 —— 提示撒谎比没提示更伤。
+  const missItems = (r.items||[]).filter(x=>!x.found);
+  const nMiss = missItems.length;
+  const nFake = missItems.filter(x=>(x.other_batches||[]).length).length;
+  const gapTip = nMiss
+    ? '<div class="rpgap"><span class="tag err">'+nMiss+' 个缺口</span>'+
+      (nFake? '<span class="faint">其中 <b>'+nFake+'</b> 个只是照片不在所选批次'
+             +'（放宽批次即可命中，不是数据缺失）；真缺口 '+(nMiss-nFake)+' 个。</span>'
+            : '<span class="faint">这些货品全库都没有关联照片 —— 可先在「新产品确认」补照片或补编码，再导出。</span>')
+      +'</div>'
+    : '';
+  $('#rpResult').innerHTML = gapTip + sorted.map(it=>{
     if(!it.found){
+      const ob = it.other_batches||[];
+      const why = ob.length
+        ? '<div class="rp-why">照片在别的批次：<b>'+
+            ob.map(b=>esc(b.name)+'('+b.n+' 张)').join('、')+'</b>'+
+          '<button class="btn sm" data-expand="'+esc(ob.map(b=>b.id).join(','))+
+            '" title="把这些批次加到检索范围并重检">加选并重检</button>'+
+          '<button class="btn sm ghost" data-expand="" title="取消批次限制，全库重检">不限批次重检</button></div>'
+        : '';
       return '<div class="rp-item miss"><div class="hd">'+
         '<span class="tag err">缺口</span><span class="code">'+esc(it.input)+'</span>'+
-        '<span class="muted">'+esc(it.reason||'')+'</span></div></div>';
+        '<span class="muted">'+esc(it.reason||'')+'</span></div>'+why+'</div>';
     }
     const pick = _rpPicks[it.code_norm];
     const shots = it.photos.map(p=>{
@@ -177,6 +193,15 @@ function renderRpResult(r){
     if(_rpPicks[code]===pid) delete _rpPicks[code];
     else _rpPicks[code] = pid;
     if(_lastRp) renderRpResult(_lastRp);
+  });
+  // 假缺口的一键修正：把照片所在的批次加进检索范围（空 = 不限批次）后重检
+  $$('#rpResult [data-expand]').forEach(b=>b.onclick=e=>{
+    e.stopPropagation();
+    const ids = (b.dataset.expand||'').split(',').filter(Boolean);
+    const boxes = $$('#rpBatches .rpB');
+    if(!ids.length) boxes.forEach(x=>{ x.checked = false; });
+    else ids.forEach(id=>{ const t = boxes.find(x=>x.value===id); if(t) t.checked = true; });
+    $('#rpGo').click();
   });
   $('#rpHint').textContent = '检索完成：命中 '+r.matched+' 个货品，缺口 '+r.missing+' 个。'
     +'悬浮照片看推荐理由，点「设为采用」替换导出用图；缺口货品请先在新产品确认补照片或补编码。';
