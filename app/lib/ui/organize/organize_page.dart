@@ -647,6 +647,10 @@ class _OrganizePageState extends ConsumerState<OrganizePage> {
           DuplicateBanner(
             loading: dupState.isLoading,
             duplicateCount: dup?.redundantTotal ?? 0,
+            // 2026-10-05 具体化：把「几组重复」与「其中几组跨组」摆到
+            // 横幅上，让人不用点开就知道这事有多严重。
+            setCount: dup?.sets.length ?? 0,
+            crossGroupCount: dup?.crossGroupCount ?? 0,
             onScanning: dup?.pendingCount ?? 0,
             onOpen: () {
               final sets = dup?.sets ?? const [];

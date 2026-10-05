@@ -443,17 +443,25 @@ class CaptureRepository {
     final hashes = [for (final r in dupHashes) r.read<String>('h')];
 
     // ② 这些指纹下的照片（含组归属 + seq 供"保留最早" + 缩略图路径）
+    //
+    // ⚠️ **必须 LEFT JOIN photo_groups 拿 gseq**（2026-10-05）：
+    // UI 的展示口径是「第 N 组」（与 organize_page 的组卡片一致），
+    // 只查 group_id 的话 UI 拿不到次序，提示只能写「出现在 2 个组」——
+    // 用户看不出该动哪张photo，跨组逐张选就无从谈起。
+    // 用 LEFT 而非 INNER：游离照片（group_id 为 NULL）也必须查出来。
     final rows = await _db.customSelect(
-      'SELECT id, content_hash AS h, COALESCE(group_id, \'\') AS g, seq, '
-      'thumb_path AS t FROM photos WHERE project_id = ? '
-      'AND content_hash IS NOT NULL ORDER BY seq ASC',
+      'SELECT p.id, p.content_hash AS h, COALESCE(p.group_id, \'\') AS g, '
+      'p.seq, p.thumb_path AS t, g.seq AS gseq '
+      'FROM photos p LEFT JOIN photo_groups g ON p.group_id = g.id '
+      'WHERE p.project_id = ? AND p.content_hash IS NOT NULL '
+      'ORDER BY p.seq ASC',
       variables: [Variable.withString(projectId)],
-      readsFrom: {_db.photos},
+      readsFrom: {_db.photos, _db.photoGroups},
     ).get();
 
     final wanted = hashes.toSet();
     final byHash =
-        <String, List<({String id, String group, int seq, String? thumb})>>{};
+        <String, List<({String id, String group, int seq, String? thumb, int? gseq})>>{};
     for (final r in rows) {
       final h = r.read<String>('h');
       if (!wanted.contains(h)) continue;
@@ -462,6 +470,7 @@ class CaptureRepository {
         group: r.read<String>('g'),
         seq: r.read<int>('seq'),
         thumb: r.read<String?>('t'),
+        gseq: r.read<int?>('gseq'),
       ));
     }
 
@@ -476,6 +485,16 @@ class CaptureRepository {
             earliestPhotoId: items.first.id,
             groupIds: [for (final it in items) it.group],
             thumbPaths: [for (final it in items) it.thumb],
+            photos: [
+              for (final it in items)
+                DuplicatePhoto(
+                  id: it.id,
+                  groupId: it.group,
+                  groupSeq: it.gseq,
+                  seq: it.seq,
+                  thumbPath: it.thumb,
+                ),
+            ],
           );
         }(),
     ];

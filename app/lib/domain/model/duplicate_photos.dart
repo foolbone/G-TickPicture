@@ -75,6 +75,19 @@ class DuplicateReport {  const DuplicateReport({
     return g.length;
   }
 
+  /// 其中跨组重复的组数（2026-10-05：顶部提示要能说清「几组是跨组的」——
+  /// 跨组比同组严重，它意味着分组本身出了问题）。
+  int get crossGroupCount => sets.where((s) => s.crossesGroups).length;
+
+  /// 同组内重复的组数。
+  int get withinGroupCount => sets.length - crossGroupCount;
+
+  /// 还没进组的重复张数（游离照片重复）—— 用户看到「未分组」要有心理准备。
+  int get floatingDuplicateCount => sets.fold(
+        0,
+        (sum, s) => sum + s.photos.where((p) => p.isFloating).length,
+      );
+
   /// 正在补算指纹（还没算完）。
   bool get isScanning => pendingCount > 0;
 
@@ -82,17 +95,57 @@ class DuplicateReport {  const DuplicateReport({
   bool get hasDuplicate => sets.isNotEmpty;
 }
 
+/// 重复组里的**一张**照片（2026-10-05 加：跨组重复要能逐张选，
+/// 光有 photoIds 说不出「这张属于哪个组」，用户就没法判断该删哪张）。
+///
+/// 不可变值对象，按 [DuplicateSetWithGroups.photos] 的下标与之一一对应。
+class DuplicatePhoto {
+  const DuplicatePhoto({
+    required this.id,
+    required this.groupId,
+    required this.groupSeq,
+    required this.seq,
+    required this.thumbPath,
+  });
+
+  final String id;
+
+  /// 所属组 id（空串 = 游离照片，还没进任何组）。
+  final String groupId;
+
+  /// 所属组在项目里的次序（**展示口径**：UI 一律说「第 N 组」）。
+  /// null = 游离照片，或所属组已被删掉。
+  final int? groupSeq;
+
+  /// 照片在项目里的序号（用于同组内说「第几张」）。
+  final int seq;
+
+  /// 缩略图路径（null = 还没生成）。
+  final String? thumbPath;
+
+  bool get isFloating => groupId.isEmpty;
+
+  /// 归属的展示名。**必须写清「未分组」而不是留白** ——
+  /// 提示含糊是这次要修的核心问题（用户看不出该动哪张）。
+  String get groupLabel => groupSeq == null ? '未分组' : '第 $groupSeq 组';
+}
+
 /// [DuplicateSet] 的补充视图：带组归属与缩略图路径。
-/// 仓储层查出来时一并附带 —— UI 靠 thumbPath 显示原图，
+/// 仓储层查出来时一并附带 —— UI 靠 [DuplicatePhoto.thumbPath] 显示原图，
 /// 不按 photoId 反推路径（缩略图是异步生成的，可能压根不存在）。
 class DuplicateSetWithGroups extends DuplicateSet {
   const DuplicateSetWithGroups({
     required super.hash,
     required super.photoIds,
     required super.earliestPhotoId,
+    required this.photos,
     required this.groupIds,
     required this.thumbPaths,
   });
+
+  /// 逐张明细（2026-10-05 新增）。[photoIds] / [groupIds] / [thumbPaths]
+  /// 都从它派生 —— 保留旧字段是为了不推翻既有调用点。
+  final List<DuplicatePhoto> photos;
 
   /// 涉及的组 id（空串 = 游离照片，还没进任何组）。
   final List<String> groupIds;
@@ -104,9 +157,38 @@ class DuplicateSetWithGroups extends DuplicateSet {
   String? thumbAt(int index) =>
       index >= 0 && index < thumbPaths.length ? thumbPaths[index] : null;
 
+  /// 某张的明细（越界返回 null）。
+  DuplicatePhoto? photoAt(int index) =>
+      index >= 0 && index < photos.length ? photos[index] : null;
+
   /// 是否跨组重复（同组内重复 = false）。
   bool get crossesGroups {
     final g = groupIds.where((id) => id.isNotEmpty).toSet();
     return g.length > 1;
+  }
+
+  /// 跨组时，把涉及的组按次序列成「第 2 组 ↔ 第 5 组」这种说法。
+  ///
+  /// 超过 [limit] 个就写「…等 N 个组」—— 现场可能有同一张图散在七八个组里，
+  /// 全列出来会把卡片撑爆，而用户要判断的也只是"到底跨了几组"。
+  String groupSummary({int limit = 3}) {
+    final seqs = <int>{
+      for (final p in photos)
+        if (p.groupSeq != null) p.groupSeq!,
+    }.toList()
+      ..sort();
+    if (seqs.isEmpty) return '都还没进组';
+    if (seqs.length == 1) return '都在第 ${seqs.first} 组';
+    final head = seqs.take(limit).map((s) => '第 $s 组').join(' ↔ ');
+    return seqs.length > limit ? '$head 等 ${seqs.length} 个组' : head;
+  }
+
+  /// 同一组里重复时，这组重复全在第几组（null = 游离）。
+  int? get soleGroupSeq {
+    final seqs = <int>{
+      for (final p in photos)
+        if (p.groupSeq != null) p.groupSeq!,
+    };
+    return seqs.length == 1 ? seqs.first : null;
   }
 }
