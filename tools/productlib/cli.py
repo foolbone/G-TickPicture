@@ -96,6 +96,28 @@ def cmd_relink(a):
     c.close()
 
 
+def cmd_regroup(a):
+    """按拍照时间重算照片分组（去掉旧口径「满 12 张就切一组」）。
+
+    一次连拍十几张是常态，旧口径会把一段连拍切成好几个组，同组推荐因此断开。
+    重算只改 group_idx，不动关联、不动文件、不重跑识别。
+    先跑 --dry-run 看影响，确认了再真跑。
+    """
+    c = _con()
+    r = store.regroup_photos_by_time(c, batch_id=a.batch, dry_run=a.dry_run,
+                                     gap_sec=a.gap or None,
+                                     max_per_group=a.max or None)
+    mark = '试算' if r['dry_run'] else '已重算'
+    print('[ OK ] %s：照片 %d 张 / 批次 %d 个；分组 %d 组 → %d 组（%d 张的组别变了）'
+          % (mark, r['photos'], r['batches'], r['groups_before'],
+             r['groups_after'], r['changed']))
+    print('[ .. ] 切分间隔 %d 秒 · 每组最多 %d 张 · 重算后最大组 %d 张'
+          % (r['gap_sec'], r['max_per_group'], r['max_group_size']))
+    if r['dry_run']:
+        print('[ .. ] 这是试算，没写库。确认无误去掉 --dry-run 再跑一次。')
+    c.close()
+
+
 def cmd_link(a):
     c = _con()
     ph = c.execute('SELECT id,file FROM photos WHERE file LIKE ? LIMIT 1',
@@ -157,6 +179,15 @@ def main():
     p = sub.add_parser('relink')
     p.add_argument('--limit', type=int, default=None)
     p.set_defaults(fn=cmd_relink)
+
+    p = sub.add_parser('regroup')
+    p.add_argument('--batch', default=None, help='只重算某个批次（默认全部）')
+    p.add_argument('--gap', type=int, default=None,
+                   help='切分间隔（秒），默认 45')
+    p.add_argument('--max', type=int, default=None,
+                   help='每组最多几张（安全阀），默认 30')
+    p.add_argument('--dry-run', action='store_true', help='只统计，不写库')
+    p.set_defaults(fn=cmd_regroup)
 
     p = sub.add_parser('link')
     p.add_argument('code')

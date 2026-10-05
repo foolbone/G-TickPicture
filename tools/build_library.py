@@ -85,7 +85,12 @@ from datetime import datetime
 # ═══════════════════════════════════════════════════════════════════
 
 GROUP_GAP_SEC = 45          # AppConst.groupGap
-GROUP_MAX_PHOTOS = 12       # AppConst.groupMaxPhotos
+# 每组张数上限：只作**安全阀** —— 主力那批照片是 0~2 秒一张的连续流
+# （p50=0s / p90=2s），45 秒间隔根本切不开（实测无上限时最大组 412 张，
+# 同组推荐会一次列出 400 张，没人用得了）。所以保留上限，但 12 → 30：
+# 一次连拍十几张是常态，不该被 12 张切断；30 张足够容纳，又不会失控。
+# （App 侧 09-29 已改成「按批次一组」，不读这个常量。）
+GROUP_MAX_PHOTOS = 30       # AppConst.groupMaxPhotos（仅作安全阀）
 
 MATCH_BASE_EXACT = 0.98     # AppConst.matchBaseExact
 MATCH_BASE_PREFIX = 0.86    # AppConst.matchBasePrefix
@@ -641,6 +646,10 @@ def scan_photos(folder, verbose=True):
             seen[h] = ph['file']
 
     # ── 分组：先用去重后的序列分组，再把重复项挂到同一组 ──
+    # 主规则是**拍照时间间隔**（gap > GROUP_GAP_SEC）：同组 = 同一段连拍。
+    # 张数上限只作安全阀（12 → 30，10-04）：一次连拍十几张是常态，不该被
+    # 12 张切断；但主力那批照片是 0~2 秒一张的连续流，没有上限会切出
+    # 412 张的巨型组（实测），同组推荐就没人用得了。
     uniq = [ph for ph in photos if ph['dup_of'] is None]
     uniq.sort(key=lambda x: x['taken_at'])
 
@@ -1145,7 +1154,7 @@ def write_report(out_dir, meta, stats, products, bindings, photos, ocr_stats):
     A('| 连拍文件 | %d 个 |' % stats['burst_files'])
     A('| 总体积 | %.1f MB（去重后 %.1f MB）|'
       % (stats['bytes_total'] / 1048576, stats['bytes_uniq'] / 1048576))
-    A('| 分组 | %d 组（间隔 >%ds 或超 %d 张切分）|'
+    A('| 分组 | %d 组（间隔 >%ds 切分，每组最多 %d 张）|'
       % (stats['group_count'], GROUP_GAP_SEC, GROUP_MAX_PHOTOS))
     if stats['time_fallback']:
         A('| ⚠ 无 EXIF 时间 | %d 个（已退化用文件名/mtime）|' % stats['time_fallback'])

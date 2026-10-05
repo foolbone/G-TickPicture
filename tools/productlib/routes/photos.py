@@ -201,6 +201,30 @@ def api_photo_groups(state: str = '', kind: str = '', unlinked: int = 0,
         c.close()
 
 
+@router.post('/api/photos/regroup')
+def api_regroup(batch_id: str = '', dry_run: bool = False, gap_sec: int = 0,
+                max_per_group: int = 0):
+    """按拍照时间重算照片分组（去掉旧口径的「满 12 张就切一组」）。
+
+    一次连拍十几张是常态，旧口径（满 12 张就切）把一段连拍切得太碎。
+    新口径：间隔 > gap_sec（默认 45 秒）才切；张数上限 30 只作安全阀
+    （这批照片常是 0~2 秒一张的连续流，没上限会切出 400+ 张的巨型组）。
+
+    只改 photos.group_idx：不动关联、不动文件、不重跑识别。
+    dry_run=1 只统计不写库 —— 前端/CLI 都应该先试算再真跑。
+    """
+    c = con()
+    try:
+        return store.regroup_photos_by_time(
+            c, batch_id=(batch_id or '').strip() or None,
+            dry_run=dry_run, gap_sec=gap_sec or None,
+            max_per_group=max_per_group or None)
+    except Exception as e:  # noqa: BLE001
+        raise HTTPException(500, '重算分组失败：%s' % e)
+    finally:
+        c.close()
+
+
 @router.get('/api/photos/{pid}')
 def api_photo(pid: str):
     c = con()

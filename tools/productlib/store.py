@@ -867,6 +867,92 @@ def _q_filter(q):
     return ' AND (' + ' OR '.join(parts) + ')', args
 
 
+def regroup_photos_by_time(con, batch_id=None, dry_run=False, gap_sec=None,
+                           max_per_group=None):
+    """按拍照时间重算 group_idx：主规则是间隔，张数上限只作安全阀。
+
+    老口径：间隔 > 45s **或** 满 12 张就切一组 —— 一次连拍十几张是常态，
+    被 12 张硬切得很碎（实测某批次前一组结束与后一组开始是同一秒）。
+    新口径（10-04 老板拍板）：间隔 > gap_sec（默认 45s）才切；
+    张数上限从 12 放宽到 30，**只当安全阀** —— 主力那批照片是 0~2 秒一张的
+    连续流，没上限会切出 412 张的巨型组（同组推荐一次列 400 张 = 没法用）。
+
+    时间缺失的照片各自单独成组，不猜它属于哪段连拍。
+
+    ⚠️ 只改 photos.group_idx —— 不动 links、不动文件、不重跑识别。
+    影响面：同组推荐 product_group_siblings 与组视图 photo_groups 会跟着变。
+    dry_run=True 只统计不写库 —— 先看清影响再决定。
+    """
+    gap = BL.GROUP_GAP_SEC if gap_sec is None else int(gap_sec)
+    cap = BL.GROUP_MAX_PHOTOS if max_per_group is None else int(max_per_group or 0)
+
+    def _dt(s):
+        if not s:
+            return None
+        try:
+            return datetime.fromisoformat(str(s).replace('Z', ''))
+        except Exception:
+            return None
+
+    sql = 'SELECT id, batch_id, group_idx, taken_at FROM photos'
+    args = []
+    if batch_id:
+        sql += ' WHERE batch_id=?'
+        args.append(batch_id)
+    sql += ' ORDER BY batch_id, taken_at, file'
+    rows = con.execute(sql, args).fetchall()
+
+    by_batch = {}
+    for r in rows:
+        by_batch.setdefault(r['batch_id'], []).append(r)
+
+    plan = []          # [(photo_id, new_group_idx)]
+    for _bid, items in by_batch.items():
+        gi = -1
+        prev = None
+        cur_n = 0
+        for r in items:
+            t = _dt(r['taken_at'])
+            if t is None:
+                gi += 1          # 没时间的单独成组（不猜它属于哪段连拍）
+                plan.append((r['id'], gi))
+                prev = None
+                cur_n = 1
+                continue
+            if prev is None or (t - prev).total_seconds() > gap \
+                    or (cap and cur_n >= cap):
+                gi += 1
+                cur_n = 0
+            plan.append((r['id'], gi))
+            prev = t
+            cur_n += 1
+
+    new_of = dict(plan)
+    old_pairs = {(r['batch_id'], r['group_idx']) for r in rows}
+    new_pairs = {(r['batch_id'], new_of[r['id']]) for r in rows}
+    changed = sum(1 for r in rows if r['group_idx'] != new_of[r['id']])
+    sizes = {}
+    for r in rows:
+        key = (r['batch_id'], new_of[r['id']])
+        sizes[key] = sizes.get(key, 0) + 1
+    out = {
+        'photos': len(rows),
+        'batches': len(by_batch),
+        'groups_before': len(old_pairs),
+        'groups_after': len(new_pairs),
+        'max_group_size': max(sizes.values()) if sizes else 0,
+        'changed': changed,
+        'gap_sec': gap,
+        'max_per_group': cap,
+        'dry_run': bool(dry_run),
+    }
+    if not dry_run and changed:
+        con.executemany('UPDATE photos SET group_idx=? WHERE id=?',
+                        [(gi, pid) for pid, gi in plan])
+        con.commit()
+    return out
+
+
 def photo_groups(con, state='', kind='', batch='', unlinked=0, q='',
                  usage='', limit=30, offset=0):
     """按 (batch_id, group_idx) 聚合照片，返回组列表。
