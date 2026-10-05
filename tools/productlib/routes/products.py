@@ -28,9 +28,12 @@ router = APIRouter()
 
 @router.get('/api/products')
 def api_products(q: str = '', has: str = '', sort: str = 'code',
-                 limit: int = 200, offset: int = 0, container: str = ''):
+                 limit: int = 200, offset: int = 0, container: str = '',
+                 cand: str = ''):
     """[has]: '' 全部 / 'yes' 有照片 / 'no' 无照片 / 'nostd' 未做标准图
-    [sort]: 'code' 按编码（默认）/ 'gap' 缺口优先（没照片→没标准图排前）
+    [cand]: '' 全部 / 'any' 有待确认照片 / 'code' 有读码候选 / 'group' 有同组候选
+            —— 与列表角标同一份 store.cand_counts()，不会出现筛出来点开是空的
+    [sort]: 'code' 按编码（默认）/ 'gap' 缺口优先 / 'cand' 待确认多的排前
     [container]: 按柜号筛选（通过 product_batch 或 links→photos→batches 关联）"""
     c = con()
     try:
@@ -42,17 +45,27 @@ def api_products(q: str = '', has: str = '', sort: str = 'code',
             only = False
         elif has == 'nostd':
             only_std = True
+        elif has == 'cand':
+            # 「有待确认」也可以走 has —— 前端下拉两种写法都收
+            pass
         cont = (container or '').strip() or None
+        oc = (cand or '').strip()
+        if oc not in ('', 'any', 'code', 'group'):
+            oc = ''
+        if has == 'cand' and not oc:
+            oc = 'any'
+        st = sort if sort in ('code', 'gap', 'cand') else 'code'
         rows = store.list_products(c, keyword=q or None,
                                    only_with_photos=only,
                                    only_without_standard=only_std,
-                                   sort=('gap' if sort == 'gap' else 'code'),
+                                   sort=st,
                                    limit=limit, offset=offset,
-                                   container_no=cont)
+                                   container_no=cont, only_cand=oc or None)
         total = store.count_products(c, keyword=q or None,
                                      only_with_photos=only,
                                      only_without_standard=only_std,
-                                     container_no=cont)
+                                     container_no=cont,
+                                     only_cand=oc or None)
         return {'items': [dict(r) for r in rows], 'total': total}
     finally:
         c.close()

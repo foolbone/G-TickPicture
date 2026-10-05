@@ -1,5 +1,5 @@
 // discover.js —— 由 index.html 内联脚本拆分而来，逻辑未改
-import { $, $$, api, post, patch, del, esc, toast, emptyHtml, busy, go, onTab, revTab, setRevCount, kindCls, kindName, kindChip, kindBadge, KIND_LABELS } from './core.js';
+import { $, $$, api, post, patch, del, esc, toast, emptyHtml, busy, go, onTab, revTab, setRevCount, kindCls, kindName, kindChip, kindBadge, KIND_LABELS, fmtTaken } from './core.js';
 import { openDrawer, setDrawerList } from './drawer.js';
 import { loadStats } from './home.js';
 
@@ -23,8 +23,12 @@ async function loadDiscover(){
       const src = both ? '多模态+OCR' : (p.sources.includes('vision') ? '多模态读码' : 'OCR');
       const conf = Math.round(p.confidence*100);
       const confTag = conf>=85 ? 'ok' : (conf>=70 ? 'acc' : 'warn');
+      // 每张缩略图都带拍照时间（到秒）—— 10-05 老板要求：只要展示图片的地方都要显示
+      const ptimes = p.photo_times||{};
       const thumbs = p.photo_ids.slice(0,8).map(id=>
-        '<img class="dcthumb" src="/thumb/'+id+'" data-full="'+id+'" title="点开看大图">').join('');
+        '<figure class="dcthumb-w" title="'+esc(ptimes[id]||'无 EXIF 时间')+'">'+
+        '<img class="dcthumb" src="/thumb/'+id+'" data-full="'+id+'">'+
+        '<figcaption>'+fmtTaken(ptimes[id], {clock:true})+'</figcaption></figure>').join('');
       return '<div class="panel dc-card" data-code="'+esc(p.code)+'">'+
         '<div class="row">'+
           '<label class="dcpick" style="display:flex;align-items:center;gap:6px"><input type="checkbox" data-dc-code="'+esc(p.code)+'"></label>'+

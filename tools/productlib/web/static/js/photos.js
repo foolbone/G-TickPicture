@@ -1,11 +1,13 @@
 // photos.js —— 由 index.html 内联脚本拆分而来，逻辑未改
-import { $, $$, api, post, patch, del, esc, toast, emptyHtml, busy, go, onTab, revTab, setRevCount, kindCls, kindName, kindChip, kindBadge, KIND_LABELS } from './core.js';
+import { $, $$, api, post, patch, del, esc, toast, emptyHtml, busy, go, onTab, revTab, setRevCount, kindCls, kindName, kindChip, kindBadge, KIND_LABELS, fmtTaken, fmtGap, diffSec } from './core.js';
 import { openDrawer, setDrawerList } from './drawer.js';
 import { loadStats } from './home.js';
 // 不导入 batches.js —— 批次刷新由 batches.js 自行注册 onTab('batches') 完成
 
 /* ── 照片 ── */
-function shotCard(p, showLink, stdSet){
+/** 一张照片卡片。prevTaken 传入时多显示「与上一张间隔 +3s」——
+ *  同组连拍最该看的就是这个数（0~2s = 真的连拍，2min = 中间停过）。 */
+function shotCard(p, showLink, stdSet, prevTaken){
   const kind = p.photo_kind || 'unknown';
   const st = p.govern_state==='done' ? 'ok' : (p.govern_state==='failed'?'err':'');
   let codes = [];
@@ -16,7 +18,9 @@ function shotCard(p, showLink, stdSet){
     : '';
   const tail = (p.govern_state!=='done')
     ? ' · <span class="tag '+st+'">'+esc(p.govern_state)+'</span>' : '';
-  const metaLine = (p.taken_at||'').replace('T',' ').slice(0,16)
+  const gap = prevTaken ? fmtGap(diffSec(prevTaken, p.taken_at)) : '';
+  const metaLine = fmtTaken(p.taken_at)
+      + (gap? (' · '+gap) : '')
       + ' · '+p.size_mb+'MB'+(p.nlink?' · 关联 '+p.nlink:'')+tail;
   return '<div class="shot" data-id="'+p.id+'">'+
     '<img loading="lazy" src="'+p.thumb+'" alt="">'+
@@ -93,11 +97,15 @@ function groupCard(g){
     + ((g.codes||[]).length>4?'<span class="faint">+'+(g.codes.length-4)+'</span>':'');
   const linkedHtml = (g.linked_codes||[]).slice(0,3).map(c=>
     '<span class="linked">已关联 '+esc(c)+'</span>').join('');
-  const t1 = (g.taken_from||'').replace('T',' ').slice(5,16);
-  const t2 = (g.taken_to||'').replace('T',' ').slice(5,16);
-  const timeRange = t1 && t2 ? (t1===t2 ? t1 : t1+' ~ '+t2) : '';
+  const t1 = g.taken_from, t2 = g.taken_to;
+  const f1 = t1? fmtTaken(t1) : '', f2 = t2? fmtTaken(t2) : '';
+  // 跨多久 = 这一组连拍了多长时间（组就是按时间聚的，跨度是它的直接体现）
+  const span = (t1 && t2) ? fmtGap(diffSec(t1, t2)).replace(/^\+/, '') : '';
+  const timeRange = (f1 && f2) ? (f1===f2 ? f1 : f1+' ~ '+f2+(span? '（跨 '+span+'）' : ''))
+                                : (f1||f2);
   // 组内照片（展开后显示）—— 复用 shotCard，但点击要阻止冒泡避免收起组
-  const shotsHtml = g.photos.map(p=>shotCard(p)).join('');
+  const shotsHtml = g.photos.map((p,i)=>
+    shotCard(p, null, null, i? g.photos[i-1].taken_at : null)).join('');
   return '<div class="gcard" data-key="'+esc(g.key)+'">'+
     '<div class="ghead">'+
       '<img class="gcover" loading="lazy" src="'+g.cover_thumb+'" alt="">'+

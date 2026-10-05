@@ -1,5 +1,5 @@
 // report.js —— 预检照片检索
-import { $, $$, api, post, esc, toast, emptyHtml, go, onTab } from './core.js';
+import { $, $$, api, post, esc, toast, emptyHtml, go, onTab, fmtTaken } from './core.js';
 import { openDrawer, setDrawerList } from './drawer.js';
 import { getBatchItems, setBatchItems } from './batches.js';
 
@@ -172,7 +172,7 @@ function renderRpResult(r){
         '<img loading="lazy" src="/thumb/'+p.photo_id+'">'+
         '<div class="tl">'+p.tags.map(t=>'<span class="tag acc">'+esc(t)+'</span>').join('')+'</div>'+
         (first? '<div class="rs">'+esc(first)+'</div>':'<div class="rs"></div>')+
-        '<div class="ft">'+(p.taken_at||'').replace('T',' ').slice(0,16)+' · '+esc(BATCH_NAME(p.batch_id))+'</div>'+
+        '<div class="ft">'+fmtTaken(p.taken_at)+' · '+esc(BATCH_NAME(p.batch_id))+'</div>'+
         '<button class="pickbtn" data-pick="'+p.photo_id+'" data-code="'+esc(it.code_norm)+'">'+
           (isPick? '采用中':'设为采用')+'</button>'+
       '</div>';

@@ -322,6 +322,14 @@ td.code{font-family:ui-monospace,Consolas,monospace;font-size:12px}
 .dc-thumbs{gap:6px;margin-top:8px}
 .dc-thumbs img{width:64px;height:64px;object-fit:cover;border-radius:6px;
   border:1px solid var(--line);cursor:zoom-in;background:var(--line-2)}
+/* 缩略图带拍照时间（10-05：只要展示图片的地方都要显示时间，图下角标形式，
+   不占额外一行 —— 候选卡一排 8 张，纵向空间留给编码与按钮） */
+.dcthumb-w{margin:0;display:flex;flex-direction:column;align-items:center;gap:2px}
+.dcthumb-w figcaption{font-size:10px;color:var(--muted);font-family:ui-monospace,Consolas,monospace;
+  letter-spacing:-.2px}
+/* 同组连拍小卡上的时间行（抽屉里） */
+.gshot-t{font-size:10px;color:var(--muted);font-family:ui-monospace,Consolas,monospace;
+  white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 /* ── 合并建议 ── */
 .mg-photos{display:grid;grid-template-columns:repeat(auto-fill,minmax(260px,1fr));gap:8px;margin-top:10px}
 .mg-photo{display:flex;gap:8px;align-items:center;border:1px solid var(--line-2);

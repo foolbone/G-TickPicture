@@ -1,5 +1,5 @@
 // products.js —— 由 index.html 内联脚本拆分而来，逻辑未改
-import { $, $$, api, post, patch, del, esc, toast, emptyHtml, busy, go, onTab, onEscape, revTab, setRevCount, kindCls, kindName, kindChip, kindBadge, KIND_LABELS } from './core.js';
+import { $, $$, api, post, patch, del, esc, toast, emptyHtml, busy, go, onTab, onEscape, revTab, setRevCount, kindCls, kindName, kindChip, kindBadge, KIND_LABELS, fmtTaken, fmtGap, diffSec } from './core.js';
 import { shotCard, bindShots } from './photos.js';
 import { openDrawer, setDrawerList } from './drawer.js';
 import { loadStats } from './home.js';
@@ -14,11 +14,18 @@ let pDraft = {};    // 字段编辑的已保存值快照 —— 判断「有没�
 
 async function loadProducts(reset){
   if(reset) pPage = 0;
-  const q = $('#pQ').value.trim(), has = $('#pHas').value;
+  const q = $('#pQ').value.trim();
   const sort = ($('#pSort') && $('#pSort').value) || 'gap';
   const container = ($('#pContainer') && $('#pContainer').value) || '';
+  // 「待确认」筛选走独立的 cand 参数：any=任一 / code=读码候选 / group=同组候选。
+  // 与列表角标同一份 store.cand_counts()，筛出来的点开一定有东西。
+  let has = $('#pHas').value, cand = '';
+  if(has.indexOf('cand') === 0){
+    cand = has === 'cand' ? 'any' : (has === 'cand_code' ? 'code' : 'group');
+    has = '';
+  }
   const d = await api('/api/products?q='+encodeURIComponent(q)+'&has='+has
-    +'&sort='+sort+'&container='+encodeURIComponent(container)
+    +'&cand='+cand+'&sort='+sort+'&container='+encodeURIComponent(container)
     +'&limit='+P_PAGE+'&offset='+(pPage*P_PAGE));
   const rows = d.items, total = d.total||0;
   const pages = Math.max(1, Math.ceil(total/P_PAGE));
@@ -31,16 +38,23 @@ async function loadProducts(reset){
   $('#pBody').innerHTML = rows.map(p=>{
     const t = p.photo_count>0 ? '<span class="tag ok">'+p.photo_count+'张</span>'
                               : '<span class="tag" style="opacity:.5">0</span>';
-    const cand = (p.cand_count>0)
-      ? '<span class="tag warn" title="有 '+p.cand_count+' 张候选照片待关联">'+p.cand_count+'待关</span>'
-      : '';
+    // 待确认角标：读码（照片里真读出这个编码，强证据）/ 同组（跟已关联照片
+    // 同一段连拍，需人工判断）。分开显示 —— 两类证据强度完全不同。
+    // 与详情候选区同源，标了点开就一定有，不会出现「标了 N 张、一张没有」。
+    const cc = p.cand_code||0, cg = p.cand_group||0;
+    const ct = [];
+    if(cc) ct.push('<span class="tag warn" title="照片里读出这个编码、还没关联（强证据，优先确认）">读码 '+cc+'</span>');
+    if(cg) ct.push('<span class="tag acc" title="与已关联照片同一段连拍、还没确认（需人工判断）">同组 '+cg+'</span>');
+    const cand = ct.length ? ct.join('')
+      : '<span class="faint" style="opacity:.4">—</span>';
     // 柜号：从 origins 或批次关联获取（列表接口暂不返回，留空占位）
     return '<tr data-code="'+esc(p.code_norm)+'"'+(p.code_norm===pSel?' class="sel"':'')+'>'+
       '<td class="code" title="'+esc(p.code)+'">'+esc(p.code)+'</td>'+
       '<td title="'+esc(p.name||'')+'">'+esc(p.name||'<span class="faint">未命名</span>')+'</td>'+
       '<td class="faint" title="'+esc(p.spec||'')+'" style="font-size:12px">'+
         (p.spec? esc(p.spec) : '<span style="opacity:.4">—</span>')+'</td>'+
-      '<td>'+t+cand+'</td>'+
+      '<td>'+t+'</td>'+
+      '<td>'+cand+'</td>'+
       '<td>'+(p.has_standard
         ? '<span class="tag ok" title="已制作标准图，导出时优先采用">标</span>'
         : '<span class="tag" style="opacity:.35" title="还没做标准图">—</span>')+'</td>'+
@@ -207,7 +221,7 @@ async function openProduct(code){
         Object.keys(sg).map(gid=>{
           const items = sg[gid];
           return '<div style="margin-top:8px"><span class="faint" style="font-size:12px">组 '+esc(gid)+' · '+items.length+' 张</span>'+
-            '<div class="cand-list">'+items.map(s=>{
+            '<div class="cand-list">'+items.map((s,i)=>{
               return '<div class="cand-item">'+
                 '<input type="checkbox" class="sib-check" value="'+s.photo_id+'" style="margin-right:4px">'+
                 '<img loading="lazy" src="'+s.thumb+'" data-full="'+s.photo_id+'" class="cand-thumb">'+
@@ -217,7 +231,7 @@ async function openProduct(code){
                     '<span class="faint">'+(s.photo_kind? kindName(s.photo_kind):'未分类')+'</span>'+
                   '</div>'+
                   '<div class="faint" style="margin-top:3px">'+esc(s.file)+
-                    ' · '+(s.taken_at||'').replace('T',' ').slice(5,16)+'</div>'+
+                    ' · '+fmtTaken(s.taken_at)+(i? ' · '+fmtGap(diffSec(items[i-1].taken_at, s.taken_at)) : '')+'</div>'+
                 '</div>'+
                 '<button class="btn sm ghost" data-sib-link="'+s.photo_id+'" data-code="'+esc(code)+'">单张关联</button>'+
               '</div>';
@@ -250,7 +264,7 @@ async function openProduct(code){
                 '<span class="faint">置信 '+Math.round((bm.score||0)*100)+'%</span>'+
               '</div>'+
               '<div class="faint" style="margin-top:3px">'+esc(c.file)+
-                ' · '+(c.taken_at||'').replace('T',' ').slice(5,16)+'</div>'+
+                ' · '+fmtTaken(c.taken_at)+'</div>'+
             '</div>'+
             '<button class="btn sm ghost" data-cand-link="'+c.photo_id+'" data-code="'+esc(code)+'">单张关联</button>'+
           '</div>';

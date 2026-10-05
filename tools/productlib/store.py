@@ -591,20 +591,31 @@ def _cand_filter_sql(alias=''):
 
 def list_products(con, keyword=None, only_with_photos=None,
                  only_without_standard=None, limit=200, offset=0,
-                 sort='code', container_no=None):
-    # has_standard：该产品是否做过标准图 —— 前端列表打「标」角标（G1）
-    # cand_count：未关联照片中读码匹配到本产品编码的数量 —— 列表提醒「可能有关联照片」
+                 sort='code', container_no=None, only_cand=None):
+    """[only_cand]: None 全部 / 'any' 有待确认 / 'code' 有读码候选 /
+                    'group' 有同组待确认 —— 与列表角标同一份 cand_counts()。
+
+    返回的 cand_count 保留（= code + group，老字段），另加 cand_code /
+    cand_group 两个细分字段：前端要分开显示，因为两类证据强度完全不同
+    —— 读码是照片里真读出了这个编码，同组只是跟已关联照片连拍在一起。
+    """
+    # 候选计数：一次算全库（带缓存），再按筛选条件取 code 集合
+    cnts = cand_counts(con)
+
+    def _ok(cn):
+        c = cnts.get(cn)
+        if not c:
+            return False
+        if only_cand == 'any':
+            return (c['code'] or 0) + (c['group'] or 0) > 0
+        if only_cand == 'code':
+            return (c['code'] or 0) > 0
+        if only_cand == 'group':
+            return (c['group'] or 0) > 0
+        return True
+
     sql = ('SELECT p.*, EXISTS(SELECT 1 FROM standard_images si'
            ' WHERE si.code_norm = p.code_norm) AS has_standard,'
-           ' (SELECT COUNT(*) FROM photos ph'
-           ' WHERE ph.id NOT IN (SELECT photo_id FROM links)'
-           ' AND ' + _cand_filter_sql('ph') +
-           ' AND ph.vision_codes LIKE \'%"\' || p.code || \'"%\')'
-           ' + (SELECT COUNT(DISTINCT ot.photo_id) FROM ocr_tokens ot'
-           ' JOIN photos ph2 ON ph2.id = ot.photo_id'
-           ' WHERE ot.photo_id NOT IN (SELECT photo_id FROM links)'
-           ' AND ' + _cand_filter_sql('ph2') +
-           ' AND ot.raw_text = p.code) AS cand_count,'
            ' (SELECT GROUP_CONCAT(DISTINCT b.container_no) FROM ('
            '  SELECT b2.container_no FROM product_batch pb2'
            '  JOIN batches b2 ON b2.id=pb2.batch_id'
@@ -634,6 +645,13 @@ def list_products(con, keyword=None, only_with_photos=None,
                 ' JOIN photos ph ON ph.id=l.photo_id'
                 ' JOIN batches b ON b.id=ph.batch_id WHERE b.container_no=?))')
         args += [container_no, container_no]
+    if only_cand:
+        cands = [cn for cn, c in cnts.items()
+                 if _ok(cn)]
+        if not cands:
+            return []
+        sql += ' AND p.code_norm IN (%s)' % ','.join('?' * len(cands))
+        args += cands
     if sort == 'gap':
         # 缺口优先：没照片的排最前 → 有照片但没标准图的其次 → 其余按编码
         sql += ' ORDER BY (photo_count>0) ASC, has_standard ASC, code_norm'
@@ -641,14 +659,42 @@ def list_products(con, keyword=None, only_with_photos=None,
         sql += ' ORDER BY code_norm'
     sql += ' LIMIT ? OFFSET ?'
     args += [limit, offset]
-    return con.execute(sql, args).fetchall()
+    rows = con.execute(sql, args).fetchall()
+    # 候选计数拼回去（Row 不可改，统一转成 dict 返回 —— 调用方本来就用 r['x']）
+    out = []
+    for r in rows:
+        d = dict(r)
+        cn = d.get('code_norm')
+        cc = cnts.get(cn) or {'code': 0, 'group': 0}
+        d['cand_code'] = cc['code']
+        d['cand_group'] = cc['group']
+        d['cand_count'] = cc['code'] + cc['group']
+        out.append(d)
+    if sort == 'cand':
+        out.sort(key=lambda d: (-d['cand_count'], d.get('code_norm') or ''))
+    return out
 
 
 def count_products(con, keyword=None, only_with_photos=None,
-                   only_without_standard=None, container_no=None):
+                   only_without_standard=None, container_no=None,
+                   only_cand=None):
     """与 list_products 完全相同的过滤条件，只数总数（分页用）。"""
+    cnts = cand_counts(con) if only_cand else None
+    if only_cand:
+        def _ok(c):
+            if only_cand == 'any':
+                return (c['code'] or 0) + (c['group'] or 0) > 0
+            if only_cand == 'code':
+                return (c['code'] or 0) > 0
+            return (c['group'] or 0) > 0
+        cands = [cn for cn, c in cnts.items() if _ok(c)]
+        if not cands:
+            return 0
     sql = 'SELECT COUNT(*) FROM products p WHERE 1=1'
     args = []
+    if only_cand:
+        sql += ' AND p.code_norm IN (%s)' % ','.join('?' * len(cands))
+        args += cands
     if keyword:
         k = BL.normalize(keyword)
         sql += ' AND (code_norm LIKE ? OR name LIKE ?)'
@@ -1184,6 +1230,15 @@ def discovered_products(con, ocr_min_conf=0.85, min_conf=0.60, max_photos=12, ba
         add(n, s, min(0.95, conf) * 0.9, 'ocr', t['pid'])   # OCR 噪声大，打折
 
     ignored = {r['code_norm'] for r in con.execute('SELECT code_norm FROM discover_ignore')}
+    # 10-05：候选卡上要显示每张缩略图的拍照时间 —— 一次批量查，别逐张（性能铁律②）
+    all_pids = sorted({pid for d in agg.values() for pid in d['photo_ids']})
+    ptime = {}
+    for i in range(0, len(all_pids), 400):
+        chunk = all_pids[i:i + 400]
+        for r in con.execute('SELECT id, taken_at FROM photos'
+                             ' WHERE id IN (%s)' % ','.join('?' * len(chunk)),
+                             chunk):
+            ptime[r['id']] = r['taken_at']
     out = []
     for d in agg.values():
         if d['code'] in ignored:
@@ -1195,7 +1250,8 @@ def discovered_products(con, ocr_min_conf=0.85, min_conf=0.60, max_photos=12, ba
                     'confidence': round(min(0.99, conf), 3),
                     'sources': sorted(d['sources']),
                     'photo_count': len(d['photo_ids']),
-                    'photo_ids': d['photo_ids']})
+                    'photo_ids': d['photo_ids'],
+                    'photo_times': {pid: ptime.get(pid) for pid in d['photo_ids']}})
     out.sort(key=lambda x: (-x['confidence'], -x['photo_count']))
     return out
 
@@ -1307,55 +1363,205 @@ def merge_suggestions(con, max_photos=24):
     return out
 
 
+# ═══════════════════════════════════════════════════════════════════
+# 待确认候选：列表标识 / 筛选 / 详情候选区 —— **三处同源**
+# ═══════════════════════════════════════════════════════════════════
+# 老板 10-05 要「标准产品库里把有可能关联待确认的照片标识出来，并能筛选」。
+# 之前列表只有一个 cand_count（读码、且只认 SQL 精确相等），详情里却有两类
+# 候选（读码 + 同组连拍）—— 结果是详情看得到、列表看不出来，也没法筛。
+# 这里用一个函数同时喂三处，杜绝各写一份口径。
+
+_CAND_CACHE = {'stamp': None, 'map': None, 'ts': 0.0}
+_CAND_TTL_SEC = 60.0
+
+
+def _cand_stamp(con):
+    """库内容戳：任何影响候选结果的变化都必须让它变（否则缓存会撒谎）。
+
+    photos 的**字节数**也要算：治理只改 vision_codes，不改行数。
+    """
+    a = con.execute(
+        'SELECT COUNT(*), COALESCE(SUM(LENGTH(COALESCE(vision_codes,""))),0)'
+        ' FROM photos').fetchone()
+    return (a[0], a[1],
+            con.execute('SELECT COUNT(*) FROM links').fetchone()[0],
+            con.execute('SELECT COUNT(*) FROM ocr_tokens').fetchone()[0],
+            con.execute('SELECT COUNT(*) FROM products').fetchone()[0])
+
+
+def _match_codes(keys, kv, buckets, text, conf):
+    """token → [(code_norm, score, mode)]：exact / 子串(prefix) / 编辑距离(edit1|2)。
+
+    分数公式照抄 CodeIndex.best（四档 base × token 置信度），三处差别：
+      · **一次给出所有命中的产品**（列表要反查，CodeIndex 只给最佳的一个）；
+      · 低于 schema.CAND_MIN_SCORE 的不算 —— 与「建议关联」同一道门槛
+        （老板 10-02：宁可手输，也不要从一堆低分里挑）；
+      · 编辑距离用 **(长度, 首字符) 分桶** 缩小候选。
+        列表要对全库产品算一遍：裸扫 596 个 key 要 8.3s，分桶后 3.3s，
+        再叠加置信度预筛（edit1 要 conf≥0.795 才可能过门槛）更快。
+    ⚠️ 关键是详情 product_candidates **也用这一个 map**，所以列表与详情
+    永远一致 —— 不会出现「列表标了 N 张、点开一张没有」。
+    """
+    out = []
+    for v in BL.variants(text):
+        if len(v) < BL.MATCH_MIN_TOKEN_LEN:
+            continue
+        hit = kv.get(v)
+        if hit:
+            sc = min(1.0, BL.MATCH_BASE_EXACT * conf)
+            if sc >= schema.CAND_MIN_SCORE:
+                out.append((hit, sc, 'exact'))
+            continue
+        # 清单编码出现在 token 里（照片上多读出前后缀）—— 取最长命中的那个
+        best = None
+        for k in keys:
+            if len(k) >= 4 and k in v and (best is None or len(k) > len(best[0])):
+                best = (k, kv[k])
+        if best:
+            sc = min(1.0, BL.MATCH_BASE_PREFIX * conf)
+            if sc >= schema.CAND_MIN_SCORE:
+                out.append((best[1], sc, 'prefix'))
+            continue
+        # 编辑距离：先按置信度预筛 —— 分不够就不用算了（这是耗时的部分）
+        if conf < schema.CAND_MIN_SCORE / BL.MATCH_BASE_EDIT1:
+            continue
+        best = None
+        for dl in (-2, -1, 0, 1, 2):
+            for k, cn in buckets.get((len(v) + dl, v[0]), []):
+                d = BL.levenshtein(v, k)
+                if d == 0 or d > BL.MATCH_MAX_EDIT:
+                    continue
+                sc = min(1.0, (BL.MATCH_BASE_EDIT1 if d == 1
+                               else BL.MATCH_BASE_EDIT2) * conf)
+                if sc < schema.CAND_MIN_SCORE:
+                    continue
+                if best is None or sc > best[1]:
+                    best = (cn, sc, 'edit1' if d == 1 else 'edit2')
+        if best:
+            out.append(best)
+    return out
+
+
+def cand_code_map(con, force=False):
+    """{code_norm: {photo_id: [{raw, mode, score, src}]}} —— 读码类候选。
+
+    扫描一次未关联照片（OCR token **批量查**，不逐张查），反查每个产品。
+    结果按库内容戳缓存 TTL 60s：翻页/筛选不会反复重算。
+    """
+    import time as _t
+    stamp = _cand_stamp(con)
+    now = _t.time()
+    if (not force and _CAND_CACHE['map'] is not None
+            and _CAND_CACHE['stamp'] == stamp
+            and (now - _CAND_CACHE['ts']) < _CAND_TTL_SEC):
+        return _CAND_CACHE['map']
+
+    keys, kv = [], {}
+    buckets = {}
+    for r in con.execute('SELECT code, code_norm FROM products'):
+        for k in BL.variants(r['code']):
+            if not k:
+                continue
+            if k not in kv:
+                kv[k] = r['code_norm']
+                keys.append(k)
+            buckets.setdefault((len(k), k[0]), []).append((k, r['code_norm']))
+
+    rows = con.execute(
+        'SELECT ph.id, ph.vision_codes FROM photos ph'
+        ' WHERE ph.id NOT IN (SELECT photo_id FROM links)'
+        ' AND ' + _cand_filter_sql('ph')).fetchall()
+    toks = {}
+    for r in con.execute(
+            'SELECT ot.photo_id, ot.raw_text, ot.confidence FROM ocr_tokens ot'
+            ' JOIN photos ph ON ph.id=ot.photo_id'
+            ' WHERE ph.id NOT IN (SELECT photo_id FROM links)'
+            ' AND ' + _cand_filter_sql('ph')):
+        toks.setdefault(r['photo_id'], []).append((r['raw_text'] or '',
+                                                   r['confidence']))
+
+    m = {}
+    for ph in rows:
+        hits = {}
+        try:
+            codes = json.loads(ph['vision_codes']) if ph['vision_codes'] else []
+        except Exception:  # noqa: BLE001
+            codes = []
+        for cc in (codes if isinstance(codes, list) else []):
+            for cn, sc, mode in _match_codes(keys, kv, buckets, str(cc), 0.95):
+                hits.setdefault(cn, []).append(
+                    {'raw': str(cc), 'mode': mode,
+                     'score': round(sc, 3), 'src': 'vision'})
+        for txt, cf in toks.get(ph['id'], []):
+            txt = (txt or '').strip()
+            if len(txt) < BL.MATCH_MIN_TOKEN_LEN:
+                continue
+            for cn, sc, mode in _match_codes(keys, kv, buckets, txt,
+                                             float(cf or 0)):
+                hits.setdefault(cn, []).append(
+                    {'raw': txt[:40], 'mode': mode,
+                     'score': round(sc, 3), 'src': 'ocr'})
+        for cn, arr in hits.items():
+            m.setdefault(cn, {})[ph['id']] = arr
+
+    _CAND_CACHE.update(stamp=stamp, map=m, ts=now)
+    return m
+
+
+def cand_counts(con):
+    """{code_norm: {'code': n, 'group': n}} —— 列表「待确认」的唯一来源。
+
+      code  ：照片里读出这个编码（多模态 / OCR），还没关联 —— **强证据**
+      group ：与已关联照片同一段连拍、还没关联到本产品 —— 量大，需人工判断
+    """
+    out = {cn: {'code': len(v), 'group': 0}
+           for cn, v in cand_code_map(con).items()}
+    for r in con.execute(
+            'SELECT l2.code_norm AS cn, COUNT(DISTINCT sp.id) AS n'
+            ' FROM links l2'
+            ' JOIN photos lp ON lp.id=l2.photo_id'
+            ' JOIN photos sp ON sp.batch_id=lp.batch_id AND sp.group_idx=lp.group_idx'
+            ' WHERE lp.group_idx IS NOT NULL AND ' + _cand_filter_sql('sp') +
+            ' AND sp.id NOT IN (SELECT photo_id FROM links'
+            '                   WHERE code_norm=l2.code_norm)'
+            ' GROUP BY l2.code_norm, lp.batch_id, lp.group_idx'):
+        out.setdefault(r['cn'], {'code': 0, 'group': 0})['group'] += r['n']
+    return out
+
+
 def product_candidates(con, code_norm, max_photos=24):
     """指定产品编码的候选未关联照片（读出来像但还没关联的）。
 
-    与 merge_suggestions 同一条匹配逻辑，但只查一个产品 —— 用于产品库右栏
-    「可能关联的图片」提示：选中产品时，下方列出可能属于它但尚未关联的照片，
-    一键即可关联。
+    **取数走 cand_code_map()** —— 与列表的「读码待确认」角标同源。
+    以前这里另建一个只含单产品的 CodeIndex 自己扫一遍，口径与列表的 SQL
+    不一样（它认编辑距离模糊命中、列表只认精确相等），两边必然对不上。
+
+    用于产品详情「可能关联的图片」：列出可能属于它但尚未关联的照片，一键关联。
     """
-    p = con.execute('SELECT code_norm,code,name,spec FROM products'
-                    ' WHERE code_norm=? OR code=?', (code_norm, code_norm)).fetchone()
+    p = con.execute('SELECT code_norm FROM products WHERE code_norm=? OR code=?',
+                    (code_norm, code_norm)).fetchone()
     if not p:
         return []
     cn = p['code_norm']
-    idx = BL.CodeIndex([(p['code'], p['name'], p['spec'])])
-    # 过滤条件与列表的「N 待关」计数同源（_cand_filter_sql），不许各写一份
-    rows = con.execute(
-        'SELECT * FROM photos WHERE id NOT IN (SELECT photo_id FROM links)'
-        ' AND ' + _cand_filter_sql() + ' ORDER BY taken_at').fetchall()
-
+    hits = cand_code_map(con).get(cn) or {}
+    if not hits:
+        return []
+    ids = list(hits)
+    phs = {r['id']: r for r in con.execute(
+        'SELECT * FROM photos WHERE id IN (%s)' % ','.join('?' * len(ids)), ids)}
     out = []
-    for ph in rows:
-        matches = []
-        try:
-            codes = json.loads(ph['vision_codes']) if ph['vision_codes'] else []
-        except Exception:
-            codes = []
-        for cc in (codes if isinstance(codes, list) else []):
-            m = idx.best(str(cc), 0.95)
-            if m:
-                matches.append({'raw': str(cc), 'mode': m[3],
-                                'score': round(m[2], 3), 'src': 'vision'})
-        for t in con.execute(
-                'SELECT raw_text,confidence FROM ocr_tokens WHERE photo_id=?'
-                ' ORDER BY confidence DESC LIMIT 40', (ph['id'],)):
-            txt = (t['raw_text'] or '').strip()
-            if len(txt) < BL.MATCH_MIN_TOKEN_LEN:
-                continue
-            m = idx.best(txt, float(t['confidence'] or 0))
-            if m:
-                matches.append({'raw': txt[:40], 'mode': m[3],
-                                'score': round(m[2], 3), 'src': 'ocr'})
-        if matches:
-            matches.sort(key=lambda x: -x['score'])
-            out.append({
-                'photo_id': ph['id'], 'file': ph['file'],
-                'taken_at': ph['taken_at'], 'photo_kind': ph['photo_kind'],
-                'thumb': '/thumb/%s' % ph['id'], 'full': '/img/%s' % ph['id'],
-                'best_match': matches[0],
-                'all_matches': matches[:6],
-            })
+    for pid, matches in hits.items():
+        ph = phs.get(pid)
+        if not ph:
+            continue
+        matches = sorted(matches, key=lambda x: -x['score'])
+        out.append({
+            'photo_id': ph['id'], 'file': ph['file'],
+            'taken_at': ph['taken_at'], 'photo_kind': ph['photo_kind'],
+            'thumb': '/thumb/%s' % ph['id'], 'full': '/img/%s' % ph['id'],
+            'best_match': matches[0],
+            'all_matches': matches[:6],
+        })
     out.sort(key=lambda x: (-(x['best_match']['mode'] == 'exact'),
                             -x['best_match']['score']))
     return out[:max_photos]
@@ -2055,24 +2261,33 @@ def product_group_siblings(con, code_norm):
     返回：[{photo_id, file, taken_at, photo_kind, thumb, full, group_idx, batch_id,
             linked_photo_ids（同组中已关联到本产品的照片id）}, ...]
     """
+    # 0. 入参可能是原始编码也可能是 code_norm —— 与 product_candidates 同一份宽容
+    #    （历史上两边口径不一致过：那边双匹配、这边只认 code_norm）。
+    pr = con.execute('SELECT code_norm FROM products'
+                     ' WHERE code_norm=? OR code=?', (code_norm, code_norm)).fetchone()
+    cn = pr['code_norm'] if pr else code_norm
     # 1. 该产品已关联的照片及其 (batch_id, group_idx)
     linked = con.execute(
         'SELECT l.photo_id, p.batch_id, p.group_idx FROM links l'
         ' JOIN photos p ON p.id = l.photo_id'
         ' WHERE l.code_norm=? AND p.group_idx IS NOT NULL AND p.group_idx != ?',
-        (code_norm, '')).fetchall()
+        (cn, '')).fetchall()
     if not linked:
         return []
     # 用 (batch_id, group_idx) 元组作为组标识，避免跨批次混组
     group_keys = list({(r['batch_id'], r['group_idx']) for r in linked})
     linked_ids = {r['photo_id'] for r in linked}
     # 2. 同组所有照片（排除已关联到本产品的）—— 必须同时匹配 batch_id + group_idx
+    # ⚠️ 过滤必须与列表的「同组待确认」计数同源（_cand_filter_sql）：装箱单/
+    #    场景照不能进推荐 —— 装箱单上印着整箱编码，拿它关联会把一件货连到几十
+    #    个产品上。以前这里只排 is_dup，比列表宽，两边数字对不上。
     cond = ' OR '.join(['(batch_id=? AND group_idx=?)'] * len(group_keys))
-    params = [v for key in group_keys for v in key] + [code_norm]
-    rows = con.execute(
+    params = [v for key in group_keys for v in key] + [cn]
+    rows = con.execute((
         'SELECT * FROM photos WHERE (%s)'
         ' AND id NOT IN (SELECT photo_id FROM links WHERE code_norm=?)'
-        ' AND is_dup=0 ORDER BY batch_id, group_idx, taken_at' % cond,
+        ' AND ' + _cand_filter_sql() +
+        ' ORDER BY batch_id, group_idx, taken_at') % cond,
         params).fetchall()
     # 3. 组装输出，标注同组中已关联的照片id
     group_to_linked = {}

@@ -100,22 +100,27 @@
         <select id="pContainer" style="width:140px" title="按柜号筛选产品">
           <option value="">全部柜号</option>
         </select>
-        <select id="pHas" style="width:100px">
+        <select id="pHas" style="width:118px" title="按照片/待确认状态筛选">
           <option value="">全部状态</option>
           <option value="yes">有照片</option>
           <option value="no">无照片</option>
           <option value="nostd">无标准图</option>
+          <option value="cand">有待确认照片</option>
+          <option value="cand_code">有读码候选</option>
+          <option value="cand_group">有同组候选</option>
         </select>
         <select id="pSort" style="width:90px" title="缺口优先 = 没照片的排最前">
           <option value="gap">缺口优先</option>
           <option value="code">按编码</option>
+          <option value="cand">待确认多的排前</option>
         </select>
       </div>
       <div class="scroller" style="max-height:calc(100vh - 320px)">
         <table>
           <thead><tr>
             <th style="width:150px">编码</th><th>品名</th><th style="width:130px">规格</th>
-            <th style="width:55px">照片</th><th style="width:60px">标准图</th><th style="width:90px">柜号</th>
+            <th style="width:55px">照片</th><th style="width:130px">待确认</th>
+            <th style="width:60px">标准图</th><th style="width:90px">柜号</th>
           </tr></thead>
           <tbody id="pBody"></tbody>
         </table>

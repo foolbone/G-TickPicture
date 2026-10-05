@@ -1,5 +1,5 @@
 // drawer.js —— 由 index.html 内联脚本拆分而来，逻辑未改
-import { $, $$, api, post, patch, del, esc, toast, emptyHtml, busy, go, onTab, onEscape, revTab, setRevCount, kindCls, kindName, kindChip, kindBadge, KIND_LABELS } from './core.js';
+import { $, $$, api, post, patch, del, esc, toast, emptyHtml, busy, go, onTab, onEscape, revTab, setRevCount, kindCls, kindName, kindChip, kindBadge, KIND_LABELS, fmtTaken, fmtGap, diffSec } from './core.js';
 import { openStdEditor, stdSuggest } from './standard.js';
 import { loadStats } from './home.js';
 import { resetViewer } from './photos.js';
@@ -15,12 +15,16 @@ const _drawerCache = new Map();  // 已取过的详情，切换时直接复用�
    同组连拍照点一下就该看到大图 —— 这是「看清细节」的入口，
    不是「切换到另一张照片」的入口。 */
 let _viewerPid = '';
-function openViewer(src, cap){
+/** takenAt 传了就显示在图注里 —— 大图也是「展示图片的地方」，同样要能看到
+ *  拍照时间（10-05）。缺时间不编造，只显示文件名。 */
+function openViewer(src, cap, takenAt){
   _viewerPid = '';
   const m = String(src||'').match(/\/img\/([^/?]+)/);
   if(m) _viewerPid = m[1];
   $('#maskImg').src = src;
-  $('#maskCap').textContent = cap || '';
+  $('#maskCap').textContent = takenAt
+    ? ((cap? cap+' · ':'')+fmtTaken(takenAt, {full:true}))
+    : (cap || '');
   resetViewer();
   $('#mask').classList.add('on');
   const btn = $('#maskToDetail');
@@ -75,7 +79,15 @@ async function openDrawer(pid){
   html += '<span class="tag">'+(containerNo? esc(containerNo) : '未标柜号')+'</span>';
   if(b.name) html += '<span class="faint">'+esc(b.name)+'</span>';
   if(p.carton_no) html += '<span class="tag ok">箱号 '+esc(p.carton_no)+'</span>';
-  html += '<span class="faint">'+((p.taken_at||'').replace('T',' '))+' · '+p.size_mb+' MB</span>';
+  // 拍照时间：到秒 + 与上一张的间隔（同组连拍就靠它判断是不是真连拍）
+  // prev 从同组照片里按时间找前一张 —— 后端已返回 group_photos，不用再加字段
+  const _gp = (p.group_photos||[]).slice()
+    .sort((a,b)=>String(a.taken_at||'').localeCompare(String(b.taken_at||'')));
+  const _gi = _gp.findIndex(x=>x.id===p.id);
+  const prevT = (_gi>0) ? _gp[_gi-1].taken_at : (p.prev_taken_at||null);
+  const gapTxt = fmtGap(diffSec(prevT, p.taken_at));
+  html += '<span class="faint" title="EXIF/文件时间：'+esc(p.taken_at||'无')+'">'+fmtTaken(p.taken_at, {full:true})+
+          (gapTxt? ' · 距上一张 '+gapTxt : '')+' · '+p.size_mb+' MB</span>';
   html += '</div>';
   html += '</div>';
 
@@ -149,15 +161,19 @@ async function openDrawer(pid){
         '<input type="text" id="dwGroupCode" placeholder="'+(firstLinkedCode? esc(firstLinkedCode) : '输入产品编码')+'" style="width:170px;margin-left:6px;padding:3px 8px">'+
         '</div>';
       html += '<div class="grid" style="grid-template-columns:repeat(auto-fill,minmax(100px,1fr));gap:6px">'+
-        gps.map(g=>{
+        _gp.map((g,i)=>{
           const gkind = g.photo_kind||'unknown';
           const linked = (g.linked_codes||[]).length ? ' <span class="tag ok" style="font-size:10px">已关联</span>' : '';
+          const gg = fmtGap(diffSec(i? _gp[i-1].taken_at : p.taken_at, g.taken_at));
           return '<div class="shot-card" data-gpid="'+g.id+'" title="'+esc(g.file||'')+'">'+
             '<label style="display:block;position:relative">'+
             '<input type="checkbox" class="dwGChk" value="'+g.id+'" style="position:absolute;top:4px;left:4px;z-index:2">'+
             '<img loading="lazy" src="'+g.thumb+'" style="width:100%;height:80px;object-fit:cover;border-radius:4px;cursor:pointer">'+
             '</label>'+
+            // 拍照时间到秒 + 与上一张的间隔：这组是不是真连拍，看数字最快
             '<div style="font-size:11px;margin-top:2px">'+kindChip(gkind)+linked+'</div>'+
+            '<div class="gshot-t" title="'+esc(g.taken_at||'无时间')+'">'+fmtTaken(g.taken_at)+
+              (gg? ' · '+gg : '')+'</div>'+
             '</div>';
         }).join('')+'</div>';
     } else {
@@ -238,7 +254,7 @@ async function openDrawer(pid){
     const gid = el.dataset.gpid;
     const g = gps.find(x=>x.id===gid);
     if(!g) return;
-    openViewer(g.full || ('/img/'+gid), g.file||'');
+    openViewer(g.full || ('/img/'+gid), g.file||'', g.taken_at);
   });
   // 全选 / 取消全选
   const ga = $('#dwGroupAll');

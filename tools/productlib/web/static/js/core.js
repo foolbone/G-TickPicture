@@ -32,6 +32,41 @@ function emptyHtml(icon, title, sub, actionHtml, cls){
 const del    = (p,b) => api(p,{method:'DELETE',headers:{'Content-Type':'application/json'},body:JSON.stringify(b||{})});
 const esc    = s => String(s==null?'':s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
 
+/* ── 拍照时间：一处格式化，全站图片卡片共用（10-05 老板要求「同组连拍照片上显示
+   拍照时间，其他地方只要展示图片的地方都要显示」）。
+   两条口径（别各写一份，slice(0,16) 那种到分钟就收工的写法必须全站清掉）：
+     1) **必须到秒** —— 现场连拍常常 0~2 秒一张，只到分钟等于没显示；
+     2) 缺时间显示「时间未知」而不是留空 —— 留空会被读成"没这信息"，
+        看的人会怀疑数据丢了。 */
+export function fmtTaken(taken, opt){
+  const o = opt || {};
+  const s = String(taken==null?'':taken).trim();
+  if(!s) return o.blank || '时间未知';
+  const m = s.match(/(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2})(?::(\d{2}))?/);
+  if(!m) return s.replace('T', ' ');
+  const d = m[1]+'-'+m[2]+'-'+m[3], t = m[4]+':'+m[5]+':'+(m[6]||'00');
+  if(o.full)   return d+' '+t;
+  if(o.clock)  return t;            // 同一屏里日期已经写在别处时用
+  return m[2]+'-'+m[3]+' '+t;
+}
+/* 相邻两张的间隔（秒）—— 同组连拍最该看的一个数：3 秒 = 真的连拍，
+   2 分钟 = 其实停过一次。返回 '' 表示算不出（缺时间）。 */
+export function fmtGap(sec){
+  if(sec==null || !isFinite(sec)) return '';
+  const s = Math.max(0, Math.round(sec));
+  if(s < 60) return '+'+s+'s';
+  const m = Math.floor(s/60);
+  if(m < 60)    return '+'+m+'m'+(s%60? (s%60)+'s' : '');
+  const h = Math.floor(m/60);
+  return '+'+h+'h'+(m%60? (m%60)+'m' : '');
+}
+/* 两个 ISO 串之间的秒差（任一为空 → NaN，交给调用方决定显示什么） */
+export function diffSec(a, b){
+  const ta = Date.parse(String(a||'').replace(' ', 'T'));
+  const tb = Date.parse(String(b||'').replace(' ', 'T'));
+  return (isFinite(ta) && isFinite(tb)) ? (tb - ta)/1000 : NaN;
+}
+
 /* 分类：一处定义颜色与中文名，全站共用（KIND_LABELS 见「标准图编辑器」段） */
 function kindCls(kind){ return 'k-' + (KIND_LABELS[kind] ? kind : 'unknown'); }
 function kindName(kind){ return KIND_LABELS[kind] || (kind || '未分类'); }
@@ -101,5 +136,7 @@ function busy(on, title, detail){
 
 // go / onTab 已在定义处 export，这里导出其余工具
 // go / onTab / onEscape 已在定义处 export（重复列进下面的列表会报 Duplicate export）
+// ⚠️ fmtTaken / fmtGap / diffSec 用的是 `export function` 就地导出，
+//    不要再写进这个导出块 —— 同一名字导出会直接 SyntaxError（整个页面白屏）。
 export { $, $$, toast, api, post, patch, del, esc, emptyHtml, busy,
          kindCls, kindName, kindChip, kindBadge, KIND_LABELS, revTab, setRevCount };
