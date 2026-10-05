@@ -54,8 +54,28 @@ def connect(db_path=None):
     return con
 
 
+def _has_col(con, table, col):
+    """列是否已存在（PRAGMA 探测）。
+
+    所有 ALTER TABLE 都必须先问一句 —— sqlite 的 ADD COLUMN 不幂等，
+    「列已存在」会直接抛 duplicate column name 把整个流程打断。
+    老库里可能已经手工加过列（不同版本的库跑过不同的迁移路径）。
+    """
+    return col in {r[1] for r in con.execute('PRAGMA table_info(%s)' % table)}
+
+
+def _has_index(con, name):
+    return con.execute("SELECT 1 FROM sqlite_master WHERE type='index' AND name=?",
+                       (name,)).fetchone() is not None
+
+
 def _migrate(con):
-    """老库增量迁移。CREATE IF NOT EXISTS 对已存在的表不生效，列在这里补。"""
+    """老库增量迁移。CREATE IF NOT EXISTS 对已存在的表不生效，列在这里补。
+
+    ⚠️ 每一步都必须幂等（列探测 + 索引探测）：这个函数在每次 connect() 时
+    跑（按库路径去重），老库里可能已经有部分列 —— 重复 ADD COLUMN 会抛
+    duplicate column name，把整个产品库锁死。
+    """
     cols = {r[1] for r in con.execute('PRAGMA table_info(products)')}
     if 'review_state' not in cols:
         # 存量产品来自清单导入/人工操作，视为已审核
@@ -84,11 +104,28 @@ def _migrate(con):
         con.execute('ALTER TABLE photos ADD COLUMN carton_no TEXT')
         con.execute('CREATE INDEX IF NOT EXISTS idx_photos_carton ON photos(carton_no)')
         con.commit()
+    if 'supervision_tag' not in pcols:
+        # 监装照片细分类（报告区块④⑦用，人工标注）
+        con.execute('ALTER TABLE photos ADD COLUMN supervision_tag TEXT')
+        con.commit()
+    if not _has_index(con, 'idx_photos_suptag'):
+        con.execute('CREATE INDEX IF NOT EXISTS idx_photos_suptag ON photos(supervision_tag)')
+        con.commit()
 
     bcols = {r[1] for r in con.execute('PRAGMA table_info(batches)')}
     if 'container_no' not in bcols:
         # 柜号（批次号）：照片与清单共用同一柜号关联
         con.execute('ALTER TABLE batches ADD COLUMN container_no TEXT')
+        con.execute('CREATE INDEX IF NOT EXISTS idx_batches_container ON batches(container_no)')
+        con.commit()
+    if 'container_id' not in bcols:
+        # v3：批次挂柜。container_no 降级为冗余只读列。
+        con.execute('ALTER TABLE batches ADD COLUMN container_id TEXT')
+        con.commit()
+    if not _has_index(con, 'idx_batches_ctn'):
+        con.execute('CREATE INDEX IF NOT EXISTS idx_batches_ctn ON batches(container_id)')
+        con.commit()
+    if not _has_index(con, 'idx_batches_container'):
         con.execute('CREATE INDEX IF NOT EXISTS idx_batches_container ON batches(container_no)')
         con.commit()
 
@@ -103,6 +140,221 @@ def _migrate(con):
                    SELECT code_norm, source_batch, created_at FROM products
                    WHERE source_batch IS NOT NULL AND source_batch != '' ''')
     con.commit()
+
+    # v3：老批次归柜。把还挂在 container_no 上的批次按柜号建 containers 并回填。
+    _migrate_containers(con)
+
+
+def _migrate_containers(con):
+    """把 batches.container_no 里的历史柜号落成 containers 行，回填 container_id。
+
+    幂等：已建的柜不重复建；已回填的批次不重复回填（`container_id IS NULL` 判定）。
+    柜号为空的批次挂 `_UNCATEGORIZED` 兜底柜 —— UI 显示「未分柜」，
+    补柜号后可改挂（POST /api/containers/{id}/reassign）。
+    """
+    ts = now_iso()
+    # 1. 按柜号建柜
+    for r in con.execute(
+            "SELECT DISTINCT container_no FROM batches"
+            " WHERE container_no IS NOT NULL AND TRIM(container_no) != ''"
+            " AND container_no NOT IN (SELECT container_no FROM containers)"):
+        con.execute('INSERT OR IGNORE INTO containers'
+                    '(id, container_no, created_at, updated_at) VALUES (?,?,?,?)',
+                    (uuid.uuid4().hex[:12], r['container_no'], ts, ts))
+    # 2. 兜底柜（没有柜号的批次）
+    n_blank = con.execute(
+        "SELECT COUNT(*) FROM batches"
+        " WHERE container_no IS NULL OR TRIM(container_no) = ''").fetchone()[0]
+    if n_blank:
+        con.execute('INSERT OR IGNORE INTO containers'
+                    '(id, container_no, remark, created_at, updated_at)'
+                    ' VALUES (?,?,?,?,?)',
+                    (uuid.uuid4().hex[:12], schema.UNCATEGORIZED_NO,
+                     '迁移自「无柜号」的历史批次，补柜号后可改挂到正式柜。', ts, ts))
+    con.commit()
+    # 3. 回填 container_id（同步冗余 container_no —— 它现在是只读镜像）
+    con.execute('''UPDATE batches SET container_id = (
+                       SELECT c.id FROM containers c
+                       WHERE c.container_no = batches.container_no)
+                   WHERE (container_id IS NULL OR container_id = '')
+                     AND container_no IS NOT NULL AND TRIM(container_no) != '' ''')
+    con.execute('''UPDATE batches SET container_id = (
+                       SELECT c.id FROM containers c
+                       WHERE c.container_no = ?)
+                   WHERE (container_id IS NULL OR container_id = '')
+                     AND (container_no IS NULL OR TRIM(container_no) = '') ''',
+                (schema.UNCATEGORIZED_NO,))
+    con.commit()
+
+
+def assign_batch_container(con, batch_id, container_id):
+    """把批次改挂到另一个柜（迁移产生的「未分柜」补柜号后用）。
+
+    两边都写：container_id 是真相，container_no 是冗余镜像。
+    """
+    _container_row(con, container_id)
+    cno = con.execute('SELECT container_no FROM containers WHERE id=?',
+                      (container_id,)).fetchone()['container_no']
+    b = con.execute('SELECT id FROM batches WHERE id=?', (batch_id,)).fetchone()
+    if b is None:
+        raise ContainerError('批次不存在：%s' % batch_id)
+    con.execute('UPDATE batches SET container_id=?, container_no=? WHERE id=?',
+                (container_id, cno, batch_id))
+    con.commit()
+    return {'batch_id': batch_id, 'container_id': container_id,
+            'container_no': cno}
+
+
+def container_batches(con, container_id):
+    return [dict(r) for r in con.execute(
+        'SELECT * FROM batches WHERE container_id=? ORDER BY created_at DESC',
+        (container_id,))]
+
+
+# ═══════════════════════════════════════════════════════════════════
+# 柜（一等实体，v3）
+# ═══════════════════════════════════════════════════════════════════
+
+class ContainerError(Exception):
+    """柜相关操作失败（柜号重复 / 柜不存在 / 柜号为空）。routes 层转 400。"""
+
+
+def _container_row(con, cid):
+    r = con.execute('SELECT * FROM containers WHERE id=?', (cid,)).fetchone()
+    if r is None:
+        raise ContainerError('柜不存在：%s' % cid)
+    return r
+
+
+def create_container(con, container_no, **fields):
+    """建柜。柜号是唯一标识，重复直接报 ContainerError（不静默合并）。"""
+    no = (container_no or '').strip()
+    if not no:
+        raise ContainerError('柜号不能为空')
+    if con.execute('SELECT 1 FROM containers WHERE container_no=?', (no,)).fetchone():
+        raise ContainerError('柜号已存在：%s' % no)
+    ts = now_iso()
+    cid = uuid.uuid4().hex[:12]
+    allowed = ('seal_no', 'arrival_at', 'departure_at', 'inspector',
+               'location', 'product_name', 'client_name', 'remark')
+    vals = {k: (fields.get(k) or None) for k in allowed}
+    con.execute('INSERT INTO containers(id, container_no, seal_no, arrival_at,'
+                ' departure_at, inspector, location, product_name, client_name,'
+                ' remark, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)',
+                (cid, no, vals['seal_no'], vals['arrival_at'], vals['departure_at'],
+                 vals['inspector'], vals['location'], vals['product_name'],
+                 vals['client_name'], vals['remark'], ts, ts))
+    con.commit()
+    return dict(con.execute('SELECT * FROM containers WHERE id=?', (cid,)).fetchone())
+
+
+def list_containers(con, keyword=''):
+    """柜列表。带照片/清单/报告生成的可选进度。
+
+    逐个柜聚合而不是一条大 JOIN —— 柜数量是两位数级别，可读性优先
+    （与 batches_stats 同一取舍）。
+    """
+    sql = 'SELECT * FROM containers'
+    args = ()
+    if keyword:
+        sql += " WHERE container_no LIKE ? OR IFNULL(seal_no,'') LIKE ?"
+        args = ('%%%s%%' % keyword, '%%%s%%' % keyword)
+    sql += ' ORDER BY container_no'
+    out = []
+    for r in con.execute(sql, args):
+        d = dict(r)
+        d['is_uncategorized'] = (d['container_no'] == schema.UNCATEGORIZED_NO)
+        cid = d['id']
+        d['checklist_batches'] = con.execute(
+            "SELECT COUNT(*) FROM batches WHERE container_id=? AND kind='checklist'",
+            (cid,)).fetchone()[0]
+        d['photo_batches'] = con.execute(
+            "SELECT COUNT(*) FROM batches WHERE container_id=? AND kind='photos'",
+            (cid,)).fetchone()[0]
+        d['checklist_rows'] = con.execute(
+            'SELECT COUNT(*) FROM checklist_rows cr JOIN batches b ON b.id=cr.batch_id'
+            ' WHERE b.container_id=?', (cid,)).fetchone()[0]
+        d['photos'] = con.execute(
+            'SELECT COUNT(*) FROM photos p JOIN batches b ON b.id=p.batch_id'
+            ' WHERE b.container_id=? AND p.is_dup=0', (cid,)).fetchone()[0]
+        d['supervision'] = con.execute(
+            "SELECT COUNT(*) FROM photos p JOIN batches b ON b.id=p.batch_id"
+            " WHERE b.container_id=? AND p.is_dup=0 AND p.photo_usage='监装'",
+            (cid,)).fetchone()[0]
+        out.append(d)
+    return out
+
+
+def update_container(con, cid, **fields):
+    """改柜元数据。空字符串视为「清空」→ 写 NULL（与项目撤销语义一致）。"""
+    cur = _container_row(con, cid)
+    allowed = ('seal_no', 'arrival_at', 'departure_at', 'inspector',
+               'location', 'product_name', 'client_name', 'remark')
+    sets, args = [], []
+    for k in allowed:
+        if k in fields:
+            v = (fields.get(k) or '').strip()
+            sets.append('%s=?' % k)
+            args.append(v or None)
+    if not sets:
+        return dict(cur)
+    sets.append('updated_at=?')
+    args.append(now_iso())
+    args.append(cid)
+    con.execute('UPDATE containers SET %s WHERE id=?' % ','.join(sets), args)
+    con.commit()
+    return dict(con.execute('SELECT * FROM containers WHERE id=?', (cid,)).fetchone())
+
+
+def container_detail(con, cid):
+    """柜详情聚合面板：元数据 + 批次 + 行数 + 照片统计 + 柜况候选图。
+
+    这是柜详情页与报告页的**同一份数据源** —— 页面上写的
+    「93 行 · 12 行未核对」与报告生成器吃的是它，数字不会漂。
+    """
+    d = dict(_container_row(con, cid))
+    d['is_uncategorized'] = (d['container_no'] == schema.UNCATEGORIZED_NO)
+
+    d['batches'] = [dict(r) for r in con.execute(
+        'SELECT * FROM batches WHERE container_id=? ORDER BY created_at DESC', (cid,))]
+    for b in d['batches']:
+        b['stats'] = con.execute(
+            'SELECT COUNT(*) total, SUM(CASE WHEN is_dup=0 THEN 1 ELSE 0 END) uniq'
+            ' FROM photos WHERE batch_id=?', (b['id'],)).fetchone()
+        b['stats'] = dict(b['stats'])
+        b['rows'] = con.execute(
+            'SELECT COUNT(*) FROM checklist_rows WHERE batch_id=?', (b['id'],)).fetchone()[0]
+
+    # 清单行：总数 / 未核对（check_result 与 check_import 都空）
+    d['row_total'] = con.execute(
+        'SELECT COUNT(*) FROM checklist_rows cr JOIN batches b ON b.id=cr.batch_id'
+        ' WHERE b.container_id=?', (cid,)).fetchone()[0]
+    d['row_unchecked'] = con.execute(
+        "SELECT COUNT(*) FROM checklist_rows cr JOIN batches b ON b.id=cr.batch_id"
+        " WHERE b.container_id=? AND IFNULL(cr.check_result,'')=''"
+        " AND IFNULL(cr.check_import,'')=''", (cid,)).fetchone()[0]
+
+    # 照片统计（按 usage × tag 拆，柜况图与 Truck picture 从这里选）
+    d['photo_stats'] = {r['photo_usage'] or '未分类': r['c'] for r in con.execute(
+        'SELECT p.photo_usage, COUNT(*) c FROM photos p'
+        ' JOIN batches b ON b.id=p.batch_id'
+        ' WHERE b.container_id=? AND p.is_dup=0 GROUP BY p.photo_usage', (cid,))}
+    d['supervision_tags'] = {r['supervision_tag'] or '未标注': r['c'] for r in con.execute(
+        'SELECT p.supervision_tag, COUNT(*) c FROM photos p'
+        ' JOIN batches b ON b.id=p.batch_id'
+        " WHERE b.container_id=? AND p.is_dup=0 AND p.photo_usage='监装'"
+        ' GROUP BY p.supervision_tag', (cid,))}
+    # 柜况候选：每个 tag 取该柜下最新一张（报告区块④的代表图默认取它）
+    d['condition_photos'] = {}
+    for tag in schema.CONTAINER_CONDITION_TAGS:
+        row = con.execute(
+            'SELECT p.id, p.file, p.path, p.taken_at FROM photos p'
+            ' JOIN batches b ON b.id=p.batch_id'
+            " WHERE b.container_id=? AND p.supervision_tag=? AND p.is_dup=0"
+            ' ORDER BY p.taken_at DESC, p.created_at DESC LIMIT 1', (cid, tag)).fetchone()
+        d['condition_photos'][tag] = dict(row) if row else None
+    return d
+
 
 
 # ═══════════════════════════════════════════════════════════════════
@@ -197,19 +449,42 @@ def upsert_products(con, rows, batch_id=None, replace=False):
     return added, updated, errors
 
 
-def import_checklist_file(con, path, batch_name=None, replace=False, container_no=None):
+def import_checklist_file(con, path, batch_name=None, replace=False,
+                          container_id=None, container_no=None):
     """从 xls/xlsx 导入产品清单。
 
     复用 `build_library.parse_checklist`（已用真实清单验证过：表头自动定位、
     NOTE 行跳过、箱号向下填充、数字型编码去尾零），再做字段规范校验。
+
+    ⚠️ 2026-10-05 v3：container_id **必填**（无柜不导，闸门在后端）。
+    传了 container_no 但没给 container_id 时，按柜号找/建柜（兼容旧调用方，
+    但推荐显式传 id —— 「先建柜」是流程的第一步，不该由导入函数代劳）。
+
+    落两处：
+      · products       —— 合并视图（归一化编码唯一），供关联/检索
+      · checklist_rows —— **原行快照**，供装柜报告的 Packing list
+    两者的行数不同是设计如此（90 行 → 53 个产品），报告要的是前者。
     """
+    if not container_id:
+        if container_no:
+            c = con.execute('SELECT id FROM containers WHERE container_no=?',
+                            (str(container_no).strip(),)).fetchone()
+            container_id = c['id'] if c else create_container(
+                con, container_no)['id']
+        else:
+            raise ContainerError('请先选择柜（container_id 必填）')
+    _container_row(con, container_id)
+
     items, meta = BL.parse_checklist(path)
     merged = BL.merge_items(items)
     bid = uuid.uuid4().hex[:12]
-    con.execute('INSERT INTO batches(id,kind,name,container_no,note,item_count,created_at)'
-                ' VALUES (?,?,?,?,?,?,?)',
+    cno = con.execute('SELECT container_no FROM containers WHERE id=?',
+                      (container_id,)).fetchone()['container_no']
+    con.execute('INSERT INTO batches(id,kind,name,container_no,note,item_count,'
+                'created_at,container_id) VALUES (?,?,?,?,?,?,?,?)',
                 (bid, 'checklist', batch_name or os.path.basename(path),
-                 container_no, json.dumps(meta, ensure_ascii=False), len(merged), now_iso()))
+                 cno, json.dumps(meta, ensure_ascii=False), len(merged),
+                 now_iso(), container_id))
     rows = []
     for m in merged:
         rows.append({
@@ -224,10 +499,14 @@ def import_checklist_file(con, path, batch_name=None, replace=False, container_n
             'remark': ('箱号：%s' % m['container_summary']) if m.get('container_summary') else '',
         })
     added, updated, errors = upsert_products(con, rows, batch_id=bid, replace=replace)
+    # 原行快照（报告用）。**同码多行各自一行** —— 报告里那是不同的件。
+    n_snap = save_checklist_rows(con, bid, items)
     recalc_product_counts(con)
     return {
         'batch_id': bid,
+        'container_id': container_id,
         'parsed': len(merged),
+        'snap_rows': n_snap,
         'added': added,
         'updated': updated,
         'errors': errors,
@@ -235,11 +514,134 @@ def import_checklist_file(con, path, batch_name=None, replace=False, container_n
     }
 
 
+def save_checklist_rows(con, batch_id, items):
+    """把清单**原行**写进 checklist_rows（报告 Packing list 的数据源）。
+
+    为什么原样落库而不是只留合并后的 products：
+    真实清单里 `216070000001` 连着 3 行 = 3 件货，报告要出 3 行；
+    而 products 是归一化编码唯一的合并视图（3 行 → 1 条，qty 累加）。
+    只存合并结果，报告的总数量就会和清单对不上 —— 这类错在报告上很难看出来。
+
+    数量列存文本（`12` / `12.0` / "12 PCS" 都照抄），求和放在报告生成时做。
+    重复导入同柜清单 = 先删该批旧行再写（清单是权威快照，不叠加）。
+    """
+    con.execute('DELETE FROM checklist_rows WHERE batch_id=?', (batch_id,))
+    ts = now_iso()
+    n = 0
+    for it in items:
+        con.execute(
+            'INSERT OR REPLACE INTO checklist_rows(batch_id,seq,code,code_norm,'
+            'name,spec,package_no,order_qty,loading_qty,check_import,created_at'
+            ') VALUES (?,?,?,?,?,?,?,?,?,?,?)',
+            (batch_id, it['seq'], it['code'], it['code_norm'],
+             it.get('name') or None, it.get('spec') or None,
+             (it.get('package_no') or '').strip() or None,
+             (it.get('order_qty') or '').strip() or None,
+             (it.get('loading_qty') or '').strip() or None,
+             (it.get('check_result') or '').strip() or None, ts))
+        n += 1
+    con.commit()
+    return n
+
+
+def set_row_check(con, batch_id, seq, result, loading_qty=None, by='user'):
+    """人工核对：Loading Qty + Quantity Check result（报告 Packing list 那两列）。
+
+    ⚠️ 绝不在这里自动写 PASS：机器能判的只有"有没有照片"，那是覆盖率
+    不是数量核对结论。result 空 = 标回「未核对」，报告沿用清单预填的
+    check_import —— 两列都空则报告该格留空。
+
+    [loading_qty] 传 None 表示不动这一列（区分「不改」与「清空」）。
+    """
+    row = con.execute('SELECT * FROM checklist_rows WHERE batch_id=? AND seq=?',
+                      (batch_id, int(seq))).fetchone()
+    if row is None:
+        raise ContainerError('清单行不存在：%s#%s' % (batch_id, seq))
+    result = (result or '').strip() or None
+    if loading_qty is None:
+        con.execute('UPDATE checklist_rows SET check_result=?, taken_at=?, taken_by=?'
+                    ' WHERE batch_id=? AND seq=?',
+                    (result, now_iso(), by, batch_id, int(seq)))
+    else:
+        con.execute('UPDATE checklist_rows SET check_result=?, loading_qty=?,'
+                    ' taken_at=?, taken_by=? WHERE batch_id=? AND seq=?',
+                    (result, (str(loading_qty).strip() or None), now_iso(), by,
+                     batch_id, int(seq)))
+    con.commit()
+    return dict(con.execute('SELECT * FROM checklist_rows WHERE batch_id=? AND seq=?',
+                            (batch_id, int(seq))).fetchone())
+
+
+def set_supervision_tag_bulk(con, photo_ids, tag, by='user'):
+    """批量打标签的显式别名（与单张同一个实现，语义上更清楚）。"""
+    return set_supervision_tag(con, photo_ids, tag, by=by)
+
+
+def checklist_rows_of(con, batch_id):
+    return [dict(r) for r in con.execute(
+        'SELECT * FROM checklist_rows WHERE batch_id=? ORDER BY seq', (batch_id,))]
+
+
 # ═══════════════════════════════════════════════════════════════════
 # 照片（第 2 条：批量上传）
 # ═══════════════════════════════════════════════════════════════════
 
-def add_photos(con, folder, batch_name=None, storage_dir=None, container_no=None, carton_map=None):
+_CARTON_FROM_PATH = ('预检', 'PRECIS', 'precheck')
+
+
+def carton_from_relpath(path, root=''):
+    """从相对路径里提取箱号 —— App 交付包是 `预检/{箱号}/照片.jpg`。
+
+    为什么需要：App（零改动）把预检照片按**人指定的箱号**分文件夹，
+    那是交付分目录的唯一依据。照片导进产品库时如果只认 `carton_map`
+    人工映射，区块⑥的图注 `{编码}-{描述}-{箱号}` 会永远缺第三段。
+
+    规则：路径里第一个形如 `预检/<目录>/` 的 `<目录>` 即箱号；
+    找不到返回 None（**不猜** —— 猜错箱号比缺箱号更坏，它会写进报告）。
+    目录名形如 `_未分箱` / `_未使用` 的按"没箱号"处理。
+    """
+    rel = os.path.relpath(path, root) if root else path
+    parts = [p for p in rel.replace('\\', '/').split('/') if p]
+    for i, p in enumerate(parts):
+        if p in _CARTON_FROM_PATH and i + 1 < len(parts):
+            cand = parts[i + 1].strip()
+            if cand and not cand.startswith('_'):
+                return cand
+    return None
+
+
+def _rel_under(path, root):
+    """照片的库内标识：相对导入根的路径，统一用 `/` 分隔。
+
+    存相对路径而不是 basename 的理由见 add_photos 里的注释（同名即丢照片）。
+    出了根目录（`../x.jpg`）退化成 basename —— 那种路径本来就不该有。
+    """
+    try:
+        rel = os.path.relpath(path, root) if root else path
+    except ValueError:            # Windows: 跨盘符 relpath 会抛
+        rel = os.path.basename(path)
+    rel = rel.replace('\\', '/')
+    if rel.startswith('../'):
+        rel = os.path.basename(rel)
+    return rel
+
+
+def _dup_key_map(photos, root):
+    """basename(dup_of) → 相对路径。
+
+    `scan_photos` 的去重是按 basename 记 `dup_of` 的，而入库改用相对路径 ——
+    不映射的话 dup_of 会指向一个库里不存在的 file（同批同名的另一张），
+    「重复件」就变成了「指向空气的指针」。
+    """
+    out = {}
+    for ph in photos:
+        if ph.get('dup_of'):
+            out.setdefault(ph['dup_of'], _rel_under(ph['path'], root))
+    return out
+
+
+def add_photos(con, folder, batch_name=None, storage_dir=None, container_id=None,
+               carton_map=None, root=''):
     """把一个目录下的照片批量导入图片库。
 
     [storage_dir]：若指定，照片**复制**到该目录（产品库自持文件）；
@@ -247,39 +649,64 @@ def add_photos(con, folder, batch_name=None, storage_dir=None, container_no=None
 
     默认原地引用 —— 复制 900MB 的照片进仓库不是好主意，且源文件
     本来就该被当作只读资产。只有"源目录是临时位置"时才用 storage_dir。
+
+    ⚠️ 2026-10-05 v3：container_id **必填**（无柜不导）。
+    [carton_map] 人工映射优先于路径自动提取（人工是最高优先级）。
     """
+    if not container_id:
+        raise ContainerError('请先选择柜（container_id 必填）')
+    _container_row(con, container_id)
+
     photos, groups, stats = BL.scan_photos(folder, verbose=False)
     bid = uuid.uuid4().hex[:12]
     ts = now_iso()
-    con.execute('INSERT INTO batches(id,kind,name,container_no,note,item_count,created_at)'
-                ' VALUES (?,?,?,?,?,?,?)',
+    cno = con.execute('SELECT container_no FROM containers WHERE id=?',
+                      (container_id,)).fetchone()['container_no']
+    con.execute('INSERT INTO batches(id,kind,name,container_no,note,item_count,'
+                'created_at,container_id) VALUES (?,?,?,?,?,?,?,?)',
                 (bid, 'photos', batch_name or os.path.basename(folder),
-                 container_no, json.dumps(stats, ensure_ascii=False), len(photos), now_iso()))
+                 cno, json.dumps(stats, ensure_ascii=False), len(photos), ts,
+                 container_id))
 
     added = skipped = 0
+    # ⚠️ 2026-10-05 修一个会**静默丢照片**的缺陷。
+    #
+    # 现象：App 交付包是 `预检/{箱号}/x.jpg` + `监装/x.jpg` 两棵目录树，
+    # 而 photos.file 存的是 **basename** 且有 UNIQUE 约束 → 同名文件第二张
+    # 直接 IntegrityError 被 `skipped += 1` 吞掉。App 相机文件名是秒级
+    # 时间戳（`P_20260927_101234.jpg`），跨目录撞名概率很高，监装/预检同名更是
+    # 常态。实测：4 张入库 2 张，报告里只说"跳过 2 张"，没人知道丢的是哪张。
+    #
+    # 改法：file 存**相对导入根的路径**（`预检/箱A/P_00.jpg`）。天然唯一、
+    # 可追溯，展示时还多带箱号信息；读图一直走 `path`（绝对路径），不受影响。
+    dup_map = _dup_key_map(photos, folder)
     for ph in photos:
         pid = uuid.uuid4().hex[:12]
         path = ph['path']
+        rel = _rel_under(ph['path'], folder)
         if storage_dir:
             os.makedirs(storage_dir, exist_ok=True)
-            dst = os.path.join(storage_dir, ph['file'])
+            dst = os.path.join(storage_dir, os.path.basename(rel))
             if not os.path.exists(dst):
                 import shutil
                 shutil.copy2(ph['path'], dst)
             path = dst
         try:
-            carton = (carton_map or {}).get(ph['file']) if carton_map else None
+            carton = (carton_map or {}).get(ph['file'])
+            if not carton:
+                carton = carton_from_relpath(ph['path'], root or folder)
+            dup_of = dup_map.get(ph['dup_of']) if ph['dup_of'] else None
             con.execute(
                 'INSERT INTO photos(id,file,path,batch_id,taken_at,time_src,bytes,'
                 'md5,is_dup,dup_of,group_idx,govern_state,created_at,carton_no)'
                 ' VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
-                (pid, ph['file'], path, bid, ph['taken_at'].isoformat(),
+                (pid, rel, path, bid, ph['taken_at'].isoformat(),
                  ph.get('time_src'), ph['bytes'], ph['md5'],
-                 1 if ph['dup_of'] else 0, ph['dup_of'], ph['group_idx'],
+                 1 if dup_of else 0, dup_of, ph['group_idx'],
                  'pending', ts, carton))
             added += 1
         except sqlite3.IntegrityError:
-            # file 唯一冲突 = 这张已经在库里了
+            # file 唯一冲突 = 这张已经在库里了（同一批交付重复导入）
             skipped += 1
     # 修正批次 item_count 为实际导入数；若全部重复则删除空批次
     if added == 0:
@@ -353,6 +780,22 @@ def scan_standard_folder(root):
     return results
 
 
+def _ensure_container(con, container_no, note=''):
+    """按柜号找柜，没有就建 —— 标准采集格式的柜号来自目录名，确定无疑。
+
+    与「导入必须先有柜」的闸门不冲突：闸门管的是**手填**，
+    这里柜号是数据自带的（`{柜号}/预检/{箱号}/`），自动建柜后
+    用户仍可在柜详情页补封条号等元数据。
+    """
+    no = (container_no or '').strip()
+    if not no:
+        raise ContainerError('请先选择柜（container_no 为空）')
+    row = con.execute('SELECT id FROM containers WHERE container_no=?', (no,)).fetchone()
+    if row:
+        return row['id']
+    return create_container(con, no, remark=note)['id']
+
+
 def import_standard_folder(con, root, storage_dir=None):
     """按标准采集格式导入照片：{柜号}/预检/{箱号}/照片.jpg
     每个柜号创建一个批次，照片记录箱号。返回各柜号导入结果汇总。"""
@@ -372,6 +815,9 @@ def import_standard_folder(con, root, storage_dir=None):
 
     for container_no in sorted(by_container.keys()):
         photo_items = by_container[container_no]
+        # v3：柜是一等实体 —— 目录名即柜号，自动建柜并挂上去
+        cid = _ensure_container(con, container_no,
+                                note='由标准采集格式目录自动创建（%s）' % os.path.basename(root))
         # 构建 carton_map: file_basename -> carton_no
         carton_map = {}
         for carton, full_path in photo_items:
@@ -411,8 +857,10 @@ def import_standard_folder(con, root, storage_dir=None):
 
         # 创建批次
         con.execute(
-            'INSERT INTO batches(id,kind,name,container_no,item_count,created_at) VALUES (?,?,?,?,?,?)',
-            (bid, 'photos', f'标准采集-{container_no}', container_no, len(photo_items), ts))
+            'INSERT INTO batches(id,kind,name,container_no,item_count,created_at,'
+            'container_id) VALUES (?,?,?,?,?,?,?)',
+            (bid, 'photos', f'标准采集-{container_no}', container_no,
+             len(photo_items), ts, cid))
 
         added = 0
         skipped = 0
@@ -519,13 +967,26 @@ def link(con, code_norm, photo_id, source, confidence=None,
         'INSERT OR REPLACE INTO links(code_norm,photo_id,source,confidence,'
         'evidence,created_at,created_by) VALUES (?,?,?,?,?,?,?)',
         (code_norm, photo_id, source, confidence, evidence, ts, created_by))
+    # 人工关联 = 老板改主意了。清掉同对的「无关联」否决，否则旧否决会
+    # 把这张照片继续挡在候选之外 —— 他明明刚亲手关联了它。
+    # 只清人工这一路：自动关联绝不能走到这里（它自己就被否决挡着）。
+    if created_by not in ('system', None):
+        con.execute('DELETE FROM cand_reject WHERE code_norm=? AND photo_id=?',
+                    (code_norm, photo_id))
     recalc_product_counts(con)
     return True
 
 
 def unlink(con, code_norm, photo_id):
+    cn = BL.normalize(code_norm)
     cur = con.execute('DELETE FROM links WHERE code_norm=? AND photo_id=?',
-                      (code_norm, photo_id))
+                      (cn, photo_id))
+    # 同时清掉同对的「无关联」否决（10-05）。
+    # 理由：老板先否过 → 又亲手关联了 → 现在又解除，这串动作说明他已经
+    # 改了主意。留着否决的话，解除后这张照片**不回候选**（它被否决挡着），
+    # 于是「关联 → 解除」这个最常见的操作变成了不可逆的单向门。
+    con.execute('DELETE FROM cand_reject WHERE code_norm=? AND photo_id=?',
+                (cn, photo_id))
     con.commit()
     recalc_product_counts(con)
     return cur.rowcount
@@ -716,6 +1177,30 @@ def count_products(con, keyword=None, only_with_photos=None,
     return con.execute(sql, args).fetchone()[0]
 
 
+def product_containers(con):
+    """产品库「柜号」下拉的唯一来源：**产品清单（checklist）批次**里的柜号。
+
+    老板 10-05 口径：下拉必须以**产品清单里的柜号**为准。原来的下拉取
+    `/api/batches?kind=photos`（照片批次）的柜号，既混进了与产品无关的柜号，
+    又漏掉只在清单里登记、还没拍照的柜号（清单先导入是很常见的顺序）。
+
+    真实库教训（10-05）：照片批次的 container_no 里塞过交付文件名
+    （`集刻交付_柜号9914616_20261001_1120_第01卷-共02卷`）—— 那是导入照片时
+    把交付文件名写进了柜号字段。清单侧（product_batch → batches）是干净的，
+    所以下拉只认这一路。
+
+    返回 [{container_no, products, batches}]，按产品数降序。
+    """
+    return [dict(r) for r in con.execute(
+        'SELECT b.container_no AS container_no,'
+        ' COUNT(DISTINCT pb.code_norm) AS products,'
+        ' COUNT(DISTINCT pb.batch_id) AS batches'
+        ' FROM product_batch pb JOIN batches b ON b.id = pb.batch_id'
+        ' WHERE b.container_no IS NOT NULL AND TRIM(b.container_no) != \'\''
+        ' GROUP BY b.container_no'
+        ' ORDER BY products DESC, b.container_no')]
+
+
 def product_photos(con, code_norm):
     """第 5 条：一个产品的所有预检采集图片。"""
     return con.execute(
@@ -790,6 +1275,41 @@ def set_batch_usage(con, batch_id, usage, by='user'):
     cur = con.execute('UPDATE photos SET photo_usage=? WHERE batch_id=?', (usage, batch_id))
     con.commit()
     return cur.rowcount
+
+
+def set_supervision_tag(con, photo_ids, tag, by='user'):
+    """给监装照片打语义标签（报告区块④⑦用）。
+
+    tag 只能是 [schema.SUPERVISION_TAGS] 的键；空串 = 清除标注。
+    支持一次传多张 —— 监装是连拍流，逐张点会点断手。
+
+    ⚠️ 这里**只写元数据，一个像素都不碰**：方向矫正/缩放/裁剪全是报告
+    生成环节的事（人工真要修图走 standard_images，报告优先用标准图）。
+    理由：原始照片是取证证据，治理管道一旦开始改像素，出错就不可逆了。
+    """
+    ids = [p for p in (photo_ids or []) if p]
+    if not ids:
+        return 0
+    tag = (tag or '').strip() or None
+    if tag and tag not in schema.SUPERVISION_TAGS:
+        raise ValueError('标签只能是：%s' % ' / '.join(schema.SUPERVISION_TAGS.keys()))
+    qs = ','.join('?' * len(ids))
+    cur = con.execute(
+        'UPDATE photos SET supervision_tag=? WHERE id IN (%s)' % qs, [tag] + ids)
+    con.commit()
+    return cur.rowcount
+
+
+def batch_supervision_tags(con, batch_id=''):
+    """批次内监装标签的计数（柜详情页/照片页的「待打标签 N」提示）。"""
+    sql = ("SELECT IFNULL(supervision_tag,'未标注') t, COUNT(*) c FROM photos"
+           " WHERE photo_usage='监装' AND is_dup=0")
+    args = []
+    if batch_id:
+        sql += ' AND batch_id=?'
+        args.append(batch_id)
+    sql += ' GROUP BY supervision_tag ORDER BY c DESC'
+    return {r['t']: r['c'] for r in con.execute(sql, args)}
 
 
 def skipped_photos(con, limit=60, offset=0):
@@ -1296,6 +1816,87 @@ def count_ignored(con):
 
 
 # ═══════════════════════════════════════════════════════════════════
+# 候选照片「标记为无关联」（10-05 老板：可能关联的图，看过确认没有关联的
+# 可以标记掉，之后不在可能关联的图片里显示）
+#
+# ── 为什么要落库，不能只在前端隐藏 ──────────────────────────────
+# 候选是**算出来的**（读码 / 同组连拍），每次刷新 `cand_code_map` 都重算一遍。
+# 只在前端把它 display:none 的话，刷新一次它就原样回来 —— 等于没标记。
+# 人工判定的「不是这个产品的照片」必须和 OCR 结果一样**持久**。
+#
+# ── 粒度：为什么是 (code_norm, photo_id) 而不是 photo_id ─────────
+# 一张照片上可能读出多个码 → 它同时是 A、B 两个产品的候选。
+# 老板说「它不是 A 的」，不能顺带把 B 的候选也抹掉 ——
+# 那等于替他做了范围更大的决定，而这个范围他没授权过。
+#
+# ── 与 links 的互斥 ────────────────────────────────────────────
+# 一对 (code_norm, photo_id) 只有三态：已关联 / 已否决 / 待确认。
+# 人工关联时（link(source='manual')）自动清掉同对的否决记录 ——
+# 老板改主意了就该能关联回来，旧否决不该卡住他。
+def reject_candidate(con, code_norm, photo_id, reason=None, by='user'):
+    """标记一张候选照片「与该产品无关联」（幂等）。
+
+    返回 True=本次新标记，False=之前已标记过（不算覆盖，不改原记录）。
+    """
+    cn = BL.normalize(code_norm)
+    if not con.execute('SELECT id FROM photos WHERE id=?', (photo_id,)).fetchone():
+        return False
+    cur = con.execute(
+        'INSERT OR IGNORE INTO cand_reject(code_norm,photo_id,reason,'
+        'created_at,created_by) VALUES (?,?,?,?,?)',
+        (cn, photo_id, (reason or None), now_iso(), by))
+    con.commit()
+    return bool(cur.rowcount)
+
+
+def unreject_candidate(con, code_norm, photo_id):
+    """撤销「无关联」标记（幂等）—— 这张照片回到候选列表。"""
+    cn = BL.normalize(code_norm)
+    cur = con.execute('DELETE FROM cand_reject WHERE code_norm=? AND photo_id=?',
+                      (cn, photo_id))
+    con.commit()
+    return cur.rowcount
+
+
+def cand_rejects(con, code_norm=None):
+    """被标记为无关联的 (code_norm, photo_id) 对。
+
+    [code_norm] 只取该产品；不给则取全部（批量过滤用一次性取全表，
+    避免逐张查 —— 性能铁律②）。
+    """
+    if code_norm:
+        cn = BL.normalize(code_norm)
+        rows = con.execute(
+            'SELECT code_norm,photo_id,reason,created_at,created_by'
+            ' FROM cand_reject WHERE code_norm=? ORDER BY created_at', (cn,))
+    else:
+        rows = con.execute(
+            'SELECT code_norm,photo_id,reason,created_at,created_by'
+            ' FROM cand_reject ORDER BY code_norm, created_at')
+    return [dict(r) for r in rows]
+
+
+def rejected_pairs(con):
+    """{(code_norm, photo_id)} 全量已否决对 —— 候选取数时一次过滤用。"""
+    return {(r['code_norm'], r['photo_id'])
+            for r in con.execute('SELECT code_norm,photo_id FROM cand_reject')}
+
+
+def count_cand_rejects(con):
+    return con.execute('SELECT COUNT(*) FROM cand_reject').fetchone()[0]
+
+
+def invalidate_cand_cache():
+    """强制下次重算候选（写否决/撤销后调）。
+
+    戳里已计入 cand_reject 行数，所以理论上会自然失效；但**戳只查行数**，
+    「标记 A 再撤销 A」行数回到原样，若此时 TTL 恰好没到就会读到旧内容 ——
+    而旧内容里 A 还在（那是标记之前算的）。直接清掉，别赌 TTL。
+    """
+    _CAND_CACHE.update(stamp=None, map=None, ts=0.0)
+
+
+# ═══════════════════════════════════════════════════════════════════
 # 合并建议（场景 5：清单编码 ↔ 图片识别编码 两边都有时，人工裁决合并）
 # ═══════════════════════════════════════════════════════════════════
 
@@ -1379,6 +1980,9 @@ def _cand_stamp(con):
     """库内容戳：任何影响候选结果的变化都必须让它变（否则缓存会撒谎）。
 
     photos 的**字节数**也要算：治理只改 vision_codes，不改行数。
+    ⚠️ cand_reject 的行数同样必须算（10-05）：标记「无关联」不新增照片、
+    不改 token，只在候选集合里减掉一条 —— 不计入戳的话，标记后 60 秒内
+    列表角标还是旧数字，老板会以为没生效（这个坑与 links 行数同源）。
     """
     a = con.execute(
         'SELECT COUNT(*), COALESCE(SUM(LENGTH(COALESCE(vision_codes,""))),0)'
@@ -1386,7 +1990,8 @@ def _cand_stamp(con):
     return (a[0], a[1],
             con.execute('SELECT COUNT(*) FROM links').fetchone()[0],
             con.execute('SELECT COUNT(*) FROM ocr_tokens').fetchone()[0],
-            con.execute('SELECT COUNT(*) FROM products').fetchone()[0])
+            con.execute('SELECT COUNT(*) FROM products').fetchone()[0],
+            con.execute('SELECT COUNT(*) FROM cand_reject').fetchone()[0])
 
 
 def _match_codes(keys, kv, buckets, text, conf):
@@ -1504,6 +2109,20 @@ def cand_code_map(con, force=False):
         for cn, arr in hits.items():
             m.setdefault(cn, {})[ph['id']] = arr
 
+    # ⚠️ 减掉人工标记「无关联」的 (产品, 照片) 对（10-05）。
+    # 在这里减、而不是让 product_candidates 自己减，是因为 cand_counts()
+    # 的读码部分也吃这个 map —— 一处减，两处同步生效。列表角标与详情
+    # 才不会一个减了一个没减（铁律 18：数字对不上比没有数字更伤信任）。
+    rej = rejected_pairs(con)
+    if rej:
+        for cn in list(m):
+            keep = {pid: arr for pid, arr in m[cn].items()
+                    if (cn, pid) not in rej}
+            if keep:
+                m[cn] = keep
+            else:
+                del m[cn]
+
     _CAND_CACHE.update(stamp=stamp, map=m, ts=now)
     return m
 
@@ -1516,16 +2135,30 @@ def cand_counts(con):
     """
     out = {cn: {'code': len(v), 'group': 0}
            for cn, v in cand_code_map(con).items()}
+    # 同组候选：也要减掉人工标记「无关联」的（10-05）——
+    # 老板在详情里看到的「同组待确认」与列表角标必须一致，
+    # 减了读码不减同组（或反过来）都会让两边数字对不上。
+    #
+    # ⚠️ 计数口径与原 GROUP BY 版**逐张一致**：一张照片的
+    # (batch_id, group_idx) 唯一，所以它对同一产品只可能落进一个组，
+    # 「各组 DISTINCT 之和」==「全部 DISTINCT」。改用 Python 集合是为了
+    # 能按 (code, photo) 逐对排除 —— SQL 层没法表达「这个产品否决了这张」。
+    rej = rejected_pairs(con)
+    seen = {}
     for r in con.execute(
-            'SELECT l2.code_norm AS cn, COUNT(DISTINCT sp.id) AS n'
+            'SELECT l2.code_norm AS cn, sp.id AS pid'
             ' FROM links l2'
             ' JOIN photos lp ON lp.id=l2.photo_id'
             ' JOIN photos sp ON sp.batch_id=lp.batch_id AND sp.group_idx=lp.group_idx'
             ' WHERE lp.group_idx IS NOT NULL AND ' + _cand_filter_sql('sp') +
             ' AND sp.id NOT IN (SELECT photo_id FROM links'
-            '                   WHERE code_norm=l2.code_norm)'
-            ' GROUP BY l2.code_norm, lp.batch_id, lp.group_idx'):
-        out.setdefault(r['cn'], {'code': 0, 'group': 0})['group'] += r['n']
+            '                   WHERE code_norm=l2.code_norm)'):
+        if (r['cn'], r['pid']) in rej:
+            continue
+        out.setdefault(r['cn'], {'code': 0, 'group': 0})
+        seen.setdefault(r['cn'], set()).add(r['pid'])
+    for cn, ids in seen.items():
+        out[cn]['group'] = len(ids)
     return out
 
 
@@ -2289,6 +2922,11 @@ def product_group_siblings(con, code_norm):
         ' AND ' + _cand_filter_sql() +
         ' ORDER BY batch_id, group_idx, taken_at') % cond,
         params).fetchall()
+    # 减掉人工标记「无关联」的（10-05）——与 cand_counts 的同组部分同源，
+    # 否则列表角标少了、详情还挂着，老板会以为标记没生效又点一次。
+    rej = rejected_pairs(con)
+    if rej:
+        rows = [r for r in rows if (cn, r['id']) not in rej]
     # 3. 组装输出，标注同组中已关联的照片id
     group_to_linked = {}
     for r in linked:

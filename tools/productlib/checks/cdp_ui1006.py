@@ -17,8 +17,10 @@ import websockets
 
 EDGE = r'C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe'
 URL = 'http://127.0.0.1:8765/'
-PORT = 9341
+PORT = 19341
 TMP = os.path.join(tempfile.gettempdir(), 'pl_cdp_ui1006')
+# ⚠️ 调试端口选 1xxxx 高位：本机临时端口（ephemeral）会撞上 9341 这种普通端口，
+#    headless Edge 绑不上就静默挂死（10-05 实测卡 20 分钟无输出）
 
 fails = []
 

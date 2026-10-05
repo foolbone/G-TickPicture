@@ -106,10 +106,13 @@ function confirmLeave(){
 async function openProduct(code){
   openProductDrawer();   // 先滑出抽屉再取数，体感更快
   pSel = code;
-  const [d, prod, cand] = await Promise.all([
+  const [d, prod, cand, rej] = await Promise.all([
     api('/api/products/'+encodeURIComponent(code)+'/photos'),
     api('/api/products/'+encodeURIComponent(code)).catch(()=>null),
     api('/api/products/'+encodeURIComponent(code)+'/candidates').catch(()=>({items:[]})),
+    // 已标记「无关联」的清单 —— 标记是**可撤销**的，入口必须一直在，
+    // 否则老板点错一次就永远找不回那张照片（照片本身没删，但找不回了）。
+    api('/api/products/'+encodeURIComponent(code)+'/candidates/rejected').catch(()=>({items:[]})),
   ]);
   const stdSet = new Set(d.standard_photo_ids||[]);
   // 标题区给足信息：编码 + 品名/规格 + 各类计数，一眼判断这个产品的素材齐不齐
@@ -234,6 +237,7 @@ async function openProduct(code){
                     ' · '+fmtTaken(s.taken_at)+(i? ' · '+fmtGap(diffSec(items[i-1].taken_at, s.taken_at)) : '')+'</div>'+
                 '</div>'+
                 '<button class="btn sm ghost" data-sib-link="'+s.photo_id+'" data-code="'+esc(code)+'">单张关联</button>'+
+                '<button class="btn sm ghost" data-rej="'+s.photo_id+'" data-code="'+esc(code)+'" title="标记为无关联：之后不在待确认里显示，可撤销">无关联</button>'+
               '</div>';
             }).join('')+'</div></div>';
         }).join('')+'</div></div>';
@@ -267,10 +271,37 @@ async function openProduct(code){
                 ' · '+fmtTaken(c.taken_at)+'</div>'+
             '</div>'+
             '<button class="btn sm ghost" data-cand-link="'+c.photo_id+'" data-code="'+esc(code)+'">单张关联</button>'+
+            '<button class="btn sm ghost" data-rej="'+c.photo_id+'" data-code="'+esc(code)+'" title="标记为无关联：之后不在可能关联的图片里显示，可撤销">无关联</button>'+
           '</div>';
         }).join('')+'</div></div></div>';
     }
     html += '</div>';
+  }
+
+  // ⑤ 已标记「无关联」：默认折叠（多数时候这里只有一两张），但入口一直在。
+  //    标记是人工判断，判断会变 —— 必须能反悔，否则点错一次这张照片就
+  //    永久从候选里消失了（照片没删，但再也找不回来）。
+  const rejs = rej.items||[];
+  if(rejs.length){
+    html += '<div class="bgroup" style="margin-top:10px;border-color:#B4B2A9">'+
+      '<div class="bgh" style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;cursor:pointer" id="rejToggle">'+
+        '<span class="tag">已标记无关联</span> '+
+        '<span class="faint">· '+rejs.length+' 张不再出现在待确认里</span>'+
+        '<span class="spacer"></span><span class="faint" id="rejArrow">展开</span>'+
+      '</div>'+
+      '<div class="confirm-body" id="rejBody" style="display:none">'+
+        '<div class="cand-list">'+rejs.map(r=>{
+          return '<div class="cand-item">'+
+            '<img loading="lazy" src="'+r.thumb+'" data-full="'+r.photo_id+'" class="cand-thumb">'+
+            '<div class="cand-info">'+
+              '<div class="cand-row"><span class="tag">无关联</span>'+
+                (r.reason? '<span class="faint">'+esc(r.reason)+'</span>' : '')+
+              '</div>'+
+              '<div class="faint" style="margin-top:3px">'+esc(r.created_at||'')+'</div>'+
+            '</div>'+
+            '<button class="btn sm ghost" data-unrej="'+r.photo_id+'" data-code="'+esc(code)+'">撤销</button>'+
+          '</div>';
+        }).join('')+'</div></div></div>';
   }
 
   $('#pShots').innerHTML = html;
@@ -387,6 +418,44 @@ async function openProduct(code){
     }catch(e){ toast('批量关联失败：'+e.message,'err'); }
   };
 
+  // 标记「无关联」（读码候选 + 同组候选共用 data-rej）
+  //
+  // ⚠️ 必须有 confirm：这动作**藏起来后找不回**（虽然可撤销，但老板不会
+  //    想到去展开那个折叠区找）。误点一次的代价远大于点一下确认框。
+  $$('#pShots [data-rej]').forEach(b=>b.onclick=async ()=>{
+    const pid = b.dataset.rej;
+    if(!confirm('标记为「无关联」？\n\n之后这张照片不再出现在本产品的待确认列表里。\n只影响本产品 —— 它若是别的产品的候选，仍然照常出现。\n（标记可撤销，在下方「已标记无关联」里能还原）')) return;
+    try{
+      const r = await post('/api/products/'+encodeURIComponent(b.dataset.code)+'/candidates/reject',
+                           {photo_ids:[pid], reason:'人工查看后确认无关联', by:'web'});
+      toast(r.marked? '已标记为无关联' : '这张之前已标记过','ok');
+      loadStats();
+      openProduct(b.dataset.code);
+    }catch(e){ toast('标记失败：'+e.message,'err'); }
+  });
+
+  // 撤销「无关联」—— 照片回到候选列表
+  $$('#pShots [data-unrej]').forEach(b=>b.onclick=async ()=>{
+    const pid = b.dataset.unrej;
+    try{
+      const r = await post('/api/products/'+encodeURIComponent(b.dataset.code)+'/candidates/unreject',
+                           {photo_ids:[pid], by:'web'});
+      toast(r.unmarked? '已撤销，照片回到待确认' : '这张本来就没有标记','ok');
+      loadStats();
+      openProduct(b.dataset.code);
+    }catch(e){ toast('撤销失败：'+e.message,'err'); }
+  });
+
+  // 已标记区块折叠 / 展开
+  const rejT = $('#rejToggle');
+  if(rejT) rejT.onclick = ()=>{
+    const b = $('#rejBody'), a = $('#rejArrow');
+    if(!b) return;
+    const open = b.style.display!=='none';
+    b.style.display = open? 'none' : '';
+    if(a) a.textContent = open? '展开' : '收起';
+  };
+
 }
 
 /* ── 产品详情抽屉 ──
@@ -428,17 +497,22 @@ $('#pQ').onkeydown = e=>{ if(e.key==='Enter') loadProducts(true); };
 $('#pHas').onchange = ()=>loadProducts(true);
 $('#pSort').onchange = ()=>loadProducts(true);
 $('#pContainer').onchange = ()=>loadProducts(true);
-// 加载柜号下拉
+// 加载柜号下拉 —— **只认产品清单里的柜号**（老板 10-05 口径）。
+// 原来取 /api/batches?kind=photos 的照片批次柜号：既混进与产品无关的柜号
+//（真实库里有 delivery 文件名被写进 container_no），又漏掉只登记在清单里、
+// 还没拍照的柜号。选项后带产品数，按数量降序 —— 一眼知道哪个柜号货最多。
 async function loadContainerOptions(){
   try{
-    const batches = await api('/api/batches');
+    const d = await api('/api/products/containers');
     const sel = $('#pContainer');
     if(!sel) return;
-    const containers = [...new Set((batches.items||batches||[]).map(b=>b.container_no).filter(Boolean))];
+    const items = d.items||[];
     const cur = sel.value;
     sel.innerHTML = '<option value="">全部柜号</option>' +
-      containers.map(c=>'<option value="'+c+'">'+c+'</option>').join('');
-    if(cur && containers.includes(cur)) sel.value = cur;
+      items.map(it=>'<option value="'+esc(it.container_no)+'">'+esc(it.container_no)+
+        '（'+it.products+' 件）</option>').join('');
+    if(cur && items.some(x=>x.container_no===cur)) sel.value = cur;
+    sel.title = '柜号取自产品清单（checklist 批次）登记的柜号';
   }catch(e){}
 }
 loadContainerOptions();

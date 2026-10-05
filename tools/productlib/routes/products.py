@@ -71,6 +71,20 @@ def api_products(q: str = '', has: str = '', sort: str = 'code',
         c.close()
 
 
+@router.get('/api/products/containers')
+def api_product_containers():
+    """产品库「柜号」下拉的选项：**以产品清单里的柜号为准**（老板 10-05）。
+
+    不用 `/api/batches` 的照片批次柜号 —— 那份既混进与产品无关的柜号，
+    又漏掉只登记在清单里、还没拍照的柜号。详见 store.product_containers。
+    """
+    c = con()
+    try:
+        return {'items': store.product_containers(c)}
+    finally:
+        c.close()
+
+
 @router.get('/api/products/template')
 def api_product_template():
     """下载货品清单导入模板（xlsx），含表头说明 + 示例数据。"""
@@ -209,6 +223,7 @@ def api_product_candidates(code: str):
     - items：读码匹配到的候选照片（「可能关联的图片」）
     - group_siblings：已关联照片的同组其他照片（标签特写+全景图连拍，
       强语义推荐，优先展示）
+    - rejected：被人工标记「无关联」的（默认不返回，前端按需单查）
     """
     c = con()
     try:
@@ -225,14 +240,95 @@ def api_product_candidates(code: str):
         c.close()
 
 
+@router.post('/api/products/{code}/candidates/reject')
+def api_reject_candidate(code: str, payload: dict):
+    """标记候选照片「与该产品无关联」（10-05 老板口径）。
+
+    标完这张照片不再出现在该产品的「可能关联的图片 / 同组待确认」里，
+    列表的「待确认」角标同步下降。**只影响这一个产品** —— 同一张照片
+    若是别的产品的候选，仍然照常出现（老板否的是「它不是 A 的」，
+    不是「它不属于任何产品」）。
+
+    人工关联时会自动清掉同对的否决记录，所以反悔了直接关联即可。
+    """
+    pids = [p for p in (payload.get('photo_ids') or []) if p]
+    if not pids:
+        raise HTTPException(400, '没指定要标记哪张照片')
+    c = con()
+    try:
+        p = c.execute('SELECT code_norm FROM products WHERE code_norm=? OR code=?',
+                      (code, code)).fetchone()
+        if not p:
+            raise HTTPException(404, '产品不存在')
+        cn = p['code_norm']
+        reason = (payload.get('reason') or '').strip() or None
+        by = (payload.get('by') or 'user').strip() or 'user'
+        n = 0
+        for pid in pids:
+            if store.reject_candidate(c, cn, pid, reason=reason, by=by):
+                n += 1
+        # 计数与详情同源：标记后角标必须立刻降，不能等 60s 缓存过期
+        store.invalidate_cand_cache()
+        return {'ok': True, 'code_norm': cn, 'marked': n,
+                'skipped': len(pids) - n}
+    finally:
+        c.close()
+
+
+@router.post('/api/products/{code}/candidates/unreject')
+def api_unreject_candidate(code: str, payload: dict):
+    """撤销「无关联」标记 —— 这张照片回到候选列表。"""
+    pids = [p for p in (payload.get('photo_ids') or []) if p]
+    if not pids:
+        raise HTTPException(400, '没指定要撤销哪张照片')
+    c = con()
+    try:
+        p = c.execute('SELECT code_norm FROM products WHERE code_norm=? OR code=?',
+                      (code, code)).fetchone()
+        if not p:
+            raise HTTPException(404, '产品不存在')
+        cn = p['code_norm']
+        n = 0
+        for pid in pids:
+            n += store.unreject_candidate(c, cn, pid)
+        store.invalidate_cand_cache()
+        return {'ok': True, 'code_norm': cn, 'unmarked': n}
+    finally:
+        c.close()
+
+
+@router.get('/api/products/{code}/candidates/rejected')
+def api_list_rejected(code: str):
+    """该产品被标记「无关联」的清单 —— 给老板一个反悔的入口。"""
+    c = con()
+    try:
+        p = c.execute('SELECT code_norm FROM products WHERE code_norm=? OR code=?',
+                      (code, code)).fetchone()
+        if not p:
+            raise HTTPException(404, '产品不存在')
+        items = store.cand_rejects(c, p['code_norm'])
+        for it in items:
+            it['thumb'] = '/thumb/%s' % it['photo_id']
+            it['full'] = '/img/%s' % it['photo_id']
+        return {'items': items, 'total': len(items)}
+    finally:
+        c.close()
+
+
 
 @router.post('/api/products/import')
 def api_import_checklist(file: UploadFile = File(...), replace: bool = Form(False),
-                         container_no: str = Form('')):
-    """上传 xls/xlsx 清单。字段规范校验在 store.validate_product 里。"""
+                         container_id: str = Form(''), container_no: str = Form('')):
+    """上传 xls/xlsx 清单。字段规范校验在 store.validate_product 里。
+
+    ⚠️ 2026-10-05 v3：container_id 必填（无柜不导）。container_no 只作兼容
+    兜底（旧链接/脚本），推荐显式传 id —— 「先建柜」是流程第一步。
+    """
     ext = os.path.splitext(file.filename or '')[1].lower()
     if ext not in ('.xls', '.xlsx'):
         raise HTTPException(400, '只支持 .xls / .xlsx（当前：%s）' % (ext or '无扩展名'))
+    if not (container_id or '').strip() and not (container_no or '').strip():
+        raise HTTPException(400, '请先选择柜（先到「柜」页新建或选一个柜）')
     dst_dir = os.path.join(UPLOAD_DIR, 'checklist')
     os.makedirs(dst_dir, exist_ok=True)
     dst = os.path.join(dst_dir, '%s_%s' % (uuid.uuid4().hex[:8], file.filename))
@@ -241,9 +337,10 @@ def api_import_checklist(file: UploadFile = File(...), replace: bool = Form(Fals
 
     c = con()
     try:
-        r = store.import_checklist_file(c, dst, batch_name=file.filename,
-                                         replace=replace,
-                                         container_no=container_no.strip() or None)
+        r = store.import_checklist_file(
+            c, dst, batch_name=file.filename, replace=replace,
+            container_id=(container_id or '').strip() or None,
+            container_no=(container_no or '').strip() or None)
         # 补关联：照片先于清单导入时，自动关联已经全部落空
         # （索引建自 products 表，导入顺序反了就一条也匹配不上，
         #   且照片 govern_state 已是 done，重跑治理扫不到它们）。
@@ -256,6 +353,8 @@ def api_import_checklist(file: UploadFile = File(...), replace: bool = Form(Fals
             # 关联可以之后单独重试。错误原样带回，前端要能看见。
             r['relink_error'] = str(e)[:200]
         return r
+    except store.ContainerError as e:
+        raise HTTPException(400, str(e))
     except Exception as e:  # noqa: BLE001
         raise HTTPException(500, '清单解析失败：%s' % e)
     finally:
