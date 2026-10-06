@@ -22,6 +22,57 @@ import argparse
 import json
 import math
 import os
+
+
+# ---------------- 模型目录：多路径探测（绝不能硬编码绝对路径）----------------
+# 🔴 2026-10-06 事故：这里原是 `ASSETS = r"D:\G-TickPicture\app\android\..."`，
+#    换一台电脑（尤其跑打包版）该路径不存在 → import 时 InferenceSession 直接抛
+#    FileNotFoundError → 治理里每张照片都 failed，且用户只看到"失败率很高"，
+#    看不到任何可操作线索。**开发机的绝对路径不能出现在任何产品代码里。**
+def _find_assets():
+    """按优先级找 PP-OCR 模型目录。返回第一个存在的；都不存在则给出可操作提示。
+
+    优先级（覆盖开发 / 打包 / 拷贝到任意位置三种形态）：
+      1. 环境变量 PL_OCR_ASSETS        —— 显式指定，最高优先
+      2. 打包版：<exe 同级>/ocr         —— build_portable.py 放的位置
+      3. 打包版：sys._MEIPASS/ocr      —— spec 的 datas 收进去的位置
+      4. 仓库内 app/android/.../assets/ppocr  —— 开发态（相对本文件上溯）
+      5. exe 同级 data/ocr             —— 用户手动放了模型的兜底
+    """
+    import sys
+    cands = []
+    env = (os.environ.get('PL_OCR_ASSETS') or '').strip()
+    if env:
+        cands.append(env)
+    frozen = bool(getattr(sys, 'frozen', False))
+    if frozen:
+        base = os.path.dirname(os.path.abspath(sys.executable))
+        cands.append(os.path.join(base, 'ocr'))
+        meipass = getattr(sys, '_MEIPASS', None)
+        if meipass:
+            cands.append(os.path.join(meipass, 'ocr'))
+        cands.append(os.path.join(base, 'data', 'ocr'))
+    here = os.path.dirname(os.path.abspath(__file__))          # <仓库根>/tools
+    cands.append(os.path.join(
+        os.path.dirname(here), 'app', 'android', 'app', 'src', 'main',
+        'assets', 'ppocr'))
+    cands.append(os.path.join(here, 'ppocr_assets'))           # 就近放一份的兜底
+
+    for d in cands:
+        if d and os.path.isfile(os.path.join(d, 'det.onnx')) \
+                and os.path.isfile(os.path.join(d, 'rec.onnx')) \
+                and os.path.isfile(os.path.join(d, 'keys.txt')):
+            return os.path.abspath(d)
+    raise FileNotFoundError(
+        '找不到 PP-OCR 模型（需要 det.onnx / rec.onnx / keys.txt 三个文件）。\n'
+        '已找过：\n  ' + '\n  '.join(cands) + '\n'
+        '解决办法（任选一个）：\n'
+        '  1) 把整个模型目录复制到产品库 exe 同级的 ocr\\ 目录下\n'
+        '  2) 设环境变量 PL_OCR_ASSETS 指向模型目录\n'
+        '  3) 不想用本地 OCR：在「预检照片库 → 治理」里不勾 OCR，只用视觉 API')
+
+
+ASSETS = _find_assets()
 import sys
 import time
 
@@ -30,7 +81,9 @@ import numpy as np
 import onnxruntime as ort
 
 # ---------------- 常量（与 OnnxPpOcrEngine.kt 逐项一致） ----------------
-ASSETS = r"D:\G-TickPicture\app\android\app\src\main\assets\ppocr"
+# ⚠️ ASSETS 已在上面的 _find_assets() 里定死（多路径探测）。
+#    这里**绝不能再写死绝对路径** —— 曾经两份并存，后一份把探测结果覆盖回去，
+#    换电脑照样 100% 失败（2026-10-06，G1c 断言抓到的）。
 DET_TARGET_PIXELS = 700_000
 BIN_THRESHOLD = 0.2
 BOX_THRESHOLD = 0.45

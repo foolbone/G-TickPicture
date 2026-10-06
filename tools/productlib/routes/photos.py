@@ -30,31 +30,51 @@ router = APIRouter()
 def api_import_folder(payload: dict):
     """从本机目录导入（900MB 的照片走这条路，不要走网页上传）。
 
-    body: {folder: 'D:/...', name: '批次名', container_no: '柜号'}
+    body: {folder: 'D:/...', name: '批次名', container_id: '柜 id（必填）'}
+
+    ⚠️ 2026-10-05 v3：container_id 必填（无柜不导）。闸门在后端 ——
+    前端拦得住误操作，拦不住脚本。
     """
+    # 先柜后目录：柜是流程第一步，别让用户去折腾路径（与 import-auto 同口径）
+    cid = (payload.get('container_id') or '').strip()
+    if not cid:
+        raise HTTPException(400, '请先选择柜（先到「柜」页新建或选一个柜）')
     folder = (payload.get('folder') or '').strip()
     if not folder or not os.path.isdir(folder):
         raise HTTPException(400, '目录不存在：%s' % folder)
     c = con()
     try:
         return store.add_photos(c, folder, batch_name=payload.get('name'),
-                                container_no=(payload.get('container_no') or '').strip() or None)
+                                container_id=cid)
+    except store.ContainerError as e:
+        raise HTTPException(400, str(e))
     finally:
         c.close()
 
 
 @router.post('/api/photos/import-standard')
 def api_import_standard(payload: dict):
-    """按标准采集格式导入：{柜号}/预检/{箱号}/照片.jpg
-    自动识别柜号和箱号，每个柜号创建一个批次。
-    body: {folder: 'D:/预检图片'}
+    """按标准采集格式导入：.../预检/{箱号}/照片.jpg + .../监装/
+
+    🔴 **柜号一律取 body 里的 container_id（界面上选的柜）**；目录名只当
+    "来源目录"用于批次命名与追溯，**绝不用于建柜或挂批次**（2026-10-06
+    老板定口径）。原来这个端点按目录名自动建柜，网页入口已改走
+    /import-auto，这里同步口径，避免脚本调用时又造出残缺柜。
+
+    body: {folder: 'D:/预检图片', container_id: '柜 id（必填）'}
     """
+    cid = (payload.get('container_id') or '').strip()
+    if not cid:
+        raise HTTPException(400, '请先选择柜 —— 照片要挂在柜下面'
+                                '（先到「柜」页新建或选一个柜）')
     folder = (payload.get('folder') or '').strip()
     if not folder or not os.path.isdir(folder):
         raise HTTPException(400, '目录不存在：%s' % folder)
     c = con()
     try:
-        return store.import_standard_folder(c, folder)
+        return store.import_standard_folder(c, folder, container_id=cid)
+    except store.ContainerError as e:
+        raise HTTPException(400, str(e))
     finally:
         c.close()
 
@@ -63,16 +83,26 @@ def api_import_standard(payload: dict):
 def api_import_auto(payload: dict):
     """自动识别格式导入 —— 老板只要选一个目录，不用判断该点哪个按钮。
 
-    先按标准采集格式 `{柜号}/预检/{箱号}/照片.jpg` 探测：
-      命中 → 走标准导入（每个柜号一个批次、记录箱号）
-      未命中 → 走普通目录导入（整目录一个批次，柜号用手填的或目录名）
+    先按标准采集格式 `.../预检/{箱号}/照片.jpg` 探测：
+      命中 → 走标准导入
+      未命中 → 走普通目录导入（整目录一个批次）
 
     ⚠️ 探测用 scan_standard_folder 而不是自己再写一份目录判断 ——
        格式规则只能有一个真源，写两份必然漂移。
 
-    body: {folder: 'D:/...', container_no: '柜号（仅普通格式时用）'}
+    🔴 **柜号一律取 container_id（界面上选的柜）**；目录名只当"来源目录"，
+    绝不用于建柜或挂批次（2026-10-06 老板定口径）。两种格式都必须先选柜。
+
+    body: {folder: 'D:/...', container_id: '柜 id（必填）'}
     返回统一结构：{mode: 'standard'|'plain', ...各模式自己的字段}
     """
+    # ⚠️ 顺序：**先查柜、再查目录**。柜是流程第一步（闸门），
+    #    目录不存在是次要问题。反过来的话用户看到"目录不存在"，
+    #    会去折腾路径，而真正该做的是先建柜。
+    cid = (payload.get('container_id') or '').strip()
+    if not cid:
+        raise HTTPException(400, '请先选择柜 —— 照片要挂在柜下面'
+                                '（先到「柜」页新建或选一个柜）')
     folder = (payload.get('folder') or '').strip()
     if not folder or not os.path.isdir(folder):
         raise HTTPException(400, '目录不存在：%s' % folder)
@@ -84,22 +114,25 @@ def api_import_auto(payload: dict):
         except Exception:  # noqa: BLE001
             probe = []
         if probe:
-            r = store.import_standard_folder(c, folder)
+            r = store.import_standard_folder(c, folder, container_id=cid)
             r['mode'] = 'standard'
             return r
-        r = store.add_photos(c, folder,
-                             container_no=(payload.get('container_no') or '').strip() or None)
+        r = store.add_photos(c, folder, container_id=cid)
         r['mode'] = 'plain'
         return r
+    except store.ContainerError as e:
+        raise HTTPException(400, str(e))
     finally:
         c.close()
 
 
 @router.post('/api/photos/upload')
 def api_upload(files: list[UploadFile] = File(...), name: str = Form(''),
-               container_no: str = Form('')):
+               container_id: str = Form('')):
     """网页批量上传。文件先落盘到 uploads/，再走与目录导入同一条扫描逻辑 ——
     MD5 去重、EXIF 时间、分组全部复用，不存在两套口径。"""
+    if not (container_id or '').strip():
+        raise HTTPException(400, '请先选择柜（先到「柜」页新建或选一个柜）')
     bid = uuid.uuid4().hex[:8]
     dst_dir = os.path.join(UPLOAD_DIR, bid)
     os.makedirs(dst_dir, exist_ok=True)
@@ -122,9 +155,11 @@ def api_upload(files: list[UploadFile] = File(...), name: str = Form(''),
     c = con()
     try:
         r = store.add_photos(c, dst_dir, batch_name=name or '网页上传 %s' % bid,
-                             container_no=container_no.strip() or None)
+                             container_id=container_id.strip())
         r['saved'] = saved
         return r
+    except store.ContainerError as e:
+        raise HTTPException(400, str(e))
     finally:
         c.close()
 
@@ -265,6 +300,39 @@ def api_set_photo_usage(pid: str, payload: dict):
         if n == 0:
             raise HTTPException(404, '照片不存在')
         return {'ok': True, 'usage': payload.get('usage', '') or None}
+    finally:
+        c.close()
+
+
+@router.post('/api/photos/supervision-tag')
+def api_set_supervision_tag(payload: dict):
+    """给监装照片打语义标签（空柜/柜侧/封条/锁门/卡车头/装柜过程/其他）。
+
+    body: {photo_ids: [...], tag: 'container_seal'}（空 tag = 清除标注）
+
+    ⚠️ 只写元数据，不碰像素 —— 方向矫正/缩放/裁剪是**报告生成**的事。
+    人工真要修图走标准图（standard_images），报告优先用标准图。
+    """
+    ids = payload.get('photo_ids') or ([payload['photo_id']] if payload.get('photo_id') else [])
+    c = con()
+    try:
+        n = store.set_supervision_tag(c, ids, payload.get('tag', ''),
+                                      by=payload.get('by', 'user'))
+        return {'ok': True, 'updated': n,
+                'tag': (payload.get('tag') or '').strip() or None}
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    finally:
+        c.close()
+
+
+@router.get('/api/photos/supervision-tags')
+def api_supervision_tags(batch: str = ''):
+    """监装标签字典 + 各标签计数（照片页/柜详情页的「待打标签 N」）。"""
+    c = con()
+    try:
+        return {'tags': schema.SUPERVISION_TAGS,
+                'counts': store.batch_supervision_tags(c, batch_id=batch or '')}
     finally:
         c.close()
 

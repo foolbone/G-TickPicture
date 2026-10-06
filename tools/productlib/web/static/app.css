@@ -436,6 +436,8 @@ td.code{font-family:ui-monospace,Consolas,monospace;font-size:12px}
 .rp-shot .pickbtn{width:100%;border:0;border-top:1px solid var(--line-2);
   background:var(--panel-2);color:var(--brand);font-size:11px;padding:5px 0;cursor:pointer}
 .rp-shot .pickbtn:hover{background:var(--brand-soft)}
+/* 采用中（多选）：一编码可多张，每张各自一个 ✓ 标记 */
+.rp-shot .pickbtn.mine{background:var(--brand-soft);color:var(--brand);font-weight:600}
 .rp-shot .rec-mark.mine{background:var(--brand-ink)}
 
 /* ── 标准图版本列表 ── */
@@ -575,3 +577,42 @@ td.code{font-family:ui-monospace,Consolas,monospace;font-size:12px}
 /* 候选/同组列表复选框对齐 */
 .cand-item input[type=checkbox]{flex-shrink:0;width:16px;height:16px;cursor:pointer}
 .cand-item .btn{flex-shrink:0}
+/* ════ 柜（v3）：柜况 4 图代表图网格 ════ */
+.condgrid{display:grid;grid-template-columns:1fr 1fr;gap:8px;max-width:520px}
+.condslot{position:relative;border:1px solid var(--line,#e2e8f0);border-radius:8px;overflow:hidden;
+  aspect-ratio:4/3;background:#f8fafc}
+.condslot img{width:100%;height:calc(100% - 22px);object-fit:cover;display:block}
+.condslot .cl{font-size:11px;padding:3px 6px;background:#fff;border-top:1px solid #eef2f7;color:#334155}
+.condslot.missing{display:flex;align-items:center;justify-content:center;text-align:center;padding:8px;
+  color:#94a3b8;font-size:12px;border-style:dashed}
+.condslot.missing .cl{background:none;border:none}
+
+/* ════ 报告中心：步骤条样式已废弃 —— v4.1 改用 .rtabs 选项卡（见上方通用样式）════ */
+
+
+/* ════ 标准产品库：手动上传的标准图（2026-10-06）════ */
+.pstd-block{border-color:#C9D2DE}
+.pstd-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(128px,1fr));
+  gap:8px;margin-top:6px}
+.pstd-cell{position:relative;border:1px solid var(--line-2,#E3E9F1);border-radius:8px;
+  overflow:hidden;background:#fff}
+.pstd-cell img{width:100%;height:92px;object-fit:cover;display:block;background:#F8FAFC}
+.pstd-cell .c1{font-size:11px;padding:4px 6px 0;color:#334155;
+  white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.pstd-cell .c2{font-size:10px;padding:0 6px 4px;white-space:nowrap;overflow:hidden;
+  text-overflow:ellipsis}
+.pstd-cell .x{position:absolute;top:4px;right:4px;width:20px;height:20px;
+  border:none;border-radius:50%;background:rgba(0,0,0,.55);color:#fff;
+  font-size:14px;line-height:1;cursor:pointer;padding:0}
+.pstd-cell .x:hover{background:#CC0000}
+
+/* ════ 治理失败诊断（2026-10-06）════ */
+#gErrBox{margin-top:8px;padding:8px 10px;border-radius:8px;
+  background:#FFF7ED;border:1px solid #FDBA74;font-size:12px}
+#gErrBox .gerr-h{font-weight:700;margin-bottom:5px}
+#gErrBox .gerr-h.err{color:#B91C1C}
+#gErrBox .gerr-h.warn{color:#B45309}
+#gErrBox .gerr-list{margin:0;padding-left:18px}
+#gErrBox .gerr-list li{margin:3px 0;color:#7C2D12}
+#gErrBox .gerr-act{margin:2px 0 6px;color:#9A3412;font-size:11px;
+  padding-left:2px;border-left:2px solid #FDBA74;padding-left:6px}

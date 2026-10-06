@@ -87,6 +87,29 @@ chk('6 筛选结果与选项标注同源（A 柜 3 件）',
     len(got) == 3 and cnt == 3 and a['products'] == len(got),
     {'选项': a['products'], '筛选': len(got), 'count': cnt})
 
+# 7 内部兜底柜号不得外泄到界面（10-06 老板在产品库下拉看到 _UNCATEGORIZED）
+from tools.productlib import schema  # noqa: E402
+chk('7 container_label 把内部值翻成「未分柜」',
+    schema.container_label('_UNCATEGORIZED') == '（未分柜）'
+    and schema.container_label('') == '（无柜号）'
+    and schema.container_label(None) == '（无柜号）'
+    and schema.container_label('EMCU9914616') == 'EMCU9914616',
+    schema.container_label('_UNCATEGORIZED'))
+_unc = store.create_container(con, schema.UNCATEGORIZED_NO)['id']
+batch('b_unc', '老批次(无柜号)', 'checklist', schema.UNCATEGORIZED_NO)
+bind('P_UNC', 'b_unc')          # 兜底柜下真的挂着产品（才会出现在下拉里）
+con.commit()
+_opts = store.product_containers(con)
+_unc_opt = [x for x in _opts if x['container_no'] == schema.UNCATEGORIZED_NO]
+chk('7b product_containers 的 label 不是内部值',
+    bool(_unc_opt) and _unc_opt[0]['label'] == '（未分柜）',
+    _unc_opt[0] if _unc_opt else '（没有该选项）')
+_row = store.list_products(con, limit=5)
+chk('7c 产品行的柜号列不含内部值',
+    all(schema.UNCATEGORIZED_NO not in (r.get('container_list') or '')
+        for r in _row),
+    [r.get('container_list') for r in _row][:3])
+
 con.close()
 print('PASS' if not FAILS else 'FAIL: ' + ' | '.join(FAILS))
 sys.exit(1 if FAILS else 0)

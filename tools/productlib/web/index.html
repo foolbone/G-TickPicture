@@ -13,11 +13,15 @@
   <div class="hrow">
     <div class="brand">集刻 · 产品库<small>历史预检照片复用</small></div>
     <nav>
+      <!-- 顺序按主流程：概览 → 建柜 → 标准产品库（上传标准图）→ 照片库 → 出报告。
+           「新产品确认」是异常分支（清单里有、库里没图的产品），放在报告中心之后，
+           正常作业的人不会天天点它。 -->
       <button data-tab="home" class="on">概览</button>
-      <button data-tab="batches">预检照片库</button>
-      <button data-tab="review">新产品确认</button>
+      <button data-tab="containers">柜</button>
       <button data-tab="products">标准产品库</button>
-      <button data-tab="report">预检照片检索</button>
+      <button data-tab="batches">预检照片库</button>
+      <button data-tab="report">报告中心</button>
+      <button data-tab="review">新产品确认</button>
       <button data-tab="set">设置</button>
     </nav>
     <div class="spacer"></div>
@@ -80,6 +84,50 @@
     </div>
   </section>
 
+  <!-- ════ 柜（流程主线第一步，2026-10-05 v3）════
+       流程：① 建柜 → ② 柜下导清单 → ③ 柜下导照片 → ④ 治理/打标 → ⑤ 按柜出报告。
+       柜在这里创建，导入表单里的柜下拉都从这份列表来 —— 选柜的动作先于导入。 -->
+  <section id="tab-containers">
+    <div class="panel">
+      <div class="phead"><h3>新建柜<span class="sub">柜号是全流程主线：清单、照片、报告都挂在柜下</span></h3></div>
+      <div class="row">
+        <input type="text" id="cNo" placeholder="柜号，如 EMCU9914616" style="min-width:220px">
+        <input type="text" id="cSeal" placeholder="封条号（可后补）" style="width:170px">
+        <input type="text" id="cClient" placeholder="客户（可后补）" style="width:150px">
+        <button class="btn" id="cCreate">创建柜</button>
+      </div>
+      <div class="faint" style="margin-top:6px" id="cHint">
+        柜号必须唯一（重复会被拒绝）。建完到柜详情里补封条号、到离柜时间、Inspector 等元数据 ——
+        这些都会进报告的 General Information 区块。
+      </div>
+    </div>
+
+    <div class="panel">
+      <div class="phead">
+        <h3>柜列表<span class="sub">行数 = 清单行快照；监装照片打标后才会进报告对应区块</span></h3>
+        <span class="spacer"></span>
+        <input type="text" id="cQ" placeholder="搜柜号 / 封条号" style="min-width:180px">
+        <button class="btn sm" id="cSearch">筛选</button>
+        <button class="btn ghost sm" id="cReload">刷新</button>
+      </div>
+      <div class="scroller" style="max-height:calc(100vh - 300px)">
+        <table>
+          <thead><tr>
+            <th style="width:190px">柜号</th><th style="width:150px">封条号</th>
+            <th style="width:130px">清单行（未核对）</th><th style="width:110px">照片</th>
+            <th style="width:120px">监装/柜况图</th><th style="width:200px">操作</th>
+          </tr></thead>
+          <tbody id="cBody"></tbody>
+        </table>
+        <div class="empty" id="cEmpty" style="display:none">
+          <div class="ec">🚢</div>
+          <div class="et">还没有柜</div>
+          <div class="es">先建柜，再往柜下导清单和照片 —— 上面第一块就是</div>
+        </div>
+      </div>
+    </div>
+  </section>
+
   <!-- ════ 标准产品库：全宽表格 + 点行弹出大抽屉详情 ════
        左右分栏（表格窄）和上下堆叠（要滚来滚去）都不是最优 ——
        表格保持全宽看列表、翻页、搜索；详情用 94vw 大抽屉盖上来，
@@ -89,7 +137,9 @@
       <div class="phead">
         <h3>产品清单</h3>
         <span class="spacer"></span>
-        <input type="text" id="pImportContainer" placeholder="导入柜号" style="width:120px" title="导入清单时指定柜号（批次号），与照片批次统一">
+        <select id="pImportContainerSel" class="ctnSel" style="width:150px" title="清单导入到哪个柜（无柜不导）">
+          <option value="">选择柜…</option>
+        </select>
         <button class="btn sm" id="pImport">导入清单</button>
         <button class="btn ghost sm" id="pTmpl" title="下载货品清单导入模板">模板</button>
         <button class="btn ghost sm" id="pRelink" title="把已拍照但还没关联上的货品，用当前产品清单重新匹配一次。<br>照片先于清单导入时自动关联会落空，用这个补回来。<br>不重跑识别、不调多模态，只用已存的识别结果重新匹配。">补关联</button>
@@ -147,14 +197,20 @@
         <input type="text" id="fFolder" placeholder="本机照片目录，如 D:/G-TickPicture/doc/PIDU9352234"
                style="flex:1;min-width:280px">
         <button class="btn ghost sm" id="fPickDir" style="margin-left:6px">选择目录</button>
-        <input type="text" id="fContainer" placeholder="柜号（可选，如 PCIU9352234）" style="width:200px" title="柜号即批次号，与产品清单的柜号统一。标准采集格式会自动从目录名识别柜号，这里填的只在普通目录导入时生效">
+        <select id="fContainerSel" class="ctnSel" style="width:200px" title="普通目录导入必须先选柜；标准采集格式（目录名即柜号）会自动识别柜号">
+          <option value="">选择柜…</option>
+        </select>
         <button class="btn" id="fImport">导入</button>
         <input type="file" id="fFiles" multiple accept="image/*" hidden>
         <button class="btn ghost" id="fPick">选择文件（可多选）</button>
       </div>
       <div class="faint" style="margin-top:6px" id="fPickInfo">
-        自动识别两种格式：① 标准采集格式 <code>{柜号}/预检/{箱号}/照片.jpg</code> → 每个柜号一个批次，自动记录柜号与箱号；
-        ② 普通照片目录 → 整目录一个批次。都会做 MD5 去重、按 EXIF 时间排序分组（45 秒间隔 / 每组上限 12 张）。
+        先在右侧<b>选择柜</b>（必填），照片一律挂到所选柜。自动识别两种格式：
+        ① 标准采集格式 <code>.../预检/{箱号}/照片.jpg</code> → 记录箱号，按照片目录分批次；
+        ② 普通照片目录 → 整目录一个批次。
+        两者都会做 MD5 去重、按 EXIF 时间排序分组。
+        <br><b>柜号一律以这里选的柜为准</b>，照片目录叫什么名字不影响归属
+        （程序不会拿目录名当柜号，也不会自动建柜）。
       </div>
     </div>
 
@@ -188,6 +244,8 @@
       </div>
       <div class="bar"><i id="gBar"></i></div>
       <div class="faint" id="gText">加载中…</div>
+      <!-- 失败诊断（2026-10-06）：治理失败时按原因分组 + 每类给下一步动作 -->
+      <div id="gErrBox" style="display:none"></div>
       </div>
     </div>
 
@@ -271,25 +329,52 @@
     </div><!-- /rt-dc -->
   </section>
 
-  <!-- ════ 预检照片检索 ════ -->
+  <!-- ════ 报告中心（v4.1）：三步选项卡 ① 选柜 ② 取材 ③ 生成与历史 ════
+       老板第二轮拍板（10-05）：原来的四步竖向铺开把页面拉得很长，
+       ③生成 与 ④已生成 合并成一步，三步改成**选项卡** —— 一次只显示一步，
+       每步徽章常显状态（行数 / 命中 / 份数），页面不再长。 -->
   <section id="tab-report">
+   <div class="rtabs" id="lrTabs">
+     <div class="rt on" data-lr="1">① 选柜 <span class="n" id="lrN1">—</span></div>
+     <div class="rt" data-lr="2">② 取材 <span class="n" id="lrN2">未检索</span></div>
+     <div class="rt" data-lr="3">③ 生成与历史 <span class="n" id="lrN3">—</span></div>
+   </div>
+
+   <!-- ① 选柜与就绪度 -->
+   <div id="lr-p1" class="lrstep">
+   <div class="panel" id="lrPanel">
+    <div class="phead">
+      <h3>选柜与就绪度<span class="sub">报告按柜出 —— 先选柜，再核对还差什么</span></h3>
+      <span class="spacer"></span>
+      <button class="btn ghost sm" id="lrPreview">检查就绪度</button>
+      <button class="btn ghost sm" id="lrNext2" title="去②取材：按货品编码找照片">下一步：取材 →</button>
+    </div>
+    <div class="row">
+      <select id="lrContainer" class="ctnSel" style="min-width:240px"><option value="">选择柜…</option></select>
+      <span class="faint" id="lrHint">选柜后点「检查就绪度」：会列出清单行数、未核对行、核对照与柜况图的缺口。</span>
+    </div>
+    <div id="lrPreviewBox" style="margin-top:8px"></div>
+   </div>
+   </div>
+
+   <!-- ② 取材（原「预检照片检索」：检索只是报告取材的一个环节。
+        v4.2：柜跟随①（删掉第二个柜下拉）· 编码可搜索 · 采用状态摆在明面） -->
+   <div id="lr-p2" class="lrstep" style="display:none">
    <div class="split2">
     <!-- 左：配置常驻 -->
     <div class="col-l">
     <div class="panel">
       <div class="phead">
-        <h3>货品清单<span class="sub">粘贴编码、上传清单表，或按柜号加载已导入的清单</span></h3>
+        <h3>货品清单<span class="sub">默认载入①所选柜的清单编码，也可粘贴 / 从清单表提取</span></h3>
         <span class="spacer"></span>
         <span class="tag" id="rpCodeCount">0 个编码</span>
       </div>
       <div class="row" style="margin-bottom:8px">
-        <select id="rpChecklistBatch" style="min-width:240px" title="按柜号选择已导入的产品清单，一键加载全部编码">
-          <option value="">按柜号加载清单…</option>
-        </select>
-        <button class="btn ghost sm" id="rpLoadBatch">加载</button>
+        <input type="text" id="rpCodeQ" placeholder="在已载入编码里搜索" style="flex:1;min-width:160px">
+        <button class="btn ghost sm" id="rpReloadCodes" title="重新从①的柜载入清单编码（会清掉当前编码池）">载入该柜清单编码</button>
       </div>
-      <!-- 宽度撑满 + 高度固定，与上方 select 行、下方按钮行左右对齐 -->
-      <textarea id="rpText" rows="6" placeholder="粘贴编码，每行一个，如：&#10;103011013388A&#10;103011013389B"></textarea>
+      <!-- 宽度撑满 + 高度固定，与上方行、下方按钮行左右对齐 -->
+      <textarea id="rpText" rows="5" placeholder="粘贴编码，每行一个，如：&#10;103011013388A&#10;103011013389B"></textarea>
       <div class="row" style="margin-top:8px">
         <button class="btn sm" id="rpParse">解析文本</button>
         <button class="btn ghost sm" id="rpImport">从清单表提取</button>
@@ -298,17 +383,18 @@
         <button class="btn ghost sm" id="rpClear">清空</button>
       </div>
       <div class="rp-codes-wrap">
-        <div class="rp-codes" id="rpCodes"><div class="empty sm"><div class="ec">📋</div><div class="et">还没有编码</div><div class="es">粘贴后点「解析文本」，或从清单表提取</div></div></div>
+        <div class="rp-codes" id="rpCodes"><div class="empty sm"><div class="ec">📋</div><div class="et">还没有编码</div><div class="es">回到①选柜后点「载入该柜清单编码」</div></div></div>
       </div>
+      <div class="row" id="rpPickTip" style="margin-top:8px"></div>
     </div>
 
     <div class="panel">
       <div class="phead">
-        <h3>检索范围<span class="sub">不勾选批次 = 全库检索</span></h3>
+        <h3>检索范围<span class="sub">只管「显示哪些照片」，不影响报告用图</span></h3>
         <span class="spacer"></span>
         <button class="btn ghost sm" id="rpBatchAll">全选</button>
         <button class="btn ghost sm" id="rpBatchNone">清空</button>
-        <button class="btn sm" id="rpBatchLatest" title="只选最新导入的批次">只选最新</button>
+        <button class="btn sm" id="rpBatchLatest" title="只查最新导入的批次">只选最新</button>
       </div>
       <div class="row" style="margin-bottom:8px">
         <label class="faint"><input type="checkbox" id="rpStdOnly" title="只返回做过标准图的照片"> 只看标准图</label>
@@ -317,8 +403,9 @@
       <div class="rp-batches" id="rpBatches"><span class="faint">加载批次中…</span></div>
       <div class="row" style="margin-top:12px">
         <button class="btn" id="rpGo">开始检索</button>
+        <button class="btn ghost sm" id="lrNext3" title="去③生成：用②标记「采用」的照片出报告">下一步：生成 →</button>
       </div>
-      <div class="faint" style="margin-top:6px" id="rpHint">检索同时给每张照片打建议标签与理由：标准图 / 最新 / 高清 / 近标准图，并标出建议采用的一张。</div>
+      <div class="faint" style="margin-top:6px" id="rpHint">检索给每张照片打建议标签与理由：标准图 / 最新 / 高清 / 近标准图，并标出建议采用的一张。</div>
     </div>
     </div><!-- /col-l -->
 
@@ -332,7 +419,7 @@
     </div>
 
     <div class="panel" id="rpExportPanel" style="display:none">
-      <div class="phead"><h3>导出检索素材包<span class="sub">{序号}_{编码}/ 子文件夹 + report_index.csv + report.html</span></h3></div>
+      <div class="phead"><h3>另存素材包<span class="sub">同一次取材的另一种出口：{序号}_{编码}/ 子文件夹 + report_index.csv + report.html</span></h3></div>
       <div class="row">
         <input type="text" id="rpDir" placeholder="导出目录，如 D:\检索素材_0927" style="flex:1;min-width:280px">
         <button class="btn ghost sm" id="rpPickDir" style="margin-left:6px">选择目录</button>
@@ -351,7 +438,51 @@
     </div>
     </div><!-- /col-r -->
    </div><!-- /split2 -->
+   </div><!-- /lr-p2 -->
+
+   <!-- ③ 生成 + 已生成报告（合并：生成完就在下面看到，不用切页） -->
+   <div id="lr-p3" class="lrstep" style="display:none">
+   <div class="panel">
+    <div class="phead">
+      <h3>生成装柜报告<span class="sub">Packing list + Quantity check + 柜况/卡车照片</span></h3>
+      <span class="spacer"></span>
+      <label class="faint" title="样例报告的 Quantity check 是从清单尾部往回排的；默认对齐样例"><input type="checkbox" id="lrReverse" checked> ⑥倒序（对齐样例）</label>
+      <label class="faint" title="②里标记「采用」的照片会作为区块⑥的用图；取消勾选则按每件货自动取一张"><input type="checkbox" id="lrUsePicks" checked> ⑥用取材选中的照片</label>
+      <span class="faint">画质</span>
+      <select id="lrLong" style="width:130px">
+        <option value="1200" selected>1200px（推荐）</option>
+        <option value="1600">1600px（更清晰）</option>
+      </select>
+      <button class="btn" id="lrGen">生成 docx</button>
+    </div>
+    <div class="row">
+      <span class="faint" id="lrMsg"></span>
+    </div>
+    <div id="lrResult" style="margin-top:8px"></div>
+   </div>
+
+   <div class="panel">
+    <div class="phead">
+      <h3>已生成报告<span class="sub">报告是资产 —— 上一版可以直接再下载，不用重跑</span></h3>
+      <span class="spacer"></span>
+      <span class="faint" id="rpFilesTotal"></span>
+      <button class="btn ghost sm" id="rpFilesReload">刷新</button>
+    </div>
+    <div class="scroller" style="max-height:320px">
+      <table>
+        <thead><tr><th>报告文件</th><th style="width:110px">大小</th>
+          <th style="width:150px">生成时间</th><th style="width:150px">操作</th></tr></thead>
+        <tbody id="rpFilesBody"></tbody>
+      </table>
+      <div class="empty sm" id="rpFilesEmpty" style="display:none">
+        <div class="ec">📄</div><div class="et">还没有生成过报告</div>
+        <div class="es">上面选好选项点「生成 docx」，生成完就会出现在这里</div>
+      </div>
+    </div>
+   </div>
+   </div><!-- /lr-p3 -->
   </section>
+
 
   <!-- ════ 设置 ════ -->
   <section id="tab-set">
@@ -460,6 +591,20 @@
       <div class="eb"><button class="btn sm" id="bEmptyImport">去导入照片</button></div>
     </div>
   </div>
+</div>
+
+<!-- 柜详情抽屉：元数据 + 批次 + 柜况代表图 + 出报告（v3 聚合面板） -->
+<div id="ctMask"></div>
+<div id="ctDrawer" class="bdrawer" style="width:760px">
+  <div class="bdh">
+    <b id="ctTitle">柜</b>
+    <span class="faint" id="ctSub"></span>
+    <span class="spacer"></span>
+    <button class="btn sm" id="ctReport">出报告</button>
+    <button class="btn ghost sm" id="ctReload">刷新</button>
+    <button class="btn ghost sm" id="ctClose">关闭</button>
+  </div>
+  <div class="bdb" id="ctBody"></div>
 </div>
 
 <div id="busy"><div class="t" id="busyT">处理中…</div><div class="bar indet"><i></i></div><div class="d" id="busyD"></div></div>

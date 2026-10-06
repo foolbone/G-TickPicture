@@ -1,0 +1,256 @@
+// containers.js —— 柜（流程主线第一步，2026-10-05 v3）
+//
+// 柜页职责：① 建柜 → 详情面板里补元数据 / 核对清单 / 看批次 → ⑤ 出报告。
+// 柜详情是聚合面板（元数据 / 清单行核对 / 照片批次 / 柜况代表图），
+// 数据来自 GET /api/containers/{cid} —— 报告页吃同一份数据，数字不会漂。
+import { $, $$, api, post, esc, toast, emptyHtml, go, onTab, onEscape, fmtTaken } from './core.js';
+
+const UNC = '_UNCATEGORIZED';
+const COND_LABELS = {
+  empty_container: '空柜（Empty container）',
+  container_side: '柜侧（Container No.）',
+  container_seal: '封条（Seal No.）',
+  container_lock: '锁门（Locked door）',
+};
+
+/* ── 柜下拉：导入表单 / 清单导入 / 报告页共用一份列表 ──
+   三处 select 各记各的已选值（localStorage），刷新后不丢。 */
+export async function loadContainerOptions(){
+  let items = [];
+  try{ items = (await api('/api/containers')).items || []; }catch(e){ return items; }
+  const opts = items.map(c=>{
+    const label = c.container_no===UNC ? '（未分柜）' : c.container_no;
+    const n = c.checklist_rows ? (' · '+c.checklist_rows+' 行') : '';
+    return '<option value="'+esc(c.id)+'">'+esc(label)+n+'</option>';
+  }).join('');
+  $$('.ctnSel').forEach(sel=>{
+    const cur = sel.value;
+    sel.innerHTML = '<option value="">'+(sel.dataset.emptyLabel || '选择柜…')+'</option>' + opts;
+    const saved = localStorage.getItem('ctn:'+sel.id);
+    // ⚠️ 空值必须显式排除：第一个 option 的 value 就是 ''，用 some(===cur) 判
+    //    "还在列表里" 时，cur='' 永远命中 → 记忆值永远不恢复（10-05 实测：
+    //    刷新后柜下拉全空，害得采用标记也读不回来）。
+    const inList = v => !!v && [].some.call(sel.options, o=>o.value===v);
+    const want = inList(cur) ? cur : (inList(saved) ? saved : '');
+    sel.value = want;
+    // ⚠️ 必须用 addEventListener，**不能**用 `sel.onchange =`：
+    //    这个函数会给所有 .ctnSel 挂处理器，而 #lrContainer 上还有报告中心
+    //    自己的 onchange（选柜后要联动②取材）。赋值写法会互相覆盖 ——
+    //    实测「选柜后②不自动载入编码」就是这个坑（10-05 浏览器验收抓到）。
+    sel.addEventListener('change', ()=>{
+      try{ localStorage.setItem('ctn:'+sel.id, sel.value); }catch(e){}
+    });
+  });
+  return items;
+}
+
+/* ── 柜列表 ── */
+async function loadContainers(q){
+  let d;
+  try{ d = await api('/api/containers'+(q? '?q='+encodeURIComponent(q) : '')); }
+  catch(e){ $('#cBody').innerHTML = ''; return; }
+  const items = d.items || [];
+  $('#cEmpty').style.display = items.length? 'none':'block';
+  $('#cBody').innerHTML = items.map(c=>{
+    const isUnc = c.container_no === UNC;
+    const no = isUnc ? '<span class="faint">（未分柜）</span>' : esc(c.container_no);
+    const ops = '<button class="btn sm" data-c-open="'+c.id+'">详情</button> '+
+      '<button class="btn ghost sm" data-c-report="'+c.id+'"'+(isUnc?' disabled title="未分柜不能出报告"':'')+'>出报告</button>';
+    return '<tr'+(isUnc? ' style="opacity:.62"':'')+'>'+
+      '<td><b>'+no+'</b>'+(isUnc? '<div class="faint">老数据还没归柜，点详情补挂</div>':'')+
+        '<div class="faint">'+esc(c.client_name||'')+'</div></td>'+
+      '<td class="faint">'+esc(c.seal_no||'—')+'</td>'+
+      '<td>'+(c.checklist_rows || 0)+
+        (c.row_unchecked? ' <span class="tag warn">未核对 '+c.row_unchecked+'</span>'
+                        : (c.checklist_rows? ' <span class="tag ok">已核对</span>':''))+
+        '</td>'+
+      '<td>'+(c.photos||0)+' <span class="faint">/ 监装 '+(c.supervision||0)+'</span></td>'+
+      '<td class="faint">'+(c.photo_batches||0)+' 批照片 · '+(c.checklist_batches||0)+' 批清单</td>'+
+      '<td>'+ops+'</td>'+
+    '</tr>';
+  }).join('');
+  $$('#cBody [data-c-open]').forEach(b=>b.onclick=()=>openContainer(b.dataset.cOpen));
+  $$('#cBody [data-c-report]').forEach(b=>b.onclick=()=>{
+    localStorage.setItem('lrCid', b.dataset.cReport);
+    loadContainerOptions().then(()=>go('report'));
+  });
+}
+
+$('#cSearch').onclick = ()=>loadContainers($('#cQ').value.trim());
+$('#cQ').addEventListener('keydown', e=>{ if(e.key==='Enter') loadContainers($('#cQ').value.trim()); });
+$('#cReload').onclick = ()=>{ loadContainers($('#cQ').value.trim()); loadContainerOptions(); };
+
+/* ── 建柜 ── */
+$('#cCreate').onclick = async ()=>{
+  const no = $('#cNo').value.trim();
+  if(!no) return toast('柜号不能为空','err');
+  try{
+    const c = await post('/api/containers', {container_no: no,
+      seal_no: $('#cSeal').value.trim() || null,
+      client_name: $('#cClient').value.trim() || null});
+    toast('柜已创建：'+c.container_no+'（'+c.id+'）','ok');
+    $('#cNo').value = ''; $('#cSeal').value = ''; $('#cClient').value = '';
+    loadContainers($('#cQ').value.trim());
+    loadContainerOptions();
+    openContainer(c.id);
+  }catch(e){ toast('创建失败：'+e.message,'err'); }
+};
+
+/* ── 柜详情抽屉 ── */
+let _ctCur = null;
+function openContainer(cid){ $('#ctDrawer').classList.add('on'); $('#ctMask').classList.add('on'); _loadDetail(cid); }
+function closeContainer(){ $('#ctDrawer').classList.remove('on'); $('#ctMask').classList.remove('on'); }
+$('#ctClose').onclick = closeContainer;
+$('#ctMask').onclick = closeContainer;
+$('#ctReload').onclick = ()=>_ctCur && _loadDetail(_ctCur);
+$('#ctReport').onclick = ()=>{
+  if(!_ctCur) return;
+  localStorage.setItem('lrCid', _ctCur);
+  loadContainerOptions().then(()=>{ closeContainer(); go('report'); });
+};
+onEscape(()=>{ if($('#ctDrawer').classList.contains('on')){ closeContainer(); return true; } }, 15);
+
+async function _loadDetail(cid){
+  let d;
+  try{ d = await api('/api/containers/'+cid); }
+  catch(e){ return toast('读取柜详情失败：'+e.message,'err'); }
+  _ctCur = cid;
+  const isUnc = d.is_uncategorized;
+  $('#ctTitle').textContent = isUnc ? '（未分柜）' : d.container_no;
+  $('#ctSub').textContent = [d.seal_no? ('封条 '+d.seal_no) : '', d.client_name||'']
+    .filter(Boolean).join(' · ');
+
+  const ps = d.photo_stats || {};
+  const st = d.supervision_tags || {};
+  const cond = d.condition_photos || {};
+  const nCond = Object.values(cond).filter(Boolean).length;
+
+  /* 元数据表单：改完显式保存（清单页的规矩：离开不自动猜） */
+  const metaRow = (k, label, ph, type)=>{
+    return '<div class="kv"><span class="k">'+label+'</span>'+
+      '<input type="'+(type||'text')+'" id="ctF_'+k+'" value="'+esc(d[k]||'')+'" placeholder="'+esc(ph||'')+'" style="flex:1;min-width:120px"></div>';
+  };
+  let html = '<div class="dsec"><h4>柜信息（进报告 General Information）</h4>'+
+    metaRow('seal_no','封条号','Seal No.') + metaRow('arrival_at','到柜时间','2026-09-27 09:12') +
+    metaRow('departure_at','离柜时间','2026-09-27 18:40') + metaRow('inspector','Inspector','') +
+    metaRow('location','Location','') + metaRow('product_name','Product','') +
+    metaRow('client_name','Client','') +
+    '<div class="kv"><span class="k">REMARKS</span><textarea id="ctF_remark" rows="2" style="flex:1">'+esc(d.remark||'')+'</textarea></div>'+
+    '<div class="row" style="margin-top:6px"><button class="btn sm" id="ctSave">保存柜信息</button>'+
+    '<span class="faint" id="ctSaveMsg"></span></div></div>';
+
+  /* 概览数字（与报告页同源：row_total / row_unchecked 来自 container_detail） */
+  html += '<div class="dsec"><h4>就绪度</h4>'+
+    '<div class="row" style="gap:8px;flex-wrap:wrap">'+
+    '<span class="tag '+(d.row_total? '':'')+'">清单行 '+d.row_total+'</span>'+
+    (d.row_unchecked? '<span class="tag warn">未核对 '+d.row_unchecked+'</span>'
+                     : (d.row_total? '<span class="tag ok">清单已核对</span>':'<span class="tag warn">还没导清单</span>'))+
+    '<span class="tag">预检照片 '+(ps['预检']||0)+' · 监装照片 '+(ps['监装']||0)+'</span>'+
+    '<span class="tag '+(nCond===4?'ok':'warn')+'">柜况图 '+nCond+'/4</span>'+
+    (st['truck_head']? '<span class="tag ok">卡车头 1</span>' : '<span class="tag warn">缺卡车头</span>')+
+    '</div></div>';
+
+  /* 柜况 4 图代表图（每类最新一张；报告④直接用这些） */
+  html += '<div class="dsec"><h4>柜况代表图<span class="faint">（每类取最新一张，在照片详情里给监装照打标签即可换）</span></h4>'+
+    '<div class="condgrid">'+ Object.keys(COND_LABELS).map(tag=>{
+      const p = cond[tag];
+      return '<div class="condslot'+(p? '':' missing')+'" data-tag="'+tag+'">'+
+        (p? '<img loading="lazy" src="/thumb/'+p.id+'"><div class="cl">'+esc(COND_LABELS[tag])+'</div>'
+           : '<div class="cl">'+esc(COND_LABELS[tag])+'<br><span class="faint">未打标</span></div>')+
+      '</div>';
+    }).join('') + '</div>'+
+    '<div class="faint" style="margin-top:6px">打标入口：照片库 → 监装照片详情 → 「监装细分」。</div></div>';
+
+  /* 批次（清单批次可展开核对行；照片批次跳照片库） */
+  html += '<div class="dsec"><h4>批次（' + d.batches.length + '）</h4>';
+  if(!d.batches.length){
+    html += '<div class="faint">这个柜还没有任何批次 —— 去「预检照片库」导照片，或「标准产品库」导清单（记得选柜）。</div>';
+  }else{
+    html += '<table><thead><tr><th>批次</th><th style="width:80px">类型</th>'+
+      '<th style="width:90px">数量</th><th style="width:140px">时间</th><th style="width:120px">操作</th></tr></thead><tbody>';
+    for(const b of d.batches){
+      const kind = b.kind==='checklist' ? '清单' : '照片';
+      const n = b.kind==='checklist' ? (b.rows + ' 行') : (b.stats.uniq + '/' + b.stats.total);
+      html += '<tr><td>'+esc(b.name||b.id)+'<div class="faint">'+b.id+'</div></td>'+
+        '<td><span class="tag">'+kind+'</span></td>'+
+        '<td>'+n+'</td>'+
+        '<td class="faint">'+(b.created_at||'').replace('T',' ').slice(0,16)+'</td>'+
+        '<td>'+(b.kind==='checklist'
+          ? '<button class="btn ghost sm" data-ct-rows="'+b.id+'">核对清单</button>'
+          : '<button class="btn ghost sm" data-ct-view="'+b.id+'">看照片</button>')+
+        '</td></tr>'+
+        '<tr id="ctRows_'+b.id+'" style="display:none"><td colspan="5" id="ctRowsBox_'+b.id+'"></td></tr>';
+    }
+    html += '</tbody></table>';
+  }
+  html += '</div>';
+  $('#ctBody').innerHTML = html;
+
+  $('#ctSave').onclick = async ()=>{
+    const fields = {};
+    for(const k of ['seal_no','arrival_at','departure_at','inspector',
+                    'location','product_name','client_name','remark']){
+      fields[k] = ($('#ctF_'+k)||{}).value?.trim?.() ?? null;
+    }
+    try{
+      await api('/api/containers/'+cid, {method:'PUT', headers:{'Content-Type':'application/json'},
+        body: JSON.stringify(fields)});
+      $('#ctSaveMsg').textContent = '已保存';
+      setTimeout(()=>{ const m=$('#ctSaveMsg'); if(m) m.textContent=''; }, 1500);
+      loadContainers($('#cQ').value.trim());
+    }catch(e){ $('#ctSaveMsg').textContent = '保存失败：'+e.message; }
+  };
+  $$('#ctBody [data-ct-view]').forEach(b=>b.onclick=()=>{
+    $('#fBatch').value = b.dataset.ctView;
+    closeContainer();
+    go('batches');
+  });
+  $$('#ctBody [data-ct-rows]').forEach(b=>b.onclick=()=>_toggleRows(b.dataset.ctRows, d));
+}
+
+/* ── 清单行核对（行快照直接展开；核对结论显式保存） ── */
+async function _toggleRows(bid, d){
+  const tr = $('#ctRows_'+bid);
+  if(tr.style.display !== 'none'){ tr.style.display = 'none'; return; }
+  tr.style.display = '';
+  const box = $('#ctRowsBox_'+bid);
+  box.innerHTML = '<span class="faint">读取行快照…</span>';
+  try{
+    const r = await api('/api/containers/'+d.id+'/checklist?batch='+encodeURIComponent(bid));
+    const rows = r.items || [];
+    if(!rows.length){ box.innerHTML = '<span class="faint">这个批次没有行快照（旧清单导入，重导一次即可生成）</span>'; return; }
+    box.innerHTML = '<div class="scroller" style="max-height:420px;margin:4px 0"><table><thead><tr>'+
+      '<th style="width:44px">#</th><th style="width:150px">编码</th><th>品名</th>'+
+      '<th style="width:110px">箱号</th><th style="width:60px">Order</th>'+
+      '<th style="width:70px">Loading</th><th style="width:90px">核对</th></tr></thead><tbody>'+
+      rows.map(x=>{
+        const cur = (x.check_result!=null && x.check_result!=='') ? x.check_result
+                  : (x.check_import!=null && x.check_import!=='') ? x.check_import+' <span class="faint">(清单)</span>' : '';
+        return '<tr><td class="faint">'+x.seq+'</td><td>'+esc(x.code)+'</td>'+
+          '<td>'+esc(x.name||'')+'</td><td class="faint">'+esc(x.package_no||'')+'</td>'+
+          '<td>'+esc(x.order_qty||'')+'</td><td>'+esc(x.loading_qty||'')+'</td>'+
+          '<td><input class="crChk" data-b="'+x.batch_id+'" data-s="'+x.seq+'" value="'+esc(x.check_result||'')+'" '+
+          'placeholder="PASS/FAIL" style="width:70px" title="当前：'+esc(String(x.check_result||'')||'未核对')+'"></td></tr>';
+      }).join('') + '</tbody></table></div>'+
+      '<div class="row"><button class="btn sm" id="crSave_'+bid+'">保存核对结论</button>'+
+      '<span class="faint">空的 = 未核对，报告里留空（清单预填的 PASS 只作显示，不算我们核对过）</span></div>';
+    $('#crSave_'+bid).onclick = async ()=>{
+      const inputs = $$('#ctRowsBox_'+bid+' .crChk').filter(i=>i.dataset.b===bid);
+      let n = 0, err = '';
+      for(const i of inputs){
+        try{
+          await post('/api/checklist/rows/check', {batch_id: i.dataset.b, seq: +i.dataset.s,
+            check_result: i.value.trim()});
+          n++;
+        }catch(e){ err = e.message; break; }
+      }
+      if(err) toast('保存到第 '+n+' 项失败：'+err,'err');
+      else toast('已保存 '+n+' 行核对结论','ok');
+      _loadDetail(d.id);
+    };
+  }catch(e){ box.innerHTML = '<span class="faint">读取失败：'+esc(e.message)+'</span>'; }
+}
+
+onTab('containers', ()=>{ loadContainers($('#cQ').value.trim()); loadContainerOptions(); });
+
+export { loadContainers, openContainer, closeContainer };

@@ -316,8 +316,29 @@ CODE_HEADER_HINTS = [
 ]
 NAME_HEADER_HINTS = ['description', 'desc', 'name', '品名', '名称', '描述', '货名']
 SPEC_HEADER_HINTS = ['spec', 'specification', '规格', '型号规格', 'modelo']
-QTY_HEADER_HINTS = ['qty', 'quantity', '数量', 'pcs']
-CONTAINER_HEADER_HINTS = ['carton', 'container', '箱号', '箱', 'pallet', '托盘']
+# ⚠️ 2026-10-05 拆成三个（装柜报告要 Order / Loading 两列 + 核对结果列）。
+#
+# 为什么必须拆：真实清单表头是
+#   `Order Qty | Loading Qty | Quantity Check result`
+# 旧版只有一个 `QTY_HEADER_HINTS = ['qty','quantity','数量','pcs']`，
+# 归一化后 `orderqty` / `loadingqty` / `quantitycheckresult` 都**包含** `qty`
+# —— 单列识别会三花一取（谁分最高算谁），Loading Qty 与核对结果直接丢。
+# 现在精确词在前拿到满分，通用词只兜底。
+ORDER_QTY_HEADER_HINTS = ['orderqty', 'orderquantity', 'order']
+LOADING_QTY_HEADER_HINTS = ['loadingqty', 'loadingquantity', 'loading', 'loadedqty']
+CHECK_RESULT_HEADER_HINTS = [
+    'quantitycheckresult', 'checkresult', 'quantitycheck', 'check',
+    '核对结果', '数量核对', '检验结果', '核对',
+]
+QTY_HEADER_HINTS = ['qty', 'quantity', '数量', 'pcs']   # 兼容旧调用方（兜底归 order）
+CONTAINER_HEADER_HINTS = [
+    # ⚠️ 2026-10-05 补 'package*'：真实装柜清单的箱数列叫 **Package Number**
+    # （归一化后 `packagenumber`），不含 carton/container/箱 任何一个子串 ——
+    # 旧 hints 全部漏掉，装柜报告的 Packing list 第三列会是空的。
+    # 报告样例里那一列形如 Cage-M239 / Pallet-M56 / CENTER-M51。
+    'packageno', 'packagenumber', 'package', 'packagesno',
+    'carton', 'cartonno', 'container', '箱号', '包装箱', '箱', 'pallet', '托盘',
+]
 
 
 def _norm_header(s):
@@ -408,11 +429,17 @@ def parse_checklist(path, verbose=True):
     """从清单文件里抽出货品条目。
 
     返回 (items, meta)：
-      items = [{code, name, spec, qty, container, seq}]
+      items = [{code, name, spec, qty, container, seq,
+                order_qty, loading_qty, check_result, package_no}]
       meta  = {file, sheet, header_row, col_map, raw_rows, note_rows}
 
     表头行自动定位：在前 15 行里找「编码列 + 至少一个其它列」同时命中的行。
     这是必要的 —— 实测清单表头在第 0 行，但报关单在前 11 行（前面全是抬头）。
+
+    ⚠️ 2026-10-05 扩列：Order Qty / Loading Qty / Quantity Check result。
+    装柜报告的 Packing list 区块要这三列（与客户清单表头一字不差）。
+    每列的 hints 独立打分，**同一列不许被两个字段认领** ——
+    `orderqty` 与 `loadingqty` 都含 `qty` 子串，不做互斥会出现两列都取到同一列。
     """
     sheets = _read_sheet_rows(path)
     best = None
@@ -422,6 +449,7 @@ def parse_checklist(path, verbose=True):
         for hi in range(scan):
             row = rows[hi]
             cidx = nidx = sidx = qidx = kcidx = -1
+            oqidx = lqidx = cridx = -1
             for j, cell in enumerate(row):
                 h = _norm_header(_cell(cell))
                 if not h:
@@ -435,27 +463,49 @@ def parse_checklist(path, verbose=True):
                 s = _score_header(h, SPEC_HEADER_HINTS)
                 if s > 0 and (sidx < 0 or s > _score_header(_norm_header(_cell(row[sidx])), SPEC_HEADER_HINTS)):
                     sidx = j
+                # Order / Loading / Check 三列：先各自打分，再统一做互斥分配
+                s = _score_header(h, ORDER_QTY_HEADER_HINTS)
+                if s > 0 and (oqidx < 0 or s > _score_header(
+                        _norm_header(_cell(row[oqidx])), ORDER_QTY_HEADER_HINTS)):
+                    oqidx = j
+                s = _score_header(h, LOADING_QTY_HEADER_HINTS)
+                if s > 0 and (lqidx < 0 or s > _score_header(
+                        _norm_header(_cell(row[lqidx])), LOADING_QTY_HEADER_HINTS)):
+                    lqidx = j
+                s = _score_header(h, CHECK_RESULT_HEADER_HINTS)
+                if s > 0 and (cridx < 0 or s > _score_header(
+                        _norm_header(_cell(row[cridx])), CHECK_RESULT_HEADER_HINTS)):
+                    cridx = j
                 s = _score_header(h, QTY_HEADER_HINTS)
                 if s > 0 and (qidx < 0 or s > _score_header(_norm_header(_cell(row[qidx])), QTY_HEADER_HINTS)):
                     qidx = j
                 s = _score_header(h, CONTAINER_HEADER_HINTS)
                 if s > 0 and (kcidx < 0 or s > _score_header(_norm_header(_cell(row[kcidx])), CONTAINER_HEADER_HINTS)):
                     kcidx = j
+            # 互斥分配：Order → Loading → Check → 通用 qty（已被占用的列跳过）
+            oqidx, lqidx, cridx, qidx = _dedupe_qty_cols(
+                oqidx, lqidx, cridx, qidx, row)
             if cidx < 0:
                 continue
             # 至少要两个列名命中，避免把数据行误判成表头
-            hits = sum(1 for x in (cidx, nidx, sidx, qidx, kcidx) if x >= 0)
+            hits = sum(1 for x in (cidx, nidx, sidx, qidx, oqidx, lqidx, cridx, kcidx) if x >= 0)
             if hits < 2:
                 continue
-            cand = (hits, sheet_name, hi, cidx, nidx, sidx, qidx, kcidx)
+            cand = (hits, sheet_name, hi, cidx, nidx, sidx, qidx, kcidx,
+                    oqidx, lqidx, cridx)
             if best is None or cand[0] > best[0]:
                 best = cand
 
     if best is None:
         raise ValueError('在 %s 里找不到清单表头（需要至少一个编码列名 + 一个其它列名）' % path)
 
-    _, sheet_name, hi, cidx, nidx, sidx, qidx, kcidx = best
+    _, sheet_name, hi, cidx, nidx, sidx, qidx, kcidx, oqidx, lqidx, cridx = best
     rows = dict(sheets)[sheet_name]
+
+    def cell_at(row_cells, idx):
+        if idx is None or idx < 0 or idx >= len(row_cells):
+            return ''
+        return row_cells[idx]
 
     items = []
     note_rows = 0
@@ -483,20 +533,30 @@ def parse_checklist(path, verbose=True):
             note_rows += 1
             continue
 
-        container = cells[kcidx] if 0 <= kcidx < len(cells) else ''
+        container = cell_at(cells, kcidx)
         if container:
             carried_container = container   # 向下填充：合并单元格视觉 → 稀疏填写
-        name = cells[nidx] if 0 <= nidx < len(cells) else ''
-        spec = cells[sidx] if 0 <= sidx < len(cells) else ''
-        qty = cells[qidx] if 0 <= qidx < len(cells) else ''
+        name = cell_at(cells, nidx)
+        spec = cell_at(cells, sidx)
+        qty = cell_at(cells, qidx)
+        # Order / Loading / 核对结果：三列都存**文本照抄**。
+        # 真实清单里同一列出现过 `12` / `12.0` / "12 PCS" —— 强转数字会丢信息，
+        # 而报告的 Packing list 区块要的就是原样。TOTAL 在报告生成时求和。
+        order_qty = cell_at(cells, oqidx)
+        loading_qty = cell_at(cells, lqidx)
+        check_result = cell_at(cells, cridx)
 
         items.append({
             'code': raw_code,
             'code_norm': ncode,
             'name': name,
             'spec': spec,
-            'qty': qty,
+            'qty': qty or order_qty,   # 兼容：只有一列 qty 时两个字段都指向它
+            'order_qty': order_qty or qty,
+            'loading_qty': loading_qty,
+            'check_result': check_result,
             'container': carried_container,
+            'package_no': carried_container,
             'seq': len(items) + 1,
         })
 
@@ -504,11 +564,40 @@ def parse_checklist(path, verbose=True):
         'file': os.path.basename(path),
         'sheet': sheet_name,
         'header_row': hi,
-        'col_map': {'code': cidx, 'name': nidx, 'spec': sidx, 'qty': qidx, 'container': kcidx},
+        'col_map': {'code': cidx, 'name': nidx, 'spec': sidx, 'qty': qidx,
+                    'container': kcidx, 'order_qty': oqidx,
+                    'loading_qty': lqidx, 'check_result': cridx},
         'raw_rows': len(rows) - hi - 1,
         'note_rows': note_rows,
     }
     return items, meta
+
+
+def _dedupe_qty_cols(oqidx, lqidx, cridx, qidx, header_row):
+    """数量类列互斥分配：Order → Loading → Check → 通用 qty。
+
+    为什么需要：归一化表头后 `orderqty` / `loadingqty` / `quantitycheckresult`
+    都**包含** `qty` 子串，各自打分时都会命中通用 hints，于是三四个字段
+    可能全认出同一列 —— 报告的 Loading Qty 会照抄 Order Qty 的值，
+    而且这种错在数据上看不出来（两列数值常常相同）。
+
+    规则：按业务优先级从高到低占列，已被占用的列对后面的字段不可见。
+    """
+    taken = set()
+
+    def claim(idx):
+        if idx is None or idx < 0 or idx in taken:
+            return -1
+        taken.add(idx)
+        return idx
+
+    oqidx = claim(oqidx)
+    lqidx = claim(lqidx)
+    cridx = claim(cridx)
+    qidx = claim(qidx)
+    # 通用 qty 列被更高优先级的字段占了 → 回退：order 取 loading/check/qty 里
+    # 还没被占的那一列都不能乱认，宁可留空（报告里那一格空着，比填错好）
+    return oqidx, lqidx, cridx, qidx
 
 
 def merge_items(items):

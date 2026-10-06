@@ -158,8 +158,54 @@ async function pollGovern(){
       }else{
         toast('治理完成：'+s.result.done+' 张，自动关联 '+s.result.linked+' 条','ok');
       }
+      // 🔴 有失败时必须说清「为什么失败、怎么���」——只报「失败 N 张」等于
+      //    把排查成本全推给用户（2026-10-06：换电脑治理失败率高但无从下手）。
+      showGovErrors(s.result);
     }
   }
+}
+
+/* 失败诊断面板：按原因归类计数 + 给出每类的下一步动作。 */
+function showGovErrors(r){
+  const box = $('#gErrBox');
+  if(!box) return;
+  const errs = r.errors || [];
+  if(!r.failed){ box.style.display='none'; return; }
+  if(!errs.length){
+    box.style.display = 'block';
+    box.innerHTML = '<div class="gerr-h warn">失败 '+r.failed+' 张（没有拿到失败原因，'
+      + '可能是进程被强制关闭）</div>';
+    return;
+  }
+  const ACT = {
+    '视觉模型不可用（去「设置」配 API）':
+      '去「设置 → 多模态识别」填 API 地址 / Key / 模型名，保存后点「重试失败」。',
+    'OCR 模型加载失败（检查 ocr 目录）':
+      '确认程序目录下有 ocr\\ 文件夹，里面有 det.onnx / rec.onnx / keys.txt 三个文件。',
+    '文件/模型缺失（照片路径或 ocr 目录）':
+      '照片是「原地引用」的 —— 换电脑后原路径失效了。请把照片拷到本机后，重新导入该照片批次。',
+    '图片读不出（文件损坏或格式不支持）':
+      '这些图打不开或格式怪（HEIC/RAW 之类）。转成 jpg 再导入。',
+    '网络/接口超时（视觉 API 不通）':
+      '视觉模型接口不通：检查网络/Key 余额/模型名是否正确。不需要视觉模型就取消「使用多模态」勾选。',
+    '数据库被另一个产品库进程占用':
+      '多半是同时开了两个产品库（绿色包 + 源码版，或浏览器开着旧窗口）。'
+      + '关掉多余的那个黑窗口，重新跑一次即可。'
+      + '治理本身不会造成这个 —— 它每处理一张就提交一次，锁的时间极短。',
+  };
+  box.style.display = 'block';
+  box.innerHTML = '<div class="gerr-h err">失败 '+r.failed+' 张，按原因分：</div>'+
+    '<ul class="gerr-list">'+errs.map(e=>{
+      const act = ACT[e.kind] || '';
+      return '<li><b>'+esc(e.kind.replace(/^其它：/,''))+'</b> × '+e.count+
+        (act? '<div class="gerr-act">→ '+esc(act)+'</div>' : '')+'</li>';
+    }).join('')+'</ul>'+
+    (r.vision_on===false
+      ? '<div class="gerr-act">提示：当前<b>未启用</b>视觉模型 —— 手写码/模糊件读不出来就是这个原因。</div>'
+      : '')+
+    (r.ocr_on===false
+      ? '<div class="gerr-act">提示：当前<b>未勾选</b>本地 OCR —— 标识卡上的编码读不出来就是这个原因。</div>'
+      : '');
 }
 
 /* ── 预检批次表 ── */

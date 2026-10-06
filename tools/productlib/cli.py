@@ -17,10 +17,14 @@ import json
 import os
 import sys
 
-ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-sys.path.insert(0, ROOT)
+_BOOTSTRAP_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(
+    os.path.abspath(__file__))))
+if _BOOTSTRAP_ROOT not in sys.path:
+    sys.path.insert(0, _BOOTSTRAP_ROOT)
 
-from tools.productlib import pipeline, store, vision  # noqa: E402
+from tools.productlib import paths, pipeline, store, vision  # noqa: E402
+
+ROOT = paths.app_root()
 
 
 def _con():

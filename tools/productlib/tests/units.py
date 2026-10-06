@@ -33,7 +33,9 @@ make_img(os.path.join(imgdir, 'b1.jpg'), (900, 1200), seed=1)
 
 con = store.connect(db)
 
-n = store.add_photos(con, imgdir, batch_name='测试批次')
+# v3：无柜不导 —— 导入必须先建柜（闸门在后端）
+_c = store.create_container(con, 'TEST0000001')
+n = store.add_photos(con, imgdir, batch_name='测试批次', container_id=_c['id'])
 assert n['added'] == 2 and n['batch_id'], n
 store.upsert_products(con, [{'code': '103011013388A', 'name': '阀门A', 'spec': 'DN50'}])
 rows = con.execute('SELECT id, file FROM photos ORDER BY file').fetchall()

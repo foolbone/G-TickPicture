@@ -85,6 +85,97 @@ PHOTO_USAGES = {
     '预检': '仓库货品预检（产品本体/标签/外包装）',
 }
 
+# ── 监装照片的语义细分（2026-10-05 v3，装柜报告需要）─────────────
+#
+# 为什么是「人工标注」而不是治理自动分类：治理判的是「这张图里有什么」
+# （装箱单/标签/产品/场景），而这里判的是「这张图在报告的哪个版位」
+# —— 同一张空柜照片在治理眼里就是 scene，没有任何码也没有产品信息，
+# 自动分类器只会把它丢进 unknown。**版位语义只能由人给。**
+#
+# 与 photo_usage 的分工：photo_usage 是粗粒度（预检/监装，管交付分组），
+# supervision_tag 是细粒度（监装内部的 7 种角色，只服务报告区块④⑦）。
+SUPERVISION_TAGS = {
+    'empty_container': '空柜（装货前的空柜状态）',
+    'container_side': '柜侧（柜体外侧面）',
+    'container_seal': '封条（封条号特写）',
+    'container_lock': '锁门（锁具特写）',
+    'truck_head': '卡车头 / 车牌',
+    'loading_process': '装柜过程（正在装箱）',
+    'other': '其他监装照（无法归类）',
+}
+
+# 报告区块④的 4 个柜况槽位（顺序即报告里的呈现顺序）
+CONTAINER_CONDITION_TAGS = ('empty_container', 'container_side',
+                            'container_seal', 'container_lock')
+
+# 报告区块⑦ Truck picture 收哪些
+TRUCK_PICTURE_TAGS = ('truck_head', 'loading_process', 'other')
+
+# 未分柜兜底柜的柜号（迁移用，UI 显示为「未分柜」）
+UNCATEGORIZED_NO = '_UNCATEGORIZED'
+UNCATEGORIZED_LABEL = '（未分柜）'      # 界面上唯一说法
+
+
+# 手动上传的标准图在 standard_images.src_photo_id 里存的哨兵值。
+# ⚠️ 这不是 photo_id，任何拿它去 join photos 的地方都会串（已在
+# store.standard_for_photo 里按 origin='crop' 过滤）。
+UPLOAD_SENTINEL = '_UPLOADED_'
+
+
+def container_label(container_no, empty='（无柜号）'):
+    """柜号 → 显示文案（**界面唯一口径**）。
+
+    `_UNCATEGORIZED` 是迁移时给"柜号为空的老批次"落的兜底柜号，是**内部值**，
+    漏到界面上像 bug（10-06 老板在产品库柜号下拉里看到 `_UNCATEGORIZED（524 件）`）。
+    所有展示柜号的地方（产品库下拉 / 表格柜号列 / 柜页 / 报告页）都走这里，
+    别再各写各的 if。
+
+    ⚠️ 两个分支含义不同，别混：空 = 「（无柜号）」（连柜都没挂），
+    内部兜底值 = 「（未分柜）」（挂着兜底柜，等归位）。
+    """
+    s = (container_no or '').strip()
+    if not s:
+        return empty
+    if s == UNCATEGORIZED_NO:
+        return UNCATEGORIZED_LABEL
+    return s
+
+
+# ── 数量列的解析口径（报告 TOTAL 行 / 页面汇总共用同一份）─────────
+#
+# 清单里同一个数量列出现过 `12` / `12.0` / "12 PCS" 三种写法，
+# 落库存文本照抄（保真），求和时才转数字。转不出来的**返回 None**
+# 而不是当 0 —— 当 0 会让 TOTAL 少算而不自知，比报错更坏。
+import re as _re
+_NUM_RE = _re.compile(r'-?\d+(?:\.\d+)?')
+
+
+def to_number(text):
+    """'12' / '12.0' / '12 PCS' / '1,200' → 12.0；解析不出返回 None。"""
+    if text is None:
+        return None
+    s = str(text).replace(',', '').strip()
+    if not s:
+        return None
+    m = _NUM_RE.search(s)
+    if not m:
+        return None
+    try:
+        return float(m.group(0))
+    except ValueError:
+        return None
+
+
+def fmt_int(v):
+    """浮点 → 整数文本（12.0 → '12'，12.5 → '12.5'）。"""
+    if v is None:
+        return ''
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return str(v)
+    return str(int(round(f))) if abs(f - round(f)) < 1e-6 else ('%g' % f)
+
 # ── 关联来源 ────────────────────────────────────────────────────────
 
 LINK_SOURCES = {
@@ -145,6 +236,35 @@ CREATE TABLE IF NOT EXISTS products (
 
 CREATE INDEX IF NOT EXISTS idx_products_name ON products(name);
 
+-- 柜（一等实体，2026-10-05 v3）
+--
+-- 为什么把柜从 batches 的一个可空文本列提成独立表：
+--   一个柜有**清单批次 + 照片批次多个**，柜级字段（封条号 / 到离柜时间 /
+--   Inspector / Location / REMARKS）放批次上就得回答"写哪个批次"——
+--   多份就必然漂移。柜是一等实体，批次挂柜。
+--
+-- 流程闸门：导入 API（清单 / 照片目录 / 自动探测 / 上传）强制 container_id，
+-- 缺失一律 400「请先选择柜」。老数据里 container_no 为空的批次挂
+-- _UNCATEGORIZED 兜底柜（UI 显示「未分柜」），补柜号后可改挂。
+--
+-- 柜况 4 图（空柜/柜侧/封条/锁门）**不存这里**：它们是照片，
+-- 语义由 photos.supervision_tag 表达，每类取一张代表图即可 ——
+-- 再建槽位表等于给同一件事造第二个真相源。
+CREATE TABLE IF NOT EXISTS containers (
+    id            TEXT PRIMARY KEY,
+    container_no  TEXT NOT NULL UNIQUE,   -- 柜号（ISO 6346，如 EMCU9914616）
+    seal_no       TEXT,                   -- 封条号（报告区块④）
+    arrival_at    TEXT,                   -- 到柜时间
+    departure_at  TEXT,                   -- 离柜时间
+    inspector     TEXT,                   -- Inspector（报告区块②）
+    location      TEXT,                   -- Inspection Location（报告区块②）
+    product_name  TEXT,                   -- Product Name（报告区块②）
+    client_name   TEXT,                   -- Client Name（报告区块②）
+    remark        TEXT,                   -- REMARKS（报告区块③）
+    created_at    TEXT NOT NULL,
+    updated_at    TEXT NOT NULL
+);
+
 -- 导入批次：清单导入 / 照片上传 共用
 CREATE TABLE IF NOT EXISTS batches (
     id          TEXT PRIMARY KEY,
@@ -153,8 +273,17 @@ CREATE TABLE IF NOT EXISTS batches (
     container_no TEXT,                  -- 柜号（批次号），照片与清单共用同一柜号关联
     note        TEXT,
     item_count  INTEGER DEFAULT 0,
-    created_at  TEXT NOT NULL
+    created_at  TEXT NOT NULL,
+    -- 2026-10-05 v3：柜是一等实体，批次挂柜。
+    -- container_no 降级为**冗余只读列**（读兼容老代码），唯一真相源是 containers。
+    -- 导入 API 强制传 container_id —— 无柜不导。
+    container_id TEXT REFERENCES containers(id)
 );
+
+-- ⚠️ idx_batches_ctn **不在这里建**：它依赖 container_id 列，而
+-- CREATE TABLE IF NOT EXISTS 对老库不生效（老库 batches 没这列），
+-- 建索引会报 `no such column: container_id` 把整个库锁死。
+-- 索引统一在 store._migrate 里「先补列、后建索引」。
 
 -- 采集图片库
 CREATE TABLE IF NOT EXISTS photos (
@@ -192,12 +321,21 @@ CREATE TABLE IF NOT EXISTS photos (
     -- 用于筛选和统计，不影响治理逻辑。
     photo_usage   TEXT,
     -- 箱号：标准采集格式 {柜号}/预检/{箱号}/照片.jpg 中自动提取的箱号
-    carton_no     TEXT
+    carton_no     TEXT,
+    -- 监装照片的语义细分（2026-10-05 v3，装柜报告需要）。
+    -- 只有 photo_usage='监装' 时有意义；NULL = 未细分（报告里按 other 处理）。
+    -- 柜况 4 图 = tag 的 4 个取值（empty/container_side/container_seal/container_lock）
+    -- 各自取一张代表图；Truck picture 区块取 truck_head/loading_process/other。
+    -- ⚠️ 刻意**不在治理阶段改任何像素**（方向/缩放/裁剪都是报告生成的事），
+    --    人工修图走 standard_images（标准资产），原图永远只读。
+    supervision_tag TEXT
 );
 
 CREATE INDEX IF NOT EXISTS idx_photos_state ON photos(govern_state);
 CREATE INDEX IF NOT EXISTS idx_photos_kind ON photos(photo_kind);
 CREATE INDEX IF NOT EXISTS idx_photos_batch ON photos(batch_id);
+-- ⚠️ idx_photos_suptag 同理：老库 photos 没有 supervision_tag 列，
+-- 索引在 store._migrate 里建（先补列后建索引）。
 
 -- OCR token（原始识别结果，与关联结论分离）
 CREATE TABLE IF NOT EXISTS ocr_tokens (
@@ -246,6 +384,33 @@ CREATE TABLE IF NOT EXISTS discover_ignore (
     created_at  TEXT NOT NULL
 );
 
+-- 人工判定的「无关联」：老板查看候选照片后确认它**不属于这个产品**。
+--
+-- 为什么必须落库（10-05）：候选是**算出来的**（读码/同组），每次刷新都会
+-- 重算 —— 只在前端隐藏的话，刷新一次它就回来了，等于没标记。
+--
+-- 为什么粒度是 (code_norm, photo_id) 而不是单 photo_id：
+-- 一张照片可能同时是 A、B 两个产品的候选（它上面读出了两个码）。
+-- 老板说「它不是 A 的」不能顺带把 B 的候选也一起抹掉 ——
+-- 那样会替他做决定，而这个决定的范围他没授权。
+--
+-- 与 links 的关系：一对 (code_norm, photo_id) 要么被关联、要么被否决、
+-- 要么待确认，三态互斥。人工关联时会自动清掉同对的否决记录
+-- （老板改主意了就该能关联回来，不能让旧否决卡住他）。
+CREATE TABLE IF NOT EXISTS cand_reject (
+    code_norm   TEXT NOT NULL,
+    photo_id    TEXT NOT NULL,
+    -- 否决理由（可选）：'not_photo_of_product' 看得出是「这不是该产品的照片」，
+    -- 'wrong_code_read' 是「读码读错了」。留空也允许，但有理由时
+    -- 以后排查「为什么这批照片候选这么少」会轻松很多。
+    reason      TEXT,
+    created_at  TEXT NOT NULL,
+    created_by  TEXT,
+    PRIMARY KEY (code_norm, photo_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_candrej_photo ON cand_reject(photo_id);
+
 -- 产品 ↔ 清单批次 多对多关联：同一个产品编码可能出现在多个柜号的清单里。
 -- products.source_batch 只记录首次导入来源，详细的"在哪些柜号出现过"存在这里。
 CREATE TABLE IF NOT EXISTS product_batch (
@@ -259,6 +424,13 @@ CREATE INDEX IF NOT EXISTS idx_pb_code ON product_batch(code_norm);
 
 -- 标准图：照片经人工裁剪/编辑后形成的标准格式资产（场景 4 的"标准格式"载体）
 -- 导出标准库时：该照片有标准图 → 用标准图；没有 → 回退原图。CSV 记录图源可追溯。
+--
+-- ⚠️ origin 区分来源（2026-10-06 老板要求「手动上传照片作为标准图」）：
+--   'crop'   = 从库内照片裁剪/编辑而来，src_photo_id 指向真实照片
+--   'upload' = 用户直接上传的文件，与库内照片无关
+--   src_photo_id 对 upload 存哨兵值 UPLOAD_SENTINEL（表约束是 NOT NULL，
+--   改约束要重建表，代价远大于收益；所有查询必须按 origin 过滤，
+--   绝不能拿哨兵值去 join photos）。
 CREATE TABLE IF NOT EXISTS standard_images (
     id            TEXT PRIMARY KEY,
     code_norm     TEXT NOT NULL,
@@ -268,9 +440,46 @@ CREATE TABLE IF NOT EXISTS standard_images (
     width         INTEGER,
     height        INTEGER,
     created_at    TEXT NOT NULL,
-    created_by    TEXT
+    created_by    TEXT,
+    origin        TEXT,               -- crop / upload；老行为 NULL，按 crop 解读
+    orig_name     TEXT                -- 上传时的原始文件名（crop 为 NULL）
 );
 
 CREATE INDEX IF NOT EXISTS idx_std_code ON standard_images(code_norm);
 CREATE INDEX IF NOT EXISTS idx_std_photo ON standard_images(src_photo_id);
+
+-- ═══════════════════════════════════════════════════════════════════
+-- 清单行快照（2026-10-05 v3，装柜报告的数据源）
+--
+-- 为什么必须单独存：products 是**归一化编码唯一**的合并视图
+-- （同 code 多行 → 一条，qty 累加），而报告的 Packing list 要按
+-- 清单**原行**出 —— 样例报告里 `216070000001` 是连着 3 行的 3 件货。
+-- 合并模型给不出这个行数，报告的数量也就会和清单对不上。
+--
+-- 数量列存**文本照抄**（清单里有 `12` / `12.0` / "12 PCS" 三种写法，
+-- 强转数字会丢信息）；TOTAL 行在报告生成时求和。
+--
+-- check_import 是**清单里客户预填的**核对结果 —— 照抄进报告（那是客户的
+-- 数据，不是我们下的结论）；check_result 是人工核对结论，NULL = 未核对
+-- （沿用 check_import）。两列都空 → 报告该格留空，绝不填 PASS。
+CREATE TABLE IF NOT EXISTS checklist_rows (
+    batch_id     TEXT NOT NULL,        -- 清单批次（batches.id, kind='checklist'）
+    seq          INTEGER NOT NULL,     -- 清单内行序（同码多行各自占一 seq）
+    code         TEXT NOT NULL,        -- 原始编码（照抄，不归一化）
+    code_norm    TEXT NOT NULL,        -- 归一化编码（与 products/links 同一口径）
+    name         TEXT,                 -- DESCRIPTION
+    spec         TEXT,
+    package_no   TEXT,                 -- Package Number（向下填充后的箱号）
+    order_qty    TEXT,                 -- Order Qty（文本照抄）
+    loading_qty  TEXT,                 -- Loading Qty（文本照抄）
+    check_import TEXT,                 -- 清单预填的 Quantity Check result
+    check_result TEXT,                 -- 人工核对结论；NULL = 沿用 check_import
+    taken_at     TEXT,                 -- 核对时间（留痕）
+    taken_by     TEXT,
+    created_at   TEXT NOT NULL,        -- 导入时间
+    PRIMARY KEY (batch_id, seq)
+);
+
+CREATE INDEX IF NOT EXISTS idx_clrows_norm ON checklist_rows(code_norm);
+CREATE INDEX IF NOT EXISTS idx_clrows_batch ON checklist_rows(batch_id);
 """

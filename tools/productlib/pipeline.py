@@ -233,13 +233,22 @@ def apply_auto_links(con, photo_id, hits, threshold=None):
     ⚠️ 只有 ≥ threshold 的才自动写。低于阈值的一律不写 ——
     **宁可留给人工，也不自动建一条可能错的关联**。
     一条错关联比"没有关联"更危险：召回时它会被当成证据用出去。
+
+    ⚠️ 人工标记「无关联」的 (产品, 照片) 对直接跳过（10-05）。
+    老板在候选区看过并确认「这张不是这个产品的」之后，**任何**自动
+    路径都不许再把它建回来 —— 包括清单重导后的 relink（那会重跑
+    replay_hits，命中的是同一批 token，标记会被无声吞掉）。
+    人的判断优先于机器的判断；否则「标记无关联」只是个装饰。
     """
     threshold = threshold or schema.AUTO_LINK_THRESHOLD
+    rej = store.rejected_pairs(con)
     written = 0
     for code, score, mode, evidence in hits:
         if score < threshold:
             continue
         cn = BL.normalize(code)
+        if (cn, photo_id) in rej:
+            continue
         source = 'auto_vision' if mode.startswith('VISION') or evidence.startswith('VISION') \
             else 'auto_ocr'
         store.link(con, cn, photo_id, source, confidence=score,
@@ -457,6 +466,32 @@ def semantic_candidates(con, desc, limit=8):
 # 批量跑
 # ═══════════════════════════════════════════════════════════════════
 
+def _err_kind(msg):
+    """把异常消息归类 —— 治理失败诊断的第一层。
+
+    目的是让「失败 800 张」变成「模型没配 800 张」。分类按**可行动性**：
+    每类都对应一个用户能做的动作（配模型 / 补模型文件 / 照片路径失效 / 换图片）。
+    """
+    m = (msg or '').lower()
+    if 'vision' in m or 'api_key' in m or 'visionunavailable' in m:
+        return '视觉模型不可用（去「设置」配 API）'
+    if 'onnx' in m or 'model' in m or 'providers' in m or 'graph' in m:
+        return 'OCR 模型加载失败（检查 ocr 目录）'
+    if 'no such file' in m or 'filenotfound' in m or 'cannot find' in m \
+            or '找不到' in m or 'asssets' in m:
+        return '文件/模型缺失（照片路径或 ocr 目录）'
+    if 'decode' in m or 'image' in m or 'pil' in m or 'truncated' in m:
+        return '图片读不出（文件损坏或格式不支持）'
+    if 'timeout' in m or 'timed out' in m or 'connection' in m:
+        return '网络/接口超时（视觉 API 不通）'
+    if 'database is locked' in m or 'database table is locked' in m:
+        # 2026-10-06 实测：治理**自己不会**造成锁（每张都 commit 短事务）。
+        # 真实成因几乎都是**同时开着第二个产品库进程**（绿色包 + 源码版，
+        # 或两个浏览器窗口各开了一个服务），两边抢同一个 .db。
+        return '数据库被另一个产品库进程占用'
+    return '其它：' + (msg or '')[:60]
+
+
 def govern_all(con, limit=None, use_vision=True, use_ocr=True, progress=None,
                reset=False, batch_id=None, retry_failed=False):
     """对 pending 照片跑治理 + 自动关联。
@@ -513,6 +548,11 @@ def govern_all(con, limit=None, use_vision=True, use_ocr=True, progress=None,
     t0 = time.time()
     done = ok = failed = skipped = linked = 0
     hits_cache = 0
+    # 🔴 失败原因分布（2026-10-06）：只有 failed 计数，用户看到「失败 800 张」
+    #    完全无从下手。同一类原因会成片重复（模型没配、文件不在、编码没读出），
+    #    归类计数 + 抽样本 = 一眼看出是哪一类坏了、坏多少。
+    err_kinds = {}          # 归类 -> 次数
+    err_samples = []        # 归类 -> 第一条的原始信息（含文件名）
     for i, ph in enumerate(rows, 1):
         try:
             con.execute("UPDATE photos SET govern_state='running' WHERE id=?", (ph['id'],))
@@ -529,8 +569,13 @@ def govern_all(con, limit=None, use_vision=True, use_ocr=True, progress=None,
                 linked += apply_auto_links(con, ph['id'], out.get('hits', []))
             ok += 1
         except Exception as e:  # noqa: BLE001
-            store.set_govern(con, ph['id'], 'failed', error=str(e)[:200])
+            msg = str(e)[:200]
+            store.set_govern(con, ph['id'], 'failed', error=msg)
             failed += 1
+            k = _err_kind(msg)
+            err_kinds[k] = err_kinds.get(k, 0) + 1
+            if len(err_samples) < 8 or err_samples and err_samples[-1][0] != k:
+                err_samples.append([k, ph['file'], msg[:120]])
         done += 1
         con.commit()
         if done % 25 == 0:
@@ -548,6 +593,12 @@ def govern_all(con, limit=None, use_vision=True, use_ocr=True, progress=None,
         'skipped': skipped, 'linked': linked, 'cleared_auto': cleared,
         'ocr_from_cache': hits_cache, 'ocr_cache_size': cached_n,
         'seconds': round(time.time() - t0, 1),
+        # 失败诊断（2026-10-06）：不给它就只能对着「失败 N 张」干瞪眼
+        'errors': [{'kind': k, 'count': n}
+                   for k, n in sorted(err_kinds.items(), key=lambda x: -x[1])][:8],
+        'error_samples': err_samples[:8],
+        'vision_on': bool(use_vision and vision.enabled()),
+        'ocr_on': bool(use_ocr),
     }
 
 

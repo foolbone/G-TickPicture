@@ -10,6 +10,7 @@ import { $, $$, go } from './core.js';
 
 /* ── 装载业务模块（顺序无关，依赖由各模块内部 import 决定） ── */
 import './home.js';       // 概览
+import './containers.js'; // 柜：流程主线第一步（建柜 → 导清单/照片 → 报告）
 import './batches.js';    // 预检照片入库：治理 + 批次
 import './photos.js';     // 预检照片入库：照片浏览（挂在 batches 页内）
 import './products.js';   // 标准产品库
@@ -22,6 +23,7 @@ import { attachDirPicker } from './dirpicker.js';  // 目录选择器
 
 import { loadStats } from './home.js';
 import { loadBatches, loadGovernInfo, openBatches, closeBatches } from './batches.js';
+import { loadContainers, openContainer, loadContainerOptions } from './containers.js';
 import { loadShots, setShotView } from './photos.js';
 import { loadProducts } from './products.js';
 import { openDrawer } from './drawer.js';
@@ -35,12 +37,14 @@ window.PL = {
   go, loadStats, loadBatches, loadGovernInfo, openBatches, closeBatches,
   loadShots, setShotView, loadProducts, openDrawer,
   loadDiscover, loadReportBatches,
+  loadContainers, openContainer, loadContainerOptions,
 };
 
 /* ── 启动 ── */
 loadStats();
 loadBatches();
 loadGovernInfo();
+loadContainerOptions();   // 所有 .ctnSel 柜下拉（导入 / 清单 / 报告页共用）
 
 // 目录选择器：照片导入 / 标准格式导入 / 检索导出 / 标准库落盘
 attachDirPicker('fFolder', 'fPickDir');

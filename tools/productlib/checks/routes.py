@@ -44,13 +44,62 @@ BEFORE = [
     ('POST', '/api/report/export'),
     ('POST', '/api/report/codes-from-file'),
     ('POST', '/api/standard-images'),
+    ('POST', '/api/standard-images/upload'),   # products.js 上传标准图（多文件）
     ('GET', '/api/standard-images'),
+    ('GET', '/api/ping'),                     # 启动脚本/前端核对「这个端口后面站的是谁」
     ('GET', '/std-img/{sid}'),
     ('DELETE', '/api/standard-images/{sid}'),
     ('GET', '/api/vision/config'),
     ('POST', '/api/vision/config'),
     ('POST', '/api/vision/test'),
 ]
+
+# ═══════════════════════════════════════════════════════════════════
+# 拆包后新增的路由 —— **必须登记**（方法, 路径, 前端在哪儿用）
+#
+# 为什么要登记而不是「多出来就 FAIL」：
+#   这个检查的本意是**防丢**（拆包时别把路由弄丢），不是「禁止加功能」。
+#   原来的写法（多出的路由 = FAIL）让它变成了「加任何端点都会红」——
+#   于是 10-05 之后它长期挂着 2 条 FAIL，没人再敢看它，红灯反而变成噪音。
+#   改成登记制：新增端点写清前端落点才放行；**没登记的**仍然 FAIL，
+#   那才是真问题（幽灵端点：后端有、前端无，永远没人调）。
+ADDED = {
+    # ── 柜号主线（2026-10-05 v3）──
+    ('GET', '/api/containers'): '柜页 web/static/js/containers.js（柜列表）',
+    ('POST', '/api/containers'): '柜页（新建柜）',
+    ('GET', '/api/containers/{cid}'): '柜详情（聚合面板）',
+    ('PUT', '/api/containers/{cid}'): '柜详情（编辑柜信息）',
+    ('POST', '/api/containers/{cid}/reassign'): '柜详情（未分柜批次改挂）',
+    ('GET', '/api/containers/{cid}/checklist'): '柜详情（核对清单表）',
+    ('POST', '/api/checklist/rows/check'): '柜详情（人工核对 Loading Qty / 结论）',
+    ('POST', '/api/photos/supervision-tag'): '照片页监装筛选（批量打标签）',
+    ('GET', '/api/photos/supervision-tags'): '照片页监装筛选（标签字典与计数）',
+    # ── 10-05 已存在但当时漏登记的（历史欠账，本次补齐）──
+    ('GET', '/api/products/containers'): 'products.js（柜号下拉）',
+    ('GET', '/api/products/template'): 'products.js（导入模板）',
+    ('GET', '/api/products/{code}/candidates'): 'products.js（详情候选）',
+    ('GET', '/api/products/{code}/candidates/rejected'): 'products.js（已否决区）',
+    ('POST', '/api/products/{code}/candidates/reject'): 'products.js（标记无关联）',
+    ('POST', '/api/products/{code}/candidates/unreject'): 'products.js（撤销否决）',
+    ('DELETE', '/api/products/{code}'): 'products.js（删产品）',
+    ('POST', '/api/products/relink'): 'products.js（补关联）',
+    ('GET', '/api/checklist-batches'): 'report.js（按柜号加载清单）',
+    ('GET', '/api/batches/{bid}/products'): 'report.js',
+    ('GET', '/api/photos/groups'): 'photos.js（分组聚类视图）',
+    ('POST', '/api/photos/regroup'): 'photos.js（按时序重算分组）',
+    ('POST', '/api/photos/import-auto'): 'photos.js（自动识别格式导入）',
+    ('POST', '/api/photos/import-standard'): 'photos.js（标准格式导入）',
+    ('PATCH', '/api/photos/{pid}/usage'): 'photos.js（单张标用途）',
+    ('POST', '/api/batches/{bid}/usage'): 'batches.js（整批标用途）',
+    ('GET', '/api/browse'): 'dirpicker.js（目录选择）',
+    # ── 装柜报告 docx（v3 P3 已完成，前端区块 P4 待接）──
+    ('GET', '/api/report/loading-preview'): 'report.js 报告中心①选柜就绪度',
+    ('POST', '/api/report/loading-docx'): 'report.js 报告中心③生成',
+    ('GET', '/api/report/loading-file'): '报告中心③④下载链接',
+    ('DELETE', '/api/report/loading-file'): '报告中心④删除已生成报告',
+    ('GET', '/api/report/loading-list'): '报告中心④已生成报告列表',
+    ('GET', '/api/report/templates'): 'report.js 抬头模板下拉（P4 待接）',
+}
 
 fails = []
 
@@ -75,21 +124,31 @@ def main():
             after.append((m, r.path))
 
     a, b = set(after), set(BEFORE)
-    chk('路由总数一致', len(after) == len(BEFORE), '%d vs %d' % (len(after), len(BEFORE)))
     miss = sorted(b - a)
     extra = sorted(a - b)
     chk('无丢失的路由', not miss, miss)
-    chk('无多出的路由', not extra, extra)
+    unlisted = [e for e in extra if e not in ADDED]
+    chk('新增路由都已登记落点（防幽灵端点）', not unlisted, unlisted)
+    print('[INFO] 核心 %d + 已登记新增 %d = 实际 %d'
+          % (len(b), len(set(extra) & set(ADDED)), len(after)))
+    stale = sorted(set(ADDED) - a)
+    if stale:
+        print('[WARN] 登记了但实际不存在（该端点已删/改名）：%s' % stale)
 
     # 关键顺序：字面量路径必须早于路径参数
     order = [r.path for r in app.routes if getattr(r, 'methods', None)]
     chk('/api/photos/skipped 早于 /api/photos/{pid}',
         order.index('/api/photos/skipped') < order.index('/api/photos/{pid}'),
         '%d < %d' % (order.index('/api/photos/skipped'), order.index('/api/photos/{pid}')))
+    chk('/api/containers/{cid}/checklist 早于 /api/containers/{cid}',
+        _lt(order, '/api/containers/{cid}/checklist', '/api/containers/{cid}')
+        if '/api/containers/{cid}/checklist' in order else True,
+        '字面量子路径必须先于路径参数，否则被吃掉')
 
     # deps 能被独立 import（cli / selftest 也要用）
     import importlib
-    for m in ('deps', 'routes.pages', 'routes.stats', 'routes.products', 'routes.photos',
+    for m in ('deps', 'routes.pages', 'routes.stats', 'routes.containers',
+              'routes.products', 'routes.photos',
               'routes.govern', 'routes.review', 'routes.discover', 'routes.merge',
               'routes.report', 'routes.standard', 'routes.settings'):
         try:
@@ -103,6 +162,10 @@ def main():
     for f in fails:
         print('  - ' + f)
     return len(fails) == 0
+
+
+def _lt(order, a, b):
+    return order.index(a) < order.index(b)
 
 
 if __name__ == '__main__':

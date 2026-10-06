@@ -10,20 +10,33 @@ import os
 import sys
 import threading
 
-ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+# ⚠️ 导入顺序有讲究：paths 是包内模块，导入它需要包能被找到，而包能不能找到
+# 又取决于 ROOT 是否已在 sys.path。所以先用 os 原地算一次 ROOT（bootstrap），
+# 再导入 paths 用它的正式结果覆盖。顺序反了会 ImportError。
+_BOOTSTRAP_ROOT = getattr(sys, 'frozen', False) and None or \
+    os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+if _BOOTSTRAP_ROOT and _BOOTSTRAP_ROOT not in sys.path:
+    sys.path.insert(0, _BOOTSTRAP_ROOT)
+
+# 路径一律走 paths.py（唯一真源）。此前 ROOT 在这里/server.py/cli.py 各算一遍，
+# 打包成 exe 后三处全失效 —— 2026-10-06 抽出 paths 统一。
+from tools.productlib import paths  # noqa: E402
+
+ROOT = paths.app_root()
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
 from tools.productlib import pipeline, store  # noqa: E402
 
-DATA_DIR = os.path.join(ROOT, 'productlib', 'data')
-UPLOAD_DIR = os.path.join(DATA_DIR, 'uploads')
-THUMB_DIR = os.path.join(DATA_DIR, 'thumbs')
-WEB_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'web')
-STATIC_DIR = os.path.join(WEB_DIR, 'static')
+DATA_DIR = paths.data_dir()
+UPLOAD_DIR = paths.upload_dir()
+THUMB_DIR = paths.thumb_dir()
+STANDARD_DIR = paths.standard_dir()
+REPORT_DIR = paths.reports_dir()
+WEB_DIR = paths.web_dir()
+STATIC_DIR = paths.static_dir()
 
-for _d in (DATA_DIR, UPLOAD_DIR, THUMB_DIR, STATIC_DIR):
-    os.makedirs(_d, exist_ok=True)
+paths.ensure_dirs()
 
 
 def con():

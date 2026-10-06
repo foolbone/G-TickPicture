@@ -12,6 +12,101 @@ let pTotal = 0, pPages = 1;
 let pSel = '';      // 当前打开的产品（翻页/重渲染后要把高亮补回去）
 let pDraft = {};    // 字段编辑的已保存值快照 —— 判断「有没有未保存改动」用它比
 
+/* ── 标准图区：手动上传（多张）+ 已有的裁剪版 ──
+   为什么单独成块而不是塞进照片分组：上传的标准图**不需要**这个产品在库里有照片，
+   「0 张照片」的产品同样可以有自己的标准图（客户/厂家直接给的图）。
+   混在照片堆里会让人以为没照片就不能传。 */
+const STD_KINDS = ['label','product','packaging','unknown'];
+function pStdBlockHTML(code){
+  return '<div class="bgroup pstd-block">'+
+    '<div class="bgh"><span class="tag std">标准图</span>'+
+      '<span class="faint">上传照片作为该产品的标准图，可多张；导出标准库与报告取材都优先用它</span>'+
+      '<span class="spacer"></span>'+
+      '<select id="pStdKind" style="width:110px">'+
+        STD_KINDS.map(k=>'<option value="'+k+'"'+(k==='product'?' selected':'')+'>'+KIND_LABELS[k]+'</option>').join('')+
+      '</select>'+
+      '<button class="btn sm" id="pStdUpload">上传标准图</button>'+
+      '<input type="file" id="pStdFiles" accept="image/*" multiple hidden>'+
+    '</div>'+
+    '<div id="pStdList"><span class="faint">读取标准图…</span></div>'+
+  '</div>';
+}
+
+async function loadPStdList(code){
+  const box = $('#pStdList');
+  if(!box) return;
+  try{
+    const d = await api('/api/standard-images?code='+encodeURIComponent(code));
+    const items = d.items||[];
+    const up = items.filter(s=>s.origin==='upload');
+    if(!items.length){
+      box.innerHTML = '<div class="faint" style="font-size:12px;padding:4px 0">'+
+        '还没有标准图 —— 点右上「上传标准图」，或从库内照片「制作标准图」。</div>';
+      return;
+    }
+    box.innerHTML = '<div class="faint" style="font-size:12px;margin-bottom:4px">'+
+      (up.length? ('手动上传 '+up.length+' 张') : '') +
+      (up.length && up.length<items.length? ' · ' : '') +
+      '裁剪 '+(items.length-up.length)+' 张 · 共 '+items.length+' 张（导出时全部采用）</div>'+
+      '<div class="pstd-grid">'+items.map(s=>{
+        const isUp = s.origin==='upload';
+        return '<div class="pstd-cell">'+
+          '<img loading="lazy" src="'+esc(s.url||('/std-img/'+s.id))+'" alt="">'+
+          '<div class="c1"><span class="tag '+(isUp?'ok':'')+'">'+
+            (isUp? '上传':'裁剪')+'</span> '+kindChip(s.kind)+'</div>'+
+          '<div class="faint c2" title="'+esc(s.orig_name||'')+'">'+
+            (s.width||'?')+'×'+(s.height||'?')+
+            (isUp&&s.orig_name? ' · '+esc(s.orig_name) : '')+'</div>'+
+          '<button class="x" data-pstd-del="'+esc(s.id)+'" title="删除该标准图">×</button>'+
+        '</div>';
+      }).join('')+'</div>';
+    $$('#pStdList [data-pstd-del]').forEach(x=>x.onclick=async()=>{
+      if(!confirm('删除这张标准图？（只删标准图资产，不动原照片；库里没照片的上传图删了就没了）')) return;
+      try{
+        await api('/api/standard-images/'+x.dataset.pstdDel,{method:'DELETE'});
+        toast('已删除标准图','ok');
+        loadPStdList(code); loadProducts(false);
+      }catch(e){ toast('删除失败：'+e.message,'err'); }
+    });
+  }catch(e){
+    box.innerHTML = '<span class="faint">标准图读取失败：'+esc(e.message)+'</span>';
+  }
+}
+
+/* 上传：一次可多选，逐个显示成败。一批里一张坏图不阻断其余（后端已按此实现）。 */
+async function uploadPStdFiles(){
+  const inp = $('#pStdFiles');
+  const code = pSel;
+  if(!inp || !inp.files || !inp.files.length) return;
+  if(!code){ toast('先选中一个产品','err'); return; }
+  const files = Array.from(inp.files);
+  const kind = ($('#pStdKind')||{}).value || 'product';
+  const fd = new FormData();
+  fd.append('code', code);
+  fd.append('kind', kind);
+  files.forEach(f=>fd.append('files', f));
+  const btn = $('#pStdUpload');
+  if(btn){ btn.disabled = true; btn.textContent = '上传中…'; }
+  try{
+    const r = await api('/api/standard-images/upload', {method:'POST', body:fd});
+    // 部分成功必须如实说，不能只报成功（铁律：缺口不许渲染成结论态）
+    if(r.failed){
+      toast('成功 '+r.uploaded+' 张，失败 '+r.failed+' 张（'
+            + (r.errors||[]).slice(0,2).map(e=>e.filename+': '+e.error).join('；')
+            + '）', 'warn');
+    }else{
+      toast('已上传 '+r.uploaded+' 张标准图','ok');
+    }
+    inp.value = '';                   // 清空以便重传同名文件
+    await loadPStdList(code);
+    loadProducts(false); loadStats();
+  }catch(e){
+    toast('上传失败：'+e.message,'err');
+  }finally{
+    if(btn){ btn.disabled = false; btn.textContent = '上传标准图'; }
+  }
+}
+
 async function loadProducts(reset){
   if(reset) pPage = 0;
   const q = $('#pQ').value.trim();
@@ -184,7 +279,12 @@ async function openProduct(code){
     const b = (d.batches||[]).find(x=>x.id===id);
     return b? (b.name||id) : (id==='_none'? '未归属批次' : (id||''));
   };
-  let html = originRow + editRow;
+  // ── 标准图区（2026-10-06 新增手动上传：一个产品可多张）──
+  //   两条来源并存：① 手动上传的文件（origin=upload，与库内照片无关）
+  //                 ② 从库内照片裁剪（origin=crop，老机制）
+  //   放在照片分组之上：上传的标准图与"这个产品有没有照片"无关，
+  //   埋在照片堆里会让人以为"没照片就不能传标准图"。
+  let html = originRow + editRow + pStdBlockHTML(code);
   Object.keys(groups).forEach(k=>{
     html += '<div class="bgroup"><div class="bgh">'+esc(batchName(k))+
       ' <span class="faint">· '+groups[k].length+' 张</span></div>'+
@@ -306,6 +406,13 @@ async function openProduct(code){
 
   $('#pShots').innerHTML = html;
   bindShots('#pShots');
+  // 标准图：列出现有（上传/裁剪分标）+ 绑定上传入口
+  loadPStdList(code);
+  const _up = $('#pStdUpload'), _files = $('#pStdFiles');
+  if(_up && _files){
+    _up.onclick = ()=>_files.click();
+    _files.onchange = uploadPStdFiles;
+  }
   // 注：手动关联照片面板已按老板要求移除（10-02）
 
   // 字段编辑：改完点「保存」，没点之前不算数（回车 = 保存）
@@ -508,9 +615,11 @@ async function loadContainerOptions(){
     if(!sel) return;
     const items = d.items||[];
     const cur = sel.value;
+    // label 由后端给（`_UNCATEGORIZED` 这类内部值统一显示成「未分柜」），
+    // option 的 value 仍是原柜号 —— 筛选照旧能工作
     sel.innerHTML = '<option value="">全部柜号</option>' +
-      items.map(it=>'<option value="'+esc(it.container_no)+'">'+esc(it.container_no)+
-        '（'+it.products+' 件）</option>').join('');
+      items.map(it=>'<option value="'+esc(it.container_no)+'">'+
+        esc(it.label || it.container_no)+'（'+it.products+' 件）</option>').join('');
     if(cur && items.some(x=>x.container_no===cur)) sel.value = cur;
     sel.title = '柜号取自产品清单（checklist 批次）登记的柜号';
   }catch(e){}
@@ -545,8 +654,9 @@ $('#pRelink').onclick = async ()=>{
 $('#pFile').onchange = async e=>{
   const f = e.target.files[0]; if(!f) return;
   const fd = new FormData(); fd.append('file', f);
-  const cn = ($('#pImportContainer')?.value || '').trim();
-  if(cn) fd.append('container_no', cn);
+  const cid = ($('#pImportContainerSel')?.value || '').trim();
+  if(!cid) return toast('先选择柜（右侧下拉）—— 清单必须挂在柜下','err');
+  fd.append('container_id', cid);
   toast('正在解析清单…');
   try{
     const r = await api('/api/products/import',{method:'POST',body:fd});

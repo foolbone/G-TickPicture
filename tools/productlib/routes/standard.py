@@ -56,6 +56,64 @@ def api_add_standard_image(payload: dict):
         c.close()
 
 
+@router.post('/api/standard-images/upload')
+def api_upload_standard_images(code: str = Form(...), kind: str = Form('unknown'),
+                              files: list[UploadFile] = File(...)):
+    """手动上传照片作为该产品的标准图（2026-10-06 老板需求：一个产品可多张）。
+
+    与「制作标准图」的区别：那条路是从**库内已有照片**裁剪/编辑，这条路是直接
+    传文件（客户给的图、厂家给的图、库里根本没拍过的件）。
+
+    body: code=产品编码, kind=类别(可留空), files=一个或多个图片文件。
+    返回逐个文件的结果：成功的给 {id,file,kind,origin:'upload'}，
+    失败的给 {filename, error} —— **一批里一张坏图不阻断其余**。
+    """
+    code = (code or '').strip()
+    if not code:
+        raise HTTPException(400, '缺少 code（产品编码）')
+    if not files:
+        raise HTTPException(400, '没有收到文件')
+    if len(files) > 30:
+        raise HTTPException(400, '一次最多 30 张，请分批上传')
+    if kind not in schema.PHOTO_KINDS:
+        kind = 'unknown'
+    c = con()
+    try:
+        p = c.execute('SELECT code_norm, name FROM products WHERE code_norm=? OR code=?',
+                      (code, code)).fetchone()
+        if not p:
+            raise HTTPException(404, '产品不存在：%s（先在标准产品库导入清单，'
+                                     '或从新产品确认里入库）' % code)
+        cno = p['code_norm']
+        ok, bad = [], []
+        for f in files:
+            fn = os.path.basename(f.filename or '') or 'unnamed'
+            try:
+                data = f.file.read()
+            except Exception as e:  # noqa: BLE001
+                bad.append({'filename': fn, 'error': '读取失败：%s' % e})
+                continue
+            if not data:
+                bad.append({'filename': fn, 'error': '文件为空'})
+                continue
+            r = store.add_standard_upload(c, cno, kind, data, fn,
+                                          by='upload:%s' % fn)
+            if r.get('error'):
+                bad.append({'filename': fn, 'error': r['error']})
+            else:
+                r['url'] = '/std-img/%s' % r['id']
+                ok.append(r)
+        total = len(ok) + len(bad)
+        # 一个都没成功才算失败 —— 部分成功要如实报出来，不能只说成功
+        if not ok:
+            raise HTTPException(400, '%d 个文件全部失败：%s'
+                                % (len(bad), '；'.join(b['error'] for b in bad[:3])[:240]))
+        return {'code_norm': cno, 'uploaded': len(ok), 'failed': len(bad),
+                'total': total, 'items': ok, 'errors': bad}
+    finally:
+        c.close()
+
+
 @router.get('/api/standard-images')
 def api_list_standard_images(code: str = ''):
     if not code:
@@ -66,10 +124,14 @@ def api_list_standard_images(code: str = ''):
                       (code, code)).fetchone()
         if not p:
             raise HTTPException(404, '产品不存在')
-        items = [dict(r) for r in store.standard_images(c, p['code_norm'])]
-        for it in items:
-            it['url'] = '/std-img/%s' % it['id']
-        return {'items': items}
+        items = []
+        for r in store.standard_images(c, p['code_norm']):
+            d = dict(r)
+            d['origin'] = d.get('origin') or 'crop'   # 老数据 NULL = crop
+            d['url'] = '/std-img/%s' % d['id']
+            items.append(d)
+        return {'items': items,
+                'uploaded': sum(1 for i in items if i['origin'] == 'upload')}
     finally:
         c.close()
 

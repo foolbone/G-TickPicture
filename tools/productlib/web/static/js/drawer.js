@@ -103,6 +103,21 @@ async function openDrawer(pid){
           '<option value="监装"'+(usage==='监装'?' selected':'')+'>监装照片</option>'+
           '<option value="预检"'+(usage==='预检'?' selected':'')+'>预检照片</option>'+
           '</select> <span class="faint" id="dwUsageMsg"></span></div>';
+  // 监装细分（v3）：只服务报告区块④⑦ —— 空柜/柜侧/封条/锁门/卡车头/装柜过程/其他。
+  // 仅在用途=监装时可见（预检照没有这些角色）；空 = 未标注。
+  const SUPTAGS = {
+    empty_container:'空柜', container_side:'柜侧', container_seal:'封条',
+    container_lock:'锁门', truck_head:'卡车头/车牌',
+    loading_process:'装柜过程', other:'其他监装照',
+  };
+  const suptag = p.supervision_tag || '';
+  html += '<div class="kv" id="dwSuptagRow" style="display:'+(usage==='监装'?'':'none')+'">'+
+          '<span class="k">监装细分</span>'+
+          '<select id="dwSuptag" style="padding:2px 6px;font-size:13px">'+
+          '<option value="">未标注</option>'+
+          Object.keys(SUPTAGS).map(k=>'<option value="'+k+'"'+(suptag===k?' selected':'')+'>'+
+            esc(SUPTAGS[k])+'</option>').join('')+
+          '</select> <span class="faint" id="dwSuptagMsg"></span></div>';
 
   // ── 标准图：从最底部提到关联状态下方（老板反馈"过于隐藏"）──
   const stdAllowed = (kind!=='scene' && kind!=='packing_list');
@@ -238,6 +253,22 @@ async function openDrawer(pid){
     try{
       await patch('/api/photos/'+pid+'/usage', {usage: usageSel.value});
       p.photo_usage = usageSel.value || null;
+      _drawerCache.set(pid, p);
+      msg.textContent = '已保存';
+      setTimeout(()=>{ if(msg) msg.textContent=''; }, 1500);
+      // 监装细分只在监装照上有意义 —— 切成监装立刻显示，切走立刻隐藏
+      const row = $('#dwSuptagRow');
+      if(row) row.style.display = usageSel.value==='监装' ? '' : 'none';
+    }catch(e){ msg.textContent = '保存失败：'+e.message; }
+  };
+
+  // 监装细分：切换即保存（POST，后端只认 7 个枚举值，空 = 清除）
+  const suptagSel = $('#dwSuptag');
+  if(suptagSel) suptagSel.onchange = async ()=>{
+    const msg = $('#dwSuptagMsg');
+    try{
+      const r = await post('/api/photos/supervision-tag', {photo_ids:[pid], tag: suptagSel.value});
+      p.supervision_tag = r.tag || null;
       _drawerCache.set(pid, p);
       msg.textContent = '已保存';
       setTimeout(()=>{ if(msg) msg.textContent=''; }, 1500);

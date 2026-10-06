@@ -49,9 +49,21 @@ import json
 import os
 import re
 
-CONFIG_PATH = os.path.join(
-    os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
-    'productlib', 'data', 'vision.json')
+# 🔴 2026-10-06：这里原是「从 __file__ 上溯三级 + 'productlib/data/vision.json'」
+#    的硬编码拼接。打包成 exe 后该路径不存在 → **读不到 api_key** →
+#    vision.enabled() 恒为 False → 视觉识别整条链路静默降级，
+#    表现就是「图片编码读不出来」（用户完全看不出是配置丢了）。
+#    现在走 paths.data_dir()，与数据库/标准图同源。
+from tools.productlib import paths  # noqa: E402
+
+def config_path():
+    """配置文件路径（**每次现算**）。
+
+    ⚠️ 不能做成模块级常量：那是 import 期定死的，PL_HOME / --data 改数据目录
+    之后它仍指向旧位置 → 读不到 Key（视觉整条链路静默降级，表现为
+    「编码读不出来」）或写进错误的目录。
+    """
+    return os.path.join(paths.data_dir(), 'vision.json')
 
 # 送进模型的图片长边上限。
 # 依据：视觉模型通常把图缩到 512~1024 处理，传原图（3072×4096）不会更准，
@@ -65,9 +77,10 @@ def load_config():
         'api_key': os.environ.get('VISION_API_KEY', ''),
         'model': os.environ.get('VISION_MODEL', ''),
     }
-    if os.path.exists(CONFIG_PATH):
+    cp = config_path()
+    if os.path.exists(cp):
         try:
-            with open(CONFIG_PATH, 'r', encoding='utf-8') as f:
+            with open(cp, 'r', encoding='utf-8') as f:
                 cfg.update(json.load(f))
         except Exception:
             pass
@@ -75,8 +88,9 @@ def load_config():
 
 
 def save_config(api_base, api_key, model):
-    os.makedirs(os.path.dirname(CONFIG_PATH), exist_ok=True)
-    with open(CONFIG_PATH, 'w', encoding='utf-8') as f:
+    cp = config_path()
+    os.makedirs(os.path.dirname(cp), exist_ok=True)
+    with open(cp, 'w', encoding='utf-8') as f:
         json.dump({'api_base': api_base, 'api_key': api_key, 'model': model},
                   f, ensure_ascii=False, indent=2)
     return True

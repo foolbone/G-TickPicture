@@ -5,6 +5,7 @@ store.py -- 产品库数据访问层
 所有写操作集中在这里。理由与 APP 侧 `AssignService` 是唯一写归属入口
 同一条原则：**关联（links）只能从这里写入**，且每条都记 source 与 created_by。
 """
+import io
 import json
 import os
 import re
@@ -13,19 +14,24 @@ import sys
 import uuid
 from datetime import datetime
 
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+# 上溯**两级**到 <仓库根>/tools —— build_library.py 就住在 tools/ 下。
+# ⚠️ 必须是两级不是三级（仓库根）：build_library 不是包（tools/ 下没有
+# __init__.py 也能 `import build_library`），而 routes/checks 里 import 的
+# 是 `tools.productlib.*`（走仓库根）。两个层级都得在 sys.path 里。
+_TOOLS_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+_REPO_ROOT = os.path.dirname(_TOOLS_DIR)
+for _p in (_REPO_ROOT, _TOOLS_DIR):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
 import build_library as BL  # noqa: E402  复用已验证的归一化/匹配/清单解析
 
-from . import schema  # noqa: E402
+from . import paths, schema  # noqa: E402
 
-DEFAULT_DB = os.path.join(
-    os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
-    'productlib', 'data', 'productlib.db')
-
-DATA_DIR = os.path.join(
-    os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
-    'productlib', 'data')
-STANDARD_DIR = os.path.join(DATA_DIR, 'standard')   # 标准图资产目录
+# 路径走 paths.py（唯一真源）。DEFAULT_DB 支持 PL_DB 覆写（e2e 隔离 / 多项目）；
+# connect() 显式传参仍优先 —— env 只是「没说的时候用哪个」。
+DEFAULT_DB = paths.db_path()
+DATA_DIR = paths.data_dir()
+STANDARD_DIR = paths.standard_dir()      # 标准图资产目录
 
 
 def now_iso():
@@ -110,6 +116,15 @@ def _migrate(con):
         con.commit()
     if not _has_index(con, 'idx_photos_suptag'):
         con.execute('CREATE INDEX IF NOT EXISTS idx_photos_suptag ON photos(supervision_tag)')
+        con.commit()
+
+    if not _has_col(con, 'standard_images', 'origin'):
+        # 标准图来源（2026-10-06 手动上传标准图）：crop=库内照片裁剪 / upload=直接上传。
+        # 老行为 NULL → 读取时按 crop 解读，不回填（回填要全表扫，没必要）。
+        con.execute('ALTER TABLE standard_images ADD COLUMN origin TEXT')
+        con.commit()
+    if not _has_col(con, 'standard_images', 'orig_name'):
+        con.execute('ALTER TABLE standard_images ADD COLUMN orig_name TEXT')
         con.commit()
 
     bcols = {r[1] for r in con.execute('PRAGMA table_info(batches)')}
@@ -720,29 +735,44 @@ def add_photos(con, folder, batch_name=None, storage_dir=None, container_id=None
 
 
 def scan_standard_folder(root):
-    """扫描标准采集文件夹格式：{柜号}/预检/{箱号}/照片.jpg
-    返回 [(container_no, carton_no, full_path), ...]
-    支持根目录直接是柜号目录，或根目录下有多个柜号目录。
-    优先读取 manifest.json 获取箱号元数据。"""
+    """扫描标准采集文件夹格式：{任意目录}/预检/{箱号}/照片.jpg + {任意目录}/监装/照片.jpg
+    返回 [(src_dir, carton_no, full_path, usage), ...]
+
+    🔴 2026-10-06 老板定口径：**一切柜号以 web 端输入的柜号为准。**
+    所以这里第一个返回值**不是柜号**，只是「照片来自哪个顶层目录」——
+    仅用于批次命名/让人看懂来源，**绝不用于建柜或挂批次**。
+    目录名可能叫柜号、也可能叫别的（App 交付目录、日期、随便什么），
+    拿它当柜号就会出现「照片挂到 A 柜、清单在 B 柜」的错位。
+
+    ⚠️ 监装目录**必须**一起扫 —— 监装照是装柜报告区块④⑦的原料，
+    只扫预检的话报告永远缺柜况图/卡车图，而且没人会注意到
+    （导入是成功的，只是少了照片 —— 静默丢数据比报错恶劣得多）。
+
+    支持根目录直接是照片根，或根目录下有多个这样的子目录。
+    优先读取 manifest.json 获取箱号元数据。
+    """
     import os, json
     results = []
     root = os.path.abspath(root)
 
-    # 收集所有柜号目录：根目录本身可能就是柜号目录，或根目录下有多个柜号目录
+    IMG_EXT = ('.jpg', '.jpeg', '.png', '.webp', '.bmp')
+
+    def _is_container_dir(d):
+        return (os.path.isdir(os.path.join(d, '预检'))
+                or os.path.isdir(os.path.join(d, '监装')))
+
+    # 收集照片根：根目录本身可能就是，或根目录下有多个
     container_dirs = []
-    # 检查根目录是否包含 预检 子目录（根目录本身是柜号目录）
-    if os.path.isdir(os.path.join(root, '预检')):
-        container_dirs.append((os.path.basename(root), root))
+    if _is_container_dir(root):
+        container_dirs.append((os.path.basename(root.rstrip(os.sep)) or '根目录', root))
     else:
-        # 根目录下每个子目录如果包含 预检 子目录，就是柜号目录
         for name in sorted(os.listdir(root)):
             d = os.path.join(root, name)
-            if os.path.isdir(d) and os.path.isdir(os.path.join(d, '预检')):
+            if os.path.isdir(d) and _is_container_dir(d):
                 container_dirs.append((name, d))
 
-    for container_no, cdir in container_dirs:
-        precheck_dir = os.path.join(cdir, '预检')
-        # 尝试读取 manifest.json（在柜号目录或根目录）
+    for src_dir, cdir in container_dirs:
+        # 尝试读取 manifest.json（在照片根或上级目录）
         manifest = None
         for mf in [os.path.join(cdir, 'manifest.json'), os.path.join(root, 'manifest.json')]:
             if os.path.isfile(mf):
@@ -764,28 +794,37 @@ def scan_standard_folder(root):
                     basename = os.path.basename(fn)
                     carton_by_file[basename] = carton
 
-        # 遍历箱号目录
+        # ① 预检：{柜}/预检/{箱号}/照片.jpg
+        precheck_dir = os.path.join(cdir, '预检')
         if os.path.isdir(precheck_dir):
             for carton_name in sorted(os.listdir(precheck_dir)):
                 carton_dir = os.path.join(precheck_dir, carton_name)
                 if not os.path.isdir(carton_dir):
                     continue
                 for fname in sorted(os.listdir(carton_dir)):
-                    if not fname.lower().endswith(('.jpg', '.jpeg', '.png', '.webp', '.bmp')):
+                    if not fname.lower().endswith(IMG_EXT):
                         continue
                     full = os.path.join(carton_dir, fname)
                     carton = carton_by_file.get(fname, carton_name)
-                    results.append((container_no, carton, full))
+                    results.append((src_dir, carton, full, '预检'))
+
+        # ② 监装：{柜}/监装/照片.jpg（App 交付的是平铺目录，无箱号）
+        supervise_dir = os.path.join(cdir, '监装')
+        if os.path.isdir(supervise_dir):
+            for fname in sorted(os.listdir(supervise_dir)):
+                full = os.path.join(supervise_dir, fname)
+                if not os.path.isfile(full) or not fname.lower().endswith(IMG_EXT):
+                    continue
+                results.append((src_dir, '', full, '监装'))
 
     return results
 
 
 def _ensure_container(con, container_no, note=''):
-    """按柜号找柜，没有就建 —— 标准采集格式的柜号来自目录名，确定无疑。
+    """按柜号找柜，没有就建。**仅供 CLI/脚本/迁移用**，Web 导入路径不走它。
 
-    与「导入必须先有柜」的闸门不冲突：闸门管的是**手填**，
-    这里柜号是数据自带的（`{柜号}/预检/{箱号}/`），自动建柜后
-    用户仍可在柜详情页补封条号等元数据。
+    Web 端导入一律用 _require_container（柜必须先由人建）。
+    保留这个函数是给命令行批处理和迁移脚本用的 —— 那两个场景没有界面。
     """
     no = (container_no or '').strip()
     if not no:
@@ -796,32 +835,69 @@ def _ensure_container(con, container_no, note=''):
     return create_container(con, no, remark=note)['id']
 
 
-def import_standard_folder(con, root, storage_dir=None):
-    """按标准采集格式导入照片：{柜号}/预检/{箱号}/照片.jpg
-    每个柜号创建一个批次，照片记录箱号。返回各柜号导入结果汇总。"""
+def _require_container(con, container_no, root=''):
+    """取柜 id；柜不存在则报错，**绝不自动建**（2026-10-06 老板指正）。
+
+    「柜号是主线，必须先建柜才能进后续流程」—— 目录名带柜号也不例外。
+    凭空的柜子没有封条号/到离柜时间/Inspector，等于制造一个残缺的数据源。
+    """
+    no = (container_no or '').strip()
+    if not no:
+        raise ContainerError('无法识别柜号：请先到「柜」页新建一个柜')
+    row = con.execute('SELECT id FROM containers WHERE container_no=?', (no,)).fetchone()
+    if row:
+        return row['id']
+    raise ContainerError(
+        '目录名是柜号「%s」，但柜还不存在。\n'
+        '请先到「柜」页新建这个柜（填上封条号、到离柜时间、检查员），'
+        '再来导入照片 —— 柜是流程的第一步，照片要挂在它下面。%s'
+        % (no, ('\n（识别自目录：%s）' % root) if root else ''))
+
+
+def import_standard_folder(con, root, storage_dir=None, container_id=None):
+    """按标准采集格式导入照片：{任意目录}/预检/{箱号}/照片.jpg + {任意目录}/监装/
+
+    🔴 **柜号一律取 [container_id]（界面上选的柜）**，目录名只当"来源目录"
+    用来命名批次。老板口径（2026-10-06）：一切柜号以 web 端输入的柜号为准。
+    照片记录箱号与用途（预检/监装 —— 中文枚举，与 PHOTO_USAGES / 报告查询
+    同一口径）。返回导入结果汇总。
+    """
     import os
     items = scan_standard_folder(root)
     if not items:
-        return {'added': 0, 'containers': [], 'error': '未找到标准格式照片（期望 {柜号}/预检/{箱号}/照片.jpg）'}
+        return {'added': 0, 'containers': [],
+                'error': '未找到标准格式照片（期望 .../预检/{箱号}/ 与 .../监装/）'}
 
-    # 按柜号分组
-    by_container = {}
-    for container_no, carton, full_path in items:
-        by_container.setdefault(container_no, []).append((carton, full_path))
+    # 🔴 v3.2（2026-10-06 老板定口径）：**一切柜号以 web 端输入的柜号为准。**
+    #   src_dir 只是「照片来自哪个顶层目录」（可能叫柜号、也可能叫日期/
+    #   App 交付目录/任意名字），仅用于批次命名和来源可追溯，
+    #   **绝不用于建柜、也绝不用于挂批次**。
+    #   之前拿目录名当柜号，会出现「照片挂到 A 柜、清单在 B 柜」的错位，
+    #   而且目录名一旦与真实柜号不符，错误会静默传播到整份报告。
+    #   分组只为「批次命名/去重判断」，最终都挂到 cid 这一个柜。
+    by_src = {}
+    for src_dir, carton, full_path, usage in items:
+        by_src.setdefault(src_dir, []).append((carton, full_path, usage))
 
     total_added = 0
     total_skipped = 0
     container_results = []
+    src_dir_names = sorted(by_src.keys())
+    dir_note = ('（照片目录：%s）' % '、'.join(src_dir_names[:3])
+                + (' 等 %d 个' % len(src_dir_names) if len(src_dir_names) > 3 else ''))
 
-    for container_no in sorted(by_container.keys()):
-        photo_items = by_container[container_no]
-        # v3：柜是一等实体 —— 目录名即柜号，自动建柜并挂上去
-        cid = _ensure_container(con, container_no,
-                                note='由标准采集格式目录自动创建（%s）' % os.path.basename(root))
-        # 构建 carton_map: file_basename -> carton_no
-        carton_map = {}
-        for carton, full_path in photo_items:
-            carton_map[os.path.basename(full_path)] = carton
+    for src_dir in src_dir_names:
+        photo_items = by_src[src_dir]
+        # 柜只认 container_id（界面上选的那个）—— 目录名不参与。
+        cid = (container_id or '').strip() or None
+        if not cid:
+            raise ContainerError('请先在界面上选择柜 —— 照片要挂在柜下面，'
+                                 '程序不认目录名当柜号')
+        if not con.execute('SELECT 1 FROM containers WHERE id=?', (cid,)).fetchone():
+            raise ContainerError('选择的柜不存在或已被删除，请在「柜」页重新选一个')
+        row = con.execute('SELECT container_no FROM containers WHERE id=?',
+                          (cid,)).fetchone()
+        container_no = row['container_no']
 
         # 临时目录：把所有照片路径传给 add_photos
         # add_photos 接受 folder 参数，扫描目录下的照片。
@@ -835,22 +911,27 @@ def import_standard_folder(con, root, storage_dir=None):
         from PIL import Image
 
         ts = datetime.now().isoformat(timespec='seconds')
-        bid = 'ph_' + hashlib.md5((container_no + ts).encode()).hexdigest()[:12]
+        bid = 'ph_' + hashlib.md5((src_dir + container_no + ts).encode()).hexdigest()[:12]
 
-        # 检查是否已存在同柜号批次且有照片
+        # ⚠️ 判重按**来源目录**（批次名带 src_dir），不能按柜号 ——
+        #    现在多个来源目录都挂到同一个柜（柜号以界面选择为准），
+        #    按柜号判重会把第二个目录整批当成"重复"吃掉，静默少导照片。
         existing = con.execute(
-            'SELECT id FROM batches WHERE container_no=? AND kind=?',
-            (container_no, 'photos')).fetchone()
+            'SELECT id, name FROM batches WHERE container_id=? AND kind=?'
+            ' AND name=?',
+            (cid, 'photos', f'标准采集-{src_dir}')).fetchone()
         if existing:
-            # 已有批次，检查是否有照片
-            cnt = con.execute('SELECT COUNT(*) FROM photos WHERE batch_id=?', (existing[0],)).fetchone()[0]
+            # 该来源目录已导过，检查是否有照片
+            cnt = con.execute('SELECT COUNT(*) FROM photos WHERE batch_id=?',
+                              (existing['id'],)).fetchone()[0]
             if cnt > 0:
                 container_results.append({
                     'container_no': container_no,
+                    'src_dir': src_dir,
                     'added': 0, 'skipped': len(photo_items),
-                    'batch_id': existing[0],
+                    'batch_id': existing['id'],
                     'all_duplicate': True,
-                    'note': '该柜号已导入过照片'
+                    'note': '该照片目录已导入过（同名批次「%s」已有照片）' % existing['name']
                 })
                 total_skipped += len(photo_items)
                 continue
@@ -859,22 +940,28 @@ def import_standard_folder(con, root, storage_dir=None):
         con.execute(
             'INSERT INTO batches(id,kind,name,container_no,item_count,created_at,'
             'container_id) VALUES (?,?,?,?,?,?,?)',
-            (bid, 'photos', f'标准采集-{container_no}', container_no,
+            (bid, 'photos', f'标准采集-{src_dir}', container_no,
              len(photo_items), ts, cid))
 
         added = 0
         skipped = 0
-        for carton, full_path in photo_items:
+        for carton, full_path, usage in photo_items:
             try:
                 with open(full_path, 'rb') as f:
                     data = f.read()
                 md5 = hashlib.md5(data).hexdigest()
-                # 检查重复（按 md5）
-                dup = con.execute('SELECT id FROM photos WHERE md5=?', (md5,)).fetchone()
+                # 检查重复（按 md5 + 路径）
+                # ⚠️ 必须**加上路径**：两个来源目录里可能各有一张内容相同但
+                #    路径不同的照片（同一柜的两批交付、或测试/重拍场景）。
+                #    只按 md5 全库判重会把它们当同一张，于是第二个目录整批
+                #    被"重复"吃掉 —— 照片数静默变少，用户看不出来（踩到过）。
+                #    真正该跳过的只有「同一文件被重复导」：那必然是同一路径。
+                dup = con.execute('SELECT id FROM photos WHERE md5=? AND path=?',
+                                  (md5, full_path)).fetchone()
                 if dup:
                     skipped += 1
                     continue
-                # 读取图片尺寸
+                # 读取图片尺寸 + EXIF 拍摄时间兜底
                 try:
                     with Image.open(full_path) as img:
                         w, h = img.size
@@ -889,12 +976,40 @@ def import_standard_folder(con, root, storage_dir=None):
                         taken_at = f"{parts[0][:4]}-{parts[0][4:6]}-{parts[0][6:8]}T{parts[1][:2]}:{parts[1][2:4]}:{parts[1][4:6]}"
                     except Exception:
                         pass
+                if not taken_at:
+                    # 文件名没有时间 → 读 EXIF DateTimeOriginal（用户手机拍的监装照
+                    # 常常是原生命名，没有 App 的时间戳命名）
+                    try:
+                        with Image.open(full_path) as img:
+                            ex = img.getexif()
+                            dt = ex.get(36867) or ex.get(306)
+                            if dt:
+                                t = str(dt).strip().replace(' ', 'T', 1)
+                                if len(t) >= 16:
+                                    taken_at = t[:19]
+                    except Exception:
+                        pass
                 pid = 'p_' + hashlib.md5((full_path + ts).encode()).hexdigest()[:16]
+                # file 列有 UNIQUE 约束：预检/监装两个目录可能出现同名文件
+                # （App 按时间序号命名通常不撞，但用户手动整理过的包会撞）。
+                # 同名且同 md5 上面已经跳过；走到这里说明是**两张不同的照片**，
+                # 用「用途_箱号_」前缀改名，绝不能静默吞掉监装照。
+                stored_name = basename
+                if con.execute('SELECT 1 FROM photos WHERE file=?', (stored_name,)).fetchone():
+                    prefix = (carton or usage) + '_'
+                    stored_name = prefix + basename
+                    i = 2
+                    while con.execute('SELECT 1 FROM photos WHERE file=?',
+                                      (stored_name,)).fetchone():
+                        stored_name = prefix + ('%d_' % i) + basename
+                        i += 1
                 con.execute(
                     'INSERT INTO photos(id,file,path,batch_id,taken_at,time_src,bytes,md5,width,height,group_idx,govern_state,created_at,carton_no,photo_usage)'
                     ' VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
-                    (pid, basename, full_path, bid, taken_at, 'filename',
-                     len(data), md5, w, h, added, 'pending', ts, carton, 'precheck'))
+                    (pid, stored_name, full_path, bid, taken_at,
+                     'exif' if (taken_at and not (len(parts) >= 2 and len(parts[0]) == 8)) else 'filename',
+                     len(data), md5, w, h, added, 'pending', ts, carton or None,
+                     usage if usage in schema.PHOTO_USAGES else None))
                 added += 1
             except Exception as e:
                 skipped += 1
@@ -905,6 +1020,7 @@ def import_standard_folder(con, root, storage_dir=None):
             con.commit()
             container_results.append({
                 'container_no': container_no,
+                'src_dir': src_dir,
                 'added': 0, 'skipped': skipped,
                 'batch_id': None, 'all_duplicate': True
             })
@@ -913,14 +1029,25 @@ def import_standard_folder(con, root, storage_dir=None):
             con.commit()
             container_results.append({
                 'container_no': container_no,
+                'src_dir': src_dir,
                 'added': added, 'skipped': skipped,
                 'batch_id': bid, 'all_duplicate': False
             })
         total_added += added
         total_skipped += skipped
 
+    real_cno = None
+    if container_results:
+        real_cno = container_results[0]['container_no']
+    # 目录名与所选柜号不一致时要**明说** —— 用户很可能以为导到同名柜了。
+    mismatch = ([c['src_dir'] for c in container_results
+                 if c.get('src_dir') and c['src_dir'] != real_cno])
     return {'added': total_added, 'skipped': total_skipped,
-            'containers': container_results, 'total_found': len(items)}
+            'containers': container_results, 'total_found': len(items),
+            'container_id': container_id, 'container_no': real_cno,
+            'src_dirs': src_dir_names,
+            'dir_note': dir_note,
+            'dir_mismatch': mismatch}
 
 
 def set_govern(con, photo_id, state, kind=None, kind_conf=None,
@@ -1130,6 +1257,11 @@ def list_products(con, keyword=None, only_with_photos=None,
         d['cand_code'] = cc['code']
         d['cand_group'] = cc['group']
         d['cand_count'] = cc['code'] + cc['group']
+        # 柜号列：逐个过一遍显示口径（`_UNCATEGORIZED` → 未分柜），
+        # 空值也给个明确说法，别让那一格看起来像"没柜号也没数据"
+        cl = [x for x in (d.get('container_list') or '').split(',') if x.strip()]
+        d['container_list'] = ','.join(
+            schema.container_label(x, empty='') for x in cl) if cl else ''
         out.append(d)
     if sort == 'cand':
         out.sort(key=lambda d: (-d['cand_count'], d.get('code_norm') or ''))
@@ -1191,14 +1323,21 @@ def product_containers(con):
 
     返回 [{container_no, products, batches}]，按产品数降序。
     """
-    return [dict(r) for r in con.execute(
-        'SELECT b.container_no AS container_no,'
-        ' COUNT(DISTINCT pb.code_norm) AS products,'
-        ' COUNT(DISTINCT pb.batch_id) AS batches'
-        ' FROM product_batch pb JOIN batches b ON b.id = pb.batch_id'
-        ' WHERE b.container_no IS NOT NULL AND TRIM(b.container_no) != \'\''
-        ' GROUP BY b.container_no'
-        ' ORDER BY products DESC, b.container_no')]
+    out = []
+    for r in con.execute(
+            'SELECT b.container_no AS container_no,'
+            ' COUNT(DISTINCT pb.code_norm) AS products,'
+            ' COUNT(DISTINCT pb.batch_id) AS batches'
+            ' FROM product_batch pb JOIN batches b ON b.id = pb.batch_id'
+            ' WHERE b.container_no IS NOT NULL AND TRIM(b.container_no) != \'\''
+            ' GROUP BY b.container_no'
+            ' ORDER BY products DESC, b.container_no'):
+        d = dict(r)
+        # 显示文案走 schema.container_label —— `_UNCATEGORIZED` 是内部兜底值，
+        # 不能出现在界面上（10-06 老板在产品库下拉里看到过）
+        d['label'] = schema.container_label(d['container_no'])
+        out.append(d)
+    return out
 
 
 def product_photos(con, code_norm):
@@ -2217,10 +2356,17 @@ def confirm_merge(con, code_norm, photo_ids, by='user'):
 # ═══════════════════════════════════════════════════════════════════
 
 def add_standard_image(con, code_norm, src_photo_id, kind, jpg_bytes,
-                       width=None, height=None, by='user'):
-    """保存一张标准图：文件落 STANDARD_DIR，记录挂产品+源照片。"""
+                       width=None, height=None, by='user', origin=None,
+                       orig_name=None):
+    """保存一张标准图：文件落 STANDARD_DIR，记录挂产品+源照片。
+
+    [origin] 'crop'（默认，从库内照片裁剪）/ 'upload'（用户直接上传的文件）。
+    upload 时 src_photo_id 存哨兵值 schema.UPLOAD_SENTINEL（表约束 NOT NULL），
+    读取侧一律按 origin 过滤，不拿它去 join photos。
+    """
     if kind not in schema.PHOTO_KINDS:
         kind = 'unknown'
+    origin = origin if origin in ('crop', 'upload') else 'crop'
     os.makedirs(STANDARD_DIR, exist_ok=True)
     sid = uuid.uuid4().hex[:12]
     fp = os.path.join(STANDARD_DIR, sid + '.jpg')
@@ -2228,14 +2374,73 @@ def add_standard_image(con, code_norm, src_photo_id, kind, jpg_bytes,
         f.write(jpg_bytes)
     con.execute(
         'INSERT INTO standard_images(id,code_norm,src_photo_id,kind,file,'
-        'width,height,created_at,created_by) VALUES (?,?,?,?,?,?,?,?,?)',
-        (sid, code_norm, src_photo_id, kind, fp, width, height, now_iso(), by))
+        'width,height,created_at,created_by,origin,orig_name)'
+        ' VALUES (?,?,?,?,?,?,?,?,?,?,?)',
+        (sid, code_norm, src_photo_id, kind, fp, width, height, now_iso(), by,
+         origin, orig_name))
     con.commit()
-    return {'id': sid, 'file': fp, 'code_norm': code_norm, 'kind': kind}
+    return {'id': sid, 'file': fp, 'code_norm': code_norm, 'kind': kind,
+            'width': width, 'height': height,
+            'origin': origin, 'orig_name': orig_name}
 
 
-def standard_images(con, code_norm):
-    """某产品的全部标准图（按时间升序；同秒内按插入顺序）。"""
+def add_standard_upload(con, code_norm, kind, src_path_or_bytes, filename,
+                        by='user', long_edge=2000, quality=88):
+    """把用户上传的文件登记为该产品的标准图（与库内照片无关，origin='upload'）。
+
+    处理链：EXIF 方向矫正 → 等比降采样（long_edge）→ JPEG 落盘。
+    和报告用图是同一套逻辑（report_gen._prep_photo），但这里**要落盘**成资产，
+    所以独立实现，不去 import report_gen（那会把 docx 依赖拖进纯数据层）。
+
+    返回 {id, file, width, height, kind, orig_name}；解不出图不抛异常而是
+    返回 error —— 一批上传里一张坏图不该让整批白传。
+    """
+    try:
+        from PIL import Image, ImageOps
+    except ImportError:  # pragma: no cover
+        return {'error': '服务器缺 Pillow，无法处理图片'}
+    try:
+        if isinstance(src_path_or_bytes, (bytes, bytearray)):
+            src = io.BytesIO(bytes(src_path_or_bytes))
+        else:
+            src = src_path_or_bytes
+        with Image.open(src) as im:
+            im = ImageOps.exif_transpose(im)   # 手机竖拍存的是传感器像素+Orientation
+            if im.mode not in ('RGB', 'L'):
+                im = im.convert('RGB')
+            w, h = im.size
+            if long_edge and max(w, h) > long_edge:
+                sc = long_edge / float(max(w, h))
+                im = im.resize((max(1, int(w * sc)), max(1, int(h * sc))),
+                               Image.LANCZOS)
+            buf = io.BytesIO()
+            im.save(buf, format='JPEG', quality=quality, optimize=True)
+            data = buf.getvalue()
+            fw, fh = im.size     # ⚠️ 必须在 with 块内取：出了块 image 已关闭
+    except Exception as e:  # noqa: BLE001
+        return {'error': '%s 不是可读的图片（%s）' % (filename or '文件',
+                                                   type(e).__name__)}
+    r = add_standard_image(con, code_norm, schema.UPLOAD_SENTINEL, kind, data,
+                           fw, fh, by=by, origin='upload', orig_name=filename)
+    r['bytes'] = len(data)
+    return r
+
+
+def standard_images(con, code_norm, origin=None):
+    """某产品的全部标准图（按时间升序；同秒内按插入顺序）。
+
+    [origin] 过滤来源；None = 全部（默认，界面要看到上传的图）。
+    """
+    if origin:
+        # 老数据 origin 为 NULL（=crop），所以 crop 要写成 (origin IS NULL OR origin='crop')
+        if origin == 'crop':
+            return con.execute(
+                "SELECT * FROM standard_images WHERE code_norm=?"
+                " AND IFNULL(origin,'crop')='crop' ORDER BY created_at, rowid",
+                (code_norm,)).fetchall()
+        return con.execute(
+            'SELECT * FROM standard_images WHERE code_norm=? AND origin=?'
+            ' ORDER BY created_at, rowid', (code_norm, origin)).fetchall()
     return con.execute(
         'SELECT * FROM standard_images WHERE code_norm=? ORDER BY created_at, rowid',
         (code_norm,)).fetchall()
@@ -2243,10 +2448,15 @@ def standard_images(con, code_norm):
 
 def standard_for_photo(con, photo_id):
     """某源照片最新的一张标准图（导出时替代原图用）。
-    created_at 只有秒级精度，同秒多次保存用 rowid 定先后。"""
+    created_at 只有秒级精度，同秒多次保存用 rowid 定先后。
+
+    ⚠️ 必须排除 origin='upload'：上传的标准图 src_photo_id 是哨兵值，
+    拿它当 photo_id 匹配会串到不相干的照片上。
+    """
     return con.execute(
-        'SELECT * FROM standard_images WHERE src_photo_id=?'
-        ' ORDER BY created_at DESC, rowid DESC LIMIT 1', (photo_id,)).fetchone()
+        "SELECT * FROM standard_images WHERE src_photo_id=?"
+        " AND IFNULL(origin,'crop')='crop'"
+        " ORDER BY created_at DESC, rowid DESC LIMIT 1", (photo_id,)).fetchone()
 
 
 def delete_standard_image(con, sid):
@@ -2278,7 +2488,16 @@ _BAD_FN = re.compile(r'[\\/:*?"<>|]')
 
 
 def export_standard(con, out_dir):
-    """把已审核（confirmed）产品的全部关联照片复制到 out_dir。
+    """把已审核（confirmed）产品的照片与标准图复制到 out_dir。
+
+    三类图源，优先级从高到低：
+      1. 手动上传的标准图（origin='upload'）—— 老板直接传的标准图，最权威
+      2. 库内照片裁剪出的标准图（origin='crop'）
+      3. 关联照片原图（回退）
+
+    ⚠️ 手动上传的图**不在**照片循环里（原逻辑只看 links→photos），
+       且 `WHERE photo_count>0` 会把「没关联照片但上传了标准图」的产品整条漏掉 ——
+       上传了却在导出目录里看不到，等于白传（2026-10-06 修）。
 
     命名：{产品编码}_{类别}[_n].jpg —— 第 1 张不带序号，同类第 2 张起加 _n；
     按 taken_at 排序保证重复导出文件名稳定（幂等，同名覆盖）。
@@ -2289,22 +2508,22 @@ def export_standard(con, out_dir):
     import csv
     os.makedirs(out_dir, exist_ok=True)
     prods = con.execute(
-        "SELECT * FROM products WHERE review_state='confirmed' AND photo_count>0"
+        "SELECT * FROM products WHERE review_state='confirmed'"
+        " AND (photo_count>0 OR EXISTS"
+        "      (SELECT 1 FROM standard_images si WHERE si.code_norm=products.code_norm))"
         ' ORDER BY code_norm').fetchall()
     n_photos = 0
+    n_upload = 0
     missing = []
     csv_rows = []
     for p in prods:
         photos = [r for r in product_photos(con, p['code_norm']) if not r['is_dup']]
         photos.sort(key=lambda r: (r['taken_at'] or '', r['id']))
         counters = {}
-        for r in photos:
-            # 图源优先级：该照片做过标准图 → 用标准图；否则回退原图
-            std = standard_for_photo(con, r['id'])
-            if std:
-                src_path, kind, origin = std['file'], std['kind'], '标准图'
-            else:
-                src_path, kind, origin = r['path'], (r['photo_kind'] or 'unknown'), '原图'
+
+        def _emit(src_path, kind, origin_label, link_src, conf, taken):
+            """按类别计数命名并复制，返回是否成功。"""
+            nonlocal n_photos
             lbl = KIND_FILE_LABEL.get(kind, '照片')
             counters[lbl] = counters.get(lbl, 0) + 1
             stem = '%s_%s' % (_BAD_FN.sub('_', p['code']), lbl)
@@ -2312,20 +2531,42 @@ def export_standard(con, out_dir):
                 stem += '_%d' % counters[lbl]
             dst = os.path.join(out_dir, stem + '.jpg')
             if not os.path.exists(src_path or ''):
-                missing.append(r['id'])
-                continue
+                return stem, False
             shutil.copy2(src_path, dst)
             n_photos += 1
             csv_rows.append([p['code'], p['name'] or '', p['spec'] or '',
-                             stem + '.jpg', lbl, r['source'] or '',
-                             r['confidence'], r['taken_at'] or '', origin])
+                             stem + '.jpg', lbl, link_src or '', conf,
+                             taken or '', origin_label])
+            return stem, True
+
+        # ① 手动上传的标准图（一个产品允许多张，逐张导出）
+        for s in standard_images(con, p['code_norm'], origin='upload'):
+            stem, ok = _emit(s['file'], s['kind'],
+                             '标准图(上传:%s)' % (s['orig_name'] or ''),
+                             'upload', None, s['created_at'])
+            if ok:
+                n_upload += 1
+            else:
+                missing.append(s['id'])
+
+        # ②③ 库内照片：做过标准图的用标准图，否则回退原图
+        for r in photos:
+            std = standard_for_photo(con, r['id'])
+            if std:
+                src_path, kind, ol = std['file'], std['kind'], '标准图(裁剪)'
+            else:
+                src_path, kind, ol = r['path'], (r['photo_kind'] or 'unknown'), '原图'
+            _stem, ok = _emit(src_path, kind, ol, r['source'], r['confidence'],
+                              r['taken_at'])
+            if not ok:
+                missing.append(r['id'])
     with open(os.path.join(out_dir, 'standard_index.csv'), 'w',
               newline='', encoding='utf-8-sig') as f:
         w = csv.writer(f)
         w.writerow(['产品编码', '品名', '规格', '文件名', '照片类别',
                     '关联来源', '置信度', '拍摄时间', '图源'])
         w.writerows(csv_rows)
-    return {'products': len(prods), 'photos': n_photos,
+    return {'products': len(prods), 'photos': n_photos, 'uploaded': n_upload,
             'missing': len(missing), 'dir': out_dir}
 
 
@@ -2338,13 +2579,16 @@ def export_standard(con, out_dir):
 # ═══════════════════════════════════════════════════════════════════
 
 def report_lookup(con, codes, batch_ids=None, per_code=24,
-                  std_only=False, std_prefer=True):
+                  std_only=False, std_prefer=True, container_id=None):
     """按编码清单检索报告素材。
 
     [codes]：编码列表（原始字面值即可，内部归一化）。
     [batch_ids]：只在这些照片批次里找；空 = 全库找。
     [std_only]：只返回做过标准图的照片。
     [std_prefer]：标准图在排序中加权（默认 True，关掉后标准图不加权）。
+    [container_id] 柜号（10-05）：每个编码额外给 `in_container` / `container_n`
+    —— **该柜内**有没有关联照片。缺了它，界面只能报「检索缺口」，用户分不清
+    「这个件报告⑥会没有」和「照片在别的批次、与报告无关」两件事（v4.1 分析 P0-3）。
     返回 list[dict]，顺序与输入一致 —— 缺口（库内无此编码或无照片）原样
     占位返回，**不静默丢弃**：报告里"哪个货品没图"和"有图"同样重要。
 
@@ -2356,6 +2600,21 @@ def report_lookup(con, codes, batch_ids=None, per_code=24,
     """
     bset = [b for b in (batch_ids or []) if b]
     std_bonus = 0.40 if std_prefer else 0.0
+    # 柜内批次集合 + 该柜清单里「编码 -> 箱号列表」（都一次查完，别在循环里查）
+    # 箱号要收全：同一编码可能分装在多个箱（10-06 老板要求图注列出所有箱）
+    cbset = None
+    cartons_by_code = {}
+    if container_id:
+        cbset = {r['id'] for r in con.execute(
+            'SELECT id FROM batches WHERE container_id=?', (container_id,))}
+        for r in con.execute(
+                'SELECT cr.code_norm, cr.package_no FROM checklist_rows cr'
+                ' JOIN batches b ON b.id=cr.batch_id'
+                ' WHERE b.container_id=? AND IFNULL(cr.package_no, "") != ""',
+                (container_id,)):
+            lst = cartons_by_code.setdefault(r['code_norm'], [])
+            if r['package_no'] not in lst:
+                lst.append(r['package_no'])
     out = []
     for raw in codes:
         c = str(raw or '').strip()
@@ -2366,7 +2625,9 @@ def report_lookup(con, codes, batch_ids=None, per_code=24,
                         (nrm, c)).fetchone()
         if not p:
             out.append({'input': c, 'found': False, 'reason': '库内无此编码',
-                        'code': c, 'photos': []})
+                        'code': c, 'photos': [],
+                        'in_container': (0 if cbset is not None else None),
+                        'container_n': (0 if cbset is not None else None)})
             continue
         # ⚠️ base = 不受批次限制的全库结果；scoped = 加上所选批次后的结果。
         #    两者必须分开算 —— 以前只算一个，导致「全库根本没有照片」和
@@ -2382,7 +2643,9 @@ def report_lookup(con, codes, batch_ids=None, per_code=24,
                 reason = '编码在库但没有' + ('做过标准图的照片' if std_only else '关联照片')
                 out.append({'input': c, 'found': False, 'reason': reason,
                             'code': p['code'], 'code_norm': p['code_norm'],
-                            'name': p['name'], 'spec': p['spec'], 'photos': []})
+                            'name': p['name'], 'spec': p['spec'], 'photos': [],
+                            'in_container': (0 if cbset is not None else None),
+                            'container_n': (0 if cbset is not None else None)})
             else:
                 # 假缺口：照片在，只是不在所选批次里 —— 说清楚在哪、多少张
                 cnt = {}
@@ -2392,10 +2655,14 @@ def report_lookup(con, codes, batch_ids=None, per_code=24,
                           for b, n in sorted(cnt.items(), key=lambda x: -x[1])]
                 reason = '所选批次内无照片（其他 %d 个批次共 %d 张）' % (
                     len(others), len(base))
+                # 该柜内有没有这张图（界面据此区分「影响报告⑥」与「只是检索范围」）
+                _in_c = (len([r for r in base if r['batch_id'] in cbset])
+                         if cbset is not None else None)
                 out.append({'input': c, 'found': False, 'reason': reason,
                             'code': p['code'], 'code_norm': p['code_norm'],
                             'name': p['name'], 'spec': p['spec'], 'photos': [],
-                            'other_batches': others, 'other_count': len(base)})
+                            'other_batches': others, 'other_count': len(base),
+                            'in_container': _in_c, 'container_n': _in_c})
             continue
 
         ref = standard_ref(con, p['code_norm'])
@@ -2448,7 +2715,18 @@ def report_lookup(con, codes, batch_ids=None, per_code=24,
             'name': p['name'], 'spec': p['spec'],
             'photo_count': len(items),
             'photos': items[:per_code],
+            # 柜内另有几张（命中的是"所选范围"里的图，报告⑥用的是柜内关联图）
+            'in_container': (len([r for r in base if r['batch_id'] in cbset])
+                             if cbset is not None else None),
+            'container_n': (len([r for r in base if r['batch_id'] in cbset])
+                            if cbset is not None else None),
         })
+    if cbset is not None:
+        # 图注要用的箱号：取本柜清单里该编码的**全部**箱（可能分装多箱）
+        for item in out:
+            key = item.get('code_norm') or BL.normalize(item.get('code') or item.get('input') or '')
+            item['cartons'] = list(cartons_by_code.get(key) or [])
+            item['carton'] = ' / '.join(item['cartons'])
     return out
 
 
@@ -2943,3 +3221,232 @@ def product_group_siblings(con, code_norm):
             'linked_photo_ids': group_to_linked.get(key, []),
         })
     return out
+
+
+# ═══════════════════════════════════════════════════════════════════
+# 装柜报告数据源（v3）
+# ═══════════════════════════════════════════════════════════════════
+
+def loading_report_data(con, container_id, reverse_checks=True, picks=None):
+    """按柜组装装柜报告 8 个区块所需的**全部**数据。
+
+    ⚠️ 这是报告页与柜详情页的**同一份数据源**（铁律 23：数字同源）。
+    页面上写的「93 行 · 4 行未核对」与生成器吃的是这里返回的同一份数据 ——
+    各写一份 SQL 必然漂，而数字对不上比没有数字更伤信任。
+
+    返回 dict：
+      meta      柜元数据（柜号/封条/到离柜/Inspector/Location/Product/Client/REMARKS）
+      summary   行数、Order/Loading 合计、未核对数、缺图数
+      rows      区块⑤ 按清单**原行**（不合并同码）
+      checks    区块⑥ 已关联到本柜清单编码的预检照片（图注 code-name-carton）
+      trucks    区块⑦ 监装照片（卡车头/装柜过程/其他）
+      conditions 区块④ 四张柜况代表图（tag 最新一张），已有标准图则用标准图
+      images    后端内部用的 {photo_id: 绝对路径}（含标准图替换）
+
+    [reverse_checks] ⑥ 是否倒序（样例是从清单尾部往回排；老板可能要求正序）
+    [picks]          {code_norm: photo_id} 人工指定每个编码用哪张当核对照
+    """
+    d = container_detail(con, container_id)
+    cno = d['container_no']
+    is_unc = d['is_uncategorized']
+
+    # ── 区块⑤：清单行快照（按 seq，原行不合并）────────────────
+    rows = []
+    for b in d['batches']:
+        if b['kind'] != 'checklist':
+            continue
+        for r in con.execute('SELECT * FROM checklist_rows WHERE batch_id=?'
+                             ' ORDER BY seq', (b['id'],)):
+            # check = 人工核对结论优先，否则沿用清单预填；两列都空 → 留空。
+            # ⚠️ 绝不在这里填 PASS：清单预填的 PASS 是客户的数据，照抄；
+            #    人工没核对过就该留空（铁律 17：还没查完 ≠ 没问题）。
+            chk = (r['check_result'] or '').strip() or (r['check_import'] or '').strip()
+            rows.append({
+                'code': r['code'], 'code_norm': r['code_norm'],
+                'name': r['name'], 'spec': r['spec'],
+                'package_no': r['package_no'],
+                'order_qty': r['order_qty'], 'loading_qty': r['loading_qty'],
+                'check': chk, 'batch_id': b['id'], 'seq': r['seq'],
+            })
+
+    # ── 区块⑥：已关联到本柜清单编码的预检照片 ─────────────────
+    codes = {r['code_norm'] for r in rows if r['code_norm']}
+    picks = picks or {}
+    # 一个编码的清单行：品名取第一条；**箱号收全**（10-06：同一编码可能分装在
+    # 多个箱里，图注要把它们都列出来，而不是只报第一个箱）
+    head = {}
+    cartons = {}
+    for r in rows:
+        cn = r['code_norm']
+        if not cn:
+            continue
+        head.setdefault(cn, r)
+        pk = (r.get('package_no') or '').strip()
+        if pk and pk not in cartons.setdefault(cn, []):
+            cartons[cn].append(pk)
+
+    checks = []
+    images = {}
+    if codes and not is_unc:
+        qs = ','.join('?' * len(codes))
+        # 每个编码默认取**一张**代表照（想要多张就在②里用「采用」勾选）
+        auto = {}
+        for pid, cn in con.execute(
+                'SELECT l.photo_id, l.code_norm FROM links l'
+                ' JOIN photos p ON p.id=l.photo_id'
+                ' JOIN batches b ON b.id=p.batch_id'
+                " WHERE b.container_id=? AND p.is_dup=0"
+                "   AND (p.photo_usage IS NULL OR p.photo_usage='预检')"
+                '   AND l.code_norm IN (%s)'
+                ' GROUP BY l.code_norm'
+                ' ORDER BY p.taken_at DESC' % qs,
+                [container_id] + sorted(codes)):
+            auto.setdefault(cn, [pid])
+        # [picks] **叠加覆盖**且支持多张（10-05 只覆盖一张；10-06 老板要求一个
+        # 编码可多图）：值可以是 photo_id 或 [photo_id, ...]。
+        merged = {cn: list(v) for cn, v in auto.items()}
+        for cn, val in (picks or {}).items():
+            if cn not in codes:
+                continue
+            want = [val] if isinstance(val, str) else list(val or [])
+            want = [str(x) for x in want if x]
+            if want:
+                merged[cn] = want
+        # (编码, 照片) 对 —— 编码**显式带上**，不靠 links 反查（一张图可能被
+        # 多个编码关联，反查会张冠李戴，图注编码就会错）
+        pairs = [(cn, pid) for cn in sorted(merged) for pid in merged[cn]]
+        photo_ids = list(dict.fromkeys(pid for _cn, pid in pairs))
+        if photo_ids:
+            qs2 = ','.join('?' * len(photo_ids))
+            info = {}
+            for r in con.execute(
+                    'SELECT p.id, p.path, p.taken_at, p.file FROM photos p'
+                    ' WHERE p.id IN (%s)' % qs2, photo_ids):
+                info.setdefault(r['id'], {'path': r['path'], 'taken_at': r['taken_at']})
+            for cn, pid in pairs:
+                it = info.get(pid)
+                if not it:
+                    continue
+                h = head.get(cn) or {}
+                images[pid] = it['path']
+                checks.append({
+                    'photo_id': pid, 'code': cn,
+                    'name': h.get('name') or '',
+                    'carton': ' / '.join(cartons.get(cn) or []),
+                    'cartons': list(cartons.get(cn) or []),
+                    'taken_at': it['taken_at'],
+                    'path': _report_image_path(con, pid, images),
+                })
+    # 倒序 = 从清单尾部往回排（样例如此）
+    if reverse_checks:
+        checks.reverse()
+
+    # ── 区块⑦：监装照（卡车头/装柜过程/其他）────────────────────
+    trucks = []
+    qmarks = ','.join('?' * len(schema.TRUCK_PICTURE_TAGS))
+    for r in con.execute(
+            'SELECT id, path, supervision_tag, taken_at FROM photos'
+            ' WHERE batch_id IN (SELECT id FROM batches WHERE container_id=?)'
+            "   AND photo_usage='监装' AND is_dup=0"
+            '   AND IFNULL(supervision_tag,\'other\') IN (%s)'
+            ' ORDER BY taken_at' % qmarks,
+            [container_id] + list(schema.TRUCK_PICTURE_TAGS)):
+        images[r['id']] = r['path']
+        trucks.append({'photo_id': r['id'], 'tag': r['supervision_tag'] or 'other',
+                       'taken_at': r['taken_at'],
+                       'path': _report_image_path(con, r['id'], images)})
+
+    # ── 区块④：柜况代表图 ─────────────────────────────────────
+    conditions = {}
+    for tag, row in (d.get('condition_photos') or {}).items():
+        if not row:
+            conditions[tag] = None
+            continue
+        images[row['id']] = row['path']
+        conditions[tag] = _report_image_path(con, row['id'], images)
+
+    # ── 汇总 ─────────────────────────────────────────────────
+    def _tot(key):
+        s = 0.0
+        got = False
+        unparsed = 0
+        for r in rows:
+            t = r.get(key)
+            if not (t or '').strip():
+                continue
+            v = schema.to_number(t)
+            if v is None:
+                unparsed += 1
+            else:
+                s += v
+                got = True
+        return (s if got else None), unparsed
+
+    o_tot, o_bad = _tot('order_qty')
+    l_tot, l_bad = _tot('loading_qty')
+    return {
+        'meta': {
+            'container_no': cno,
+            'seal_no': d.get('seal_no'),
+            'arrival_at': d.get('arrival_at'),
+            'departure_at': d.get('departure_at'),
+            'inspector': d.get('inspector'),
+            'location': d.get('location'),
+            'product_name': d.get('product_name'),
+            'client_name': d.get('client_name'),
+            'remark': d.get('remark'),
+            'is_uncategorized': is_unc,
+            'inspection_date': _report_date(),
+        },
+        'summary': {
+            'row_total': len(rows),
+            'row_unchecked': d['row_unchecked'],
+            'order_total': o_tot,
+            'loading_total': l_tot,
+            'order_qty_display': o_tot,
+            'loading_qty_display': l_tot,
+            'qty_unparsed': o_bad + l_bad,
+            'check_photos': len(checks),
+            'truck_photos': len(trucks),
+            'condition_photos': sum(1 for v in conditions.values() if v),
+            'condition_missing': sum(1 for v in conditions.values() if not v),
+        },
+        'rows': rows,
+        'checks': checks,
+        'trucks': trucks,
+        'conditions': conditions,
+        'images': images,
+    }
+
+
+def _report_image_path(con, photo_id, images):
+    """报告用图路径：**标准图优先**，没有才回退原图。
+
+    复用「导出标准库」的既有先例 —— 人工裁剪/修过的图质量更好，
+    但**原图永远不动**（标准图是独立资产）。
+    """
+    std = standard_for_photo(con, photo_id)
+    if std and std['file'] and os.path.exists(std['file']):
+        images[photo_id + ':std'] = std['file']
+        return std['file']
+    return (images or {}).get(photo_id)
+
+
+def _report_date():
+    from datetime import datetime
+    d = datetime.now()
+    # 样例格式：`27th Sep, 2026`
+    suf = 'th'
+    if 4 <= d.day % 100 <= 20:
+        suf = {4: 'th', 5: 'th', 6: 'th', 7: 'th', 8: 'th', 9: 'th', 10: 'th',
+               11: 'th', 12: 'th', 13: 'th', 14: 'th', 15: 'th', 16: 'th',
+               17: 'th', 18: 'th', 19: 'th', 20: 'th'}.get(d.day, 'th')
+    elif d.day % 10 == 1:
+        suf = 'st'
+    elif d.day % 10 == 2:
+        suf = 'nd'
+    elif d.day % 10 == 3:
+        suf = 'rd'
+    mon = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun',
+           'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'][d.month - 1]
+    return '%d%s %s, %d' % (d.day, suf, mon, d.year)

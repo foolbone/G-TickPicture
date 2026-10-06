@@ -27,22 +27,44 @@ NODE = r'C:/Users/Bone/.workbuddy/binaries/node/versions/22.22.2-3/node.exe'
 
 html = io.open(HTML, encoding='utf-8').read()
 js_files = sorted(glob.glob(os.path.join(JS_DIR, '*.js')))
-js = '\n;\n'.join(io.open(f, encoding='utf-8').read() for f in js_files)
 
-print('html file      =', os.path.basename(HTML))
-print('js modules     =', len(js_files), '|', ', '.join(os.path.basename(f) for f in js_files))
+# ── 模块闭包：从 main.js 出发沿 import 边走到全部真实加载的模块 ──
+# merge.js 这类「文件还在、但没人 import」的死模块不参与契约核对 ——
+# 它引用的 id 后端页面根本没有，把它算进来只会制造永远修不掉的假红。
+_by_name = {os.path.basename(f): f for f in js_files}
+closure = set()
+stack = ['main.js']
+while stack:
+    cur = stack.pop()
+    if cur in closure or cur not in _by_name:
+        continue
+    closure.add(cur)
+    for m in re.finditer(r"""(?:from\s+|import\s+)['"](\./)?([\w.-]+\.js)['"]""",
+                         io.open(_by_name[cur], encoding='utf-8').read()):
+        stack.append(m.group(2))
+
+js = '\n;\n'.join(io.open(_by_name[m], encoding='utf-8').read() for m in sorted(closure))
 
 # ── 1. id 引用核对 ──
 ids = set(re.findall(r'\bid="([^"]+)"', html))
-# JS 用 innerHTML 动态生成的节点也算存在；它们同样是「有主」的 id
+# JS 用 innerHTML 动态生成的节点也算存在；它们同样是「有主」的 id。
+# 两处来源：innerHTML 里的 id="xxx" 字面量，以及 dlg.id = 'xxx' 属性赋值。
 dyn_ids = set(re.findall(r'\bid="([A-Za-z0-9_-]+)"', js))
+dyn_ids |= set(re.findall(r"""\.id\s*=\s*['"]([A-Za-z0-9_-]+)['"]""", js))
 ids |= dyn_ids
 # JS 里动态 createElement 追加的节点不算缺失：只核对 $('#xxx') / getElementById
-used = set(re.findall(r"\$\(\s*'#([A-Za-z0-9_-]+)'", js))
-used |= set(re.findall(r"\$\$\(\s*'#([A-Za-z0-9_-]+)", js))
-used |= set(re.findall(r"getElementById\(\s*'([A-Za-z0-9_-]+)'", js))
-used |= set(re.findall(r"\$\(\s*`#([A-Za-z0-9_-]+)`", js))
-missing = sorted(u for u in used if u not in ids and not u.endswith('-'))
+# ⚠️ 引号要四写全：单引号 / 双引号 / 反引号 —— 少一种就是「0 项检查」的假绿
+#   （10-05 探针实证：双引号写法漏检，加了假 id 检查器照样 PASS）。
+used = set(re.findall(r"""\$\(\s*['"`]#([A-Za-z0-9_-]+)['"`]""", js))
+used |= set(re.findall(r"""\$\$\(\s*['"`]#([A-Za-z0-9_-]+)""", js))
+used |= set(re.findall(r"""getElementById\(\s*['"]([A-Za-z0-9_-]+)['"]""", js))
+# if($('#x')) 是「探测这个 id 存不存在」，不是「使用」 —— 探测失败的分支本来
+# 就设计了空转（如 products.js 的 pSearch）。把它当使用会制造假红。
+used -= set(re.findall(r"if\s*\(\s*\$\('#([A-Za-z0-9_-]+)'\)\s*\)", js))
+# 前缀拼接：'#ctF_'+k 这类截出来的 `ctF_`（_ 结尾）是动态前缀，
+# 运行时是 ctF_seal_no 这样的真 id —— 与既有 `-` 结尾的待遇一致。
+missing = sorted(u for u in used if u not in ids and not u.endswith('-') and not u.endswith('_'))
+print('module closure =', len(closure), '个 |', ', '.join(sorted(closure)))
 print('ids in html    =', len(set(re.findall(r'\bid="([^"]+)"', html))),
       '+ js 动态', len(dyn_ids))
 print('ids used in js =', len(used))

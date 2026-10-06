@@ -196,25 +196,43 @@ async function loadKinds(){
    `{柜号}/预检/{箱号}/照片.jpg` 结构，命中走标准导入，否则走普通目录导入。
    老板不用再判断「我该点哪个按钮」。 */
 $('#fImport').onclick = async ()=>{
+  // 🔴 前置检查（2026-10-06）：柜是流程第一步，必须先建。
+  //    标准采集格式的柜号来自目录名，后端**不再自动建柜**（原来会凭空
+  //    多出一个没封条号/没检查员的残缺柜）。这里先把话说在前面，
+  //    免得用户导完几百张照片才被后端拒。
+  //    顺序：先要求选柜（流程闸门）→ 再要目录；反过来会先报「先填目录」，
+  //    让人以为是目录的问题。
+  const sel = $('#fContainerSel');
+  if(sel && !sel.value){
+    return toast('先到「柜」页新建/选择一个柜 —— 照片要挂在柜下面，'
+      +'程序不会自动建柜（柜里要填封条号、到离柜时间、检查员）','err');
+  }
   const folder = $('#fFolder').value.trim();
-  if(!folder) return toast('先填目录','err');
+  if(!folder) return toast('再填要导入的照片目录','err');
   busy(true,'正在扫描目录（大目录需要几十秒）…','请勿关闭页面');
   try{
     const r = await post('/api/photos/import-auto',{
       folder,
-      container_no: ($('#fContainer')?.value || '').trim() || undefined
+      container_id: (sel?.value || '').trim() || undefined
     });
     // 字段名与提示语不同，但**成功/失败的结果必须说清楚**
     if(r.mode === 'standard'){
       if(r.error){
         toast(r.error,'err');
       }else if(r.added === 0 && (r.containers||[]).every(c=>c.all_duplicate)){
-        toast('所有柜号的照片均已存在，未创建新批次','warn');
+        toast('这些照片目录都已导入过，未创建新批次','warn');
       }else{
+        // 柜号一律取界面上选的那个（老板 2026-10-06 定口径）—— 明说挂到哪，
+        // 目录名与柜号不一致时也点出来，否则用户会以为导到同名柜了。
+        const where = r.container_no ? ('已挂到柜【'+r.container_no+'】') : '';
         const details = (r.containers||[]).filter(c=>!c.all_duplicate)
-          .map(c=>c.container_no+':+'+c.added).join(', ');
-        toast('识别为标准采集格式：新增 '+r.added+' 张，跳过 '+r.skipped+
-              '（共扫描 '+r.total_found+' 张）'+(details?' ['+details+']':''),'ok');
+          .map(c=>(c.src_dir||'?')+':+'+c.added).join(', ');
+        const mis = (r.dir_mismatch||[]).length
+          ? ('。注意：照片目录名 ' + r.dir_mismatch.join('、')
+             + ' 与所选柜号不同，柜号以你选的那个为准') : '';
+        toast('标准采集格式：新增 '+r.added+' 张，跳过 '+r.skipped
+              +'（共扫描 '+r.total_found+' 张），'+where
+              +(details?' ['+details+']':'')+mis,'ok');
       }
     }else{
       if(r.all_duplicate){
@@ -235,6 +253,9 @@ $('#fFiles').onchange = async e=>{
   $('#fPickInfo').textContent = '已选 '+fs.length+' 个文件，上传中…';
   const fd = new FormData();
   fs.forEach(f=>fd.append('files', f));
+  const cid = ($('#fContainerSel')?.value || '').trim();
+  if(!cid){ $('#fPickInfo').textContent = '先在上方选择柜，再上传 —— 无柜不导。'; return; }
+  fd.append('container_id', cid);
   busy(true,'正在上传 '+fs.length+' 个文件…','');
   try{
     const r = await api('/api/photos/upload',{method:'POST',body:fd});
