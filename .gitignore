@@ -28,6 +28,16 @@ app/.idea/
 *.aab
 *.apk.sha1
 
+# ── 2b. productlib 打包构建产物（PyInstaller onedir，GB 级，含 OCR 模型 ~30MB）──
+# build_portable.py 产出 dist/<时间戳>/；根目录 build/ dist/ 为 PyInstaller 工作目录；
+# *.old / *.prev* 为构建归档留痕，同样不入库。
+/build/
+/build.old/
+/build.prev*/
+/dist/
+/dist.old/
+/dist.prev*/
+
 # ── 3. 日志 / 临时输出 ────────────────────────────────────────
 *.log
 *.dtmp
