@@ -105,6 +105,19 @@ Flutter `D:\dev\flutter`；SDK `D:\dev\Android\SDK`；JDK21=AS jbr；doctor 全�
 - 🔴 **慢聚合绝不挂列表主查询**：角标要全库模糊匹配（2738 张冷缓存 6.6s / 热 0.3s），
   做成 `/api/photos?mark=1` 会把首屏从 0.3s 拖成 6.6s。做成**独立端点**
   `/api/photo-flags?ids=`，前端渲染后异步补 —— 角标没到就不显示，别画成 0。
+- 🔴 **`localStorage['plCid']` 跨库共用**（按 origin 存，不按库）：换机器/换库后
+  浏览器还留着旧柜号 → `progress` 端点把「柜不存在」冒成 500，整页崩。
+  修法两条都得有：① `routes/progress.py` 接 `ContainerError` → **400（不是 404，
+  前端已用 404 表示「服务进程旧的」）**；② `containers.js loadContainerOptions()`
+  拿柜列表时自愈脏锚点 + `wizard.js loadProgress()` 兜底。
+  提示要挂**常驻条**（toast 会被递归重载清掉，铁律 16）。
+- 🔴 **重依赖缺失不能静默**：`pc_ocr_probe` 顶层裸 import cv2/onnxruntime，
+  而调用点都在 try/except 里 → 缺包时整条本地 OCR 瘫掉、用户只看到「读不出编码」。
+  已加 `OCR_AVAILABLE` / `OCR_MISSING`，并把两者写进 `build_portable.REQUIRED`
+  —— **缺依赖要在打包这步就炸**，不能打一个 OCR 废掉的包发出去。
+- 🔴 **检查脚本别硬编码工具的小版本**：`esm_syntax` / `web_contract` 曾写死
+  `node/versions/22.22.2-3/node.exe`，workbuddy 升到 `-6` 后双双 FileNotFoundError，
+  **报错完全指不到「版本号变了」**。扫目录取最新。
 - 报告分页：每页 6 张（2 列×3 行）**显式切表 + 分页符**，不让 Word 自己流长表（它按行高硬断，每页 4~7 张浮动）；
   章节另起一页。`report_gen.page_budget_ok()` 是护栏（标题 0.40 + 3×2.97 ≤ 版心 9.69）——
   装不下会**静默**变成 4 张/页。改格高/页边距/每页张数前先跑它。测试见 `tests/report_paging.py`（探针法验证过会红）。
