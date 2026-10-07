@@ -203,24 +203,47 @@ async def main():
                 chk('  ├ 步骤「%s」详情有内容且无读取失败' % st, okstep,
                     (body or '')[:80])
 
-        # ── E. 本轮新增入口 ──
+        # ── E. 新增功能入口 ──
         print('== E. 新增功能入口在包里 ==')
         await ev("go('batches')")
         await wait(1.8)
+        nav = await ev("""(()=>{const b=[...document.querySelectorAll('nav button')]
+            .find(x=>x.dataset.tab==='batches'); return b?b.textContent.trim():'';})()""")
+        chk('包内导航已是「照片库」', nav == '照片库', nav)
+        intro = await ev("""(()=>{const e=document.querySelector('#fIntro');
+            return e? getComputedStyle(e).display : null;})()""")
+        chk('包内说明默认收起', intro == 'none', intro)
         has_link = await ev("!!document.querySelector('#shotView [data-v=link]')")
         chk('照片页有「关联」视图按钮', has_link is True, has_link)
         if has_link:
             await ev("PL.setShotView('link')")
-            await wait(3.0)
-            secs = await ev("""(()=>[...document.querySelectorAll('#shots .lsec')]
-                .map(s=>s.querySelector('.lhead b').textContent))()""")
-            chk('「关联」视图渲染出两段（空库也是两段，只是 0 张）',
-                isinstance(secs, list) and len(secs) == 2, secs)
+            await wait(6.0)
+            secs = await ev("""(()=>[...document.querySelectorAll('#shotTabs [data-ptab]')]
+                .map(b=>b.dataset.ptab))()""")
+            chk('「关联」视图渲染五档选项卡（空库徽章为 0，不是缺一段）',
+                secs == ['', 'linked', 'unlinked', 'cand', 'newprod'], secs)
+            nums = await ev("""(()=>[...document.querySelectorAll('#shotTabs [data-ptab] .n')]
+                .map(n=>n.textContent.trim()))()""")
+            chk('五档徽章都有数字（空库全 0）',
+                isinstance(nums, list) and len(nums) == 5
+                and all(n.isdigit() for n in nums), nums)
             await ev("PL.setShotView('full')")
             await wait(1.2)
-        has_sw = await ev("!!document.querySelector('#wShGroupLink')")
-        chk('向导③代码里有「按关联分组」开关（未渲染也说明模块在）',
-            has_sw in (True, False), has_sw)
+        # 向导③的选项卡只在**向导真的渲染了**时才在 DOM 里。
+        # 空库（没有任何柜）时向导整页不渲染 —— 那是设计，不是漏包。
+        wiz_live = await ev("!!document.querySelector('#wizBar .wstep')")
+        if wiz_live:
+            await ev("""(()=>{const s=document.querySelector(
+                '#wizBar .wstep[data-step=photos]'); if(s) s.click();})()""")
+            await wait(3.0)
+            chk('向导③本柜照片有五档选项卡',
+                await ev("""(()=>[...document.querySelectorAll('#wShTabs [data-ptab]')]
+                    .map(b=>b.dataset.ptab))()""")
+                == ['', 'linked', 'unlinked', 'cand', 'newprod'])
+        else:
+            warn('空库：向导不渲染，跳过向导③选项卡断言（不是漏包）')
+        chk('包内没有已废弃的「按关联分组」复选框',
+            await ev("!!document.querySelector('#wShGroupLink')") is False)
 
         d = await ev("({w:document.documentElement.clientWidth,h:document.documentElement.clientHeight})")
         s = await call('Page.captureScreenshot',

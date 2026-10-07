@@ -130,11 +130,15 @@ chk('P5 缩略图接口返回真图（JPEG 魔数）',
 
 # ── ④ 关联 → 出报告（python-docx + PIL 图框）──
 first = items[0]['id'] if items else None
-cb = get_json('/api/checklist-batches?container_id=%s' % cid)[1]
-batch_id = ((cb or {}).get('items') or [{}])[0].get('id')
-rows = get_json('/api/batches/%s/products' % batch_id)[1] if batch_id else {'items': []}
+# ⚠️ /api/checklist-batches **不接参数**（多传 container_id 会被 FastAPI 忽略
+#    → 拿到别的柜的批次），而且它返回的是 **container_no 不是 container_id**
+#    （本脚本两个坑都踩过）。本柜批次靠柜号匹配。
+_cb = get_json('/api/checklist-batches')[1] or {}
+_hit = [b for b in (_cb.get('items') or []) if (b.get('container_no') or '') == CNO]
+_batch_id = (_hit[0] or {}).get('id') if _hit else None
+rows = get_json('/api/batches/%s/products' % _batch_id)[1] if _batch_id else {'items': []}
 prow = (rows or {}).get('items') or []
-chk('P6 取得到清单行', len(prow) > 0, len(prow))
+chk('P6 取得到清单行', len(prow) > 0, '%s 行（批次 %s）' % (len(prow), _batch_id))
 linked = 0
 for row in prow[:4]:
     if not first:
