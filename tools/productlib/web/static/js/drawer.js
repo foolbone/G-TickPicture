@@ -157,7 +157,7 @@ async function openDrawer(pid){
   if(stdAllowed){
     html += '<div class="dsec dw-std">';
     html += '<div class="row"><button class="btn" id="dwStd">制作标准图</button>'+
-      '<span class="faint">裁剪后入标准产品库，导出时优先采用</span></div>';
+      '<span class="faint">裁剪后入产品库，导出时优先采用</span></div>';
     if(firstProd){
       html += '<div id="dwStdList" style="margin-top:8px"><span class="faint">读取该产品的标准图…</span></div>';
     }else{

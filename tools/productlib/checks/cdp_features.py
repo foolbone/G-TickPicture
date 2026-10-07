@@ -89,7 +89,7 @@ async def main():
         home = await ev("document.querySelector('#tab-home').innerText.slice(0,300)")
         chk('首页渲染出内容', isinstance(home, str) and len(home) > 20, str(home)[:120].replace('\n', ' / '))
 
-        # ── 2 标准产品库：分页 + 行 ──
+        # ── 2 产品库：分页 + 行 ──
         await ev("document.querySelector('nav button[data-tab=\\'products\\']').click()")
         await wait(3.0)
         # 只挑「有照片」的产品 —— 否则右栏没照片，后面的抽屉/编辑器都测不到

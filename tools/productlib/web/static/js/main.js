@@ -15,7 +15,7 @@ import './home.js';       // 概览
 import './containers.js'; // 柜：流程主线第一步（建柜 → 导清单/照片 → 报告）
 import './batches.js';    // 预检照片入库：治理 + 批次
 import './photos.js';     // 预检照片入库：照片浏览（挂在 batches 页内）
-import './products.js';   // 标准产品库
+import './products.js';   // 产品库
 import './drawer.js';     // 照片抽屉
 import './standard.js';   // 标准图编辑器
 import './discover.js';   // 新产品确认：发现新产品

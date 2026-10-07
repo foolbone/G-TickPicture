@@ -143,7 +143,7 @@ async function loadCodesOf(cid, quiet){
     const d = await api('/api/containers/'+cid+'/checklist');
     const rows = d.items||[];
     if(!rows.length){
-      if(!quiet) toast('这个柜还没有清单行快照 —— 到「标准产品库」选柜重导一次清单','err');
+      if(!quiet) toast('这个柜还没有清单行快照 —— 到「产品库」选柜重导一次清单','err');
       return 0;
     }
     _rpCodes = [];                 // 换柜即换池：旧柜的编码留着只会污染检索

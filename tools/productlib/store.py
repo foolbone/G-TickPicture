@@ -1317,6 +1317,87 @@ def _cand_filter_sql(alias=''):
             % (a, a, a, ','.join("'%s'" % k for k in kinds)))
 
 
+# ═══════════════════════════════════════════════════════════════════
+# 柜号解析（2026-10-07）—— 产品库筛选的唯一真源
+# ═══════════════════════════════════════════════════════════════════
+#
+# 🔴 老板报「筛选的『全部柜号』没有所有的柜号」。根因：柜号解析散在**三处**
+#    各写一份 SQL，且三份都只认 `batches.container_no` —— 那是 v3 之前的
+#    **冗余列**，早已停止维护。真实库实测：
+#      · 22 个批次里 13 个 container_no IS NULL → 产品直接漏在统计外；
+#      · 未分柜被算成两行：`_UNCATEGORIZED` 524 件，而它 container_no 为 NULL
+#        的那 634 行一条都没进来（真值 781）；
+#      · 三档筛选之和 1051 ≠ 不筛选总数 786 —— 互相重叠且对不上，
+#        「全部柜号」根本没覆盖全库。
+#
+# 口径（顺序即优先级）：
+#   ① container_id → containers.container_no（柜实体，权威；柜由人建）
+#   ② batches.container_no 直接相等（**老库兜底**：可能没挂 container_id，
+#      只按 ① 查会让这批产品凭空消失）
+# 两路都保留，取并集。四段分别覆盖「清单侧」与「照片关联侧」，
+# 与历史口径一致，避免筛选结果口径变窄。
+
+_CONTAINER_PARAMS = 4          # 下面片段里的 ? 个数（改的时候数对）
+
+
+def _container_filter_sql(code_col='p.code_norm'):
+    """返回 (sql片段, 参数个数)。用法：sql += ' AND '+frag，args += [no]*n。
+
+    list_products / count_products 必须共用它 —— 两份各写一遍必然漂移
+    （列表显示 100 条、翻页总数却是 80 这种）。
+    """
+    c = code_col
+    frag = ('(' + c + ' IN (SELECT pb.code_norm FROM product_batch pb'
+            ' JOIN batches b ON b.id=pb.batch_id'
+            ' JOIN containers ct ON ct.id=b.container_id'
+            ' WHERE ct.container_no=?)'
+            ' OR ' + c + ' IN (SELECT pb2.code_norm FROM product_batch pb2'
+            ' JOIN batches b2 ON b2.id=pb2.batch_id'
+            ' WHERE (b2.container_id IS NULL OR TRIM(IFNULL(b2.container_id,\'\'))=\'\')'
+            ' AND b2.container_no=?)'
+            ' OR ' + c + ' IN (SELECT l.code_norm FROM links l'
+            ' JOIN photos ph ON ph.id=l.photo_id'
+            ' JOIN batches b ON b.id=ph.batch_id'
+            ' JOIN containers ct ON ct.id=b.container_id'
+            ' WHERE ct.container_no=?)'
+            ' OR ' + c + ' IN (SELECT l2.code_norm FROM links l2'
+            ' JOIN photos ph2 ON ph2.id=l2.photo_id'
+            ' JOIN batches b2 ON b2.id=ph2.batch_id'
+            ' WHERE (b2.container_id IS NULL OR TRIM(IFNULL(b2.container_id,\'\'))=\'\')'
+            ' AND b2.container_no=?))')
+    return frag, _CONTAINER_PARAMS
+
+
+def _container_list_sql(code_col='p.code_norm'):
+    """产品行上「这个产品属于哪些柜」的聚合表达式（供列表显示柜号列）。
+
+    同样四路 UNION，与筛选口径保持一致 —— 显示的柜号和筛得到的柜号
+    必须对得上，否则用户会看到「这行写着 A 柜，却筛不出它」。
+    """
+    c = code_col
+    return ('(SELECT GROUP_CONCAT(container_no) FROM ('
+            ' SELECT ct.container_no FROM product_batch pb2'
+            ' JOIN batches b2 ON b2.id=pb2.batch_id'
+            ' JOIN containers ct ON ct.id=b2.container_id'
+            ' WHERE pb2.code_norm=' + c + ' AND ct.container_no IS NOT NULL'
+            ' UNION'
+            ' SELECT b2.container_no FROM product_batch pb2'
+            ' JOIN batches b2 ON b2.id=pb2.batch_id'
+            ' WHERE pb2.code_norm=' + c + ' AND b2.container_no IS NOT NULL'
+            ' UNION'
+            ' SELECT ct3.container_no FROM links l3'
+            ' JOIN photos ph3 ON ph3.id=l3.photo_id'
+            ' JOIN batches b3 ON b3.id=ph3.batch_id'
+            ' JOIN containers ct3 ON ct3.id=b3.container_id'
+            ' WHERE l3.code_norm=' + c + ' AND ct3.container_no IS NOT NULL'
+            ' UNION'
+            ' SELECT b3.container_no FROM links l3'
+            ' JOIN photos ph3 ON ph3.id=l3.photo_id'
+            ' JOIN batches b3 ON b3.id=ph3.batch_id'
+            ' WHERE l3.code_norm=' + c + ' AND b3.container_no IS NOT NULL'
+            ' ) _cl) AS container_list')
+
+
 def list_products(con, keyword=None, only_with_photos=None,
                  only_without_standard=None, limit=200, offset=0,
                  sort='code', container_no=None, only_cand=None):
@@ -1344,16 +1425,7 @@ def list_products(con, keyword=None, only_with_photos=None,
 
     sql = ('SELECT p.*, EXISTS(SELECT 1 FROM standard_images si'
            ' WHERE si.code_norm = p.code_norm) AS has_standard,'
-           ' (SELECT GROUP_CONCAT(DISTINCT b.container_no) FROM ('
-           '  SELECT b2.container_no FROM product_batch pb2'
-           '  JOIN batches b2 ON b2.id=pb2.batch_id'
-           '  WHERE pb2.code_norm=p.code_norm AND b2.container_no IS NOT NULL'
-           '  UNION'
-           '  SELECT b3.container_no FROM links l3'
-           '  JOIN photos ph3 ON ph3.id=l3.photo_id'
-           '  JOIN batches b3 ON b3.id=ph3.batch_id'
-           '  WHERE l3.code_norm=p.code_norm AND b3.container_no IS NOT NULL'
-           ' ) b) AS container_list'
+           + _container_list_sql('p.code_norm') +
            ' FROM products p WHERE 1=1')
     args = []
     if keyword:
@@ -1367,12 +1439,9 @@ def list_products(con, keyword=None, only_with_photos=None,
     if only_without_standard:
         sql += ' AND has_standard = 0'
     if container_no:
-        sql += (' AND (p.code_norm IN (SELECT pb.code_norm FROM product_batch pb'
-                ' JOIN batches b ON b.id=pb.batch_id WHERE b.container_no=?)'
-                ' OR p.code_norm IN (SELECT l.code_norm FROM links l'
-                ' JOIN photos ph ON ph.id=l.photo_id'
-                ' JOIN batches b ON b.id=ph.batch_id WHERE b.container_no=?))')
-        args += [container_no, container_no]
+        frag, n = _container_filter_sql('p.code_norm')
+        sql += ' AND ' + frag
+        args += [container_no] * n
     if only_cand:
         cands = [cn for cn, c in cnts.items()
                  if _ok(cn)]
@@ -1440,43 +1509,75 @@ def count_products(con, keyword=None, only_with_photos=None,
         sql += (' AND NOT EXISTS(SELECT 1 FROM standard_images si'
                 ' WHERE si.code_norm = p.code_norm)')
     if container_no:
-        sql += (' AND (p.code_norm IN (SELECT pb.code_norm FROM product_batch pb'
-                ' JOIN batches b ON b.id=pb.batch_id WHERE b.container_no=?)'
-                ' OR p.code_norm IN (SELECT l.code_norm FROM links l'
-                ' JOIN photos ph ON ph.id=l.photo_id'
-                ' JOIN batches b ON b.id=ph.batch_id WHERE b.container_no=?))')
-        args += [container_no, container_no]
+        frag, n = _container_filter_sql('p.code_norm')
+        sql += ' AND ' + frag
+        args += [container_no] * n
     return con.execute(sql, args).fetchone()[0]
 
 
 def product_containers(con):
-    """产品库「柜号」下拉的唯一来源：**产品清单（checklist）批次**里的柜号。
+    """产品库「柜号」下拉的唯一来源：**containers 表（柜实体）全量**。
 
-    老板 10-05 口径：下拉必须以**产品清单里的柜号**为准。原来的下拉取
-    `/api/batches?kind=photos`（照片批次）的柜号，既混进了与产品无关的柜号，
-    又漏掉只在清单里登记、还没拍照的柜号（清单先导入是很常见的顺序）。
+    🔴 2026-10-07 老板报「筛选的『全部柜号』没有所有的柜号」。这里原来 JOIN
+    的是 `batches.container_no` —— v3 之前的**冗余列**，早已停止维护：
+      · 22 个批次里 13 个 container_no IS NULL → 产品漏在统计外；
+      · 未分柜被算成两行：`_UNCATEGORIZED` 524 件，而它 container_no 为 NULL
+        的那 634 行一条都没进来（真值 781）；
+      · 三档之和 1051 ≠ 总数 786，「全部柜号」根本没覆盖全库。
 
-    真实库教训（10-05）：照片批次的 container_no 里塞过交付文件名
-    （`集刻交付_柜号9914616_20261001_1120_第01卷-共02卷`）—— 那是导入照片时
-    把交付文件名写进了柜号字段。清单侧（product_batch → batches）是干净的，
-    所以下拉只认这一路。
+    现在口径 = 柜实体表为准，与 `_container_filter_sql` 同一套解析：
+      · 按 container_id → containers.container_no 统计产品/批次数；
+      · 再补一批「只有 container_no、没挂 container_id」的老批次（兜底，
+        直接改成纯 container_id 关联会让这批产品凭空消失）；
+      · 🔴 **把一个产品都没有的空柜也列出来**：柜是人工建的，用户想查
+        「这个柜为什么一件都没有」时，下拉里得能找到那个柜。空柜沉底但不消失。
 
-    返回 [{container_no, products, batches}]，按产品数降序。
+    返回 [{container_no, label, products, batches}]，按产品数降序。
     """
-    out = []
+    agg = {}
+
+    def _row(container_no, products, batches):
+        cno = (container_no or '').strip()
+        if not cno:
+            return None
+        d = agg.get(cno)
+        if d is None:
+            d = {'container_no': cno, 'products': 0, 'batches': 0}
+            d['label'] = schema.container_label(cno)
+            agg[cno] = d
+        # 两路命中同一个柜号时取 max，不相加 —— 相加会把同一批产品重复计数
+        d['products'] = max(d['products'], products or 0)
+        d['batches'] = max(d['batches'], batches or 0)
+        return d
+
+    # ① 主路：柜实体（权威）
+    for r in con.execute(
+            'SELECT ct.container_no AS container_no,'
+            ' COUNT(DISTINCT pb.code_norm) AS products,'
+            ' COUNT(DISTINCT pb.batch_id) AS batches'
+            ' FROM product_batch pb'
+            ' JOIN batches b ON b.id = pb.batch_id'
+            ' JOIN containers ct ON ct.id = b.container_id'
+            ' GROUP BY ct.container_no'):
+        _row(r['container_no'], r['products'], r['batches'])
+    # ② 兜底：老库批次没挂 container_id，只有冗余列
     for r in con.execute(
             'SELECT b.container_no AS container_no,'
             ' COUNT(DISTINCT pb.code_norm) AS products,'
             ' COUNT(DISTINCT pb.batch_id) AS batches'
-            ' FROM product_batch pb JOIN batches b ON b.id = pb.batch_id'
-            ' WHERE b.container_no IS NOT NULL AND TRIM(b.container_no) != \'\''
-            ' GROUP BY b.container_no'
-            ' ORDER BY products DESC, b.container_no'):
-        d = dict(r)
-        # 显示文案走 schema.container_label —— `_UNCATEGORIZED` 是内部兜底值，
-        # 不能出现在界面上（10-06 老板在产品库下拉里看到过）
-        d['label'] = schema.container_label(d['container_no'])
-        out.append(d)
+            ' FROM product_batch pb'
+            ' JOIN batches b ON b.id = pb.batch_id'
+            ' WHERE (b.container_id IS NULL OR TRIM(IFNULL(b.container_id,\'\'))=\'\')'
+            '   AND b.container_no IS NOT NULL AND TRIM(b.container_no) != \'\''
+            ' GROUP BY b.container_no'):
+        _row(r['container_no'], r['products'], r['batches'])
+    # ③ 空柜也要在（products=0），否则「这个柜怎么一件都没有」没法查
+    for r in con.execute('SELECT container_no FROM containers'):
+        _row(r['container_no'], 0, 0)
+
+    out = list(agg.values())
+    # 有产品的排前面（多的优先），空柜沉底 —— 但**不许消失**
+    out.sort(key=lambda d: (-(d['products'] or 0), d['container_no']))
     return out
 
 

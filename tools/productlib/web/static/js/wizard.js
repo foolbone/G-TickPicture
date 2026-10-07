@@ -299,15 +299,15 @@ function stepCard(key){
   } else if(key === 'checklist'){
     actions = '<button class="btn" id="wImpCl">选择 Excel 导入</button>' +
       '<button class="btn ghost sm" id="wTmpl">下载模板</button>';
-    extra = '<div class="revlink"><a href="#" id="wToProducts">查看资产 → 标准产品库</a></div>';
+    extra = '<div class="revlink"><a href="#" id="wToProducts">查看资产 → 产品库</a></div>';
   } else if(key === 'photos'){
     actions = '<button class="btn" id="wImpPh">＋ 导入照片</button>';
-    extra = '<div class="revlink"><a href="#" id="wToBatches">查看资产 → 预检照片库</a></div>';
+    extra = '<div class="revlink"><a href="#" id="wToBatches">查看资产 → 照片库</a></div>';
   } else if(key === 'picks'){
     const blocked = _prog.steps.checklist.row_total === 0;
     actions = blocked ? blockedBtn('先完成②导入清单')
                       : '<button class="btn" id="wLookup2">开始检索</button>';
-    extra = '<div class="revlink"><a href="#" id="wToProducts2">查看资产 → 标准产品库</a></div>';
+    extra = '<div class="revlink"><a href="#" id="wToProducts2">查看资产 → 产品库</a></div>';
   } else if(key === 'report'){
     const ok = _prog.steps.checklist.row_total > 0 && _prog.steps.photos.total > 0;
     actions = ok ? '<button class="btn" id="wGen">生成 docx</button>' : blockedBtn(_genReason());
@@ -354,7 +354,7 @@ function detailHtml(key){
   return '';
 }
 
-/* ── ① 柜信息（可编辑：改完点保存，与标准产品库字段编辑同一套规矩）── */
+/* ── ① 柜信息（可编辑：改完点保存，与产品库字段编辑同一套规矩）── */
 const META_FIELDS = [
   ['seal_no','封条号'], ['client_name','客户'], ['inspector','Inspector'],
   ['location','Location'], ['product_name','Product'],
@@ -411,7 +411,7 @@ async function saveMeta(){
   }catch(e){ toast('保存失败：' + e.message, 'err'); }
 }
 
-/* ── ② 清单内容（可查看 + 可编辑；品名/规格写标准产品库，行核对写快照）── */
+/* ── ② 清单内容（可查看 + 可编辑；品名/规格写产品库，行核对写快照）── */
 async function loadChecklistRows(cid){
   const bs = (_detail ? _detail.batches : []).filter(b => b.kind === 'checklist');
   if(!bs.length){ _clRows = []; _clBatch = ''; _clFor = ''; return; }
@@ -477,7 +477,7 @@ function detailChecklist(){
           '<button id="wClNext"' + (_clPage >= pages - 1 ? ' disabled' : '') + '>下一页 ›</button>' +
         '</div>'
       : '<div class="faint">这个批次没有行快照（旧清单导入，重导一次即可生成）。</div>') +
-    '<div class="wclnote">品名 / 规格保存后写入<b>标准产品库</b>的产品主记录 —— 和「标准产品库」页改的是同一份；' +
+    '<div class="wclnote">品名 / 规格保存后写入<b>产品库</b>的产品主记录 —— 和「产品库」页改的是同一份；' +
     'Loading / 核对保存后写入本批次的<b>人工核对结论</b>（留空 = 未核对，报告沿用清单预填值，不会替你猜 PASS）。</div>';
 }
 function clSync(){
@@ -502,7 +502,7 @@ async function saveChecklist(){
     if(f === 'name' || f === 'spec'){
       const cn = r.code_norm || r.code;
       if(!cn) return;
-      (prods[cn] = prods[cn] || {})[f] = v.trim();     // → 标准产品库（唯一真源）
+      (prods[cn] = prods[cn] || {})[f] = v.trim();     // → 产品库（唯一真源）
     }else{
       // 行级：端点一次写 loading_qty + check_result，所以两个字段一起带
       let t = rowChg.find(x => x.seq === r.seq);

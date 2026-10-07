@@ -82,7 +82,7 @@ def api_upload_standard_images(code: str = Form(...), kind: str = Form('unknown'
         p = c.execute('SELECT code_norm, name FROM products WHERE code_norm=? OR code=?',
                       (code, code)).fetchone()
         if not p:
-            raise HTTPException(404, '产品不存在：%s（先在标准产品库导入清单，'
+            raise HTTPException(404, '产品不存在：%s（先在产品库导入清单，'
                                      '或从新产品确认里入库）' % code)
         cno = p['code_norm']
         ok, bad = [], []

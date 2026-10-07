@@ -206,10 +206,10 @@ $('#stdSave').onclick = async ()=>{
         kind:$('#stdKind').value, image:reader.result.split(',')[1],
         width:out.width, height:out.height, by:'user'});
       const sid = (r && r.id) || '';
-      // 保存后回看入口：直接看这张标准图 / 跳到标准产品库看该产品
+      // 保存后回看入口：直接看这张标准图 / 跳到产品库看该产品
       $('#stdMsg').innerHTML = '已保存（'+out.width+'×'+out.height+'）'+
         (sid? '<a class="lk" href="/std-img/'+esc(sid)+'" target="_blank" rel="noopener">打开该产品标准图</a>':'')+
-        '<span class="lk" id="stdGoProd">在标准产品库查看</span>';
+        '<span class="lk" id="stdGoProd">在产品库查看</span>';
       const gp = $('#stdGoProd');
       // 动态 import：static 引入 products 会形成 standard→products→drawer→standard 环
       if(gp) gp.onclick = async ()=>{

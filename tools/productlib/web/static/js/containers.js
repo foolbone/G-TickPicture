@@ -220,7 +220,7 @@ async function _loadDetail(cid){
   /* 批次（清单批次可展开核对行；照片批次跳照片库） */
   html += '<div class="dsec"><h4>批次（' + d.batches.length + '）</h4>';
   if(!d.batches.length){
-    html += '<div class="faint">这个柜还没有任何批次 —— 去「预检照片库」导照片，或「标准产品库」导清单（记得选柜）。</div>';
+    html += '<div class="faint">这个柜还没有任何批次 —— 去「照片库」导照片，或「产品库」导清单（记得选柜）。</div>';
   }else{
     html += '<table><thead><tr><th>批次</th><th style="width:80px">类型</th>'+
       '<th style="width:90px">数量</th><th style="width:140px">时间</th><th style="width:120px">操作</th></tr></thead><tbody>';

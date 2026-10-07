@@ -148,8 +148,8 @@ async def main():
 
         # ══ B. 六页切换 ══
         print('== B. 六页切换 ==')
-        tabs = [('home', '概览'), ('batches', '预检照片入库'), ('review', '人工标注确认'),
-                ('products', '标准产品库'), ('report', '预检照片检索'), ('set', '设置')]
+        tabs = [('home', '概览'), ('batches', '照片库'), ('review', '人工标注确认'),
+                ('products', '产品库'), ('report', '报告档案'), ('set', '设置')]
         for t, label in tabs:
             await ev("go('%s')" % t)
             await wait(1.2)

@@ -19,7 +19,7 @@
       <button data-tab="wizard" class="on">作业向导</button>
       <span class="navsep"></span>
       <button data-tab="containers">柜</button>
-      <button data-tab="products">标准产品库</button>
+      <button data-tab="products">产品库</button>
       <button data-tab="batches">照片库</button>
       <button data-tab="report">报告档案</button>
       <span class="navsep"></span>
@@ -135,7 +135,7 @@
       <div class="phead"><h3>系统说明<span class="sub">这套工具解决什么问题、怎么用</span></h3></div>
       <div class="intro">
         <p><b>集刻 · 产品库</b>是预检监装照片的<b>事后治理与复用工具</b>：把现场拍的大量照片自动分类、读码、关联到产品编码，
-          形成可检索的标准产品库，后续同编码的货可以直接复用历史照片，不用重拍。</p>
+          形成可检索的产品库，后续同编码的货可以直接复用历史照片，不用重拍。</p>
         <div class="flow">
           <div class="fstep"><div class="fn">1</div><div class="ft">导入照片</div>
             <div class="fd">目录或网页上传，自动 MD5 去重、按 EXIF 时间分组，一次导入 = 一个批次。</div></div>
@@ -143,7 +143,7 @@
             <div class="fd">多模态分类（标识卡/产品/包装/清单/场景）→ OCR 读码 → 精确编码自动关联，模糊的进人工。</div></div>
           <div class="fstep"><div class="fn">3</div><div class="ft">人工标注</div>
             <div class="fd">认领模糊候选、确认新产品、合并裁决；标签上的品名/规格可提取后填充到产品信息。</div></div>
-          <div class="fstep"><div class="fn">4</div><div class="ft">标准产品库</div>
+          <div class="fstep"><div class="fn">4</div><div class="ft">产品库</div>
             <div class="fd">每个产品的历史照片按批次归集，可裁剪标准图，一眼看出哪些批次没拍到。</div></div>
           <div class="fstep"><div class="fn">5</div><div class="ft">检索与报告</div>
             <div class="fd">粘贴货品编码 → 检索历史照片与标准图 → 导出素材包或整库落盘交付。</div></div>
@@ -193,7 +193,7 @@
     </div>
   </section>
 
-  <!-- ════ 标准产品库：全宽表格 + 点行弹出大抽屉详情 ════
+  <!-- ════ 产品库：全宽表格 + 点行弹出大抽屉详情 ════
        左右分栏（表格窄）和上下堆叠（要滚来滚去）都不是最优 ——
        表格保持全宽看列表、翻页、搜索；详情用 94vw 大抽屉盖上来，
        关掉就回到原来的列表位置，上下文不丢。 -->
@@ -201,7 +201,7 @@
     <div class="panel">
       <!-- ① 标题区：主操作在最右；导入清单 → 模态（柜取自全局锚点，只读展示） -->
       <div class="phead page-head">
-        <h2>标准产品库<span class="sub">跨柜复用的产品资产 —— 导入入口在「作业向导②」</span></h2>
+        <h2>产品库<span class="sub">跨柜复用的产品资产 —— 导入入口在「作业向导②」</span></h2>
         <span class="spacer"></span>
         <button class="btn sm" id="pImport">＋ 导入清单</button>
         <button class="btn ghost sm" id="pTmpl" title="下载货品清单导入模板">模板</button>
