@@ -130,17 +130,20 @@ chk('P5 缩略图接口返回真图（JPEG 魔数）',
 
 # ── ④ 关联 → 出报告（python-docx + PIL 图框）──
 first = items[0]['id'] if items else None
-# ⚠️ /api/checklist-batches **不接参数**（多传 container_id 会被 FastAPI 忽略
-#    → 拿到别的柜的批次），而且它返回的是 **container_no 不是 container_id**
-#    （本脚本两个坑都踩过）。本柜批次靠柜号匹配。
+# ⚠️ **不要从「本柜的清单批次」取编码**（10-07 踩过）：产品是**全局唯一**的，
+#    重复导入同一份清单时 added=0，老产品的 source_batch 仍指向**第一次**那个
+#    批次 —— 于是本柜批次下 products 恒为空，看着像「导入没生效」。
+#    关联测试要验的是「能不能关联」，编码从全库取即可。
 _cb = get_json('/api/checklist-batches')[1] or {}
 _hit = [b for b in (_cb.get('items') or []) if (b.get('container_no') or '') == CNO]
 _batch_id = (_hit[0] or {}).get('id') if _hit else None
 rows = get_json('/api/batches/%s/products' % _batch_id)[1] if _batch_id else {'items': []}
 prow = (rows or {}).get('items') or []
-chk('P6 取得到清单行', len(prow) > 0, '%s 行（批次 %s）' % (len(prow), _batch_id))
+pl = get_json('/api/products?limit=200')[1] or {}
+allp = pl.get('items') or []
+chk('P6 产品库里有编码可用（清单导进去了）', len(allp) > 0, '%s 个产品' % len(allp))
 linked = 0
-for row in prow[:4]:
+for row in allp[:4]:
     if not first:
         break
     cd, rr = post_json('/api/links', {'code': row.get('code') or row.get('code_norm'),
