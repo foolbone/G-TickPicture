@@ -119,6 +119,38 @@ async function openDrawer(pid){
             esc(SUPTAGS[k])+'</option>').join('')+
           '</select> <span class="faint" id="dwSuptagMsg"></span></div>';
 
+  // 大模型建议（2026-10-07）：治理阶段顺带问出来的，**不自动生效**。
+  // 三种状态要分得清，别混成一个「已标注」：
+  //   ① 人工已确认（confirmed=1）→ 只在标签右边挂一个小「已确认」标记
+  //   ② 有建议、还没确认        → 建议值 + 置信度 + 依据 + 「采用建议」按钮
+  //   ③ 压根没建议              → 不渲染这一块（不是「没意见」，是没问过）
+  // ⚠️ ② 里绝对不能把建议值预填进 select —— 那等于让机器替人拍板，
+  //    而这张图可能直接被印进正式报告。
+  const sugTag = (p.sup_tag_ai && Object.prototype.hasOwnProperty.call(SUPTAGS, p.sup_tag_ai))
+      ? p.sup_tag_ai : null;
+  const sugConf = Math.round((p.sup_tag_ai_conf || 0) * 100);
+  const sugConfirmed = !!p.sup_tag_confirmed;
+  if(usage==='监装'){
+    html += '<div class="kv" id="dwSuptagAiRow" style="padding-left:8px">'+
+            '<span class="k faint" style="font-size:12px">模型建议</span><span>';
+    if(sugConfirmed){
+      html += '<span class="chip acc" title="人工已确认细分">已确认</span>';
+      if(sugTag) html += '<span class="faint" style="font-size:12px">建议过「'+
+        esc(SUPTAGS[sugTag])+'」</span>';
+    }else if(sugTag){
+      html += '<span class="chip">'+esc(SUPTAGS[sugTag])+'</span>'+
+        '<span class="faint" style="font-size:12px">置信 '+sugConf+'%'+
+        (sugConf<60?'（偏低，建议核对）':'')+'</span>'+
+        (p.sup_tag_ai_reason?'<span class="faint" style="font-size:12px">：'+
+          esc(p.sup_tag_ai_reason)+'</span>':'')+
+        ' <button class="btn" id="dwSuptagAccept" style="padding:1px 8px;font-size:12px">'+
+        '采用建议</button>';
+    }else{
+      html += '<span class="faint" style="font-size:12px">无（模型未给出，可能没跑过多模态治理）</span>';
+    }
+    html += '</span></div>';
+  }
+
   // ── 标准图：从最底部提到关联状态下方（老板反馈"过于隐藏"）──
   const stdAllowed = (kind!=='scene' && kind!=='packing_list');
   const firstProd = links.length ? links[0].code_norm : '';
@@ -259,6 +291,8 @@ async function openDrawer(pid){
       // 监装细分只在监装照上有意义 —— 切成监装立刻显示，切走立刻隐藏
       const row = $('#dwSuptagRow');
       if(row) row.style.display = usageSel.value==='监装' ? '' : 'none';
+      const aiRow = $('#dwSuptagAiRow');
+      if(aiRow) aiRow.style.display = usageSel.value==='监装' ? '' : 'none';
     }catch(e){ msg.textContent = '保存失败：'+e.message; }
   };
 
@@ -269,10 +303,30 @@ async function openDrawer(pid){
     try{
       const r = await post('/api/photos/supervision-tag', {photo_ids:[pid], tag: suptagSel.value});
       p.supervision_tag = r.tag || null;
+      p.sup_tag_confirmed = 1;          // 人工表态过了，重跑治理不再动它
       _drawerCache.set(pid, p);
       msg.textContent = '已保存';
       setTimeout(()=>{ if(msg) msg.textContent=''; }, 1500);
     }catch(e){ msg.textContent = '保存失败：'+e.message; }
+  };
+
+  // 采用模型建议：等于人工点了那个下拉框，之后这张就是「已确认」
+  const aiBtn = $('#dwSuptagAccept');
+  if(aiBtn) aiBtn.onclick = async ()=>{
+    const msg = $('#dwSuptagMsg');
+    aiBtn.disabled = true;
+    try{
+      const r = await post('/api/photos/supervision-tag/accept-ai', {photo_ids:[pid]});
+      p.supervision_tag = p.sup_tag_ai;
+      p.sup_tag_confirmed = 1;
+      _drawerCache.set(pid, p);
+      openDrawer(pid);                  // 重画：把「建议」那一行换成「已确认」
+      const m2 = $('#dwSuptagMsg');
+      if(m2){ m2.textContent = '已采用建议'; setTimeout(()=>m2.textContent='', 1500); }
+    }catch(e){
+      aiBtn.disabled = false;
+      if(msg) msg.textContent = '采用失败：'+e.message;
+    }
   };
 
   $('#dwImg').onclick = ()=>{ $('#maskImg').src = p.full; resetViewer(); $('#mask').classList.add('on'); };

@@ -75,6 +75,8 @@ ADDED = {
     ('POST', '/api/checklist/rows/check'): '柜详情（人工核对 Loading Qty / 结论）',
     ('POST', '/api/photos/supervision-tag'): '照片页监装筛选（批量打标签）',
     ('GET', '/api/photos/supervision-tags'): '照片页监装筛选（标签字典与计数）',
+    ('POST', '/api/photos/supervision-tag/accept-ai'):
+        '照片详情抽屉 drawer.js（采用大模型给的监装细分建议）',
     # ── 10-05 已存在但当时漏登记的（历史欠账，本次补齐）──
     ('GET', '/api/products/containers'): 'products.js（柜号下拉）',
     ('GET', '/api/products/template'): 'products.js（导入模板）',

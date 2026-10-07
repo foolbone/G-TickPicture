@@ -87,13 +87,19 @@ PHOTO_USAGES = {
 
 # ── 监装照片的语义细分（2026-10-05 v3，装柜报告需要）─────────────
 #
-# 为什么是「人工标注」而不是治理自动分类：治理判的是「这张图里有什么」
-# （装箱单/标签/产品/场景），而这里判的是「这张图在报告的哪个版位」
-# —— 同一张空柜照片在治理眼里就是 scene，没有任何码也没有产品信息，
-# 自动分类器只会把它丢进 unknown。**版位语义只能由人给。**
+# 这个字段判的是「这张图在报告的哪个版位」（空柜/柜侧/封条/锁门/卡车头/
+# 装柜过程），和 photo_kind 判的「这张图里有什么」是两个维度 —— 同一张空柜
+# 照片在 photo_kind 眼里就是 scene。所以它**不能**从 photo_kind 推导。
 #
-# 与 photo_usage 的分工：photo_usage 是粗粒度（预检/监装，管交付分组），
-# supervision_tag 是细粒度（监装内部的 7 种角色，只服务报告区块④⑦）。
+# 🔴 2026-10-07 老板要求：细分由治理阶段的大模型识别，人工确认修改。
+#   实现上**刻意不把 AI 结果直接写进 supervision_tag**，而是分两列：
+#     · supervision_tag     = 人工确认过的值（报告只认这列）
+#     · sup_tag_ai/_conf/_reason = 模型建议 + 置信度 + 理由（待确认）
+#   理由：报告区块④的 4 张柜况代表图是从 supervision_tag 里挑的，一张
+#   贴错标签的图会**直接印进交付给客户的正式报告**，比留空危害大得多。
+#   「还没确认」≠「没问题」：AI 建议永不静默生效，必须有人点一下。
+#   与 photo_usage 的分工：photo_usage 是粗粒度（预检/监装，管交付分组），
+#   supervision_tag 是细粒度（监装内部的 7 种角色，只服务报告区块④⑦）。
 SUPERVISION_TAGS = {
     'empty_container': '空柜（装货前的空柜状态）',
     'container_side': '柜侧（柜体外侧面）',
@@ -328,7 +334,17 @@ CREATE TABLE IF NOT EXISTS photos (
     -- 各自取一张代表图；Truck picture 区块取 truck_head/loading_process/other。
     -- ⚠️ 刻意**不在治理阶段改任何像素**（方向/缩放/裁剪都是报告生成的事），
     --    人工修图走 standard_images（标准资产），原图永远只读。
-    supervision_tag TEXT
+    supervision_tag TEXT,
+    -- AI 建议的监装细分（2026-10-07）：治理阶段多模态模型给的**建议**，
+    -- 三列一组：有建议就有 conf 和 reason，不允许只写 tag 不写置信度
+    -- （「算过了但不知道多准」和「没算过」必须能区分开）。
+    -- ⚠️ 这三列**不是** supervision_tag 的默认值，报告永远只认人工确认值。
+    sup_tag_ai        TEXT,   -- 模型建议的 tag（枚举外一律丢弃）
+    sup_tag_ai_conf   REAL,   -- 0~1 置信度
+    sup_tag_ai_reason TEXT,   -- 一句话依据，给人判断可不可信
+    -- 人工是否已就这张照片的细分做过表态：1=确认过（哪怕是改成别的值），
+    -- 0=还没表态。防止「重新治理」把人工已经确认过的标签冲掉。
+    sup_tag_confirmed INTEGER DEFAULT 0
 );
 
 CREATE INDEX IF NOT EXISTS idx_photos_state ON photos(govern_state);

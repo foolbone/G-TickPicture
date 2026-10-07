@@ -100,14 +100,15 @@ def save_ocr_cache():
 # ═══════════════════════════════════════════════════════════════════
 
 def classify(con, photo, use_vision=True):
-    """给一张照片定类。返回 (kind, conf, reason, model, usage)。"""
+    """给一张照片定类。返回 (kind, conf, reason, model, usage, sup_tag, sup_conf, sup_reason)。"""
     if use_vision and vision.enabled():
         r = vision.classify(photo['path'])
         if r:
-            kind, conf, reason, usage = r
-            return kind, conf, reason, vision.load_config().get('model', 'vision'), usage
+            kind, conf, reason, usage, sup_tag, sup_conf, sup_reason = r
+            return (kind, conf, reason, vision.load_config().get('model', 'vision'),
+                    usage, sup_tag, sup_conf, sup_reason)
     # 降级：本地无分类能力，先返回 unknown（由 OCR 结果反推，见 govern_one）
-    return 'unknown', 0.0, 'no-vision', None, None
+    return 'unknown', 0.0, 'no-vision', None, None, None, 0.0, ''
 
 
 def _kind_from_ocr(hit_count, text_count, box_count):
@@ -132,18 +133,24 @@ def govern_one(con, photo, index, use_vision=True, use_ocr=True):
     out = {'kind': None, 'hits': [], 'vision_codes': [], 'desc': None}
 
     # ── 分类 ──
-    kind, conf, reason, model, usage = classify(con, photo, use_vision)
+    # sup_tag 是监装细分的**建议**（不是定论）：同一趟视觉调用顺带问出来，
+    # 不额外花钱。它只落 sup_tag_ai* 三列，报告只认人工确认的 supervision_tag。
+    (kind, conf, reason, model, usage,
+     sup_tag, sup_conf, sup_reason) = classify(con, photo, use_vision)
     out['kind'] = kind
     out['kind_conf'] = conf
     out['model'] = model
     out['usage'] = usage
+    out['sup_tag'] = sup_tag
 
     # ── 分路 ──
     ocr_texts = []
     if kind in schema.SKIP_KINDS and conf >= 0.5:
         # 明确判定为无关场景 → 不跑 OCR
         store.set_govern(con, photo['id'], 'skipped', kind=kind, kind_conf=conf,
-                         desc=reason, model=model, usage=usage)
+                         desc=reason, model=model, usage=usage,
+                         sup_tag=sup_tag, sup_tag_conf=sup_conf,
+                         sup_tag_reason=sup_reason)
         return out
 
     if use_ocr and kind in schema.OCR_WORTHY_KINDS:
@@ -228,7 +235,9 @@ def govern_one(con, photo, index, use_vision=True, use_ocr=True):
 
     store.set_govern(con, photo['id'], 'done', kind=kind, kind_conf=conf,
                      desc=out['desc'] or reason, codes=out['vision_codes'],
-                     model=model, meta=out.get('vision_meta'), usage=out.get('usage'))
+                     model=model, meta=out.get('vision_meta'), usage=out.get('usage'),
+                     sup_tag=sup_tag, sup_tag_conf=sup_conf,
+                     sup_tag_reason=sup_reason)
     return out
 
 

@@ -117,6 +117,24 @@ def _migrate(con):
     if not _has_index(con, 'idx_photos_suptag'):
         con.execute('CREATE INDEX IF NOT EXISTS idx_photos_suptag ON photos(supervision_tag)')
         con.commit()
+    # 监装细分的大模型建议（2026-10-07）：三列一组 + 一个已确认标记。
+    # addColumn 一律幂等（_migrate 不在事务里，中断会留下「DDL 已落盘、
+    # 版本号旧」的半迁移态；无脑重跑 ALTER 会直接砖化）。
+    if 'sup_tag_ai' not in pcols:
+        con.execute('ALTER TABLE photos ADD COLUMN sup_tag_ai TEXT')
+        con.commit()
+    if 'sup_tag_ai_conf' not in pcols:
+        con.execute('ALTER TABLE photos ADD COLUMN sup_tag_ai_conf REAL')
+        con.commit()
+    if 'sup_tag_ai_reason' not in pcols:
+        con.execute('ALTER TABLE photos ADD COLUMN sup_tag_ai_reason TEXT')
+        con.commit()
+    if 'sup_tag_confirmed' not in pcols:
+        con.execute('ALTER TABLE photos ADD COLUMN sup_tag_confirmed INTEGER DEFAULT 0')
+        con.commit()
+    if not _has_index(con, 'idx_photos_supai'):
+        con.execute('CREATE INDEX IF NOT EXISTS idx_photos_supai ON photos(sup_tag_ai)')
+        con.commit()
 
     if not _has_col(con, 'standard_images', 'origin'):
         # 标准图来源（2026-10-06 手动上传标准图）：crop=库内照片裁剪 / upload=直接上传。
@@ -1163,15 +1181,25 @@ def import_standard_folder(con, root, storage_dir=None, container_id=None):
 
 
 def set_govern(con, photo_id, state, kind=None, kind_conf=None,
-               desc=None, codes=None, model=None, error=None, meta=None, usage=None):
+               desc=None, codes=None, model=None, error=None, meta=None, usage=None,
+               sup_tag=None, sup_tag_conf=None, sup_tag_reason=None):
+    """写治理结果。
+
+    🔴 sup_tag* 三件套是监装细分的**建议**，不是定论 —— 只写 sup_tag_ai* 列，
+    绝不碰 supervision_tag（报告只认那一列）。
+    「重新治理」会让模型重新给建议，这本来就是想要的行为；人工确认过的
+    值由 sup_tag_confirmed 标记保护，UI 上会显示「已确认」并保留人工的值。
+    """
     con.execute(
         'UPDATE photos SET govern_state=?,photo_kind=?,kind_conf=?,vision_desc=?,'
         'vision_codes=?,vision_meta=?,vision_model=?,govern_error=?,govern_at=?,'
-        'photo_usage=COALESCE(?, photo_usage) WHERE id=?',
+        'photo_usage=COALESCE(?, photo_usage),'
+        'sup_tag_ai=?,sup_tag_ai_conf=?,sup_tag_ai_reason=? WHERE id=?',
         (state, kind, kind_conf, desc,
          json.dumps(codes, ensure_ascii=False) if codes else None,
          json.dumps(meta, ensure_ascii=False) if meta else None,
-         model, error, now_iso(), usage, photo_id))
+         model, error, now_iso(), usage,
+         sup_tag, sup_tag_conf, sup_tag_reason, photo_id))
 
 
 def add_tokens(con, photo_id, tokens):
@@ -1537,6 +1565,10 @@ def set_supervision_tag(con, photo_ids, tag, by='user'):
     ⚠️ 这里**只写元数据，一个像素都不碰**：方向矫正/缩放/裁剪全是报告
     生成环节的事（人工真要修图走 standard_images，报告优先用标准图）。
     理由：原始照片是取证证据，治理管道一旦开始改像素，出错就不可逆了。
+
+    🔴 人工在此表态过就置 sup_tag_confirmed=1（哪怕改成了别的值、或清空）。
+    有了这个标记，UI 才知道「这张的细分是人事先拍过板的重跑治理别动它」，
+    大模型的新建议只更新 sup_tag_ai* 三列，不会静默改掉人工结果。
     """
     ids = [p for p in (photo_ids or []) if p]
     if not ids:
@@ -1546,9 +1578,73 @@ def set_supervision_tag(con, photo_ids, tag, by='user'):
         raise ValueError('标签只能是：%s' % ' / '.join(schema.SUPERVISION_TAGS.keys()))
     qs = ','.join('?' * len(ids))
     cur = con.execute(
-        'UPDATE photos SET supervision_tag=? WHERE id IN (%s)' % qs, [tag] + ids)
+        'UPDATE photos SET supervision_tag=?,sup_tag_confirmed=1'
+        ' WHERE id IN (%s)' % qs, [tag] + ids)
     con.commit()
     return cur.rowcount
+
+
+def accept_sup_tag_suggestion(con, photo_id):
+    """把大模型建议的监装细分落成人工确认值（UI 的「采用建议」按钮）。
+
+    与 set_supervision_tag 的区别：这里的取值来自 sup_tag_ai，
+    所以必须**在写之前校验它还在枚举内** —— 模型可能自造值，
+    也可能这一列是历史脏数据。不校验就会让脏值流进报告。
+    没有建议（NULL）时返回 0，调用方应报「这张没有建议」而不是静默成功。
+
+    🔴 还要挡「用途不是监装」的照片：预检照的细分建议可能是脏数据，
+    而且它压根不该进报告区块④⑦ —— 给它打上「封条」之类的标签，
+    等于凭空造一张不存在的柜况图。
+    """
+    row = con.execute('SELECT sup_tag_ai, photo_usage FROM photos WHERE id=?',
+                      (photo_id,)).fetchone()
+    if not row:
+        return 0
+    if (row['photo_usage'] or '') != '监装':
+        raise ValueError('只有监装照片才能用监装细分（这张是「%s」）'
+                         % (row['photo_usage'] or '未分类'))
+    sug = (row['sup_tag_ai'] or '').strip()
+    if sug not in schema.SUPERVISION_TAGS:
+        raise ValueError('这张照片没有可用的细分建议')
+    set_supervision_tag(con, [photo_id], sug, by='accept-ai')
+    return 1
+
+
+def sup_tag_suggestions(con, photo_ids):
+    """取这些照片的 AI 细分建议（前端渲染「建议 X · 82%」用）。"""
+    ids = [p for p in (photo_ids or []) if p]
+    if not ids:
+        return {}
+    qs = ','.join('?' * len(ids))
+    out = {}
+    for r in con.execute(
+            'SELECT id,sup_tag_ai,sup_tag_ai_conf,sup_tag_ai_reason,sup_tag_confirmed'
+            ' FROM photos WHERE id IN (%s)' % qs, ids):
+        sug = (r['sup_tag_ai'] or '').strip()
+        out[r['id']] = {
+            'tag': sug if sug in schema.SUPERVISION_TAGS else None,
+            'conf': r['sup_tag_ai_conf'],
+            'reason': r['sup_tag_ai_reason'] or '',
+            'confirmed': int(r['sup_tag_confirmed'] or 0),
+        }
+    return out
+
+
+def sup_tag_pending_count(con, batch_id=''):
+    """监装照里「有 AI 建议但人工还没表态」的张数。
+
+    ⚠️ 口径：只数 sup_tag_ai 在枚举内、且人工还没确认过的。
+    模型没给建议的不算 —— 「没建议」和「有建议待确认」是两件事，
+    混在一个数字里会让 UI 提示指向错误的操作。
+    """
+    qs = ",".join("'%s'" % t for t in schema.SUPERVISION_TAGS)
+    sql = ("SELECT COUNT(*) c FROM photos WHERE photo_usage='监装' AND is_dup=0"
+           ' AND IFNULL(sup_tag_confirmed,0)=0 AND sup_tag_ai IN (%s)' % qs)
+    args = []
+    if batch_id:
+        sql += ' AND batch_id=?'
+        args.append(batch_id)
+    return con.execute(sql, args).fetchone()['c']
 
 
 def batch_supervision_tags(con, batch_id=''):

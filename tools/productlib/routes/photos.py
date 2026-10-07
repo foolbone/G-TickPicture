@@ -326,37 +326,6 @@ def api_regroup(batch_id: str = '', dry_run: bool = False, gap_sec: int = 0,
         c.close()
 
 
-@router.get('/api/photos/{pid}')
-def api_photo(pid: str):
-    c = con()
-    try:
-        r = c.execute('SELECT * FROM photos WHERE id=?', (pid,)).fetchone()
-        if not r:
-            raise HTTPException(404, '照片不存在')
-        out = _photo_out(c, r)
-        out['tokens'] = [dict(t) for t in c.execute(
-            'SELECT raw_text,confidence FROM ocr_tokens WHERE photo_id=?'
-            ' ORDER BY confidence DESC LIMIT 60', (pid,))]
-        out['links'] = [dict(l) for l in c.execute(
-            'SELECT l.*, p.name FROM links l LEFT JOIN products p ON p.code_norm=l.code_norm'
-            ' WHERE l.photo_id=?', (pid,))]
-        # 同组其他照片：同一批次(batch_id)内 group_idx 相同 = 同一次连拍
-        # ⚠️ 必须同时限定 batch_id：group_idx 是每次导入从 0 开始的局部索引，
-        #    不限定批次会导致不同日期/批次的照片被误判为同组。
-        gid = r['group_idx']
-        bid = r['batch_id']
-        if gid is not None and str(gid) != '' and bid:
-            gr = c.execute(
-                'SELECT * FROM photos WHERE batch_id=? AND group_idx=? AND id!=? AND is_dup=0'
-                ' ORDER BY taken_at', (bid, gid, pid)).fetchall()
-            out['group_photos'] = [_photo_out(c, x) for x in gr]
-        else:
-            out['group_photos'] = []
-        return out
-    finally:
-        c.close()
-
-
 @router.patch('/api/photos/{pid}/usage')
 def api_set_photo_usage(pid: str, payload: dict):
     """设置单张照片的用途分类（监装/预检/空=清除）。"""
@@ -392,13 +361,80 @@ def api_set_supervision_tag(payload: dict):
         c.close()
 
 
+@router.post('/api/photos/supervision-tag/accept-ai')
+def api_accept_sup_tag(payload: dict):
+    """采用大模型给的监装细分建议（等价于人工点了那个下拉框）。
+
+    body: {photo_id} 或 {photo_ids:[...]}（批量「全部采用」用同一个端点）
+
+    ⚠️ 建议值在 store 层校验枚举 —— 模型自造的值/历史脏数据会报 400，
+    绝不静默写进报告用的 supervision_tag。
+    """
+    ids = payload.get('photo_ids') or ([payload['photo_id']] if payload.get('photo_id') else [])
+    c = con()
+    try:
+        done, skipped, why = [], [], ''
+        for pid in ids:
+            try:
+                if store.accept_sup_tag_suggestion(c, pid):
+                    done.append(pid)
+                else:
+                    skipped.append(pid)
+            except ValueError as e:
+                skipped.append(pid)
+                why = why or str(e)      # 记第一条原因，别把「为什么不行」吞掉
+        if not done and skipped:
+            # 全部都没采用成 → 要说清「为什么不行」，不能回 ok=0 了事
+            raise HTTPException(400, why or '选中的照片都没有可用的细分建议')
+        return {'ok': True, 'accepted': len(done), 'skipped': len(skipped),
+                'accepted_ids': done, 'skipped_ids': skipped}
+    finally:
+        c.close()
+
+
 @router.get('/api/photos/supervision-tags')
 def api_supervision_tags(batch: str = ''):
-    """监装标签字典 + 各标签计数（照片页/柜详情页的「待打标签 N」）。"""
+    """监装标签字典 + 各标签计数 + 待确认建议数（照片页/柜详情页提示）。"""
     c = con()
     try:
         return {'tags': schema.SUPERVISION_TAGS,
-                'counts': store.batch_supervision_tags(c, batch_id=batch or '')}
+                'counts': store.batch_supervision_tags(c, batch_id=batch or ''),
+                'pending_ai': store.sup_tag_pending_count(c, batch_id=batch or '')}
+    finally:
+        c.close()
+
+
+# 🔴 这条**必须**排在上面那三个字面量路由之后 —— FastAPI 按注册顺序匹配，
+#    '/api/photos/{pid}' 会把 'supervision-tags' 当成 pid 吞掉
+#    （表现为：端点写对了、路由检查也绿，但 GET 返回的是照片详情的形状）。
+#    checks/routes.py 只校验「有没有这个端点」，抓不到这种顺序错位。
+@router.get('/api/photos/{pid}')
+def api_photo(pid: str):
+    c = con()
+    try:
+        r = c.execute('SELECT * FROM photos WHERE id=?', (pid,)).fetchone()
+        if not r:
+            raise HTTPException(404, '照片不存在')
+        out = _photo_out(c, r)
+        out['tokens'] = [dict(t) for t in c.execute(
+            'SELECT raw_text,confidence FROM ocr_tokens WHERE photo_id=?'
+            ' ORDER BY confidence DESC LIMIT 60', (pid,))]
+        out['links'] = [dict(l) for l in c.execute(
+            'SELECT l.*, p.name FROM links l LEFT JOIN products p ON p.code_norm=l.code_norm'
+            ' WHERE l.photo_id=?', (pid,))]
+        # 同组其他照片：同一批次(batch_id)内 group_idx 相同 = 同一次连拍
+        # ⚠️ 必须同时限定 batch_id：group_idx 是每次导入从 0 开始的局部索引，
+        #    不限定批次会导致不同日期/批次的照片被误判为同组。
+        gid = r['group_idx']
+        bid = r['batch_id']
+        if gid is not None and str(gid) != '' and bid:
+            gr = c.execute(
+                'SELECT * FROM photos WHERE batch_id=? AND group_idx=? AND id!=? AND is_dup=0'
+                ' ORDER BY taken_at', (bid, gid, pid)).fetchall()
+            out['group_photos'] = [_photo_out(c, x) for x in gr]
+        else:
+            out['group_photos'] = []
+        return out
     finally:
         c.close()
 

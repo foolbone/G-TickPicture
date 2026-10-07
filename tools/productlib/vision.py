@@ -196,7 +196,7 @@ def _parse_json(text):
 # 能力一：分类（治理管道第一步）
 # ═══════════════════════════════════════════════════════════════════
 
-CLASSIFY_PROMPT = """判断这张仓库/货物照片属于哪一类，并判断拍摄用途，只输出 JSON，不要解释。
+CLASSIFY_PROMPT = """判断这张仓库/货物照片属于哪一类，并判断拍摄用途和监装细分，只输出 JSON，不要解释。
 
 类别只能是以下之一：
 - packing_list：装箱单、唛头、报关清单等**打印的文字表格页**（一张纸上密密麻麻的编码/数字表格）
@@ -210,8 +210,17 @@ CLASSIFY_PROMPT = """判断这张仓库/货物照片属于哪一类，并判断�
 - 预检：仓库货品预检 —— 产品本体、标签/标识卡、外包装、物料清单、产品细节特写等
 - 不确定：画面信息不足以判断环节
 
+监装细分（**只有用途=监装时才有**，用途=预检或不确定时 sup_tag 必须为 null）：
+- empty_container：空柜 —— 集装箱**内部空着**，能看到内壁/地板/顶部，没有货
+- container_side：柜侧 —— 集装箱**外侧壁面**，通常能看到侧壁上的公司名/箱号字样
+- container_seal：封条 —— 封条/铅封的**特写**，能看清封条号数字
+- container_lock：锁门 —— 锁杆/锁扣/锁具的**特写**，金属锁具
+- truck_head：卡车头 / 车牌 —— 车头正面或车牌特写
+- loading_process：装柜过程 —— 柜内**已经有货或正在装货**，能看到货物/工人/叉车
+- other：其他监装照 —— 确实是监装现场，但不属于以上任何一种
+
 输出格式：
-{"kind":"上面的类别之一","confidence":0到1之间的小数,"reason":"一句话说明","usage":"监装/预检/不确定"}
+{"kind":"上面的类别之一","confidence":0到1之间的小数,"reason":"一句话说明","usage":"监装/预检/不确定","sup_tag":"监装细分之一或null","sup_tag_confidence":0到1之间的小数,"sup_tag_reason":"一句话说明依据"}
 
 注意：
 - 画面主体是集装箱/卡车/人/车牌，即使角落有个小产品，也算 scene，用途通常是监装
@@ -219,20 +228,35 @@ CLASSIFY_PROMPT = """判断这张仓库/货物照片属于哪一类，并判断�
 - 打印的整页文字表格 = packing_list，不是 label
 - 单张卡片上写着一个料号 = label
 - 物料清单（packing_list）虽然是产品编码的载体，但它是不该关联产品的"参考文档"，与 label 区分开
-- 用途判断依据：画面中是否有集装箱/车辆/装货作业（监装）vs 是否有产品/标签/包装特写（预检）"""
+- 用途判断依据：画面中是否有集装箱/车辆/装货作业（监装）vs 是否有产品/标签/包装特写（预检）
+
+细分易混对照（**这几组最容易判错，逐条照此判**）：
+- 空柜 vs 装柜过程：看柜内**有没有货**。空的就是 empty_container，有货/在装就是 loading_process
+- 空柜 vs 柜侧：看镜头**朝里还是朝外**。拍到内壁/地板是空柜，拍到外壁字样是柜侧
+- 封条 vs 锁门：封条是**纸质/塑料封条带 + 一串号码**，锁门是**金属锁杆/凸轮锁扣**。有号码字样的是封条
+- 卡车头 vs 柜侧：拍的是**车**（车头、车牌、驾驶室）就是 truck_head；拍的是**集装箱箱体**才是 container_side
+- 判不准就归 other 并把 sup_tag_confidence 给低分。**宁可给 other 让人改，也不要高置信度猜错** —— 猜错的图会被直接印进正式报告"""
 
 
 def classify(image_path):
-    """返回 (kind, confidence, reason, usage) 或 None（未配置/失败）。
+    """返回 (kind, conf, reason, usage, sup_tag, sup_tag_conf, sup_tag_reason) 或 None。
 
     返回的 kind 会被校验在 schema.PHOTO_KINDS 里 ——
     模型偶尔会自造类别（如 "document"），那种一律按 unknown 处理，
     让它走"有码"路径，宁可多跑一次 OCR 也别漏掉编码。
     usage 为 '监装' / '预检' / None（模型返回不确定或缺失时为 None）。
+
+    sup_tag 是监装细分**建议**（schema.SUPERVISION_TAGS 的键）。
+    三条口径：
+    ① 用途不是「监装」→ 一律 None（预检照没有报告版位可言）。
+    ② 自造值一律丢弃（与 kind 同理），丢弃后 conf 也置 0 —— 不能出现
+       「标签是编的但置信度 0.9」这种骗人的组合。
+    ③ 标签/置信度/理由**三件套同生共死**：没有可信的标签就三个都别给。
+       「算过了但不知道多准」必须能和「没算过」区分开。
     """
     from . import schema
     try:
-        raw = _call(CLASSIFY_PROMPT, image_path, max_tokens=200)
+        raw = _call(CLASSIFY_PROMPT, image_path, max_tokens=400)
     except VisionUnavailable:
         return None
     except Exception:
@@ -249,7 +273,20 @@ def classify(image_path):
         conf = 0.0
     usage_raw = str(d.get('usage') or '').strip()
     usage = usage_raw if usage_raw in ('监装', '预检') else None
-    return kind, max(0.0, min(1.0, conf)), str(d.get('reason') or '')[:200], usage
+
+    sup_raw = str(d.get('sup_tag') or '').strip()
+    sup_reason = str(d.get('sup_tag_reason') or '')[:200]
+    sup_tag = sup_raw if usage == '监装' and sup_raw in schema.SUPERVISION_TAGS else None
+    try:
+        sup_conf = float(d.get('sup_tag_confidence') or 0.0)
+    except (TypeError, ValueError):
+        sup_conf = 0.0
+    sup_conf = max(0.0, min(1.0, sup_conf))
+    if not sup_tag:
+        # 用途不对/值编造/没给 → 三件套一起清空，别留半截数据
+        sup_tag, sup_conf, sup_reason = None, 0.0, ''
+    return (kind, max(0.0, min(1.0, conf)), str(d.get('reason') or '')[:200],
+            usage, sup_tag, sup_conf, sup_reason)
 
 
 # ═══════════════════════════════════════════════════════════════════
