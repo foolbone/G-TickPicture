@@ -10,9 +10,9 @@ import { $, $$, go } from './core.js';
 import { openModal } from './modal.js';
 
 /* ── 装载业务模块（顺序无关，依赖由各模块内部 import 决定） ── */
-import './wizard.js';     // 作业向导：五步主线（默认首页）
+import './wizard.js';     // 柜作业：五步主线（已并进柜页，从柜列表进入）
 import './home.js';       // 概览
-import './containers.js'; // 柜：流程主线第一步（建柜 → 导清单/照片 → 报告）
+import './containers.js'; // 柜：柜列表 + 内嵌柜作业（建柜 → 清单/照片 → 报告）
 import './batches.js';    // 预检照片入库：治理 + 批次
 import './photos.js';     // 预检照片入库：照片浏览（挂在 batches 页内）
 import './products.js';   // 产品库
@@ -67,7 +67,7 @@ document.addEventListener('keydown', e=>{
   }
 });
 
-// 默认落在「作业向导」—— 主线入口：进来就知道下一步是什么、还差什么。
+// 默认落在「柜」—— 2026-10-08 起柜作业并进柜页，进来先选/建柜，再进它的柜作业。
 // 柜号由顶栏全局锚点贯穿全流程（getCid / setCid / onCidChange），
-// 向导状态派生自 /api/containers/{cid}/progress，不落 localStorage 记账。
-go('wizard');
+// 柜作业状态派生自 /api/containers/{cid}/progress，不落 localStorage 记账。
+go('containers');

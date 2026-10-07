@@ -39,7 +39,7 @@ SHOT = os.path.join(tempfile.gettempdir(), 'pl_portable')
 MODULES = ['core', 'main', 'modal', 'dirpicker', 'wizard', 'home', 'containers',
            'batches', 'photos', 'products', 'drawer', 'standard', 'discover',
            'report', 'settings']
-TABS = ['home', 'wizard', 'containers', 'products', 'batches', 'report', 'set']
+TABS = ['home', 'containers', 'products', 'batches', 'report', 'set']
 
 fails = []
 warns = []
@@ -177,17 +177,21 @@ async def main():
             ae = api_errors()
             chk('  ├ %s 无 API 报错' % t, not ae, ae[:4])
 
-        # ── D. 作业向导五步 ──
-        print('== D. 作业向导五步（动态路由 progress 在这里露馅） ==')
-        await ev("go('wizard')")
+        # ── D. 柜作业五步 ──
+        # 柜作业 2026-10-08 起并进柜页：go('wizard') 已不存在，
+        # 必须 go('containers') → 选柜 → enterWizard() 才会显示作业视图
+        # （视图 display:none 时 innerText 是空字符串，不进就是一片假绿）。
+        print('== D. 柜作业五步（动态路由 progress 在这里露馅） ==')
+        await ev("go('containers')")
         await wait(1.5)
         cid = await ev("""(()=>{const s=document.querySelector('#globalCid');
             if(!s||s.options.length<2) return '';
             s.selectedIndex=1; s.dispatchEvent(new Event('change',{bubbles:true}));
             return s.value;})()""")
         if not cid:
-            warn('包里没有柜，跳过向导五步（空库时属正常，不是漏包）')
+            warn('包里没有柜，跳过柜作业五步（空库时属正常，不是漏包）')
         else:
+            await ev("enterWizard('')")
             await wait(3.0)
             steps = await ev("""[...document.querySelectorAll('#wizBar .wstep')]
                 .map(s=>s.dataset.step)""")

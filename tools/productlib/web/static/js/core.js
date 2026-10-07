@@ -90,8 +90,37 @@ export function go(t){
   window.scrollTo(0,0);
   (TAB_LOADERS[t] || []).forEach(fn=>{ try{ fn(); }catch(e){ console.error(e); } });
 }
-// 调试/自动化用：模块作用域外的脚本（控制台、e2e）也能切页
-if(typeof window!=='undefined'){ window.go = go; }
+// 调试/自动化用：模块作用域外的脚本（控制台、e2e）也能切页 / 进柜作业
+// ⚠️ 柜作业并进柜页后不再是 tab，脚本里的 go('wizard') 全部失效，
+//    要走 enterWizard（它会切到柜页再切到作业视图）。
+if(typeof window!=='undefined'){ window.go = go; window.enterWizard = enterWizard; }
+
+/* ── 柜作业视图切换（2026-10-08）──────────────────────────────
+   「柜作业」已经并进柜页（#tab-containers 里的 #ctWizView），
+   柜列表和作业流是同一页里的两个视图。
+
+   🔴 这两个函数**必须放 core.js**，不能放 containers.js / wizard.js：
+     wizard.js 已经 import 了 containers.js（loadContainerOptions /
+     openContainerModal），containers.js 再反向 import wizard.js 就是
+     **ESM 循环依赖** —— 运行期拿到 undefined，而静态检查（esm_syntax /
+     esm_graph / web_contract）全是绿的，只有真点按钮才炸。
+     放 core.js 两边都能用，环自然断开。 */
+export function showWizView(on){
+  const w = $('#ctWizView'), l = $('#ctListView');
+  if(w) w.style.display = on? '':'none';
+  if(l) l.style.display = on? 'none':'';
+}
+export function inWizView(){
+  const w = $('#ctWizView');
+  return !!w && w.style.display !== 'none';
+}
+/** 进入某个柜的柜作业。cid 为空 = 沿用当前柜；step 为空 = 自动落到第一个未完成的步骤。 */
+export function enterWizard(cid, step){
+  go('containers');
+  showWizView(true);
+  window.dispatchEvent(new CustomEvent('wizard:goto',
+    { detail:{ cid: cid || '', step: step || '' } }));
+}
 
 /* ── 审核页子标签：一次只看一段，徽章常显三段待办 ── */
 function revTab(key){
@@ -156,5 +185,8 @@ export function onCidChange(fn){
   return ()=> _cidListeners.delete(fn);
 }
 
+// ⚠️ enterWizard / showWizView / inWizView 用的是**定义处 export**，
+//    别再写进下面这个列表 —— 两处都写 = Duplicate export，
+//    整个模块图挂掉、全站白屏，而 esm_syntax 之外的检查抓不到。
 export { $, $$, toast, api, post, patch, del, esc, emptyHtml, busy,
          kindCls, kindName, kindChip, kindBadge, KIND_LABELS, revTab, setRevCount };

@@ -73,12 +73,15 @@ async def main():
         print('角标数 =', await ev("document.querySelectorAll('#shots .fbadge').length"))
         await shot('view')
 
-        await ev("go('wizard')")
+        # 柜作业已并进柜页（2026-10-08）：先切到柜页选柜，再进柜作业
+        await ev("go('containers')")
         await wait(2)
         await ev("""(()=>{const s=document.querySelector('#globalCid');
             if(s&&s.options.length>1){s.selectedIndex=1;
               s.dispatchEvent(new Event('change',{bubbles:true}));}})()""")
         await wait(3.5)
+        await ev("enterWizard('')")
+        await wait(2)
         await ev("document.querySelector('#wizBar .wstep[data-step=photos]').click()")
         await wait(3)
         await ev("""(()=>{const b=[...document.querySelectorAll('#wShTabs [data-ptab]')]

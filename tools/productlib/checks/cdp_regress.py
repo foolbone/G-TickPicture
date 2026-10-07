@@ -343,17 +343,19 @@ async def main():
             isinstance(cols, list) and cols[0] == 'grid'
             and cols[2] > 0 and cols[1] < cols[2] * 0.6, cols)
 
-        # ── 向导③ 同一份实现 ──
+        # ── 柜作业③ 同一份实现 ──
         # ⚠️ 全新 headless profile 里 localStorage.plCid 是空的 —— 没有当前柜时
-        #    向导不渲染任何一步（这是设计，不是 bug）。必须先选柜再断言。
-        await ev("go('wizard')")
+        #    柜作业不渲染任何一步（这是设计，不是 bug）。必须先选柜再断言。
+        # ⚠️ 柜作业已并进柜页：选完柜还要 enterWizard() 才会显示作业视图。
+        await ev("go('containers')")
         await wait(1.5)
         picked = await ev("""(()=>{const s=document.querySelector('#globalCid');
             if(!s||s.options.length<2) return '';
             s.selectedIndex=1; s.dispatchEvent(new Event('change',{bubbles:true}));
             return s.value;})()""")
-        chk('走查前提：先选一个当前柜（否则向导整页不渲染）',
+        chk('走查前提：先选一个当前柜（否则柜作业整页不渲染）',
             isinstance(picked, str) and len(picked) > 0, picked)
+        await ev("enterWizard('')")
         await wait(3.5)
         await ev("""(()=>{const s=document.querySelector('#wizBar .wstep[data-step=photos]');
             if(s) s.click();})()""")

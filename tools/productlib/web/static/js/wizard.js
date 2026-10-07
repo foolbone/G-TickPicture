@@ -1,4 +1,4 @@
-// wizard.js —— 作业向导（v6 五步主线，2026-10-06）
+// wizard.js —— 柜作业（原「作业向导」，2026-10-08 并进柜页）
 //
 // 沿「①建柜 → ②导清单 → ③照片 → ④选图 → ⑤生成报告」走完一柜的全部写动作。
 // 状态**派生自后端** /api/containers/{cid}/progress（不落 localStorage 记账），
@@ -8,9 +8,10 @@
 // 写动作落点：建柜 /products 导入 / 照片导入 三处模态与资产页共用同一份实现；
 // 治理面板是**从照片库整块搬进来的**（#govPanel，batches.js 同一份 handler，不是复制）。
 import { $, $$, api, post, patch, esc, toast, busy, go, onTab,
-         getCid, setCid, onCidChange, KIND_LABELS } from './core.js';
+         getCid, setCid, onCidChange, KIND_LABELS,
+         showWizView, inWizView } from './core.js';
 import { openModal } from './modal.js';
-import { loadContainerOptions, openContainerModal } from './containers.js';
+import { loadContainerOptions, openContainerModal, loadContainers } from './containers.js';
 import { openImportChecklistModal } from './products.js';
 import { openImportPhotosModal, shotCard, bindShots,
          loadPhotoTabs, tabsInit } from './photos.js';
@@ -911,18 +912,46 @@ onCidChange(()=>{
   loadPicks();
   loadProgress(false);
 });
-onTab('wizard', ()=>{ loadContainerOptions(); loadProgress(false); });
-// 资产页的导入/生成动作完成后广播刷新（避免与 wizard 互相 import 成环）
-window.addEventListener('wizard:refresh', ()=>loadProgress(true));
-// 照片库页「去向导③」等跳转请求（自定义事件解耦，避免 batches ↔ wizard 循环依赖）
-window.addEventListener('wizard:goto', e=>{
-  const k = (e.detail || {}).step;
-  if(!k || STEPS.indexOf(k) < 0) return;
-  if(!confirmLeave()) return;
-  _active = k;
-  go('wizard');
+// 🔴 柜作业已经**并进柜页**，不再是独立 tab（2026-10-08）。
+//    这里还注册 'containers' 的 onTab：从别的页点「柜」回来时，
+//    如果正停在作业流里，要按当前柜重刷一遍（否则显示的是上一个柜的进度）。
+onTab('containers', ()=>{
+  loadContainerOptions();
+  // ⚠️ **无条件**跑 loadProgress：它是脏柜锚点的自愈路径。
+  //    默认落在柜列表（作业视图是隐藏的），只在作业视图里跑的话，
+  //    换机器后打开页面 → 锚点脏着却没人去自愈 → 常驻提示条永远不出现，
+  //    等于把老板上次报的那个「整页 500」换成了「静默不吱声」。
   loadProgress(false);
 });
+// 资产页的导入/生成动作完成后广播刷新（避免与 wizard 互相 import 成环）
+window.addEventListener('wizard:refresh', ()=>loadProgress(true));
+// 进入柜作业（柜列表每行 / 建柜后的快速进入条 / 照片库「去③」都走这条）。
+// ⚠️ step 允许为空：**没给就落到第一个未完成的步骤** —— 老板点进来要的是
+//    「下一步该干什么」，不是每次都从头看一遍①。
+window.addEventListener('wizard:goto', e=>{
+  const d = e.detail || {};
+  const k = d.step;
+  if(k && STEPS.indexOf(k) < 0) return;
+  if(!confirmLeave()) return;
+  if(d.cid) setCid(d.cid);
+  showWizView(true);
+  _active = k || defaultActive();
+  loadContainerOptions();
+  loadProgress(false);
+  window.scrollTo(0, 0);
+});
+
+/* 「← 柜列表」：回柜列表换别的柜干。
+   老板要「在柜里也能进其他柜的作业」—— 两条路：
+   ①这个返回键回列表（每行都能进）；②顶部「当前柜」下拉直接切柜。
+   回来要刷新列表：刚在作业流里导了清单/照片，行数得是最新的。 */
+function backToContainers(){
+  if(!confirmLeave()) return;
+  showWizView(false);
+  try{ loadContainers(($('#cQ') && $('#cQ').value.trim()) || ''); }catch(e){}
+  window.scrollTo(0, 0);
+}
+$('#wizBack').onclick = backToContainers;
 
 export function gotoStep(key){ window.dispatchEvent(new CustomEvent('wizard:goto', { detail:{ step:key } })); }
 export { loadProgress, confirmLeave };

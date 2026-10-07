@@ -3,7 +3,8 @@
 // 柜页职责：① 建柜 → 详情面板里补元数据 / 核对清单 / 看批次 → ⑤ 出报告。
 // 柜详情是聚合面板（元数据 / 清单行核对 / 照片批次 / 柜况代表图），
 // 数据来自 GET /api/containers/{cid} —— 报告页吃同一份数据，数字不会漂。
-import { $, $$, api, post, esc, toast, emptyHtml, go, onTab, onEscape, fmtTaken, getCid, setCid } from './core.js';
+import { $, $$, api, post, esc, toast, emptyHtml, go, onTab, onEscape, fmtTaken,
+         getCid, setCid, enterWizard, showWizView } from './core.js';
 import { openModal } from './modal.js';
 
 const UNC = '_UNCATEGORIZED';
@@ -72,7 +73,10 @@ async function loadContainers(q){
   $('#cBody').innerHTML = items.map(c=>{
     const isUnc = c.container_no === UNC;
     const no = isUnc ? '<span class="faint">（未分柜）</span>' : esc(c.container_no);
-    const ops = '<button class="btn sm" data-c-open="'+c.id+'">详情</button> '+
+    // 「柜作业」是这一行的**主操作**：建柜→清单→照片→选图→报告五步都从这里进。
+    // 未分柜也允许进 —— 它里面第①步正好可以补柜号、把老数据挂到真柜上。
+    const ops = '<button class="btn sm" data-c-wiz="'+c.id+'" title="进入这个柜的柜作业（五步走完一柜）">柜作业 →</button> '+
+      '<button class="btn ghost sm" data-c-open="'+c.id+'">详情</button> '+
       '<button class="btn ghost sm" data-c-report="'+c.id+'"'+(isUnc?' disabled title="未分柜不能出报告"':'')+'>出报告</button>';
     return '<tr'+(isUnc? ' style="opacity:.62"':'')+'>'+
       '<td><b>'+no+'</b>'+(isUnc? '<div class="faint">老数据还没归柜，点详情补挂</div>':'')+
@@ -88,6 +92,10 @@ async function loadContainers(q){
     '</tr>';
   }).join('');
   $$('#cBody [data-c-open]').forEach(b=>b.onclick=()=>openContainer(b.dataset.cOpen));
+// 进柜作业：只发事件，不 import wizard.js ——
+// wizard.js 已经 import 了本模块（loadContainerOptions / openContainerModal），
+// 反向 import 会成环（ESM 循环依赖 = 运行期 undefined，静态检查全绿看不出来）。
+$$('#cBody [data-c-wiz]').forEach(b=>b.onclick=()=>enterWizard(b.dataset.cWiz));
   $$('#cBody [data-c-report]').forEach(b=>b.onclick=()=>{
     setCid(b.dataset.cReport);
     localStorage.setItem('lrCid', b.dataset.cReport);   // 过渡：report 页仍读 lrCid，P3 清理
@@ -138,11 +146,12 @@ export function openContainerModal(){
         toast('柜已创建：' + c.container_no, 'ok');
         loadContainers($('#cQ').value.trim());
         loadContainerOptions();
-        setCid(c.id);            // 建完自动设为当前柜，广播给全站与向导
-        // ⚠️ 不再自动打开柜详情抽屉（v6）：①「建柜」这一步已经能直接编辑
-        //    柜信息了，抽屉多余；更要命的是它会**盖住向导右半边**，
+        setCid(c.id);            // 建完自动设为当前柜，广播给全站与柜作业
+        // ⚠️ 不再自动打开柜详情抽屉（v6）：①「柜作业①」这一步已经能直接编辑
+        //    柜信息了，抽屉多余；更要命的是它会**盖住右半边**，
         //    老板点「保存」都点不到（实测被遮挡）。
         window.dispatchEvent(new Event('wizard:refresh'));
+        showCreatedBar(c.id, c.container_no);
         return true;
       }catch(e){ return '创建失败：' + e.message; }
     }
@@ -150,6 +159,25 @@ export function openContainerModal(){
 }
 $('#cNew').onclick = openContainerModal;
 if($('#cEmptyNew')) $('#cEmptyNew').onclick = openContainerModal;   // 空态里的入口同上
+
+/* ── 建柜后的「快速进入柜作业」条（2026-10-08 老板要求）──
+   ⚠️ 为什么不是 toast：toast 3 秒自动消失，老板建完柜要点进去时它早没了；
+      而且 core.js 的 toast 是纯 textContent，塞不进按钮。
+   常驻在列表顶部，进作业或再建一个柜才消失 —— 动作要**等得到人**，
+   不能一闪而过。 */
+function showCreatedBar(cid, containerNo){
+  const bar = $('#ctNewBar');
+  if(!bar) return;
+  bar.innerHTML =
+    '<div class="newbar">'+
+      '<span>柜 <b>'+esc(containerNo)+'</b> 已创建 —— 接下来导清单、导照片、出报告都在这一个柜里做。</span>'+
+      '<button class="btn sm" id="ctNewGo">进入柜作业 →</button>'+
+      '<button class="btn ghost sm" id="ctNewLater">稍后</button>'+
+    '</div>';
+  bar.style.display = '';
+  $('#ctNewGo').onclick = ()=>{ bar.style.display='none'; enterWizard(cid); };
+  $('#ctNewLater').onclick = ()=>{ bar.style.display='none'; };
+}
 
 /* ── 柜详情抽屉 ── */
 let _ctCur = null;

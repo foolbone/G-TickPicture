@@ -724,6 +724,16 @@ td.code{font-family:ui-monospace,Consolas,monospace;font-size:12px}
 #wizWarn button{flex-shrink:0}
 .wizbar{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
 .wizttl{font-size:13px;font-weight:600;color:var(--muted);white-space:nowrap}
+/* ── 建柜后的「快速进入柜作业」条（2026-10-08）──
+   常驻在柜列表顶部：toast 3 秒就没，人还没点进去它先消失了。
+   配色用 warn-soft 而不是 ok —— 它是「还有下一步要做」，不是「已完成」。 */
+.newbar{
+  display:flex;align-items:center;gap:10px;flex-wrap:wrap;
+  margin:0 0 10px;padding:9px 12px;
+  border:1px solid var(--warn);border-left-width:4px;border-radius:8px;
+  background:var(--warn-soft);color:var(--text);font-size:13px}
+.newbar span{flex:1;min-width:0}
+.newbar button{flex-shrink:0}
 /* ── 步骤条：节点做成 pill，编号+名称+关键数字**同一行** ──
    原来是三行竖排的方块（编号 / 名称 / 数字各占一行），5 个节点竖着吃掉
    近 120px；改成 pill 后整条高度约 30px。 */

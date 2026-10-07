@@ -218,7 +218,7 @@ $('#bOpen').onclick       = openBatches;
 $('#bReload').onclick     = loadBatches;
 $('#bClose').onclick      = closeBatches;
 $('#bMask').onclick       = closeBatches;
-/* 治理面板已搬进「作业向导③ 照片」（v6）。这里只留指引与跳转 ——
+/* 治理面板已搬进「柜作业③ 照片」（v6）。这里只留指引与跳转 ——
    用 window 自定义事件解耦，**不 import wizard.js**：wizard 要用本模块的
    loadBatches/loadGovernInfo，反向 import 会成环（photos↔drawer 就踩过）。 */
 if($('#bGovGo')) $('#bGovGo').onclick = ()=>{

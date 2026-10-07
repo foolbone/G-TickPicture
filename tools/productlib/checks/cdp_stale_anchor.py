@@ -177,7 +177,7 @@ async def main():
 
         # ── 页面仍然可用（不是白屏/整页报错）──
         chk('向导页仍然渲染出内容',
-            await ev("""(()=>{const s=document.querySelector('#tab-wizard');
+            await ev("""(()=>{const s=document.querySelector('#ctWizView');
                 return s? s.innerText.trim().length>10 : false;})()""") is True)
         chk('导航能正常切页（没卡死）',
             await ev("""(async()=>{go('batches'); await new Promise(r=>setTimeout(r,1200));

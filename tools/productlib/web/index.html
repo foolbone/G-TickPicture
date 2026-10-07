@@ -13,12 +13,13 @@
   <div class="hrow">
     <div class="brand" title="集刻 · 产品库 —— 历史预检照片复用">集刻 · 产品库<small>历史预检照片复用</small></div>
     <nav>
-      <!-- 分两组：作业（写，只有向导一处入口）+ 资产（读，查看/检索/逐条维护）。
+      <!-- 2026-10-08 老板要求：作业向导**并进柜**（改名「柜作业」），导航不再单独
+           占一项。理由：五步（建柜→清单→照片→选图→报告）本来就都是「一个柜的
+           活」，单独放顶层等于让人先猜「我该进哪个 tab 才能干活」。
+           现在路径唯一：**柜 → 选一个柜 → 进它的柜作业**。
            ⚠️ 「新产品确认」不再单独占 tab —— 它是第④步治理的一个待办子项，
-              从向导④的徽章进来（section 仍在，只是不在导航里）。 -->
-      <button data-tab="wizard" class="on">作业向导</button>
-      <span class="navsep"></span>
-      <button data-tab="containers">柜</button>
+              从柜作业④的徽章进来（section 仍在，只是不在导航里）。 -->
+      <button data-tab="containers" class="on">柜</button>
       <button data-tab="products">产品库</button>
       <button data-tab="batches">照片库</button>
       <button data-tab="report">报告档案</button>
@@ -36,70 +37,6 @@
 </header>
 
 <main>
-  <!-- ════ 作业向导（默认首页，v5 主线）════
-       沿「①建柜 → ②导清单 → ③导照片 → ④治理 → ⑤报告」走完一柜的全部写动作。
-       五步状态全部派生自 /api/containers/{cid}/progress，不落 localStorage 记账。
-       柜号由顶栏全局锚点（#wizCid / #globalCid 同属一份 plCid）贯穿全流程。 -->
-  <section id="tab-wizard" class="on">
-    <!-- 紧凑：标题 + 五个节点 + 当前柜 + 就绪度 **排在同一行**。
-         原来「标题区独占一行」+「步骤条再占一块、每个节点三行竖排」，
-         竖向吃掉近 200px，把下面的卡片挤到折叠线以下（老板 10-06 反馈）。 -->
-    <div class="panel wiztop">
-      <div class="wizbar">
-        <span class="wizttl">作业向导</span>
-        <div class="wstepbar" id="wizBar"></div>
-        <span class="spacer"></span>
-        <select id="wizCid" class="ctnSel" data-anchor="1" data-empty-label="选择柜…"
-                style="min-width:150px" title="当前柜（全流程主线）—— 切换它，全站以这个柜为准"></select>
-        <span class="pill" id="wizPct">—</span>
-      </div>
-    </div>
-    <!-- 脏柜锚点的常驻提示（默认空，wizard.js 的 renderAnchorWarn 填）。
-         必须在 .panel 外面 —— 里面的内容每次重绘都会被清掉。 -->
-    <div id="wizWarn" style="display:none"></div>
-    <div id="wizBody"></div>
-
-    <!-- ③照片步的治理面板：**整块搬进向导**（v6）。
-         ⚠️ 必须放在 #wizBody **外面** —— 里面每次重绘都会被清空，
-              而 batches.js 在模块加载时就按 id 绑好了这些控件的 handler，
-              搬进来等于「同一份实现复用」，不是复制。 -->
-    <div id="wizGovWrap" style="display:none">
-      <div class="panel fold" id="govPanel">
-        <div class="phead" id="govHead" style="cursor:pointer;user-select:none">
-          <span class="farrow" id="govArrow">▶</span>
-          <h3>照片治理<span class="sub">分类 → 读码 → 关联（面板与照片库同一份实现）</span></h3>
-          <span class="spacer"></span>
-          <span class="tag" id="govBadge">—</span>
-          <button class="btn ghost sm" id="bOpen" title="照片批次明细">照片批次 · <b id="bOpenN">0</b></button>
-        </div>
-        <div class="foldbody" id="govBody" style="display:none">
-        <div class="row">
-          <select id="gBatch" style="min-width:220px">
-            <option value="">全部批次</option>
-          </select>
-          <button class="btn" id="gRun">开始治理</button>
-          <button class="btn ghost" id="gRetry" title="只把所选范围内治理失败的照片重置为待治理并重跑，不清关联">重试失败</button>
-          <button class="btn ghost" id="gReset" style="display:none" title="重置所选范围（批次或全部）后重跑">重新治理（重跑所选范围）</button>
-          <label class="faint"><input type="checkbox" id="gVision" checked> 用多模态（未配 key 自动降级）</label>
-          <label class="faint"><input type="checkbox" id="gOcr" checked> 跑 OCR</label>
-          <input type="text" id="gLimit" placeholder="只跑前 N 张（留空=全部）" style="width:170px">
-        </div>
-        <div class="row">
-          <span class="faint" id="gHint"></span>
-          <span class="spacer"></span>
-          <span class="faint" id="gResetHint" style="display:none;color:var(--warn)">
-            所选范围已全部治理过。刚配好多模态或改了规则后，用「重新治理」按新配置重算。
-          </span>
-        </div>
-        <div class="bar"><i id="gBar"></i></div>
-        <div class="faint" id="gText">加载中…</div>
-        <!-- 失败诊断（2026-10-06）：治理失败时按原因分组 + 每类给下一步动作 -->
-        <div id="gErrBox" style="display:none"></div>
-        </div>
-      </div>
-    </div>
-  </section>
-
   <!-- ════ 概览 ════ -->
   <section id="tab-home">
     <div class="cards" id="cards"></div>
@@ -155,17 +92,27 @@
 
   <!-- ════ 柜（资产页，四段骨架）════
        v5：内联建柜表单**移除** —— 它原来紧挨着「搜柜号」筛选框，两个 input 排在一起，
-       初次接触分不出哪个要建、哪个要查（v5 病灶 A）。建柜统一走「作业向导①」，
+       初次接触分不出哪个要建、哪个要查（v5 病灶 A）。建柜统一走「柜作业①」，
        这里保留一个「＋ 新建柜」按钮（同一个模态实现），结果与筛选视觉分区。 -->
-  <section id="tab-containers">
+  <section id="tab-containers" class="on">
+  <div id="ctListView">
     <div class="panel">
       <!-- ① 标题区：页面名 + 定位 + 主操作（唯一，最右） -->
       <div class="phead page-head">
-        <h2>柜<span class="sub">作业产生的柜资产 —— 建柜入口在「作业向导①」，这里查看与维护</span></h2>
+        <h2>柜<span class="sub">从柜进入「柜作业」—— 建柜 → 清单 → 照片 → 选图 → 报告，五步走完一柜</span></h2>
         <span class="spacer"></span>
         <button class="btn sm" id="cNew">＋ 新建柜</button>
         <button class="btn ghost sm" id="cReload">刷新</button>
       </div>
+      <!-- 脏柜锚点的常驻提示（默认空，wizard.js 的 renderAnchorWarn 填）。
+           🔴 放在**页面级**（柜列表顶部）而不是作业视图里：作业视图默认隐藏，
+              放里面等于「出事了但没人看得到」。两个视图共用这一条。
+           ⚠️ 必须在 .panel 外面 —— 里面的内容每次重绘都会被清掉。 -->
+      <div id="wizWarn" style="display:none"></div>
+      <!-- 建柜后的**快速进入**入口（默认隐藏，containers.js 建完柜填）。
+           ⚠️ 不能用 toast：toast 3 秒就没，老板刚建完柜要点进去时它早消失了；
+              而且 toast 是纯文本，放不了按钮。 -->
+      <div id="ctNewBar" style="display:none"></div>
       <!-- ③ 筛选条：只改显示，不动数据；有独立底色与分隔线 -->
       <div class="toolbar">
         <input type="text" id="cQ" placeholder="搜柜号 / 封条号" style="min-width:180px">
@@ -191,6 +138,74 @@
         </div>
       </div>
     </div>
+  </div>
+
+  <!-- ════ 柜作业（原「作业向导」，2026-10-08 并进柜页）════
+       沿「①建柜 → ②导清单 → ③照片 → ④选图 → ⑤报告」走完**一个柜**的全部写动作。
+       五步状态全部派生自 /api/containers/{cid}/progress，不落 localStorage 记账。
+       柜号由顶栏全局锚点（#wizCid / #globalCid 同属一份 plCid）贯穿全流程。
+       ⚠️ 入口只在柜列表（每行一个「柜作业」按钮）+ 建柜后的快速进入条，
+          顶层导航里不再单独占一项（老板要求并进柜）。 -->
+  <div id="ctWizView" style="display:none">
+    <!-- 紧凑：标题 + 五个节点 + 当前柜 + 就绪度 **排在同一行**。
+         原来「标题区独占一行」+「步骤条再占一块、每个节点三行竖排」，
+         竖向吃掉近 200px，把下面的卡片挤到折叠线以下（老板 10-06 反馈）。 -->
+    <div class="panel wiztop">
+      <div class="wizbar">
+        <!-- 「← 柜列表」= 回柜列表换别的柜。老板要「在柜里也能进其他柜的作业」：
+             两条路都给 —— ①这个返回键回列表；②右边「当前柜」下拉直接切柜，
+             切了整套作业流（清单/照片/选图/报告）跟着换成那个柜的。 -->
+        <button class="btn ghost sm" id="wizBack" title="回到柜列表，可以换一个柜">← 柜列表</button>
+        <span class="wizttl">柜作业</span>
+        <div class="wstepbar" id="wizBar"></div>
+        <span class="spacer"></span>
+        <select id="wizCid" class="ctnSel" data-anchor="1" data-empty-label="选择柜…"
+                style="min-width:150px" title="当前柜 —— 切换它，下面五步整套换成这个柜的作业"></select>
+        <span class="pill" id="wizPct">—</span>
+      </div>
+    </div>
+    <div id="wizBody"></div>
+
+    <!-- ③照片步的治理面板：**整块搬进向导**（v6）。
+         ⚠️ 必须放在 #wizBody **外面** —— 里面每次重绘都会被清空，
+              而 batches.js 在模块加载时就按 id 绑好了这些控件的 handler，
+              搬进来等于「同一份实现复用」，不是复制。 -->
+    <div id="wizGovWrap" style="display:none">
+      <div class="panel fold" id="govPanel">
+        <div class="phead" id="govHead" style="cursor:pointer;user-select:none">
+          <span class="farrow" id="govArrow">▶</span>
+          <h3>照片治理<span class="sub">分类 → 读码 → 关联（面板与照片库同一份实现）</span></h3>
+          <span class="spacer"></span>
+          <span class="tag" id="govBadge">—</span>
+          <button class="btn ghost sm" id="bOpen" title="照片批次明细">照片批次 · <b id="bOpenN">0</b></button>
+        </div>
+        <div class="foldbody" id="govBody" style="display:none">
+        <div class="row">
+          <select id="gBatch" style="min-width:220px">
+            <option value="">全部批次</option>
+          </select>
+          <button class="btn" id="gRun">开始治理</button>
+          <button class="btn ghost" id="gRetry" title="只把所选范围内治理失败的照片重置为待治理并重跑，不清关联">重试失败</button>
+          <button class="btn ghost" id="gReset" style="display:none" title="重置所选范围（批次或全部）后重跑">重新治理（重跑所选范围）</button>
+          <label class="faint"><input type="checkbox" id="gVision" checked> 用多模态（未配 key 自动降级）</label>
+          <label class="faint"><input type="checkbox" id="gOcr" checked> 跑 OCR</label>
+          <input type="text" id="gLimit" placeholder="只跑前 N 张（留空=全部）" style="width:170px">
+        </div>
+        <div class="row">
+          <span class="faint" id="gHint"></span>
+          <span class="spacer"></span>
+          <span class="faint" id="gResetHint" style="display:none;color:var(--warn)">
+            所选范围已全部治理过。刚配好多模态或改了规则后，用「重新治理」按新配置重算。
+          </span>
+        </div>
+        <div class="bar"><i id="gBar"></i></div>
+        <div class="faint" id="gText">加载中…</div>
+        <!-- 失败诊断（2026-10-06）：治理失败时按原因分组 + 每类给下一步动作 -->
+        <div id="gErrBox" style="display:none"></div>
+        </div>
+      </div>
+    </div>
+  </div>
   </section>
 
   <!-- ════ 产品库：全宽表格 + 点行弹出大抽屉详情 ════
@@ -201,7 +216,7 @@
     <div class="panel">
       <!-- ① 标题区：主操作在最右；导入清单 → 模态（柜取自全局锚点，只读展示） -->
       <div class="phead page-head">
-        <h2>产品库<span class="sub">跨柜复用的产品资产 —— 导入入口在「作业向导②」</span></h2>
+        <h2>产品库<span class="sub">跨柜复用的产品资产 —— 导入入口在「柜作业②」</span></h2>
         <span class="spacer"></span>
         <button class="btn sm" id="pImport">＋ 导入清单</button>
         <button class="btn ghost sm" id="pTmpl" title="下载货品清单导入模板">模板</button>
@@ -267,7 +282,7 @@
             只留跳转 —— 不复制第二份实现。 -->
     <div class="panel">
       <div class="phead page-head">
-        <h2>照片库<span class="sub">按柜 / 批次浏览与打标；导入与治理在「作业向导③」</span></h2>
+        <h2>照片库<span class="sub">按柜 / 批次浏览与打标；导入与治理在「柜作业③」</span></h2>
         <span class="spacer"></span>
         <button class="btn sm" id="fImport">＋ 导入照片</button>
         <button class="btn ghost sm" id="bGovGo">治理在向导③ →</button>
@@ -281,7 +296,7 @@
         <br><b>柜号一律以顶部「当前柜」为准</b>，照片目录叫什么名字不影响归属
         （程序不会拿目录名当柜号，也不会自动建柜）。
         <br>导入照片、按批次跑治理、查看本柜照片，都在
-        <b>「作业向导 → ③ 照片」</b>这一步里完成；这里专注浏览与逐条打标。
+        <b>「柜作业 → ③ 照片」</b>这一步里完成；这里专注浏览与逐条打标。
       </div>
     </div>
 
@@ -536,7 +551,7 @@
       </table>
       <div class="empty sm" id="rpFilesEmpty" style="display:none">
         <div class="ec">📄</div><div class="et">还没有生成过报告</div>
-        <div class="es">到「作业向导⑤」生成，生成完就会出现在这里</div>
+        <div class="es">到「柜作业⑤」生成，生成完就会出现在这里</div>
       </div>
     </div>
    </div>
