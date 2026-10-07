@@ -6,7 +6,7 @@
   B. 六页切换 —— 每页都能渲染出内容
   C. 既有功能 —— 抽屉、放大镜、分类配色、紧凑/详情视图、批次抽屉、流程条已移除
 """
-import asyncio, json, os, shutil, subprocess, tempfile, time
+import asyncio, json, os, re, shutil, subprocess, tempfile, time
 import urllib.request
 import websockets
 
@@ -14,8 +14,12 @@ EDGE = r'C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe'
 URL = 'http://127.0.0.1:8765/'
 PORT = 9337
 TMP = os.path.join(tempfile.gettempdir(), 'pl_cdp4')
-MODULES = ['core', 'main', 'home', 'products', 'drawer', 'photos', 'batches',
-           'review', 'settings', 'discover', 'merge', 'report', 'standard']
+# 真源 = web/static/js/main.js 实际 import 的那批（web_contract.py 的「模块闭包」同一份）。
+# 旧清单里还挂着 review / merge —— 那两个已在 v5/v6 改造中失联（没有页面、没有 loader），
+# 浏览器不会去请求，断言必然红。别再往回加。
+MODULES = ['core', 'main', 'modal', 'dirpicker', 'wizard', 'home', 'containers',
+           'batches', 'photos', 'products', 'drawer', 'standard', 'discover',
+           'report', 'settings']
 
 fails = []
 
@@ -232,6 +236,106 @@ async def main():
         await wait(0.9)
         pos3 = await ev("document.querySelector('#dwPos').textContent")
         chk('「下一张」按钮可用', pos3 != pos2, '%s -> %s' % (pos2, pos3))
+
+        # ══ D. 已关联 / 未关联 分组（10-07 新增）══
+        print('== D. 关联分组视图 ==')
+        await ev("go('batches')")
+        await wait(1.2)
+        await ev("PL.setShotView('link')")
+        await wait(3.0)
+        secs = await ev("""(()=>[...document.querySelectorAll('#shots .lsec')]
+            .map(s=>[s.className, (s.querySelector('.lhead b')||{}).textContent||'',
+                     (s.querySelector('.lhead .faint')||{}).textContent||'']))()""")
+        chk('关联视图渲染出「已关联 / 未关联」两段',
+            isinstance(secs, list) and len(secs) == 2
+            and any('已关联' in s[1] for s in secs)
+            and any('未关联' in s[1] for s in secs), secs)
+        # 段头文案必须是「已显示 / 总数 张」，且已显示数 = 段内实际卡片数
+        # （铁律 17：还没取完不许渲染成「共 N 张」的结论态）
+        cardcnt = await ev("""(()=>{const o={};
+            document.querySelectorAll('#shots .lsec').forEach(s=>{
+              const k=s.querySelector('.lhead b').textContent;
+              o[k]=[s.querySelectorAll('.shot').length,
+                    s.querySelector('.lhead .faint').textContent];});
+            return o;})()""")
+        okcnt = isinstance(cardcnt, dict) and len(cardcnt) == 2 and all(
+            re.match(r'^\d+ / \d+ 张$', v[1]) and int(v[1].split(' /')[0]) == v[0]
+            for v in cardcnt.values())
+        chk('两段组头都显示「已显示 / 总数」且与实际卡片数一致', okcnt, cardcnt)
+        # 总数必须与后端 COUNT 同源（口径分叉比没有数字更伤信任）
+        api_tot = await ev("""(async()=>{
+            const base={container_id:document.querySelector('#fContainer').value, limit:'1'};
+            const q=o=>new URLSearchParams(Object.assign({},base,o)).toString();
+            const [a,b]=await Promise.all([
+              fetch('/api/photos?'+q({linked:'1'})).then(r=>r.json()),
+              fetch('/api/photos?'+q({unlinked:'1'})).then(r=>r.json())]);
+            return [a.total,b.total];})()""")
+        shown_tot = await ev("""(()=>{const m=document.querySelector('#fTotal').textContent.match(/已关联 (\\d+) · 未关联 (\\d+)/);
+            return m?[+m[1],+m[2]]:null;})()""")
+        chk('组头计数与后端 COUNT 一致（同源，不各写一份）',
+            api_tot == shown_tot and isinstance(api_tot, list),
+            'api=%s ui=%s' % (api_tot, shown_tot))
+        # 每组独立的「加载更多」
+        more_n = await ev("document.querySelectorAll('#shots [data-lmore]').length")
+        chk('未取完的组各有自己的「加载更多」', more_n >= 1, more_n)
+        chk('全局「加载更多」在分组视图下隐藏',
+            await ev("document.querySelector('#moreBtn').style.display") == 'none')
+        grew = await ev("""(async()=>{
+            const b=document.querySelector('#shots [data-lmore]'); if(!b) return null;
+            const k=b.dataset.lmore;
+            const sec=document.querySelector('#shots .lsec-'+k);
+            const n0=sec.querySelectorAll('.shot').length;
+            b.click(); await new Promise(r=>setTimeout(r,2500));
+            const n1=document.querySelector('#shots .lsec-'+k).querySelectorAll('.shot').length;
+            return [k,n0,n1];})()""")
+        chk('点该组的「加载更多」只涨这一组',
+            isinstance(grew, list) and grew[2] > grew[1], grew)
+        await ev("PL.setShotView('full')")
+        await wait(1.5)
+        chk('切回详情视图恢复正常网格',
+            await ev("!!document.querySelector('#shots.grid') && !document.querySelector('#shots .lsec')") is True)
+
+        # 向导③ 同一份分组实现
+        # ⚠️ 全新 headless profile 里 localStorage.plCid 是空的 —— 没有当前柜时
+        #    向导不渲染任何一步（这是设计，不是 bug）。所以必须先选柜再断言，
+        #    否则这条永远红，看着像功能坏了。
+        await ev("go('wizard')")
+        await wait(1.5)
+        picked = await ev("""(()=>{const s=document.querySelector('#globalCid');
+            if(!s||s.options.length<2) return '';
+            s.selectedIndex=1; s.dispatchEvent(new Event('change',{bubbles:true}));
+            return s.value;})()""")
+        chk('走查前提：先选一个当前柜（否则向导整页不渲染）',
+            isinstance(picked, str) and len(picked) > 0, picked)
+        await wait(3.0)
+        await ev("""(()=>{const s=document.querySelector('#wizBar .wstep[data-step=photos]');
+            if(s) s.click();})()""")
+        await wait(3.0)
+        has_sw = await ev("!!document.querySelector('#wShGroupLink')")
+        chk('向导③有「按关联分组」开关', has_sw is True, has_sw)
+        if has_sw:
+            await ev("""(()=>{const c=document.querySelector('#wShGroupLink');
+                c.checked=true; c.onchange && c.onchange();})()""")
+            await wait(3.0)
+            wsec = await ev("document.querySelectorAll('#wizShots .lsec').length")
+            chk('向导③勾上后本柜照片也分两组', wsec == 2, wsec)
+            # 踩过的坑：#wizShots 自带 .grid 时，两段 .lsec 被当成**两个并排的格子**，
+            # 组头被压到几十 px 宽、文字竖排。宽度比 + 组头行高是它的直接证据。
+            wgeo = await ev("""(()=>{const b=document.querySelector('#wizShots');
+                const s=b.querySelector('.lsec'), h=b.querySelector('.lsec .lhead');
+                return [Math.round(s.getBoundingClientRect().width),
+                        Math.round(b.getBoundingClientRect().width),
+                        Math.round(h.getBoundingClientRect().height)];})()""")
+            chk('向导③两段各占满整行（没被当成并排格子）',
+                isinstance(wgeo, list) and wgeo[1] > 0
+                and wgeo[0] / wgeo[1] > 0.9, wgeo)
+            chk('组头单行不竖排（高度正常）',
+                isinstance(wgeo, list) and 10 < wgeo[2] < 40, wgeo)
+            await ev("""(()=>{const c=document.querySelector('#wShGroupLink');
+                c.checked=false; c.onchange && c.onchange();})()""")
+            await wait(1.5)
+            chk('取消后回到单列表格',
+                await ev("document.querySelectorAll('#wizShots .lsec').length") == 0)
 
         print('----')
         print('PASS / FAIL: %d 项失败' % len(fails))

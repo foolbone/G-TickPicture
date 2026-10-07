@@ -166,13 +166,32 @@ def api_upload(files: list[UploadFile] = File(...), name: str = Form(''),
 
 @router.get('/api/photos')
 def api_photos(state: str = '', kind: str = '', unlinked: int = 0,
+               linked: int = 0,
                batch: str = '', q: str = '', usage: str = '',
-               limit: int = 60, offset: int = 0):
+               container_id: str = '', limit: int = 60, offset: int = 0):
+    """[linked] 1 = 只要已关联的（10-07 老板：照片要能按「已关联/未关联」分组看）。
+
+    ⚠️ 与 `unlinked` 是**两把独立的筛子**，不是同一个开关的两态 —— 前端分组视图
+    要各发一次请求拿各自的总数，一把开关给不出「两组各多少张」。
+    同时传两个（linked=1&unlinked=1）逻辑上为空集，不做特殊处理。
+
+    ⚠️ 口径**故意不对称**：`unlinked` 沿用既有写法（未关联 **且** 非重复照片），
+    `linked` 只看「在 links 表里」，不排重复 —— 一张重复照片若被关联过，
+    它就是一条有效关联，藏起来反而不该。副作用：两组之和 ≤ 该范围总数
+    （差值就是被 unlinked 排除掉的重复照片），前端文案因此写
+    「共 a+b 张（已关联 a · 未关联 b）」，不声称等于全部。
+    """
     c = con()
     try:
         sql = ('SELECT p.*, (SELECT COUNT(*) FROM links l WHERE l.photo_id=p.id) AS nlink'
-               ' FROM photos p WHERE 1=1')
+               ' FROM photos p')
         args = []
+        if container_id:
+            sql += ' JOIN batches b ON b.id=p.batch_id'
+        sql += ' WHERE 1=1'
+        if container_id:
+            sql += ' AND b.container_id=?'
+            args.append(container_id)
         if state:
             sql += ' AND p.govern_state=?'
             args.append(state)
@@ -190,6 +209,8 @@ def api_photos(state: str = '', kind: str = '', unlinked: int = 0,
                 args.append(usage)
         if unlinked:
             sql += ' AND p.id NOT IN (SELECT photo_id FROM links) AND p.is_dup=0'
+        if linked:
+            sql += ' AND p.id IN (SELECT photo_id FROM links)'
         if q:
             # 复用 store._q_filter —— 与分组视图同一套口径，
             # 否则「切到分组视图后搜索结果不一样」这种 bug 必然发生。
@@ -208,11 +229,15 @@ def api_photos(state: str = '', kind: str = '', unlinked: int = 0,
 
 
 @router.get('/api/batches')
-def api_batches(kind: str = 'photos'):
+def api_batches(kind: str = 'photos', container_id: str = ''):
     """批次列表 + 每批次的照片/治理/关联进度。预检批次页的数据源。"""
     c = con()
     try:
-        return {'items': store.batches_stats(c, kind=kind or None)}
+        items = store.batches_stats(c, kind=kind or None)
+        cid = (container_id or '').strip()
+        if cid:
+            items = [b for b in items if (b.get('container_id') or '') == cid]
+        return {'items': items}
     finally:
         c.close()
 

@@ -3,7 +3,8 @@
 // 柜页职责：① 建柜 → 详情面板里补元数据 / 核对清单 / 看批次 → ⑤ 出报告。
 // 柜详情是聚合面板（元数据 / 清单行核对 / 照片批次 / 柜况代表图），
 // 数据来自 GET /api/containers/{cid} —— 报告页吃同一份数据，数字不会漂。
-import { $, $$, api, post, esc, toast, emptyHtml, go, onTab, onEscape, fmtTaken } from './core.js';
+import { $, $$, api, post, esc, toast, emptyHtml, go, onTab, onEscape, fmtTaken, getCid, setCid } from './core.js';
+import { openModal } from './modal.js';
 
 const UNC = '_UNCATEGORIZED';
 const COND_LABELS = {
@@ -24,22 +25,14 @@ export async function loadContainerOptions(){
     return '<option value="'+esc(c.id)+'">'+esc(label)+n+'</option>';
   }).join('');
   $$('.ctnSel').forEach(sel=>{
-    const cur = sel.value;
+    // 写类（data-anchor）：跟随全局锚点，是唯一真相；
+    // 筛选类（资产页按柜筛选）：只填选项，自身 onchange 由页面负责。
     sel.innerHTML = '<option value="">'+(sel.dataset.emptyLabel || '选择柜…')+'</option>' + opts;
-    const saved = localStorage.getItem('ctn:'+sel.id);
-    // ⚠️ 空值必须显式排除：第一个 option 的 value 就是 ''，用 some(===cur) 判
-    //    "还在列表里" 时，cur='' 永远命中 → 记忆值永远不恢复（10-05 实测：
-    //    刷新后柜下拉全空，害得采用标记也读不回来）。
-    const inList = v => !!v && [].some.call(sel.options, o=>o.value===v);
-    const want = inList(cur) ? cur : (inList(saved) ? saved : '');
-    sel.value = want;
-    // ⚠️ 必须用 addEventListener，**不能**用 `sel.onchange =`：
-    //    这个函数会给所有 .ctnSel 挂处理器，而 #lrContainer 上还有报告中心
-    //    自己的 onchange（选柜后要联动②取材）。赋值写法会互相覆盖 ——
-    //    实测「选柜后②不自动载入编码」就是这个坑（10-05 浏览器验收抓到）。
-    sel.addEventListener('change', ()=>{
-      try{ localStorage.setItem('ctn:'+sel.id, sel.value); }catch(e){}
-    });
+    if(sel.dataset.anchor){
+      sel.value = getCid();
+      // 用 addEventListener（不覆盖报告中心自己的 onchange）：切柜即广播
+      sel.addEventListener('change', ()=>{ setCid(sel.value); });
+    }
   });
   return items;
 }
@@ -71,7 +64,8 @@ async function loadContainers(q){
   }).join('');
   $$('#cBody [data-c-open]').forEach(b=>b.onclick=()=>openContainer(b.dataset.cOpen));
   $$('#cBody [data-c-report]').forEach(b=>b.onclick=()=>{
-    localStorage.setItem('lrCid', b.dataset.cReport);
+    setCid(b.dataset.cReport);
+    localStorage.setItem('lrCid', b.dataset.cReport);   // 过渡：report 页仍读 lrCid，P3 清理
     loadContainerOptions().then(()=>go('report'));
   });
 }
@@ -80,21 +74,57 @@ $('#cSearch').onclick = ()=>loadContainers($('#cQ').value.trim());
 $('#cQ').addEventListener('keydown', e=>{ if(e.key==='Enter') loadContainers($('#cQ').value.trim()); });
 $('#cReload').onclick = ()=>{ loadContainers($('#cQ').value.trim()); loadContainerOptions(); };
 
-/* ── 建柜 ── */
-$('#cCreate').onclick = async ()=>{
-  const no = $('#cNo').value.trim();
-  if(!no) return toast('柜号不能为空','err');
-  try{
-    const c = await post('/api/containers', {container_no: no,
-      seal_no: $('#cSeal').value.trim() || null,
-      client_name: $('#cClient').value.trim() || null});
-    toast('柜已创建：'+c.container_no+'（'+c.id+'）','ok');
-    $('#cNo').value = ''; $('#cSeal').value = ''; $('#cClient').value = '';
-    loadContainers($('#cQ').value.trim());
-    loadContainerOptions();
-    openContainer(c.id);
-  }catch(e){ toast('创建失败：'+e.message,'err'); }
-};
+/* ── 建柜（统一模态 —— 柜页标题区「＋新建柜」与向导①共用同一份实现）──
+   内联表单原来紧挨着「搜柜号」筛选框，两个 input 排在一起，
+   初次接触分不出哪个是要建、哪个是要查（v5 病灶 A）。 */
+export function openContainerModal(){
+  openModal({
+    title: '新建柜',
+    width: 520,
+    bodyHtml:
+      '<label>柜号 *</label>'+
+      '<input type="text" name="container_no" placeholder="如 EMCU9914616" maxlength="40">'+
+      '<label>封条号</label>'+
+      '<input type="text" name="seal_no" placeholder="可后补，会进报告 General Information">'+
+      '<label>客户</label>'+
+      '<input type="text" name="client_name" placeholder="可后补">'+
+      '<label>Inspector</label>'+
+      '<input type="text" name="inspector" placeholder="可后补">'+
+      '<label>Location</label>'+
+      '<input type="text" name="location" placeholder="可后补">'+
+      '<label>到柜时间</label>'+
+      '<input type="text" name="arrival_at" placeholder="2026-09-27 09:12">'+
+      '<label>离柜时间</label>'+
+      '<input type="text" name="departure_at" placeholder="2026-09-27 18:40">',
+    okText: '创建',
+    onOk: async (vals)=>{
+      const no = (vals.container_no || '').trim();
+      if(!no) return '柜号不能为空';
+      try{
+        const c = await post('/api/containers', {
+          container_no: no,
+          seal_no: (vals.seal_no || '').trim() || null,
+          client_name: (vals.client_name || '').trim() || null,
+          inspector: (vals.inspector || '').trim() || null,
+          location: (vals.location || '').trim() || null,
+          arrival_at: (vals.arrival_at || '').trim() || null,
+          departure_at: (vals.departure_at || '').trim() || null,
+        });
+        toast('柜已创建：' + c.container_no, 'ok');
+        loadContainers($('#cQ').value.trim());
+        loadContainerOptions();
+        setCid(c.id);            // 建完自动设为当前柜，广播给全站与向导
+        // ⚠️ 不再自动打开柜详情抽屉（v6）：①「建柜」这一步已经能直接编辑
+        //    柜信息了，抽屉多余；更要命的是它会**盖住向导右半边**，
+        //    老板点「保存」都点不到（实测被遮挡）。
+        window.dispatchEvent(new Event('wizard:refresh'));
+        return true;
+      }catch(e){ return '创建失败：' + e.message; }
+    }
+  });
+}
+$('#cNew').onclick = openContainerModal;
+if($('#cEmptyNew')) $('#cEmptyNew').onclick = openContainerModal;   // 空态里的入口同上
 
 /* ── 柜详情抽屉 ── */
 let _ctCur = null;
@@ -105,7 +135,8 @@ $('#ctMask').onclick = closeContainer;
 $('#ctReload').onclick = ()=>_ctCur && _loadDetail(_ctCur);
 $('#ctReport').onclick = ()=>{
   if(!_ctCur) return;
-  localStorage.setItem('lrCid', _ctCur);
+  setCid(_ctCur);
+  localStorage.setItem('lrCid', _ctCur);   // 过渡：report 页仍读 lrCid，P3 清理
   loadContainerOptions().then(()=>{ closeContainer(); go('report'); });
 };
 onEscape(()=>{ if($('#ctDrawer').classList.contains('on')){ closeContainer(); return true; } }, 15);

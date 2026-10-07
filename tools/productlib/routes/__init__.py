@@ -10,6 +10,7 @@ from fastapi import APIRouter
 from tools.productlib.routes import pages
 from tools.productlib.routes import stats
 from tools.productlib.routes import containers
+from tools.productlib.routes import progress
 from tools.productlib.routes import products
 from tools.productlib.routes import photos
 from tools.productlib.routes import govern
@@ -28,6 +29,7 @@ api_router.include_router(stats.router)
 # `/api/containers/{cid}` 这样的路径参数路由，虽然前缀不同不会互相吃掉，
 # 但「柜是第一步」的语义上它也该先装载。
 api_router.include_router(containers.router)
+api_router.include_router(progress.router)
 api_router.include_router(products.router)
 api_router.include_router(photos.router)
 api_router.include_router(govern.router)

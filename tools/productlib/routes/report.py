@@ -253,6 +253,10 @@ def api_loading_list():
     """已生成报告列表 + 占用空间。老板常要「上周那版再发一次」—— 没有列表
     就只能重跑一遍（1000 行 250 图 = 20 秒 + 一份重复文件）。"""
     items = _report_files()
+    import re as _re
+    for it in items:
+        m = _re.search(r'CNTR#([^-]+)-', it.get('name', ''))
+        it['container_no'] = m.group(1) if m else None
     return {'items': items, 'total_bytes': sum(x['bytes'] for x in items),
             'dir': REPORT_DIR}
 

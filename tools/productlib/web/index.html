@@ -11,28 +11,94 @@
 
 <header>
   <div class="hrow">
-    <div class="brand">集刻 · 产品库<small>历史预检照片复用</small></div>
+    <div class="brand" title="集刻 · 产品库 —— 历史预检照片复用">集刻 · 产品库<small>历史预检照片复用</small></div>
     <nav>
-      <!-- 顺序按主流程：概览 → 建柜 → 标准产品库（上传标准图）→ 照片库 → 出报告。
-           「新产品确认」是异常分支（清单里有、库里没图的产品），放在报告中心之后，
-           正常作业的人不会天天点它。 -->
-      <button data-tab="home" class="on">概览</button>
+      <!-- 分两组：作业（写，只有向导一处入口）+ 资产（读，查看/检索/逐条维护）。
+           ⚠️ 「新产品确认」不再单独占 tab —— 它是第④步治理的一个待办子项，
+              从向导④的徽章进来（section 仍在，只是不在导航里）。 -->
+      <button data-tab="wizard" class="on">作业向导</button>
+      <span class="navsep"></span>
       <button data-tab="containers">柜</button>
       <button data-tab="products">标准产品库</button>
       <button data-tab="batches">预检照片库</button>
-      <button data-tab="report">报告中心</button>
-      <button data-tab="review">新产品确认</button>
+      <button data-tab="report">报告档案</button>
+      <span class="navsep"></span>
       <button data-tab="set">设置</button>
     </nav>
     <div class="spacer"></div>
+    <!-- 宽度 196px：实测最长真实文案「EMCU9914616 · 1003 行」需 179px（含箭头与内边距），
+         留出 5 位数行数的余量；窄窗口由 #globalCid 的 min-width 兜底收缩。 -->
+    <select id="globalCid" class="ctnSel" data-anchor="1" data-empty-label="选择柜…"
+            style="width:196px" title="当前柜（全流程主线）—— 切换它，全站以这个柜为准"></select>
     <span class="pill" id="topStat">加载中…</span>
     <span class="pill" id="visionPill">多模态：检查中</span>
   </div>
 </header>
 
 <main>
+  <!-- ════ 作业向导（默认首页，v5 主线）════
+       沿「①建柜 → ②导清单 → ③导照片 → ④治理 → ⑤报告」走完一柜的全部写动作。
+       五步状态全部派生自 /api/containers/{cid}/progress，不落 localStorage 记账。
+       柜号由顶栏全局锚点（#wizCid / #globalCid 同属一份 plCid）贯穿全流程。 -->
+  <section id="tab-wizard" class="on">
+    <!-- 紧凑：标题 + 五个节点 + 当前柜 + 就绪度 **排在同一行**。
+         原来「标题区独占一行」+「步骤条再占一块、每个节点三行竖排」，
+         竖向吃掉近 200px，把下面的卡片挤到折叠线以下（老板 10-06 反馈）。 -->
+    <div class="panel wiztop">
+      <div class="wizbar">
+        <span class="wizttl">作业向导</span>
+        <div class="wstepbar" id="wizBar"></div>
+        <span class="spacer"></span>
+        <select id="wizCid" class="ctnSel" data-anchor="1" data-empty-label="选择柜…"
+                style="min-width:150px" title="当前柜（全流程主线）—— 切换它，全站以这个柜为准"></select>
+        <span class="pill" id="wizPct">—</span>
+      </div>
+    </div>
+    <div id="wizBody"></div>
+
+    <!-- ③照片步的治理面板：**整块搬进向导**（v6）。
+         ⚠️ 必须放在 #wizBody **外面** —— 里面每次重绘都会被清空，
+              而 batches.js 在模块加载时就按 id 绑好了这些控件的 handler，
+              搬进来等于「同一份实现复用」，不是复制。 -->
+    <div id="wizGovWrap" style="display:none">
+      <div class="panel fold" id="govPanel">
+        <div class="phead" id="govHead" style="cursor:pointer;user-select:none">
+          <span class="farrow" id="govArrow">▶</span>
+          <h3>照片治理<span class="sub">分类 → 读码 → 关联（面板与照片库同一份实现）</span></h3>
+          <span class="spacer"></span>
+          <span class="tag" id="govBadge">—</span>
+          <button class="btn ghost sm" id="bOpen" title="照片批次明细">照片批次 · <b id="bOpenN">0</b></button>
+        </div>
+        <div class="foldbody" id="govBody" style="display:none">
+        <div class="row">
+          <select id="gBatch" style="min-width:220px">
+            <option value="">全部批次</option>
+          </select>
+          <button class="btn" id="gRun">开始治理</button>
+          <button class="btn ghost" id="gRetry" title="只把所选范围内治理失败的照片重置为待治理并重跑，不清关联">重试失败</button>
+          <button class="btn ghost" id="gReset" style="display:none" title="重置所选范围（批次或全部）后重跑">重新治理（重跑所选范围）</button>
+          <label class="faint"><input type="checkbox" id="gVision" checked> 用多模态（未配 key 自动降级）</label>
+          <label class="faint"><input type="checkbox" id="gOcr" checked> 跑 OCR</label>
+          <input type="text" id="gLimit" placeholder="只跑前 N 张（留空=全部）" style="width:170px">
+        </div>
+        <div class="row">
+          <span class="faint" id="gHint"></span>
+          <span class="spacer"></span>
+          <span class="faint" id="gResetHint" style="display:none;color:var(--warn)">
+            所选范围已全部治理过。刚配好多模态或改了规则后，用「重新治理」按新配置重算。
+          </span>
+        </div>
+        <div class="bar"><i id="gBar"></i></div>
+        <div class="faint" id="gText">加载中…</div>
+        <!-- 失败诊断（2026-10-06）：治理失败时按原因分组 + 每类给下一步动作 -->
+        <div id="gErrBox" style="display:none"></div>
+        </div>
+      </div>
+    </div>
+  </section>
+
   <!-- ════ 概览 ════ -->
-  <section id="tab-home" class="on">
+  <section id="tab-home">
     <div class="cards" id="cards"></div>
 
     <div class="panel">
@@ -84,32 +150,27 @@
     </div>
   </section>
 
-  <!-- ════ 柜（流程主线第一步，2026-10-05 v3）════
-       流程：① 建柜 → ② 柜下导清单 → ③ 柜下导照片 → ④ 治理/打标 → ⑤ 按柜出报告。
-       柜在这里创建，导入表单里的柜下拉都从这份列表来 —— 选柜的动作先于导入。 -->
+  <!-- ════ 柜（资产页，四段骨架）════
+       v5：内联建柜表单**移除** —— 它原来紧挨着「搜柜号」筛选框，两个 input 排在一起，
+       初次接触分不出哪个要建、哪个要查（v5 病灶 A）。建柜统一走「作业向导①」，
+       这里保留一个「＋ 新建柜」按钮（同一个模态实现），结果与筛选视觉分区。 -->
   <section id="tab-containers">
     <div class="panel">
-      <div class="phead"><h3>新建柜<span class="sub">柜号是全流程主线：清单、照片、报告都挂在柜下</span></h3></div>
-      <div class="row">
-        <input type="text" id="cNo" placeholder="柜号，如 EMCU9914616" style="min-width:220px">
-        <input type="text" id="cSeal" placeholder="封条号（可后补）" style="width:170px">
-        <input type="text" id="cClient" placeholder="客户（可后补）" style="width:150px">
-        <button class="btn" id="cCreate">创建柜</button>
-      </div>
-      <div class="faint" style="margin-top:6px" id="cHint">
-        柜号必须唯一（重复会被拒绝）。建完到柜详情里补封条号、到离柜时间、Inspector 等元数据 ——
-        这些都会进报告的 General Information 区块。
-      </div>
-    </div>
-
-    <div class="panel">
-      <div class="phead">
-        <h3>柜列表<span class="sub">行数 = 清单行快照；监装照片打标后才会进报告对应区块</span></h3>
+      <!-- ① 标题区：页面名 + 定位 + 主操作（唯一，最右） -->
+      <div class="phead page-head">
+        <h2>柜<span class="sub">作业产生的柜资产 —— 建柜入口在「作业向导①」，这里查看与维护</span></h2>
         <span class="spacer"></span>
-        <input type="text" id="cQ" placeholder="搜柜号 / 封条号" style="min-width:180px">
-        <button class="btn sm" id="cSearch">筛选</button>
+        <button class="btn sm" id="cNew">＋ 新建柜</button>
         <button class="btn ghost sm" id="cReload">刷新</button>
       </div>
+      <!-- ③ 筛选条：只改显示，不动数据；有独立底色与分隔线 -->
+      <div class="toolbar">
+        <input type="text" id="cQ" placeholder="搜柜号 / 封条号" style="min-width:180px">
+        <button class="btn sm" id="cSearch">筛选</button>
+        <span class="spacer"></span>
+        <span class="faint">建完柜到详情里补封条号 / 到离柜时间 / Inspector —— 这些进报告 General Information</span>
+      </div>
+      <!-- ④ 结果区：只读；点行开详情抽屉 -->
       <div class="scroller" style="max-height:calc(100vh - 300px)">
         <table>
           <thead><tr>
@@ -122,7 +183,8 @@
         <div class="empty" id="cEmpty" style="display:none">
           <div class="ec">🚢</div>
           <div class="et">还没有柜</div>
-          <div class="es">先建柜，再往柜下导清单和照片 —— 上面第一块就是</div>
+          <div class="es">先建柜，再往柜下导清单和照片</div>
+          <div class="eb"><button class="btn sm" id="cEmptyNew">＋ 新建柜</button></div>
         </div>
       </div>
     </div>
@@ -134,18 +196,16 @@
        关掉就回到原来的列表位置，上下文不丢。 -->
   <section id="tab-products">
     <div class="panel">
-      <div class="phead">
-        <h3>产品清单</h3>
+      <!-- ① 标题区：主操作在最右；导入清单 → 模态（柜取自全局锚点，只读展示） -->
+      <div class="phead page-head">
+        <h2>标准产品库<span class="sub">跨柜复用的产品资产 —— 导入入口在「作业向导②」</span></h2>
         <span class="spacer"></span>
-        <select id="pImportContainerSel" class="ctnSel" style="width:150px" title="清单导入到哪个柜（无柜不导）">
-          <option value="">选择柜…</option>
-        </select>
-        <button class="btn sm" id="pImport">导入清单</button>
+        <button class="btn sm" id="pImport">＋ 导入清单</button>
         <button class="btn ghost sm" id="pTmpl" title="下载货品清单导入模板">模板</button>
         <button class="btn ghost sm" id="pRelink" title="把已拍照但还没关联上的货品，用当前产品清单重新匹配一次。<br>照片先于清单导入时自动关联会落空，用这个补回来。<br>不重跑识别、不调多模态，只用已存的识别结果重新匹配。">补关联</button>
-        <input type="file" id="pFile" accept=".xls,.xlsx" hidden>
       </div>
-      <div class="row" style="margin-bottom:8px;gap:6px">
+      <!-- ③ 筛选条：只改显示 -->
+      <div class="toolbar" style="margin-bottom:8px;gap:6px">
         <input type="text" id="pQ" placeholder="搜编码 / 品名（回车搜索）" style="min-width:160px;flex:1">
         <select id="pContainer" style="width:200px" title="按柜号筛选产品（柜号取自产品清单）">
           <option value="">全部柜号</option>
@@ -171,6 +231,8 @@
             <th style="width:150px">编码</th><th>品名</th><th style="width:130px">规格</th>
             <th style="width:55px">照片</th><th style="width:130px">待确认</th>
             <th style="width:60px">标准图</th><th style="width:90px">柜号</th>
+            <th style="width:110px" title="第一次被哪个柜的清单带进来">来源柜</th>
+            <th style="width:80px" title="被多少个柜的清单引用（跨柜复用）">被引用</th>
           </tr></thead>
           <tbody id="pBody"></tbody>
         </table>
@@ -191,67 +253,44 @@
 
   <!-- ════ 预检照片入库 ════ -->
   <section id="tab-batches">
+    <!-- ① 标题区：导入照片是「写」—— 主操作开模态（与向导③同一个实现，
+         柜取自全局锚点）。原来「输入（目录/文件/柜）」与「结果（照片网格）」
+         混在一屏，这里按统一骨架拆开：标题区放动作，筛选条放显示。 -->
     <div class="panel">
-      <div class="phead"><h3>导入照片<span class="sub">选一个目录即可 —— 自动识别是不是标准采集格式</span></h3></div>
-      <div class="row">
-        <input type="text" id="fFolder" placeholder="本机照片目录，如 D:/G-TickPicture/doc/PIDU9352234"
-               style="flex:1;min-width:280px">
-        <button class="btn ghost sm" id="fPickDir" style="margin-left:6px">选择目录</button>
-        <select id="fContainerSel" class="ctnSel" style="width:200px" title="普通目录导入必须先选柜；标准采集格式（目录名即柜号）会自动识别柜号">
-          <option value="">选择柜…</option>
-        </select>
-        <button class="btn" id="fImport">导入</button>
-        <input type="file" id="fFiles" multiple accept="image/*" hidden>
-        <button class="btn ghost" id="fPick">选择文件（可多选）</button>
+      <div class="phead page-head">
+        <h2>预检照片库<span class="sub">照片资产 —— 导入入口在「作业向导③」，这里按柜 / 批次浏览与打标</span></h2>
+        <span class="spacer"></span>
+        <button class="btn sm" id="fImport">＋ 导入照片</button>
       </div>
-      <div class="faint" style="margin-top:6px" id="fPickInfo">
-        先在右侧<b>选择柜</b>（必填），照片一律挂到所选柜。自动识别两种格式：
-        ① 标准采集格式 <code>.../预检/{箱号}/照片.jpg</code> → 记录箱号，按照片目录分批次；
-        ② 普通照片目录 → 整目录一个批次。
-        两者都会做 MD5 去重、按 EXIF 时间排序分组。
-        <br><b>柜号一律以这里选的柜为准</b>，照片目录叫什么名字不影响归属
+      <div class="faint" style="margin-top:6px">
+        导入时自动识别两种格式：① 标准采集格式 <code>.../预检/{箱号}/照片.jpg</code>
+        → 记录箱号、按照片目录分批次；② 普通照片目录 → 整目录一个批次。
+        两者都做 MD5 去重、按 EXIF 时间分组。
+        <br><b>柜号一律以顶部「当前柜」为准</b>，照片目录叫什么名字不影响归属
         （程序不会拿目录名当柜号，也不会自动建柜）。
       </div>
     </div>
 
-    <!-- 治理：默认收起 —— 它是低频操作，不该在照片库页面占大半屏 -->
-    <div class="panel fold" id="govPanel">
-      <div class="phead" id="govHead" style="cursor:pointer;user-select:none">
-        <span class="farrow" id="govArrow">▶</span>
-        <h3>治理<span class="sub">分类 → 分路 → 关联</span></h3>
+    <!-- 治理已并入「作业向导③ 照片」（v6：③导入+治理+浏览合并为一步）。
+         这里保留指引与跳转 —— 治理面板整块搬进了向导，不复制第二份实现。 -->
+    <div class="panel">
+      <div class="phead">
+        <h3>治理<span class="sub">已并入「作业向导③ 照片」—— 导入、治理、浏览在一步里完成</span></h3>
         <span class="spacer"></span>
-        <span class="tag" id="govBadge">—</span>
-        <button class="btn ghost sm" id="bOpen" title="批次明细收在这里 —— 主线保持「导入 → 治理 → 浏览」三步">照片批次 · <b id="bOpenN">0</b></button>
+        <button class="btn sm" id="bGovGo">去向导③ 照片治理 →</button>
       </div>
-      <div class="foldbody" id="govBody" style="display:none">
-      <div class="row">
-        <select id="gBatch" style="min-width:220px">
-          <option value="">全部批次</option>
-        </select>
-        <button class="btn" id="gRun">开始治理</button>
-        <button class="btn ghost" id="gRetry" title="只把所选范围内治理失败的照片重置为待治理并重跑，不清关联">重试失败</button>
-        <button class="btn ghost" id="gReset" style="display:none" title="重置所选范围（批次或全部）后重跑">重新治理（重跑所选范围）</button>
-        <label class="faint"><input type="checkbox" id="gVision" checked> 用多模态（未配 key 自动降级）</label>
-        <label class="faint"><input type="checkbox" id="gOcr" checked> 跑 OCR</label>
-        <input type="text" id="gLimit" placeholder="只跑前 N 张（留空=全部）" style="width:170px">
-      </div>
-      <div class="row">
-        <span class="faint" id="gHint"></span>
-        <span class="spacer"></span>
-        <span class="faint" id="gResetHint" style="display:none;color:var(--warn)">
-          所选范围已全部治理过。刚配好多模态或改了规则后，用「重新治理」按新配置重算。
-        </span>
-      </div>
-      <div class="bar"><i id="gBar"></i></div>
-      <div class="faint" id="gText">加载中…</div>
-      <!-- 失败诊断（2026-10-06）：治理失败时按原因分组 + 每类给下一步动作 -->
-      <div id="gErrBox" style="display:none"></div>
-      </div>
+      <div class="faint">往上看照片、按批次跑治理、查看本柜照片，都在这个向导步骤里；
+        这里专注「浏览与逐条打标」。</div>
     </div>
 
     <div class="panel">
-      <div class="phead"><h3>照片浏览<span class="sub">按批次 / 状态 / 分类筛选</span></h3></div>
-      <div class="row">
+      <div class="phead"><h3>照片浏览<span class="sub">按柜 / 批次 / 状态 / 分类筛选</span></h3></div>
+      <div class="toolbar">
+        <!-- 按柜筛选：这是**筛选**，不是全局柜锚点（锚点只有一个，在顶栏） -->
+        <select id="fContainer" style="width:170px" title="按柜筛选照片（筛选归筛选，当前柜归锚点）">
+          <option value="">全部柜</option>
+        </select>
+        <button class="btn ghost sm" id="fContainerMe" title="把筛选切到顶部「当前柜」">只看当前柜</button>
         <select id="fBatch" style="min-width:200px"><option value="">全部批次</option></select>
         <select id="fState">
           <option value="">全部状态</option>
@@ -274,10 +313,11 @@
         <span class="spacer"></span>
         <span class="faint" id="fTotal"></span>
         <span class="seg" id="shotView"
-              title="紧凑：只缩略图 + 分类角标；详情：信息常显；分组：同货品连拍聚成一组，点开看整组">
+              title="紧凑：只缩略图 + 分类角标；详情：信息常显；分组：同货品连拍聚成一组，点开看整组；关联：按「已关联 / 未关联」分成两组，各自独立分页">
           <button data-v="compact">紧凑</button>
           <button data-v="full">详情</button>
           <button data-v="group">分组</button>
+          <button data-v="link">关联</button>
         </span>
       </div>
     </div>
@@ -350,7 +390,7 @@
       <button class="btn ghost sm" id="lrNext2" title="去②取材：按货品编码找照片">下一步：取材 →</button>
     </div>
     <div class="row">
-      <select id="lrContainer" class="ctnSel" style="min-width:240px"><option value="">选择柜…</option></select>
+      <select id="lrContainer" class="ctnSel" data-anchor="1" style="min-width:240px"><option value="">选择柜…</option></select>
       <span class="faint" id="lrHint">选柜后点「检查就绪度」：会列出清单行数、未核对行、核对照与柜况图的缺口。</span>
     </div>
     <div id="lrPreviewBox" style="margin-top:8px"></div>
@@ -461,22 +501,36 @@
     <div id="lrResult" style="margin-top:8px"></div>
    </div>
 
+   <!-- 报告档案（v5 6.3）：四段骨架 —— 标题区 / 概览卡 / 筛选条 / 结果区。
+        柜号**不再**从文件名现算（前端自己写一份正则必然与后端漂移），
+        直接用后端 /api/report/loading-list 给的 container_no 字段。 -->
    <div class="panel">
-    <div class="phead">
-      <h3>已生成报告<span class="sub">报告是资产 —— 上一版可以直接再下载，不用重跑</span></h3>
+    <div class="phead page-head">
+      <h2>报告档案<span class="sub">已生成的装柜报告＝资产 —— 按柜检索，上一版可直接再下载</span></h2>
+      <span class="spacer"></span>
+      <button class="btn ghost sm" id="rpFilesReload">刷新</button>
+    </div>
+    <div class="cards" id="rfCards"></div>
+    <div class="toolbar">
+      <select id="rfContainer" style="width:180px" title="按柜号筛选（柜号由后端从文件名解析）">
+        <option value="">全部柜</option>
+      </select>
+      <input type="text" id="rfQ" placeholder="搜文件名关键词" style="min-width:180px">
+      <button class="btn sm" id="rfSearch">筛选</button>
+      <button class="btn ghost sm" id="rfReset">重置</button>
       <span class="spacer"></span>
       <span class="faint" id="rpFilesTotal"></span>
-      <button class="btn ghost sm" id="rpFilesReload">刷新</button>
     </div>
     <div class="scroller" style="max-height:320px">
       <table>
-        <thead><tr><th>报告文件</th><th style="width:110px">大小</th>
+        <thead><tr><th>报告文件</th><th style="width:140px">柜号</th>
+          <th style="width:110px">大小</th>
           <th style="width:150px">生成时间</th><th style="width:150px">操作</th></tr></thead>
         <tbody id="rpFilesBody"></tbody>
       </table>
       <div class="empty sm" id="rpFilesEmpty" style="display:none">
         <div class="ec">📄</div><div class="et">还没有生成过报告</div>
-        <div class="es">上面选好选项点「生成 docx」，生成完就会出现在这里</div>
+        <div class="es">到「作业向导⑤」生成，生成完就会出现在这里</div>
       </div>
     </div>
    </div>

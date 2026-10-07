@@ -371,6 +371,118 @@ def container_detail(con, cid):
     return d
 
 
+def container_progress(con, cid):
+    """向导五步就绪度 —— 唯一数据源（复用具象聚合，零 schema 改动）。
+
+    状态**全部派生自数据**（行数 / 治理数 / 报告文件数），不记账。
+    返回 steps: 每步 {done, summary, sub, 数字字段}，以及 ready_pct。
+    """
+    import os
+    from tools.productlib import paths as _paths
+
+    d = container_detail(con, cid)
+    cno = d['container_no']
+    is_unc = d['is_uncategorized']
+
+    # ① 建柜
+    meta_fields = ['seal_no', 'inspector', 'client_name', 'location']
+    meta_missing = [f for f in meta_fields if not (d.get(f) or '').strip()]
+    c_done = not is_unc
+
+    # ② 导入清单
+    row_total = d['row_total']
+    row_unchecked = d['row_unchecked']
+    checklist_batches = sum(1 for b in d['batches'] if b['kind'] == 'checklist')
+    cl_done = row_total > 0
+
+    # ③ 导入照片
+    photo_total = con.execute(
+        'SELECT COUNT(*) FROM photos p JOIN batches b ON b.id=p.batch_id'
+        " WHERE b.container_id=? AND p.is_dup=0", (cid,)).fetchone()[0]
+    photo_batches = sum(1 for b in d['batches'] if b['kind'] == 'photos')
+    precheck = d['photo_stats'].get('预检', 0)
+    supervision = d['photo_stats'].get('监装', 0)
+    ph_done = photo_total > 0
+
+    # ④ 照片治理 + 新产品确认
+    g = con.execute(
+        'SELECT govern_state, COUNT(*) c FROM photos p'
+        ' JOIN batches b ON b.id=p.batch_id'
+        " WHERE b.container_id=? AND p.is_dup=0 GROUP BY govern_state", (cid,)).fetchall()
+    g = {r['govern_state'] or 'pending': r['c'] for r in g}
+    govern_total = sum(g.values())
+    govern_done = g.get('done', 0) + g.get('skipped', 0)
+    govern_pending = g.get('pending', 0)
+    govern_failed = g.get('failed', 0)
+    govern_linked = con.execute(
+        'SELECT COUNT(DISTINCT l.photo_id) FROM links l'
+        ' JOIN photos p ON p.id=l.photo_id'
+        ' JOIN batches b ON b.id=p.batch_id WHERE b.container_id=?', (cid,)).fetchone()[0]
+    review_pending = 0
+    if not is_unc:
+        codes = [r[0] for r in con.execute(
+            'SELECT DISTINCT cr.code_norm FROM checklist_rows cr'
+            ' JOIN batches b ON b.id=cr.batch_id WHERE b.container_id=?'
+            " AND IFNULL(cr.code_norm,'')<>''", (cid,)).fetchall()]
+        if codes:
+            qs = ','.join('?' * len(codes))
+            review_pending = con.execute(
+                'SELECT COUNT(*) FROM products WHERE review_state<>?'
+                ' AND code_norm IN (%s)' % qs, ['confirmed'] + codes).fetchone()[0]
+    gov_done = (govern_total > 0 and govern_pending == 0 and govern_failed == 0)
+
+    # ⑤ 生成报告（报告文件从文件名 CNTR#<柜号> 解析，零表）
+    files = 0
+    last_at = None
+    if not is_unc:
+        rdir = _paths.reports_dir()
+        if os.path.isdir(rdir):
+            import re as _re
+            pat = _re.compile(r'CNTR#%s' % _re.escape(cno))
+            for fn in os.listdir(rdir):
+                if fn.lower().endswith('.docx') and pat.search(fn):
+                    files += 1
+
+    ready_pct = ((20 if c_done else 0) + (15 if cl_done else 0) +
+                 (15 if ph_done else 0) + (25 if gov_done else 0) +
+                 (25 if files > 0 else 0))
+
+    steps = {
+        'container': {
+            'done': c_done,
+            'summary': schema.container_label(cno) if not is_unc else '未建柜',
+            'sub': ('封条 %s' % d.get('seal_no')) if d.get('seal_no') else '缺封条号',
+            'meta_missing': meta_missing,
+        },
+        'checklist': {
+            'done': cl_done, 'summary': '%d 行' % row_total,
+            'sub': '未核对 %d' % row_unchecked,
+            'row_total': row_total, 'row_unchecked': row_unchecked,
+            'batches': checklist_batches,
+        },
+        'photos': {
+            'done': ph_done, 'summary': '%d 张' % photo_total,
+            'sub': '%d 批次 · 监装 %d' % (photo_batches, supervision),
+            'total': photo_total, 'batches': photo_batches,
+            'precheck': precheck, 'supervision': supervision,
+        },
+        'govern': {
+            'done': gov_done, 'summary': '%d/%d 已治理' % (govern_done, govern_total),
+            'sub': '待确认 %d · 失败 %d' % (govern_pending, govern_failed),
+            'total': govern_total, 'done_cnt': govern_done,
+            'pending': govern_pending, 'failed': govern_failed,
+            'linked': govern_linked, 'review_pending': review_pending,
+        },
+        'report': {
+            'done': files > 0,
+            'summary': ('已生成 %d 份' % files) if files else '未生成',
+            'files': files, 'last_at': last_at,
+        },
+    }
+    return {'container_id': cid, 'container_no': cno, 'is_uncategorized': is_unc,
+            'meta_missing': meta_missing, 'steps': steps, 'ready_pct': ready_pct}
+
+
 
 # ═══════════════════════════════════════════════════════════════════
 # 产品（第 1 条：编码唯一标识 + 清单导入校验）

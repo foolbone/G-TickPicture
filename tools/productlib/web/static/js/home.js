@@ -4,10 +4,16 @@ import { $, $$, api, post, patch, del, esc, toast, emptyHtml, busy, go, onTab, r
 /* ── 概览 ── */
 async function loadStats(){
   const s = await api('/api/stats');
-  $('#visionPill').textContent = s.vision_enabled
-    ? '多模态：已启用（'+s.vision_model+')'
+  // 模型名单独包一层 .vm：窄窗口下 CSS 只藏这一段（顶栏必须一行），
+  // 全文始终留在 title 上，信息不丢。改文案时别把它塞回纯 textContent。
+  const vp = $('#visionPill');
+  const vBase = '多模态：已启用';
+  const vFull = s.vision_enabled ? vBase + '（' + s.vision_model + '）' : '多模态：未配置（降级运行）';
+  vp.innerHTML = s.vision_enabled
+    ? vBase + '<span class="vm">（' + esc(s.vision_model) + '）</span>'
     : '多模态：未配置（降级运行）';
-  $('#visionPill').className = 'pill' + (s.vision_enabled?'':' warn');
+  vp.title = vFull;
+  vp.className = 'pill' + (s.vision_enabled?'':' warn');
   $('#topStat').innerHTML = '产品 <b>'+s.products+'</b> · 照片 <b>'+s.photos+'</b> · 关联 <b>'+s.links+'</b>';
 
   const cov = s.products ? Math.round(s.with_photos/s.products*100) : 0;

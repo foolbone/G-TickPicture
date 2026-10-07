@@ -138,5 +138,23 @@ function busy(on, title, detail){
 // go / onTab / onEscape 已在定义处 export（重复列进下面的列表会报 Duplicate export）
 // ⚠️ fmtTaken / fmtGap / diffSec 用的是 `export function` 就地导出，
 //    不要再写进这个导出块 —— 同一名字导出会直接 SyntaxError（整个页面白屏）。
+
+/* ── 全局柜锚点：全站唯一真相源（2026-10-06 v5）──
+   所有写类柜下拉（导入 / 清单 / 报告选柜）都以锚点为唯一值；
+   资产页的柜筛选是另一回事（本地筛选，不广播）。
+   状态只落 localStorage['plCid']，不各页各记一份。 */
+let _cid = (()=>{ try{ return localStorage.getItem('plCid') || ''; }catch(e){ return ''; } })();
+const _cidListeners = new Set();
+export function getCid(){ return _cid; }
+export function setCid(id){
+  _cid = id || '';
+  try{ if(_cid) localStorage.setItem('plCid', _cid); else localStorage.removeItem('plCid'); }catch(e){}
+  _cidListeners.forEach(fn=>{ try{ fn(_cid); }catch(e){ console.error(e); } });
+}
+export function onCidChange(fn){
+  _cidListeners.add(fn);
+  return ()=> _cidListeners.delete(fn);
+}
+
 export { $, $$, toast, api, post, patch, del, esc, emptyHtml, busy,
          kindCls, kindName, kindChip, kindBadge, KIND_LABELS, revTab, setRevCount };

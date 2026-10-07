@@ -25,17 +25,24 @@ body{margin:0;background:var(--bg);color:var(--text);
 a{color:var(--brand);text-decoration:none}
 
 /* ── 顶栏 ── */
+/* 顶栏 —— **必须永远一行**（10-07 老板截图：「设置」被挤到第二行、压出底边框）。
+   排版优先级：品牌 > 导航 > 当前柜 > 状态胶囊。
+   nav 不换行、不收缩（收缩就会换行）；宽度不够时先让 .spacer 塌到 0，
+   再让右侧胶囊截断（ellipsis + title 兜住全文），绝不把导航挤成两行。 */
 header{background:var(--panel);border-bottom:1px solid var(--line);
-  padding:0 20px;position:sticky;top:0;z-index:30}
-.hrow{display:flex;align-items:center;gap:18px;height:56px}
-.brand{font-size:16px;font-weight:600;letter-spacing:.3px;white-space:nowrap}
+  padding:0 16px;position:sticky;top:0;z-index:30}
+.hrow{display:flex;align-items:center;gap:12px;height:56px;flex-wrap:nowrap}
+.brand{font-size:16px;font-weight:600;letter-spacing:.3px;white-space:nowrap;flex:0 0 auto}
 .brand small{color:var(--faint);font-weight:400;margin-left:6px;font-size:12px}
-nav{display:flex;gap:2px;margin-left:6px;flex-wrap:wrap}
-nav button{background:none;border:0;padding:8px 13px;border-radius:8px;
+nav{display:flex;gap:2px;margin-left:4px;flex-wrap:nowrap;flex:0 0 auto}
+nav button{background:none;border:0;padding:8px 11px;border-radius:8px;
   color:var(--muted);cursor:pointer;font-size:14px;white-space:nowrap}
 nav button:hover{background:var(--line-2);color:var(--text)}
 nav button.on{background:var(--brand-soft);color:var(--brand);font-weight:600}
-.spacer{flex:1}
+.spacer{flex:1 1 auto;min-width:0}
+/* 右侧状态区：可收缩 + 截断，是整条顶栏唯一「让位」的地方 */
+#globalCid{flex:0 1 auto;min-width:130px}
+#topStat,#visionPill{flex:0 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis}
 .pill{font-size:12px;color:var(--muted);background:var(--line-2);
   border-radius:20px;padding:4px 12px;white-space:nowrap}
 .pill b{color:var(--text);font-weight:600}
@@ -534,6 +541,20 @@ td.code{font-family:ui-monospace,Consolas,monospace;font-size:12px}
   gap:8px;margin-top:10px}
 .gcard .gshots .shot{cursor:pointer}
 .gcard .gshots .shot img{height:96px}
+
+/* ── 照片「已关联 / 未关联」分组视图（10-07）──
+   两段各带一个组头（色点 + 名称 + 已显示/总数 + 加载更多），
+   段内沿用普通照片网格，所以缩略图点击/抽屉翻页的行为与别处一致。 */
+.lsec{margin-bottom:18px}
+.lsec .lhead{display:flex;align-items:center;gap:8px;margin-bottom:8px;
+  padding-bottom:6px;border-bottom:1px solid var(--line)}
+.lsec .lhead b{font-size:13px}
+.lsec .lhead .faint{font-size:12px}
+.lsec .lhead button{margin-left:auto}
+.lsec .ldot{width:8px;height:8px;border-radius:50%;flex-shrink:0}
+.lsec-linked .ldot{background:var(--ok)}
+.lsec-unlinked .ldot{background:var(--warn)}
+.lsec .grid > .faint{padding:10px 0}
 .gcard .gshots .shot .meta{display:none}
 
 /* ── 产品库右栏：可能关联的图片候选列表 ── */
@@ -549,9 +570,19 @@ td.code{font-family:ui-monospace,Consolas,monospace;font-size:12px}
 
 /* ── 响应式 ── */
 @media(max-width:1100px){main{max-width:100%}}
+/* 顶栏让位带：1400 以下先摘掉**装饰性**文字（副标题、模型名），
+   它们的全文都挂在 title 上，不丢信息；导航与「当前柜」任何时候都完整。 */
+@media(max-width:1400px){
+  .brand small{display:none}
+  #visionPill .vm{display:none}
+}
+@media(max-width:1180px){
+  #topStat{max-width:140px}
+  #globalCid{min-width:112px}
+}
 @media(max-width:640px){
   .hrow{gap:10px;height:auto;padding:8px 0;flex-wrap:wrap}
-  nav{order:3;width:100%;margin-left:0}
+  nav{order:3;width:100%;margin-left:0;flex-wrap:wrap}
   .cards{grid-template-columns:repeat(2,1fr)}
   .wb{grid-template-columns:1fr}
 }
@@ -616,3 +647,160 @@ td.code{font-family:ui-monospace,Consolas,monospace;font-size:12px}
 #gErrBox .gerr-list li{margin:3px 0;color:#7C2D12}
 #gErrBox .gerr-act{margin:2px 0 6px;color:#9A3412;font-size:11px;
   padding-left:2px;border-left:2px solid #FDBA74;padding-left:6px}
+
+/* ════ 统一模态（2026-10-06 v5 写操作基础设施）════ */
+.modal-overlay{position:fixed;inset:0;background:rgba(15,23,42,.45);z-index:300;
+  display:flex;align-items:center;justify-content:center;padding:16px}
+.modal{background:#fff;border-radius:12px;width:100%;max-width:480px;
+  box-shadow:0 24px 60px rgba(0,0,0,.28);display:flex;flex-direction:column;overflow:hidden;
+  animation:modalIn .14s ease-out}
+@keyframes modalIn{from{transform:translateY(8px);opacity:0}to{transform:none;opacity:1}}
+.modal-head{display:flex;align-items:center;justify-content:space-between;
+  padding:14px 16px;border-bottom:1px solid #eef2f7}
+.modal-head b{font-size:15px}
+.modal-head .x{cursor:pointer;font-size:22px;line-height:1;color:#94a3b8;padding:0 4px}
+.modal-head .x:hover{color:#334155}
+.modal-body{padding:16px;max-height:72vh;overflow:auto}
+.modal-body label{display:block;margin:12px 0 4px;font-size:13px;color:#475569;font-weight:600}
+.modal-body label:first-child{margin-top:0}
+.modal-body input,.modal-body select,.modal-body textarea{
+  width:100%;padding:8px 10px;border:1px solid #d0d7de;border-radius:8px;
+  box-sizing:border-box;font-size:14px}
+.modal-body textarea{resize:vertical}
+.modal-foot{display:flex;justify-content:flex-end;gap:8px;padding:12px 16px;border-top:1px solid #eef2f7}
+.modal-err{color:#dc2626;font-size:13px;margin-top:12px;padding:8px 10px;
+  background:#FEF2F2;border:1px solid #FECACA;border-radius:8px}
+/* 必填项缺省高亮（P2 闸门说人话） */
+.modal-body input.miss{border-color:#F59E0B;background:#FFFBEB}
+
+/* ════ 作业向导（2026-10-06 v5）════ */
+/* 导航分组分隔竖线 */
+.navsep{width:1px;height:22px;background:var(--line);margin:0 6px;flex-shrink:0}
+
+/* ── 统一页面骨架：① 标题区 ② 概览卡 ③ 筛选条 ④ 结果区 ── */
+.page-head{padding-bottom:12px;border-bottom:1px solid var(--line-2);margin-bottom:12px !important}
+.page-head h2{margin:0;font-size:16px;font-weight:600;display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.page-head h2 .sub{font-weight:400;color:var(--faint);font-size:12px}
+/* ③ 筛选条：独立底色 + 分隔线 —— 与「动作」视觉分区（P3 输入与结果分离） */
+.toolbar{display:flex;gap:8px;align-items:center;flex-wrap:wrap;
+  background:var(--panel-2);border:1px solid var(--line);border-radius:8px;
+  padding:10px 12px;margin-bottom:10px}
+
+/* ── 向导顶部：一行排完（标题 + 节点 + 当前柜 + 就绪度）── */
+.wiztop{padding:10px var(--sp3) !important;margin-bottom:var(--sp3) !important}
+.wizbar{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.wizttl{font-size:13px;font-weight:600;color:var(--muted);white-space:nowrap}
+/* ── 步骤条：节点做成 pill，编号+名称+关键数字**同一行** ──
+   原来是三行竖排的方块（编号 / 名称 / 数字各占一行），5 个节点竖着吃掉
+   近 120px；改成 pill 后整条高度约 30px。 */
+.wstepbar{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.wstep{display:flex;align-items:center;gap:6px;padding:4px 10px;border-radius:999px;
+  border:1px solid var(--line);background:var(--panel-2);cursor:pointer;
+  font-size:12px;white-space:nowrap;user-select:none;
+  transition:border-color .15s,background .15s}
+.wstep:hover{border-color:var(--brand)}
+.wstep .wn{font-weight:700;color:var(--muted)}
+.wstep .wt{font-weight:600}
+.wstep .ws{color:var(--faint)}
+.wstep.done{background:var(--ok-soft);border-color:#a7e8bd}
+.wstep.done .wn{color:var(--ok)}
+.wstep.current{border-color:var(--brand);background:#fff;box-shadow:0 0 0 2px var(--brand-soft)}
+.wstep.current .wn,.wstep.current .wt{color:var(--brand)}
+.wstep.blocked{opacity:.5}
+.wsep{flex:0 0 9px;height:1px;background:var(--line)}
+
+/* ── 节点结果详情（每个节点下方显示该步的真实结果）── */
+.wdetail{border:1px solid var(--line);border-radius:8px;padding:10px 12px;
+  margin-bottom:12px;background:var(--panel-2)}
+.wdetail .wdh{font-size:12px;font-weight:600;color:var(--muted);margin-bottom:8px;
+  display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.wdtab{width:100%;border-collapse:collapse;font-size:12px}
+.wdtab th{width:96px;text-align:left;color:var(--muted);font-weight:500;
+  padding:3px 8px 3px 0;background:none;position:static;border:0;vertical-align:top}
+.wdtab td{padding:3px 0;border:0;border-bottom:1px solid var(--line-2);word-break:break-all}
+.wdtab tr:last-child td{border-bottom:0}
+.wdlist{font-size:12px}
+.wdlist .row{padding:5px 0;border-bottom:1px solid var(--line-2);
+  display:flex;gap:10px;align-items:center;flex-wrap:wrap}
+.wdlist .row:last-child{border-bottom:0}
+.wdlist .nm{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.wdmiss{color:var(--warn)}
+
+/* ── 步骤卡片：说明 + 本步状态 + 主操作（固定底部左）+ 反向链接 ── */
+.wcard{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);
+  padding:var(--sp4);box-shadow:var(--shadow);margin-bottom:var(--sp4)}
+.wcard-h{display:flex;align-items:center;gap:10px;margin-bottom:8px}
+.wcard-h b{font-size:15px}
+.wcard-h .wnum{width:26px;height:26px;border-radius:50%;background:var(--brand-soft);
+  color:var(--brand);font-size:13px;font-weight:700;display:flex;align-items:center;justify-content:center}
+.wdesc{margin:0 0 10px;font-size:13px;color:var(--muted);line-height:1.6}
+.wstatus{display:flex;gap:8px;flex-wrap:wrap;align-items:center;padding:10px 12px;
+  background:var(--panel-2);border:1px solid var(--line);border-radius:8px;margin-bottom:12px}
+.wactions{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+.revlink{margin-top:12px;font-size:12px}
+.warnbox{margin-top:8px;padding:8px 10px;border-radius:8px;font-size:12px;
+  background:var(--warn-soft);border:1px solid var(--warn);color:var(--warn)}
+.wrecent{margin-top:12px;display:flex;gap:6px;flex-wrap:wrap;align-items:center}
+.wtodo{margin-top:10px;display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+
+/* ── ⑤ 生成报告：选项 + 可折叠取材 ── */
+.genopts{display:flex;gap:14px;flex-wrap:wrap;align-items:center;margin:10px 0;
+  padding:10px 12px;background:var(--panel-2);border:1px solid var(--line);
+  border-radius:8px;font-size:13px}
+.genopts label{display:flex;align-items:center;gap:5px;cursor:pointer}
+.wgen-cai{margin-top:10px;border:1px solid var(--line);border-radius:8px;
+  padding:8px 12px;background:var(--panel-2)}
+.wgen-cai summary{cursor:pointer;font-size:13px;font-weight:600;color:var(--muted)}
+.wgen-cai textarea{width:100%;box-sizing:border-box;
+  font-family:ui-monospace,Menlo,Consolas,monospace}
+.wgen-result{margin-top:10px;max-height:420px;overflow:auto}
+.wcai-item{margin-bottom:10px;font-size:13px}
+.wcai-item .code{font-family:ui-monospace,Consolas,monospace;font-size:12px;color:var(--text)}
+.wcai-shots{display:flex;flex-wrap:wrap;gap:8px;margin-top:6px}
+.wcai-shot{width:92px;height:92px;border:2px solid transparent;border-radius:8px;
+  overflow:hidden;position:relative;cursor:pointer;background:var(--line-2)}
+.wcai-shot img{width:100%;height:100%;object-fit:cover;display:block}
+.wcai-shot.pick{border-color:var(--brand)}
+.wcai-shot .rec{position:absolute;right:2px;top:2px;background:var(--brand);color:#fff;
+  font-size:10px;border-radius:4px;padding:0 5px}
+/* 「建议」= 后端推荐的那张（绿）；「✓」= 已采用（蓝）。两种徽标别混 */
+.wcai-shot .rec:not(.mine){background:rgba(22,163,74,.92)}
+.wcai-item{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+
+/* ════ v6：① 柜信息可编辑 ════ */
+.wmeta{display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:8px 14px}
+.wmeta label{display:flex;flex-direction:column;gap:3px;font-size:11px;color:var(--muted)}
+.wmeta input,.wmeta textarea{width:100%;box-sizing:border-box;padding:6px 9px;
+  border:1px solid #d0d7de;border-radius:7px;font-size:13px;font-family:inherit;background:#fff}
+.wmeta input:focus,.wmeta textarea:focus{outline:2px solid var(--brand-soft);border-color:var(--brand)}
+/* 缺项（进报告 General Information 的字段）橙色高亮 —— 空着报告就不完整 */
+.wmeta input.miss,.wmeta textarea.miss{border-color:#F59E0B;background:#FFFBEB}
+.wmeta input[readonly]{background:var(--line-2);color:var(--muted)}
+.wmeta .wmeta-act{grid-column:1/-1;display:flex;align-items:center;gap:8px;flex-wrap:wrap;
+  padding-top:2px}
+.wmeta .wdirty{color:var(--warn);font-size:12px}
+
+/* ════ v6：② 清单内容表（可编辑） ════ */
+.wclbar{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:8px}
+.wclbar select{max-width:320px}
+.wclbar .wdirty{color:var(--warn);font-size:12px}
+.wclwrap{max-height:420px;overflow:auto;border:1px solid var(--line);border-radius:8px}
+.wclwrap table{font-size:12px;min-width:820px}
+.wclwrap th{position:sticky;top:0;z-index:1}
+.wclwrap td{padding:4px 8px}
+.wclwrap input{width:100%;box-sizing:border-box;padding:4px 7px;font-size:12px;
+  border:1px solid transparent;border-radius:5px;background:transparent;font-family:inherit}
+.wclwrap input:hover{border-color:var(--line);background:#fff}
+.wclwrap input:focus{outline:none;border-color:var(--brand);background:#fff}
+.wclwrap input.dirty{border-color:#F59E0B;background:#FFFBEB}
+.wclwrap td.ro{color:var(--muted);white-space:nowrap}
+.wclpager{display:flex;align-items:center;gap:8px;margin-top:8px;font-size:12px;color:var(--muted)}
+.wclpager button{border:1px solid var(--line);background:var(--panel);border-radius:6px;
+  padding:3px 10px;font-size:12px;cursor:pointer;color:var(--text)}
+.wclpager button:disabled{opacity:.45;cursor:not-allowed}
+.wclnote{font-size:11px;color:var(--faint);margin-top:6px}
+
+/* ════ v6：③ 向导内的照片网格 ════ */
+.wshots .grid{grid-template-columns:repeat(auto-fill,minmax(96px,1fr));gap:8px}
+.wshots .shot img{height:72px}
+.wshots .shot .meta{display:none}

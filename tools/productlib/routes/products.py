@@ -26,6 +26,44 @@ router = APIRouter()
 # 第 1 条：产品清单
 # ═══════════════════════════════════════════════════════════════════
 
+def _enrich_product_assets(con, rows):
+    """资产化：给每个产品加 来源柜 / 被引用柜号 / 有标准图（批量查，杜绝 N+1）。
+
+    - source_container_no：产品第一次被哪个柜的清单带进来
+      （products.source_batch → batches.container_id → containers.container_no）
+    - used_by：引用了该编码的柜号列表（checklist_rows.code_norm 去重）
+    - has_std：标准图库里是否有该编码的图
+    直接写进 rows（rows 已是 dict 列表）。
+    """
+    codes = [r.get('code_norm') for r in rows if r.get('code_norm')]
+    if not codes:
+        return
+    qs = ','.join('?' * len(codes))
+    std = {x[0] for x in con.execute(
+        'SELECT DISTINCT code_norm FROM standard_images WHERE code_norm IN (%s)' % qs, codes)}
+    used = {}
+    for cn, cno in con.execute(
+        'SELECT DISTINCT cr.code_norm, ct.container_no FROM checklist_rows cr'
+        ' JOIN batches b ON b.id=cr.batch_id'
+        ' JOIN containers ct ON ct.id=b.container_id'
+        ' WHERE cr.code_norm IN (%s)' % qs, codes):
+        used.setdefault(cn, []).append(cno)
+    src = {}
+    for cn, sb in con.execute(
+        'SELECT code_norm, source_batch FROM products WHERE code_norm IN (%s)' % qs, codes):
+        if sb and cn not in src:
+            row = con.execute(
+                'SELECT ct.container_no FROM batches b'
+                ' JOIN containers ct ON ct.id=b.container_id WHERE b.id=?', (sb,)).fetchone()
+            if row:
+                src[cn] = row[0]
+    for r in rows:
+        cn = r.get('code_norm')
+        r['source_container_no'] = src.get(cn)
+        r['used_by'] = used.get(cn, [])
+        r['has_std'] = cn in std
+
+
 @router.get('/api/products')
 def api_products(q: str = '', has: str = '', sort: str = 'code',
                  limit: int = 200, offset: int = 0, container: str = '',
@@ -66,7 +104,9 @@ def api_products(q: str = '', has: str = '', sort: str = 'code',
                                      only_without_standard=only_std,
                                      container_no=cont,
                                      only_cand=oc or None)
-        return {'items': [dict(r) for r in rows], 'total': total}
+        rows = [dict(r) for r in rows]
+        _enrich_product_assets(c, rows)
+        return {'items': rows, 'total': total}
     finally:
         c.close()
 

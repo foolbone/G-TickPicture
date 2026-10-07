@@ -71,6 +71,7 @@ ADDED = {
     ('PUT', '/api/containers/{cid}'): '柜详情（编辑柜信息）',
     ('POST', '/api/containers/{cid}/reassign'): '柜详情（未分柜批次改挂）',
     ('GET', '/api/containers/{cid}/checklist'): '柜详情（核对清单表）',
+    ('GET', '/api/containers/{cid}/progress'): '作业向导 web/static/js/wizard.js（五步就绪度）',
     ('POST', '/api/checklist/rows/check'): '柜详情（人工核对 Loading Qty / 结论）',
     ('POST', '/api/photos/supervision-tag'): '照片页监装筛选（批量打标签）',
     ('GET', '/api/photos/supervision-tags'): '照片页监装筛选（标签字典与计数）',

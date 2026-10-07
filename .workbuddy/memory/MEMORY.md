@@ -63,6 +63,7 @@ Flutter `D:\dev\flutter`；SDK `D:\dev\Android\SDK`；JDK21=AS jbr；doctor 全�
 27. productlib 关联纪律：自动关联只认 `mode=='exact'` 且 `score≥0.5`，最终 `≥AUTO_LINK_THRESHOLD 0.70` 才写 links（错关联比没关联危险）；`NO_LINK_KINDS`（packing_list/scene）绝不写关联；`govern_one` 与 `relink_due_to_checklist` 必须共用 `_match_token`。
 
 ## productlib（Web 端，零 App 发版）
+- **顶栏必须永远一行**（2026-10-07）：「设置」曾在 1440/1366/1280 掉到第二行压出底边框，根因是 `nav{flex-wrap:wrap}` + `.hrow` 高度写死 56px。让位优先级 = **品牌 > 导航 > 当前柜 > 状态胶囊**：`nav` 不换行也**不许收缩**（收缩即换行），`.spacer` 先塌，`#topStat/#visionPill` 截断（ellipsis + `title` 兜全文），装饰性文字（副标题、模型名 `.vm`）≤1400px 才藏。回归检查 `checks/cdp_header.py`（6 档宽度 + 带真实柜号测最长文案）。
 - **路径唯一真源 = `paths.py`**（2026-10-06）：冻结时资源在 `sys._MEIPASS`、数据在 exe 同级 `data/`；`PL_HOME`/`PL_DB` 可覆写。改路径只改这里，别再各处算 ROOT。🔴 store.py 里 `import build_library` 需要 **`<仓库根>/tools`（上溯两级）**，仓库根与 tools/ 两层都得在 sys.path 里 —— 改错层数会让 11 套测试全挂。
 - **打包绿色程序**：`python tools/productlib/build_portable.py --clean [--zip]`（onedir，~240MB，产物 `dist/集刻产品库/`）。spec 里 datas 要把 `tools/productlib/web` 映射成 `web`（冻结分支少两级前缀）；hiddenimports 必须列全 `tools.productlib.*`（动态 `include_router` 漏一个 = 整页 404）。**不开 onefile**（冷启 10~20s + 杀毒误报）、**不开 UPX**。
 - 🔴 **柜实体必须先由人建，导入照片永不自动建柜**（2026-10-06 老板指正）：标准格式目录名带柜号也不行 —— 自动建出来的柜没有封条号/到离柜时间/Inspector，是残缺数据源。Web 走 `store._require_container()`（不存在就报错，多柜目录一次报全缺的）；`store._ensure_container` 只留给 CLI/迁移（无界面场景）。实现 v3 方案时别用「目录名确定无疑」这类便利理由绕过程序闸门。
@@ -84,6 +85,18 @@ Flutter `D:\dev\flutter`；SDK `D:\dev\Android\SDK`；JDK21=AS jbr；doctor 全�
   _MEIPASS/ocr / PL_OCR_ASSETS env）。模型 30MB 已在 spec 的 datas 里。
 - **治理失败必须给原因**（ 七类 +  面板逐类给动作），
   只报「失败 N 张」等于把排查成本全推给用户。
+- 🔴 **ESM 的导出错误只有 CDP 走查能抓**：`esm_syntax`（node --check）只查单文件语法，
+  查不出「A import 了 B 的某个名字而 B 没导出」—— 那种会让**整个模块图挂掉、全站白屏**，
+  静态三检全绿。凡新增 `export`/改 import 列表，必跑 `checks/cdp_regress.py`（它监听
+  `Runtime.exceptionThrown`）。同一函数**既在定义处 `export` 又写进末尾 `export {}` 列表 = Duplicate export**。
+- 🔴 **grid 容器里塞「分组段」必须先摘掉容器的 grid**：`.lsec` 会变成 grid item，
+  每段只占一列宽 → 组头被压成竖排。照片页用 `_applyViewClass` 控制，向导③用
+  `box.classList.remove/add('grid')`。断言用「段宽/容器宽 > 0.9 + 组头高 10~40px」。
+- 报告分页：每页 6 张（2 列×3 行）**显式切表 + 分页符**，不让 Word 自己流长表（它按行高硬断，每页 4~7 张浮动）；
+  章节另起一页。`report_gen.page_budget_ok()` 是护栏（标题 0.40 + 3×2.97 ≤ 版心 9.69）——
+  装不下会**静默**变成 4 张/页。改格高/页边距/每页张数前先跑它。测试见 `tests/report_paging.py`（探针法验证过会红）。
+- 数 docx 里「每页几张图」要数 `w:tbl` 里的 `a:blip` **引用数**，不是 `word/media/` 文件数
+  —— python-docx 按图片字节 sha1 复用 image part，14 张一样的图只落 1 个文件。
 
 ## 版本管理（`RELEASE.md` + `CHANGELOG.md`，入口 `tools/release.ps1 -Bump patch|minor|major|none`）
 - **工作区有别的会话成果时必须加 `-CommitPaths`**，否则默认 `git add -A` 会把工作区所有改动吞进 release commit。

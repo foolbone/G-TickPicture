@@ -21,6 +21,9 @@ report_gen.py -- 装柜监装报告 docx 生成器（2026-10-05 v3）
     ⑦ Truck picture 2 列网格，图注是照片角色的固定英文文案
     ⑧ 结尾
 
+    分页（10-07 老板）：④⑤⑥⑦ 各自**从新页开始**；照片网格每页固定
+    PHOTOS_PER_PAGE=6 张（2 列 × 3 行），超出的切到下一页。
+
 ═══════════════════════════════════════════════════════════════════
 照片的**版面**处理全在这里，一个像素都不回写原图（2026-10-05 拍板）
 ═══════════════════════════════════════════════════════════════════
@@ -40,7 +43,7 @@ from docx import Document
 from docx.enum.section import WD_ORIENT
 from docx.enum.table import (WD_TABLE_ALIGNMENT, WD_ROW_HEIGHT_RULE,
                              WD_CELL_VERTICAL_ALIGNMENT)
-from docx.enum.text import WD_ALIGN_PARAGRAPH, WD_TAB_ALIGNMENT
+from docx.enum.text import WD_ALIGN_PARAGRAPH, WD_BREAK, WD_TAB_ALIGNMENT
 from docx.oxml import parse_xml
 from docx.oxml.ns import nsdecls, qn
 from docx.shared import Inches, Pt, RGBColor
@@ -53,7 +56,9 @@ from tools.productlib.schema import to_number as to_num  # noqa: E402
 
 # ── 版式常量（全部来自样例实测）──────────────────────────────────
 PAGE_W_IN = 8.27            # A4 宽
+PAGE_H_IN = 11.69           # A4 高
 CONTENT_W_IN = 6.77         # 版心宽 = 8.27 - 0.75*2
+CONTENT_H_IN = 9.69         # 版心高 = 11.69 - 1.0*2（上下页边距各 1.0"）
 CELL_W_IN = 3.15            # 2 列网格每格宽（两列 + 列间 + 单元格边距）
 CELL_H_MAX_IN = 4.2         # 单格最大高：极端竖图（9:16）按高钳制，不撑爆页面
 # 网格照片的**统一显示高**（10-05 老板：报告照片排版要整齐）。
@@ -61,6 +66,17 @@ CELL_H_MAX_IN = 4.2         # 单格最大高：极端竖图（9:16）按高钳�
 # 现在所有网格照片（④⑥⑦）统一渲染高度：竖图按高收窄、横图按宽铺满、
 # 超宽全景钳到格宽 —— 行行齐平，只有图注行数可能差一行。
 GRID_PHOTO_H_IN = 2.35
+# ── 照片分页（10-07 老板：一页固定 6 张，新章节另起一页）────────────
+# 2 列 × 3 行 = 6 张/页。之所以**显式切页**而不是让 Word 自己流：
+# 表格跨页时 Word 会按行高硬切，一页可能塞 4 张也可能挤 7 张，
+# 客户拿到的每份报告页数都不一样。显式切页 = 页数可预期。
+# ⚠️ 预算校验见 `page_budget_ok()` —— 改 GRID_PHOTO_H / 页边距前先跑它，
+#    否则「6 张」会溢出成 4 张（多出来的行被顶到下一页）。
+GRID_COLS = 2
+PHOTOS_PER_PAGE = 6                       # 每页照片数
+GRID_ROWS_PER_PAGE = PHOTOS_PER_PAGE // GRID_COLS   # 3
+# 章节标题带占高：space_before 10pt + 11pt 行高 + space_after 6pt ≈ 0.40"
+SECTION_TITLE_H_IN = 0.40
 # ── 统一图框（10-05 第二轮：老板「有的横着有的竖着」）────────────────
 # 光统一显示高还不够：竖图收窄后两侧大片留白，横竖混排还是乱。
 # 现在把每张照片**合成到同一尺寸的白底图框**里（等比缩放居中 + 细边框）——
@@ -437,17 +453,32 @@ def _kv_row(table, row_idx, pairs, size=9, label_bold=True):
     return cells
 
 
-def _grid_photos(doc, items, caption_of, missing_text, cols=2):
-    """2 列照片网格（区块⑥⑦共用）。
+def _page_break(doc):
+    """另起一页。
 
-    [items] 每项 {'path':..., 'key':...}；caption_of(item) 返回图注文本。
-    图注是这张照片的**身份说明**（编码-描述-箱号 / 角色固定文案），
-    不是文件名 —— 报告员靠它判断"这张拍的是哪件货"。
+    ⚠️ 必须**新建段落**再 add_break：Word 里「表格后直接跟表格」会被合并成一个
+    表，中间的段落是天然的分隔；分页符打在这个段落上才生效。
     """
-    if not items:
-        p = doc.add_paragraph()
-        _set_run_font(p.add_run('(No photo)'), size=9, color=(0x99, 0x99, 0x99))
-        return 0
+    p = doc.add_paragraph()
+    p.paragraph_format.space_before = Pt(0)
+    p.paragraph_format.space_after = Pt(0)
+    p.add_run().add_break(WD_BREAK.PAGE)
+    return p
+
+
+def page_budget_ok():
+    """「一页 6 张」是否真装得下（含章节标题）。
+
+    算的是**版心高 vs 标题带 + 3 行照片**，不是目测。改页边距 / 格高 /
+    每页张数都要先过这一关 —— 装不下时 Word 会把第四行顶到下一页，
+    页面就变成 4 张，而生成器一声不吭（静默降级最难查）。
+    """
+    return (SECTION_TITLE_H_IN + GRID_ROWS_PER_PAGE * PHOTO_ROW_H_IN
+            <= CONTENT_H_IN)
+
+
+def _grid_table(doc, items, caption_of, missing_text, cols):
+    """一页照片网格（2 列 × 3 行 = 6 张）。"""
     rows = (len(items) + cols - 1) // cols
     table = doc.add_table(rows=rows, cols=cols)
     table.alignment = WD_TABLE_ALIGNMENT.CENTER
@@ -468,6 +499,32 @@ def _grid_photos(doc, items, caption_of, missing_text, cols=2):
     for row in table.rows:   # 图框恒定 + 图注行数固定 → 行行齐平
         row.height = Inches(PHOTO_ROW_H_IN)
         row.height_rule = WD_ROW_HEIGHT_RULE.AT_LEAST
+    return n
+
+
+def _grid_photos(doc, items, caption_of, missing_text, cols=GRID_COLS,
+                 per_page=PHOTOS_PER_PAGE):
+    """照片网格，**每页固定 per_page 张**（默认 6 = 2 列 × 3 行）。
+
+    [items] 每项 {'path':..., 'key':...}；caption_of(item) 返回图注文本。
+    图注是这张照片的**身份说明**（编码-描述-箱号 / 角色固定文案），
+    不是文件名 —— 报告员靠它判断"这张拍的是哪件货"。
+
+    切成多张表而不是一张长表：Word 让长表自己跨页会按累计行高硬断，
+    每页张数随图片比例浮动（4~7 张都有），客户拿到的报告页数不可预期。
+    显式切表 + 分页符 = 每页就是 6 张（末页除外）。
+    """
+    if not items:
+        p = doc.add_paragraph()
+        _set_run_font(p.add_run('(No photo)'), size=9, color=(0x99, 0x99, 0x99))
+        return 0
+    per_page = max(cols, int(per_page or PHOTOS_PER_PAGE))
+    n = 0
+    for start in range(0, len(items), per_page):
+        if start:
+            _page_break(doc)
+        n += _grid_table(doc, items[start:start + per_page], caption_of,
+                         missing_text, cols)
     return n
 
 
@@ -583,6 +640,9 @@ def build_loading_report(data, out_path, template=None, long_edge=PHOTO_LONG_EDG
     doc.add_paragraph()
 
     # ── ④ General Information ─────────────────────────────────
+    # 章节从新页开始（10-07 老板）：每个区块标题带都另起一页，
+    # 客户翻报告时「柜况 / 清单 / 核对 / 卡车」各占一段，不会挤在半页里。
+    _page_break(doc)
     _section_title(doc, 'General Information', container_no)
     t4 = doc.add_table(rows=3, cols=4)
     _set_table_borders(t4)
@@ -618,6 +678,7 @@ def build_loading_report(data, out_path, template=None, long_edge=PHOTO_LONG_EDG
     doc.add_paragraph()
 
     # ── ⑤ Packing list ────────────────────────────────────────
+    _page_break(doc)
     _section_title(doc, 'Packing list data',
                    '%d lines' % len(rows))
     headers5 = ['Part Number', 'DESCRIPTION', 'Package Number',
@@ -672,6 +733,7 @@ def build_loading_report(data, out_path, template=None, long_edge=PHOTO_LONG_EDG
     doc.add_paragraph()
 
     # ── ⑥ Quantity check ──────────────────────────────────────
+    _page_break(doc)
     _section_title(doc, 'Quantity check', '%d photos' % len(checks))
     _grid_photos(doc, checks,
                  lambda it: it.get('caption') or _caption_check(it),
@@ -680,6 +742,7 @@ def build_loading_report(data, out_path, template=None, long_edge=PHOTO_LONG_EDG
 
     # ── ⑦ Truck picture ───────────────────────────────────────
     if trucks:
+        _page_break(doc)
         _section_title(doc, 'Truck picture', '%d photos' % len(trucks))
         _grid_photos(doc, trucks,
                      lambda it: it.get('caption')

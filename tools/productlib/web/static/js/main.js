@@ -7,8 +7,10 @@
 //
 // ⚠️ 新增页面模块时，必须在这里补一行 import './xxx.js';
 import { $, $$, go } from './core.js';
+import { openModal } from './modal.js';
 
 /* ── 装载业务模块（顺序无关，依赖由各模块内部 import 决定） ── */
+import './wizard.js';     // 作业向导：五步主线（默认首页）
 import './home.js';       // 概览
 import './containers.js'; // 柜：流程主线第一步（建柜 → 导清单/照片 → 报告）
 import './batches.js';    // 预检照片入库：治理 + 批次
@@ -38,6 +40,7 @@ window.PL = {
   loadShots, setShotView, loadProducts, openDrawer,
   loadDiscover, loadReportBatches,
   loadContainers, openContainer, loadContainerOptions,
+  openModal,                                     // 统一模态（e2e / 控制台用）
 };
 
 /* ── 启动 ── */
@@ -46,8 +49,9 @@ loadBatches();
 loadGovernInfo();
 loadContainerOptions();   // 所有 .ctnSel 柜下拉（导入 / 清单 / 报告页共用）
 
-// 目录选择器：照片导入 / 标准格式导入 / 检索导出 / 标准库落盘
-attachDirPicker('fFolder', 'fPickDir');
+// 目录选择器：标准格式导入 / 检索导出 / 标准库落盘
+// （照片导入的目录选择已随模态移到 photos.js 的 openImportPhotosModal 里，
+//   模态元素是要时才建的，不能在启动时 attach）
 attachDirPicker('stdFolder', 'stdPickDir');
 attachDirPicker('rpDir', 'rpPickDir');
 attachDirPicker('stdExpDir', 'stdPickDir');
@@ -62,3 +66,8 @@ document.addEventListener('keydown', e=>{
     if(t){ e.preventDefault(); t.focus(); }
   }
 });
+
+// 默认落在「作业向导」—— 主线入口：进来就知道下一步是什么、还差什么。
+// 柜号由顶栏全局锚点贯穿全流程（getCid / setCid / onCidChange），
+// 向导状态派生自 /api/containers/{cid}/progress，不落 localStorage 记账。
+go('wizard');

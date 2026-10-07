@@ -1,5 +1,6 @@
 // products.js —— 由 index.html 内联脚本拆分而来，逻辑未改
-import { $, $$, api, post, patch, del, esc, toast, emptyHtml, busy, go, onTab, onEscape, revTab, setRevCount, kindCls, kindName, kindChip, kindBadge, KIND_LABELS, fmtTaken, fmtGap, diffSec } from './core.js';
+import { $, $$, api, post, patch, del, esc, toast, emptyHtml, busy, go, onTab, onEscape, revTab, setRevCount, kindCls, kindName, kindChip, kindBadge, KIND_LABELS, fmtTaken, fmtGap, diffSec, getCid } from './core.js';
+import { openModal } from './modal.js';
 import { shotCard, bindShots } from './photos.js';
 import { openDrawer, setDrawerList } from './drawer.js';
 import { loadStats } from './home.js';
@@ -155,7 +156,13 @@ async function loadProducts(reset){
         : '<span class="tag" style="opacity:.35" title="还没做标准图">—</span>')+'</td>'+
       '<td class="faint" style="font-size:11px" title="'+esc(p.container_list||'')+'">'+
         (p.container_list ? esc(p.container_list.split(',')[0]) + (p.container_list.includes(',')?'…':'') : '<span style="opacity:.4">—</span>')+
-      '</td></tr>';
+      '</td>'+
+      // 资产化：来源柜 / 被引用 —— 跨柜复用是产品库最大的价值，必须看得见
+      '<td class="faint" style="font-size:11px" title="第一次被哪个柜的清单带进来">'+
+        (p.source_container_no ? esc(p.source_container_no) : '<span style="opacity:.4">—</span>')+'</td>'+
+      '<td class="faint" style="font-size:11px" title="被这些柜的清单引用：'+esc((p.used_by||[]).join('、')||'无')+'">'+
+        ((p.used_by||[]).length ? (p.used_by.length + (p.used_by.length>1?' 柜':' 柜')) : '<span style="opacity:.4">—</span>')+'</td>'+
+      '</tr>';
   }).join('');
   $$('#pBody tr').forEach(tr=>tr.onclick=()=>{ selectProduct(tr.dataset.code); });
 }
@@ -627,9 +634,47 @@ async function loadContainerOptions(){
 loadContainerOptions();
 $('#pgPrev').onclick = ()=>{ if(pPage>0){ pPage--; loadProducts(false); window.scrollTo(0,0); } };
 $('#pgNext').onclick = ()=>{ pPage++; loadProducts(false); window.scrollTo(0,0); };
-$('#pImport').onclick = ()=>$('#pFile').click();
+/* ── 导入清单（统一模态 —— 资产页按钮与向导②共用同一份实现）──
+   柜**只读展示**（取自全局锚点）：导入目标以锚点为准，不在这里再选一次柜，
+   否则「在向导选了 A 柜、在资产页导到 B 柜」这种三份真相的毛病又会回来。 */
+export function openImportChecklistModal(cid){
+  const useCid = cid || getCid();
+  openModal({
+    title: '导入货品清单',
+    width: 520,
+    bodyHtml:
+      '<p class="faint">将导入到<b>当前所选柜</b>（顶部「当前柜」选择器）。'+
+      '柜是流程第一步，无柜不导。</p>'+
+      '<label>Excel 文件 *</label>'+
+      '<input type="file" name="file" accept=".xls,.xlsx">',
+    okText: '导入',
+    onOk: async (vals, el)=>{
+      if(!useCid) return '请先选择柜（顶部「当前柜」选择器）';
+      const f = el.querySelector('input[name=file]').files[0];
+      if(!f) return '请选择 Excel 文件（.xls / .xlsx）';
+      const fd = new FormData();
+      fd.append('file', f);
+      fd.append('container_id', useCid);
+      busy(true, '正在解析清单…', f.name);
+      try{
+        const r = await api('/api/products/import', {method:'POST', body: fd});
+        busy(false);
+        let msg = '清单导入完成：解析 '+r.parsed+' 条，新增 '+r.added+'，合并 '+r.updated+
+          (r.errors.length? ('，跳过 '+r.errors.length+' 行（编码不合规）') : '');
+        if(r.relink_error) msg += '。补关联未执行：' + r.relink_error;
+        else if(r.relink && r.relink.written > 0) msg += '。补关联 +' + r.relink.written + ' 条';
+        toast(msg, r.relink_error ? 'err' : 'ok');
+        if(r.errors.length) console.warn(r.errors);
+        loadStats(); loadProducts(true);
+        window.dispatchEvent(new Event('wizard:refresh'));
+        return true;
+      }catch(e){ busy(false); return '导入失败：' + e.message; }
+    }
+  });
+}
+$('#pImport').onclick = ()=>openImportChecklistModal();
 $('#pTmpl').onclick = ()=>{ window.location.href = '/api/products/template'; };
-$('#pImport2').onclick = ()=>$('#pFile').click();
+$('#pImport2').onclick = ()=>openImportChecklistModal();
 /* 补关联：把已治理但没关联上的照片，用当前产品清单重匹配一次。
    照片先于清单导入时自动关联会全部落空（索引建自 products 表），
    清单导入时后端已自动补过一次；这里是手工兜底入口。 */
@@ -651,30 +696,7 @@ $('#pRelink').onclick = async ()=>{
   }catch(err){ toast('补关联失败：'+err.message,'err'); }
 };
 
-$('#pFile').onchange = async e=>{
-  const f = e.target.files[0]; if(!f) return;
-  const fd = new FormData(); fd.append('file', f);
-  const cid = ($('#pImportContainerSel')?.value || '').trim();
-  if(!cid) return toast('先选择柜（右侧下拉）—— 清单必须挂在柜下','err');
-  fd.append('container_id', cid);
-  toast('正在解析清单…');
-  try{
-    const r = await api('/api/products/import',{method:'POST',body:fd});
-    let msg = '清单导入完成：解析 '+r.parsed+' 条，新增 '+r.added+'，合并 '+r.updated+
-              (r.errors.length? '，跳过 '+r.errors.length+' 条（编码不合规）':'');
-    // 补关联结果必须说出来 —— 照片先导、清单后导时全靠这一步救回来，
-    // 静默成功会让人以为"导了清单就自动关联上了"。
-    if(r.relink_error){
-      msg += '。补关联未执行：'+r.relink_error;
-    }else if(r.relink && r.relink.written > 0){
-      msg += '。补关联 +'+r.relink.written+' 条';
-    }
-    toast(msg, r.relink_error ? 'err' : 'ok');
-    if(r.errors.length) console.warn(r.errors);
-    loadStats(); loadProducts(true);
-  }catch(err){ toast('导入失败：'+err.message,'err'); }
-  e.target.value='';
-};
+// 注：#pFile 已随「内联 file input → 统一模态」移除，导入逻辑见 openImportChecklistModal
 
 // 删除产品
 $('#pDelete').onclick = async ()=>{

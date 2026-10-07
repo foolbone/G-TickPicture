@@ -149,6 +149,8 @@ async function pollGovern(){
   if(!s.running){
     clearInterval(gTimer); gTimer=null;
     loadStats(); loadGovernInfo(); loadBatches();
+    // 通知向导刷新（③④合并后，就绪度/照片数/治理数都变了）
+    window.dispatchEvent(new Event('wizard:refresh'));
     if(s.error) toast('治理失败：'+s.error,'err');
     else if(s.result){
       if(s.result.done === 0){
@@ -216,6 +218,12 @@ $('#bOpen').onclick       = openBatches;
 $('#bReload').onclick     = loadBatches;
 $('#bClose').onclick      = closeBatches;
 $('#bMask').onclick       = closeBatches;
+/* 治理面板已搬进「作业向导③ 照片」（v6）。这里只留指引与跳转 ——
+   用 window 自定义事件解耦，**不 import wizard.js**：wizard 要用本模块的
+   loadBatches/loadGovernInfo，反向 import 会成环（photos↔drawer 就踩过）。 */
+if($('#bGovGo')) $('#bGovGo').onclick = ()=>{
+  window.dispatchEvent(new CustomEvent('wizard:goto', { detail:{ step:'photos' } }));
+};
 onEscape(()=>{   // 只在自己开着时关（Esc 逐层关，关了就消费这次按键）
   if($('#bDrawer').classList.contains('on')){ closeBatches(); return true; }
 });
@@ -259,8 +267,13 @@ async function loadBatches(){
   for(const selId of ['#gBatch','#fBatch']){
     const sel = $(selId);
     const cur = sel.value;
+    // 批次 options 带柜号前缀（P5 资产化）—— 照片库以柜为主视角，
+    // 光看批次名分不出这批属于哪个柜。
     sel.innerHTML = '<option value="">'+(selId==='#gBatch'?'全部批次':'全部批次')+'</option>'
-      + _batchItems.map(b=>'<option value="'+b.id+'">'+esc(b.name||b.id)+'（'+b.unique+'）</option>').join('');
+      + _batchItems.map(b=>{
+          const pre = b.container_no ? ('【'+esc(b.container_no)+'】') : '';
+          return '<option value="'+b.id+'">'+pre+esc(b.name||b.id)+'（'+b.unique+'）</option>';
+        }).join('');
     if([].some.call(sel.options, o=>o.value===cur)) sel.value = cur;
   }
   refreshGovernHint();
@@ -281,6 +294,9 @@ async function govBatch(bid, reset, retry_failed){
     $('#gBatch').value = bid;
     gTimer = setInterval(pollGovern, 1000);
     setGovFold(true);
+    /* 治理面板现在住在向导③里 —— 从批次抽屉启动治理时把老板带过去，
+       否则进度条在隐藏的面板里 = 「没进度」，主观上等于卡死。 */
+    window.dispatchEvent(new CustomEvent('wizard:goto', { detail:{ step:'photos' } }));
     toast((reset?'重新治理':(retry_failed?'重试失败':'治理'))+'已启动：批次「'+(b.name||bid)+'」（'+n+' 张）');
   }catch(e){ toast('启动失败：'+e.message,'err'); }
 }

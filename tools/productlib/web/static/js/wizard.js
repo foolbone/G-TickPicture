@@ -1,0 +1,913 @@
+// wizard.js —— 作业向导（v6 五步主线，2026-10-06）
+//
+// 沿「①建柜 → ②导清单 → ③照片 → ④选图 → ⑤生成报告」走完一柜的全部写动作。
+// 状态**派生自后端** /api/containers/{cid}/progress（不落 localStorage 记账），
+// 关掉浏览器回来还是那一步。④选图是唯一的客户端步骤（后端无对应），可跳过。
+//
+// 每张卡片统一五段：说明 → 本步状态 → **结果详情** → 主操作 → 反向链接。
+// 写动作落点：建柜 /products 导入 / 照片导入 三处模态与资产页共用同一份实现；
+// 治理面板是**从照片库整块搬进来的**（#govPanel，batches.js 同一份 handler，不是复制）。
+import { $, $$, api, post, patch, esc, toast, busy, go, onTab,
+         getCid, setCid, onCidChange, KIND_LABELS } from './core.js';
+import { openModal } from './modal.js';
+import { loadContainerOptions, openContainerModal } from './containers.js';
+import { openImportChecklistModal } from './products.js';
+import { openImportPhotosModal, shotCard, bindShots,
+         loadLinkGroups, lkInit } from './photos.js';
+import { loadBatches, loadGovernInfo } from './batches.js';
+
+const STEPS = ['container', 'checklist', 'photos', 'picks', 'report'];
+const META = {
+  container: { n: '①', name: '建柜',
+    desc: '柜号是全流程主线。下面的柜信息会进报告的 General Information —— 缺项标橙，改完点保存。' },
+  checklist: { n: '②', name: '导入清单',
+    desc: '把货品清单（Excel）导入到本柜，并在这里查看 / 修改清单内容（品名·规格·Loading·核对）。' },
+  photos:    { n: '③', name: '照片',
+    desc: '导入照片 → 跑治理 → 浏览照片，三件事在这一步里做完。柜号以顶部「当前柜」为准。' },
+  picks:     { n: '④', name: '选图',
+    desc: '为报告的 Quantity check 区块挑每件货的用图。不选也能出报告 —— 那时按编码自动取一张。' },
+  report:    { n: '⑤', name: '生成报告',
+    desc: '按柜出装柜报告（Packing list + Quantity check + 柜况 / 卡车照片）。' },
+};
+
+/* ── 状态 ── */
+let _prog = null;
+let _loadErr = '';
+let _active = 'container';
+let _detail = null;
+let _reports = null;
+let _genResultHtml = '';
+let _wCodes = [];                 // ④ 编码池
+let _wPicks = {};                 // ④ code_norm -> [photo_id,...]
+let _lastRp = null;               // ④ 最近一次检索结果（局部重绘用）
+let _lpFor = '';                  // ④ 已为哪个柜自动载过编码+检索过（避免每次进都重跑）
+let _clBatch = '', _clRows = [], _clPage = 0, _clFor = '';
+const CL_PAGE = 50;
+let _metaDraft = null;            // ① 柜信息已保存值快照（判「有没有未保存改动」）
+
+/* ④ 采用标记按柜存 —— 与报告中心同一口径，刷新 / 切步骤不丢 */
+const PICKS_KEY = cid => 'wizPicks:' + cid;
+function pickCount(){
+  return Object.values(_wPicks).reduce((a, v)=>a + (Array.isArray(v) ? v.length : 0), 0);
+}
+function savePicks(){
+  try{ localStorage.setItem(PICKS_KEY(getCid()), JSON.stringify(_wPicks)); }catch(e){}
+}
+function loadPicks(){
+  for(const k of Object.keys(_wPicks)) delete _wPicks[k];
+  let raw = null;
+  try{ raw = localStorage.getItem(PICKS_KEY(getCid())); }catch(e){}
+  if(raw){ try{ Object.assign(_wPicks, JSON.parse(raw) || {}); }catch(e){} }
+}
+
+/* ── 每步状态：把后端 5 个 steps 重新映射到 UI 的 5 步 ── */
+function stepState(key){
+  if(!_prog) return { done:false, summary:'—' };
+  const P = _prog.steps, cid = getCid();
+  if(!cid && key !== 'container') return { done:false, summary:'未选柜', blocked:true };
+  if(key === 'container') return { done:P.container.done, summary:P.container.summary };
+  if(key === 'checklist') return { done:P.checklist.done, summary:P.checklist.summary };
+  if(key === 'photos'){
+    const ph = P.photos, gv = P.govern;
+    return { done: ph.done && gv.done,
+             summary: ph.total ? (ph.total + ' 张 · 治理 ' + gv.done_cnt + '/' + gv.total) : '未导入' };
+  }
+  if(key === 'picks'){
+    if(P.checklist.row_total === 0) return { done:false, summary:'先完成②', blocked:true };
+    const n = pickCount();
+    return { done: n > 0, summary: n ? ('已选 ' + n + ' 张') : '未选（可跳过）' };
+  }
+  if(key === 'report') return { done:P.report.done, summary:P.report.summary };
+  return { done:false, summary:'—' };
+}
+function defaultActive(){
+  if(!_prog) return 'container';
+  for(const k of STEPS){ if(!stepState(k).done) return k; }
+  return 'report';
+}
+function nextStepKey(k){ const i = STEPS.indexOf(k); return STEPS[Math.min(i + 1, STEPS.length - 1)]; }
+
+async function loadProgress(advance){
+  const cid = getCid();
+  if(!cid){ _prog = null; _detail = null; _loadErr = ''; render(); return; }
+  _loadErr = '';
+  try{
+    _prog = await api('/api/containers/' + cid + '/progress');
+  }catch(e){
+    // 🔴 404 = 后端没这个端点 —— 十有八九是**服务进程是旧的**（路由在进程启动时
+    //    加载、静态文件每请求现读，于是「界面是新的、接口 404」）。别只甩 Not Found。
+    const raw = (e && e.message) ? e.message : String(e);
+    _prog = null;
+    _loadErr = /not found|404/i.test(raw)
+      ? ('后端没有这个接口（' + raw + '）。多半是服务进程还是旧的 —— ' +
+         '路由在进程启动时加载、页面是每次现读的，所以会「界面是新的、接口 404」。' +
+         '重启产品库服务即可。')
+      : ('读取向导进度失败：' + raw);
+    toast(_loadErr, 'err');
+  }
+  // 柜详情（①②③④ 的结果详情都从它出）—— 单独 try：详情挂了不连累进度
+  try{ _detail = await api('/api/containers/' + cid); }
+  catch(e){ _detail = null; }
+  // 自动跳步只在**这一步真的完成**时发生。
+  // ⚠️ v6 把「导入照片」与「跑治理」并成一步后，不能再"导完就跳"——
+  //    治理还没跑呢，跳到④等于把老板从治理面板上带走（实测 Photos 已入库
+  //    但界面停在④，看不到自己刚导的照片）。
+  if(advance && _prog && stepState(_active).done) _active = nextStepKey(_active);
+  else if(!_active || !_prog || !_prog.steps[_active]) _active = defaultActive();
+  render();
+}
+
+function render(){
+  const pct = $('#wizPct');
+  if(pct) pct.textContent = _prog ? ('就绪 ' + _prog.ready_pct + '%') : '未选柜';
+  renderBar();
+  renderBody();
+}
+
+/* ── 步骤条 ── */
+function renderBar(){
+  const bar = $('#wizBar');
+  if(!bar) return;
+  bar.innerHTML = STEPS.map((key, i)=>{
+    const m = META[key], s = stepState(key);
+    const state = s.blocked ? 'blocked' : (s.done ? 'done' : (_active === key ? 'current' : 'todo'));
+    return '<div class="wstep ' + state + (_active === key ? ' cur' : '') + '" data-step="' + key + '">' +
+        '<span class="wn">' + m.n + '</span>' +
+        '<span class="wt">' + esc(m.name) + '</span>' +
+        '<span class="ws">' + esc(s.summary) + '</span>' +
+      '</div>' + (i < STEPS.length - 1 ? '<div class="wsep"></div>' : '');
+  }).join('');
+  $$('#wizBar .wstep').forEach(el=>el.onclick = ()=>{
+    if(el.dataset.step === _active) return;
+    if(!confirmLeave()) return;          // 有未保存改动 → 拦一下
+    _active = el.dataset.step;
+    render();
+  });
+}
+
+function renderBody(){
+  const body = $('#wizBody');
+  if(!body) return;
+  const cid = getCid();
+  // 治理面板随③显示/隐藏（它在 #wizBody 外面，避免被重绘清空）
+  const gw = $('#wizGovWrap');
+  if(gw) gw.style.display = (_active === 'photos') ? '' : 'none';
+
+  if(!cid){
+    body.innerHTML =
+      '<div class="empty">' +
+        '<div class="ec">🚢</div>' +
+        '<div class="et">还没有选柜</div>' +
+        '<div class="es">先建一个柜（或选一个已有柜），全流程都挂在它下面</div>' +
+        '<div class="eb"><button class="btn sm" id="wizNew">＋ 新建柜</button>' +
+        '<button class="btn ghost sm" id="wizPick">选择已有柜</button></div>' +
+      '</div>';
+    const nb = $('#wizNew'); if(nb) nb.onclick = openContainerModal;
+    const pb = $('#wizPick'); if(pb) pb.onclick = ()=>{ const s = $('#wizCid'); if(s) s.focus(); };
+    return;
+  }
+  if(!_prog){
+    // ⚠️「还没查完」不等于「没问题」—— 读失败渲染成错误态 + 重试，不停在「读取中」
+    body.innerHTML = _loadErr
+      ? '<div class="wcard" style="border-color:var(--err)">' +
+          '<div class="wcard-h"><b>读不到向导进度</b></div>' +
+          '<div class="faint">' + esc(_loadErr) + '</div>' +
+          '<div class="wactions" style="margin-top:12px">' +
+            '<button class="btn sm" id="wRetry">重试</button>' +
+            '<button class="btn ghost sm" id="wSwitchC">换个柜</button></div>' +
+        '</div>'
+      : '<div class="faint">读取中…</div>';
+    const rb = $('#wRetry'); if(rb) rb.onclick = ()=>loadProgress(false);
+    const sb = $('#wSwitchC'); if(sb) sb.onclick = ()=>{ const s = $('#wizCid'); if(s) s.focus(); };
+    return;
+  }
+  body.innerHTML = stepCard(_active);
+  bindStep(_active);
+}
+
+/* ── 离开拦截：有未保存的柜信息 / 清单改动就别让人悄悄跑掉 ── */
+function metaDirty(){
+  if(!_metaDraft) return 0;
+  let n = 0;
+  $$('#wDetail [data-mf]').forEach(el=>{
+    if((el.value || '') !== String(_metaDraft[el.dataset.mf] || '')) n++;
+  });
+  return n;
+}
+function clDirty(){
+  let n = 0;
+  $$('#wizClBody [data-cl]').forEach(el=>{
+    const r = _clRows[+el.dataset.i];
+    if(!r) return;
+    const cur = r[el.dataset.cl];
+    if((el.value || '') !== String(cur == null ? '' : cur)) n++;
+  });
+  return n;
+}
+function anyDirty(){ return metaDirty() + clDirty(); }
+function confirmLeave(){
+  if(!anyDirty()) return true;
+  const what = [];
+  if(metaDirty()) what.push('柜信息 ' + metaDirty() + ' 处');
+  if(clDirty()) what.push('清单 ' + clDirty() + ' 处');
+  return window.confirm('有未保存的修改（' + what.join('、') + '）。\n\n离开将丢失这些修改，确定吗？');
+}
+
+/* ── 卡片 ── */
+function blockedBtn(reason){
+  return '<button class="btn" disabled title="' + esc(reason) + '">' + esc(reason) + '</button>';
+}
+function statusHtml(key){
+  const P = _prog.steps;
+  if(key === 'container'){
+    const miss = (P.container.meta_missing || []);
+    if(miss.length){
+      const L = { seal_no:'封条号', inspector:'Inspector', client_name:'客户', location:'Location' };
+      return '<span class="tag warn">缺：' + miss.map(m=>L[m] || m).join('、') + '</span>';
+    }
+    return '<span class="tag ok">柜信息完整</span>';
+  }
+  if(key === 'checklist')
+    return '<span class="tag">清单行 ' + P.checklist.row_total + '</span>' +
+      (P.checklist.row_unchecked ? '<span class="tag warn">未核对 ' + P.checklist.row_unchecked + '</span>'
+                                 : '<span class="tag ok">已核对</span>') +
+      '<span class="faint">清单批次 ' + P.checklist.batches + '</span>';
+  if(key === 'photos'){
+    const gv = P.govern;
+    return '<span class="tag">照片 ' + P.photos.total + ' 张</span>' +
+      '<span class="faint">批次 ' + P.photos.batches + ' · 监装 ' + P.photos.supervision + '</span>' +
+      '<span class="tag ' + (gv.done ? 'ok' : '') + '">已治理 ' + gv.done_cnt + '/' + gv.total + '</span>' +
+      (gv.pending ? '<span class="tag warn">待治理 ' + gv.pending + '</span>' : '') +
+      (gv.failed  ? '<span class="tag err">失败 ' + gv.failed + '</span>' : '') +
+      '<span class="faint">已关联 ' + gv.linked + '</span>';
+  }
+  if(key === 'picks'){
+    const n = pickCount();
+    return n ? '<span class="tag ok">已选 ' + n + ' 张</span>'
+             : '<span class="faint">未选 —— 可跳过，报告会按编码自动取图</span>';
+  }
+  if(key === 'report') return '<span class="tag">' + P.report.summary + '</span>';
+  return '';
+}
+
+function stepCard(key){
+  const m = META[key];
+  const cid = getCid();
+  const status = statusHtml(key);
+  let actions = '', extra = '';
+  if(key === 'container'){
+    actions = '<button class="btn" id="wNew">＋ 新建柜</button>' +
+      '<button class="btn ghost sm" id="wSwitch">切换柜（用顶部选择器）</button>';
+    extra = '<div id="wRecent" class="wrecent"></div>';
+  } else if(key === 'checklist'){
+    actions = '<button class="btn" id="wImpCl">选择 Excel 导入</button>' +
+      '<button class="btn ghost sm" id="wTmpl">下载模板</button>';
+    extra = '<div class="revlink"><a href="#" id="wToProducts">查看资产 → 标准产品库</a></div>';
+  } else if(key === 'photos'){
+    actions = '<button class="btn" id="wImpPh">＋ 导入照片</button>';
+    extra = '<div class="revlink"><a href="#" id="wToBatches">查看资产 → 预检照片库</a></div>';
+  } else if(key === 'picks'){
+    const blocked = _prog.steps.checklist.row_total === 0;
+    actions = blocked ? blockedBtn('先完成②导入清单')
+                      : '<button class="btn" id="wLookup2">开始检索</button>';
+    extra = '<div class="revlink"><a href="#" id="wToProducts2">查看资产 → 标准产品库</a></div>';
+  } else if(key === 'report'){
+    const ok = _prog.steps.checklist.row_total > 0 && _prog.steps.photos.total > 0;
+    actions = ok ? '<button class="btn" id="wGen">生成 docx</button>' : blockedBtn(_genReason());
+    extra = '<div class="revlink"><a href="#" id="wToReport">查看资产 → 报告档案</a></div>';
+  }
+  return '<div class="wcard">' +
+    '<div class="wcard-h"><span class="wnum">' + m.n + '</span><b>' + esc(m.name) + '</b>' +
+      (stepState(key).done ? '<span class="tag ok">已完成</span>' : '<span class="tag">待办</span>') + '</div>' +
+    '<p class="wdesc">' + esc(m.desc) + '</p>' +
+    '<div class="wstatus">' + status + '</div>' +
+    '<div class="wdetail" id="wDetail">' + detailHtml(key) + '</div>' +
+    '<div class="wactions">' + actions + '</div>' +
+    (extra || '') +
+  '</div>';
+}
+
+function _genReason(){
+  const c = _prog.steps.checklist.row_total, p = _prog.steps.photos.total;
+  if(c === 0 && p === 0) return '先完成②导入清单、③导入照片';
+  if(c === 0) return '先完成②导入清单（报告要有 Packing list）';
+  if(p === 0) return '先完成③导入照片（报告⑥要有图）';
+  return '还不能生成';
+}
+
+/* ══════════════════════════════════════════════════════════════════
+   结果详情：每步显示这一步做出了什么
+   数据只用两处口径 —— container_detail（与柜详情页同源）
+   + /api/report/loading-list（与报告档案同源），不新造数字
+   ══════════════════════════════════════════════════════════════════ */
+function _v(v){
+  return (v === null || v === undefined || String(v).trim() === '')
+    ? '<span class="faint wdmiss">未填</span>' : esc(v);
+}
+function fmtSize(b){ return b >= 1048576 ? (b/1048576).toFixed(1)+' MB'
+                                         : Math.max(1, Math.round(b/1024))+' KB'; }
+
+function detailHtml(key){
+  if(!_detail && key !== 'report') return '<div class="faint">读取详情…</div>';
+  if(key === 'container') return detailContainer();
+  if(key === 'checklist') return detailChecklist();
+  if(key === 'photos')    return detailPhotos();
+  if(key === 'picks')     return detailPicks();
+  if(key === 'report')    return detailReport();
+  return '';
+}
+
+/* ── ① 柜信息（可编辑：改完点保存，与标准产品库字段编辑同一套规矩）── */
+const META_FIELDS = [
+  ['seal_no','封条号'], ['client_name','客户'], ['inspector','Inspector'],
+  ['location','Location'], ['product_name','Product'],
+  ['arrival_at','到柜时间'], ['departure_at','离柜时间'],
+];
+function detailContainer(){
+  const d = _detail;
+  _metaDraft = {};
+  META_FIELDS.forEach(([k])=>{ _metaDraft[k] = d[k] || ''; });
+  _metaDraft['remark'] = d.remark || '';
+  const cell = ([k, lb])=>'<label>' + lb +
+    '<input type="text" data-mf="' + k + '" value="' + esc(d[k] || '') +
+    '" placeholder="未填（会进报告 General Information）" class="' +
+    ((d[k] || '').trim() ? '' : 'miss') + '"></label>';
+  return '<div class="wdh">柜信息<span class="faint">（柜号是身份标识，不可改）</span></div>' +
+    '<div class="wmeta">' +
+      '<label>柜号<input type="text" value="' + esc(d.container_no || '') + '" readonly></label>' +
+      META_FIELDS.map(cell).join('') +
+      '<label style="grid-column:1/-1">备注（REMARKS）' +
+        '<textarea data-mf="remark" rows="2" placeholder="可后补">' + esc(d.remark || '') + '</textarea></label>' +
+      '<div class="wmeta-act">' +
+        '<button class="btn sm" id="wMetaSave" disabled>保存修改</button>' +
+        '<button class="btn ghost sm" id="wMetaReset" disabled>还原</button>' +
+        '<span class="wdirty" id="wMetaMsg"></span>' +
+      '</div>' +
+    '</div>';
+}
+function metaSync(){
+  const n = metaDirty();
+  const s = $('#wMetaSave'), r = $('#wMetaReset'), m = $('#wMetaMsg');
+  if(s) s.disabled = !n;
+  if(r) r.disabled = !n;
+  if(m) m.textContent = n ? ('有 ' + n + ' 处未保存') : '';
+  $$('#wDetail [data-mf]').forEach(el=>{
+    const same = (el.value || '') === String(_metaDraft[el.dataset.mf] || '');
+    el.classList.toggle('dirty', !same);
+    el.classList.toggle('miss', !String(el.value || '').trim());
+  });
+}
+async function saveMeta(){
+  const cid = getCid();
+  if(!cid) return;
+  const payload = {};
+  $$('#wDetail [data-mf]').forEach(el=>{
+    const k = el.dataset.mf, v = (el.value || '').trim();
+    if(v !== String(_metaDraft[k] || '')) payload[k] = v || null;   // 空串 = 清空
+  });
+  if(!Object.keys(payload).length) return;
+  try{
+    await api('/api/containers/' + cid, { method:'PUT',
+      headers:{'Content-Type':'application/json'}, body: JSON.stringify(payload) });
+    toast('柜信息已保存', 'ok');
+    loadProgress(false);
+  }catch(e){ toast('保存失败：' + e.message, 'err'); }
+}
+
+/* ── ② 清单内容（可查看 + 可编辑；品名/规格写标准产品库，行核对写快照）── */
+async function loadChecklistRows(cid){
+  const bs = (_detail ? _detail.batches : []).filter(b => b.kind === 'checklist');
+  if(!bs.length){ _clRows = []; _clBatch = ''; _clFor = ''; return; }
+  if(!_clBatch || !bs.some(b => b.id === _clBatch)){
+    // ⚠️ 默认必须挑**行数最多**的那批，不能挑「最后一个」——
+    //    同柜重导会留下一个 0 行的空批次（replace 语义），挑它表格就是空的，
+    //    看起来像「清单没导进来」（实测踩过：1003 行的柜默认显示 0 行）。
+    const best = bs.reduce((a, b)=> ((b.rows || 0) > (a.rows || 0) ? b : a), bs[0]);
+    _clBatch = (best.rows || 0) > 0 ? best.id : bs[bs.length - 1].id;
+  }
+  if(_clFor === cid + '|' + _clBatch) return;      // 已拉过，别重复拉（1000+ 行不便宜）
+  try{
+    const d = await api('/api/containers/' + cid + '/checklist?batch=' + encodeURIComponent(_clBatch));
+    _clRows = d.items || [];
+    _clPage = 0;
+    _clFor = cid + '|' + _clBatch;
+  }catch(e){ _clRows = []; }
+}
+function detailChecklist(){
+  const d = _detail;
+  const bs = (d.batches || []).filter(b => b.kind === 'checklist');
+  if(!bs.length) return '<div class="faint">这个柜还没有清单批次 —— 在上面点「选择 Excel 导入」。</div>';
+  const total = _clRows.length;
+  const pages = Math.max(1, Math.ceil(total / CL_PAGE));
+  if(_clPage > pages - 1) _clPage = pages - 1;
+  const slice = _clRows.slice(_clPage * CL_PAGE, _clPage * CL_PAGE + CL_PAGE);
+  return '<div class="wclbar">' +
+      '<select id="wClBatch" title="同柜多次导入会形成多个批次">' +
+        bs.map(b=>'<option value="' + esc(b.id) + '"' + (b.id === _clBatch ? ' selected' : '') + '>' +
+          esc(b.name || b.id) + '（' + (b.rows || 0) + ' 行）</option>').join('') + '</select>' +
+      '<span class="faint">全柜 ' + (d.row_total || 0) + ' 行 · 未核对 ' + (d.row_unchecked || 0) + '</span>' +
+      '<span class="spacer"></span>' +
+      '<button class="btn sm" id="wClSave" disabled>保存修改</button>' +
+      '<button class="btn ghost sm" id="wClReset" disabled>还原</button>' +
+      '<span class="wdirty" id="wClMsg"></span>' +
+    '</div>' +
+    (total
+      ? '<div class="wclwrap"><table><thead><tr>' +
+          '<th style="width:40px">#</th><th style="width:160px">编码</th><th>品名</th>' +
+          '<th style="width:140px">规格</th><th style="width:100px">箱号</th>' +
+          '<th style="width:70px">Order</th><th style="width:86px">Loading</th>' +
+          '<th style="width:92px">核对</th>' +
+        '</tr></thead><tbody id="wizClBody">' +
+        slice.map((r, ri)=>{
+          const i = _clPage * CL_PAGE + ri;
+          const chk = (r.check_result != null && r.check_result !== '') ? r.check_result : '';
+          const inp = (f, val, ph)=>'<input data-cl="' + f + '" data-i="' + i +
+            '" value="' + esc(val || '') + '" placeholder="' + ph + '">';
+          return '<tr>' +
+            '<td class="ro faint">' + (r.seq || '') + '</td>' +
+            '<td class="ro" title="' + esc(r.code) + '">' + esc(r.code) + '</td>' +
+            '<td>' + inp('name', r.name, '未填写') + '</td>' +
+            '<td>' + inp('spec', r.spec, '—') + '</td>' +
+            '<td class="ro faint">' + esc(r.package_no || '—') + '</td>' +
+            '<td class="ro faint">' + esc(r.order_qty || '') + '</td>' +
+            '<td>' + inp('loading_qty', r.loading_qty, '—') + '</td>' +
+            '<td>' + inp('check_result', chk, '未核对') + '</td>' +
+          '</tr>';
+        }).join('') + '</tbody></table></div>' +
+        '<div class="wclpager">' +
+          '<button id="wClPrev"' + (_clPage <= 0 ? ' disabled' : '') + '>‹ 上一页</button>' +
+          '<span>第 ' + (_clPage + 1) + ' / ' + pages + ' 页 · 本批 ' + total + ' 行</span>' +
+          '<button id="wClNext"' + (_clPage >= pages - 1 ? ' disabled' : '') + '>下一页 ›</button>' +
+        '</div>'
+      : '<div class="faint">这个批次没有行快照（旧清单导入，重导一次即可生成）。</div>') +
+    '<div class="wclnote">品名 / 规格保存后写入<b>标准产品库</b>的产品主记录 —— 和「标准产品库」页改的是同一份；' +
+    'Loading / 核对保存后写入本批次的<b>人工核对结论</b>（留空 = 未核对，报告沿用清单预填值，不会替你猜 PASS）。</div>';
+}
+function clSync(){
+  const n = clDirty();
+  const s = $('#wClSave'), r = $('#wClReset'), m = $('#wClMsg');
+  if(s) s.disabled = !n;
+  if(r) r.disabled = !n;
+  if(m) m.textContent = n ? ('有 ' + n + ' 处未保存') : '';
+  $$('#wizClBody [data-cl]').forEach(el=>{
+    const row = _clRows[+el.dataset.i];
+    const cur = row ? row[el.dataset.cl] : '';
+    el.classList.toggle('dirty', (el.value || '') !== String(cur == null ? '' : cur));
+  });
+}
+async function saveChecklist(){
+  const prods = {}, rowChg = [];
+  $$('#wizClBody [data-cl]').forEach(el=>{
+    const r = _clRows[+el.dataset.i];
+    if(!r) return;
+    const f = el.dataset.cl, v = el.value || '';
+    if(v === String(r[f] == null ? '' : r[f])) return;
+    if(f === 'name' || f === 'spec'){
+      const cn = r.code_norm || r.code;
+      if(!cn) return;
+      (prods[cn] = prods[cn] || {})[f] = v.trim();     // → 标准产品库（唯一真源）
+    }else{
+      // 行级：端点一次写 loading_qty + check_result，所以两个字段一起带
+      let t = rowChg.find(x => x.seq === r.seq);
+      if(!t){
+        t = { batch_id:r.batch_id, seq:r.seq,
+              check_result:(r.check_result || ''), loading_qty:(r.loading_qty || '') };
+        rowChg.push(t);
+      }
+      if(f === 'loading_qty') t.loading_qty = v.trim(); else t.check_result = v.trim();
+    }
+  });
+  const np = Object.keys(prods).length;
+  if(!np && !rowChg.length) return;
+  try{
+    for(const cn in prods) await patch('/api/products/' + encodeURIComponent(cn), prods[cn]);
+    for(const t of rowChg){
+      await post('/api/checklist/rows/check', { batch_id:t.batch_id, seq:t.seq,
+        check_result:t.check_result, loading_qty:t.loading_qty, by:'web' });
+    }
+    toast('已保存：' + np + ' 个产品字段 / ' + rowChg.length + ' 行核对', 'ok');
+    loadProgress(false);
+  }catch(e){ toast('保存失败：' + e.message, 'err'); }
+}
+
+/* ── ③ 照片浏览：按治理状态 / 分类 / 编码等筛，且能一路加载完 ──
+   原来只给「最近 24 张」且**不能筛** —— 1000 多张的柜等于只看了个开头，
+   治理到哪、某张照片什么分类、某个编码有没有图，全都查不到。 */
+const SH_PAGE = 60;
+let _shOffset = 0, _shTotal = 0;
+let _wLk = lkInit();      // ③「按关联分组」两组各自的翻页状态
+function detailPhotos(){
+  const kindOpts = Object.keys(KIND_LABELS)
+    .map(k=>'<option value="'+esc(k)+'">'+esc(KIND_LABELS[k])+'</option>').join('');
+  return '<div class="wdh">本柜照片<span class="faint" id="wShotsTotal"></span></div>' +
+    '<div class="wclbar">' +
+      '<select id="wShState" title="按治理状态筛">' +
+        '<option value="">全部治理状态</option><option value="pending">待治理</option>' +
+        '<option value="done">已治理</option><option value="skipped">已跳过</option>' +
+        '<option value="failed">失败</option></select>' +
+      '<select id="wShKind" title="按照片分类筛"><option value="">全部分类</option>' + kindOpts + '</select>' +
+      '<select id="wShUsage" title="按用途筛（监装照片单独进报告区块）">' +
+        '<option value="">全部用途</option><option value="预检">预检</option>' +
+        '<option value="监装">监装</option><option value="_unset">未分类</option></select>' +
+      '<input type="text" id="wShQ" placeholder="搜编码 / 文件名 / 描述" style="min-width:200px" ' +
+        'title="同时搜：文件名、大模型描述、大模型读出的编码、已关联的产品编码">' +
+      '<label class="faint"><input type="checkbox" id="wShUnlinked"> 只看未关联</label>' +
+      '<label class="faint"><input type="checkbox" id="wShGroupLink"> 按关联分组</label>' +
+      '<button class="btn sm" id="wShSearch">查询</button>' +
+      '<button class="btn ghost sm" id="wShReset">重置</button>' +
+    '</div>' +
+    '<div class="wshots"><div class="grid" id="wizShots"></div></div>' +
+    '<div class="row" style="margin-top:8px">' +
+      '<button class="btn ghost sm" id="wShMore" style="display:none">加载更多</button>' +
+      '<span class="faint" id="wShotsShown"></span>' +
+    '</div>';
+}
+async function loadWizardPhotos(cid, reset){
+  const box = $('#wizShots');
+  if(!box) return;
+  const val = id => { const e = $('#'+id); return e ? (e.value || '') : ''; };
+  const base = {
+    container_id: cid,
+    state: val('wShState'), kind: val('wShKind'), usage: val('wShUsage'),
+    q: val('wShQ').trim()};
+  // 按关联分组：两组各发一次请求、各自独立翻页（实现与照片页共用同一份）
+  if($('#wShGroupLink') && $('#wShGroupLink').checked){
+    // ⚠️ 必须摘掉 #wizShots 自己的 .grid —— 它是 grid 容器时，两段 .lsec
+    //    会被当成**两个并排的格子**（各占一列的宽度），组头直接被压成竖排。
+    //    照片页的关联视图同理（photos.js 的 _applyViewClass 对 link 不加 grid）。
+    box.classList.remove('grid');
+    if(reset) _wLk = lkInit();
+    const mb = $('#wShMore'); if(mb) mb.style.display = 'none';
+    await loadLinkGroups('#wizShots', base, _wLk, reset, (a, b)=>{
+      const tot = $('#wShotsTotal');
+      if(tot) tot.textContent = '共 ' + (a + b) + ' 张（已关联 ' + a + ' · 未关联 ' + b + '）';
+      const shown = $('#wShotsShown');
+      if(shown) shown.textContent = (a + b)
+        ? ('已显示 ' + (_wLk.linked.n + _wLk.unlinked.n) + ' / ' + (a + b) + ' 张') : '';
+    });
+    return;
+  }
+  const qs = new URLSearchParams(Object.assign({}, base, {
+    unlinked: ($('#wShUnlinked') && $('#wShUnlinked').checked) ? 1 : 0,
+    limit: SH_PAGE, offset: (reset ? 0 : _shOffset) }));
+  box.classList.add('grid');      // 取消分组后恢复单列网格（分组时被摘掉了）
+  if(reset){ _shOffset = 0; box.innerHTML = '<span class="faint">读取中…</span>'; }
+  try{
+    const d = await api('/api/photos?' + qs);
+    _shTotal = d.total || 0;
+    _shOffset = qs.get('offset') * 1 + (d.items ? d.items.length : 0);
+    const html = d.items.map(p => shotCard(p)).join('');
+    box.innerHTML = reset ? (html || '<span class="faint">没有符合条件的照片。</span>')
+                          : (box.innerHTML + html);
+    bindShots('#wizShots');
+    const tot = $('#wShotsTotal');
+    if(tot) tot.textContent = '共 ' + _shTotal + ' 张' +
+      (val('wShState') || val('wShKind') || val('wShUsage') || val('wShQ').trim() ? '（已筛选）' : '');
+    const shown = $('#wShotsShown');
+    if(shown) shown.textContent = _shTotal ? ('已显示 ' + _shOffset + ' / ' + _shTotal + ' 张') : '';
+    const more = $('#wShMore');
+    if(more) more.style.display = (_shOffset < _shTotal) ? '' : 'none';
+  }catch(e){
+    box.innerHTML = '<span class="faint">读取失败：' + esc(e.message) + '</span>';
+  }
+}
+
+/* ── ④ 选图（原⑤的取材，独立成步）── */
+function detailPicks(){
+  const blocked = _prog.steps.checklist.row_total === 0;
+  return '<div class="wdh">给报告挑用图<span class="faint">一个编码可多张；不选则按编码自动取一张</span></div>' +
+    '<div class="row"><textarea id="wCodes" rows="3" placeholder="粘贴货品编码，每行一个" ' +
+      (blocked ? 'disabled ' : '') + 'style="flex:1"></textarea></div>' +
+    '<div class="row" style="margin-top:6px">' +
+      '<button class="btn ghost sm" id="wLoadCodes"' + (blocked ? ' disabled' : '') + '>载入该柜清单编码</button>' +
+      '<button class="btn ghost sm" id="wParse"' + (blocked ? ' disabled' : '') + '>解析文本</button>' +
+      '<span class="spacer"></span><span class="faint" id="wPickTip"></span>' +
+    '</div>' +
+    '<div id="wCaiResult" class="wgen-result"></div>';
+}
+async function wLoadCodes(cid, quiet){
+  try{
+    const d = await api('/api/containers/' + cid + '/checklist');
+    const rows = d.items || [];
+    if(!rows.length){
+      if(!quiet) toast('这个柜还没有清单行快照（先到②导入清单）', 'err');
+      _wCodes = [];
+      return 0;
+    }
+    const seen = new Set(); _wCodes = [];
+    for(const r of rows){ if(r.code_norm && !seen.has(r.code_norm)){ seen.add(r.code_norm); _wCodes.push(r.code_norm); } }
+    const box = $('#wCodes'); if(box) box.value = _wCodes.join('\n');
+    if(!quiet) toast('已载入 ' + _wCodes.length + ' 个编码', 'ok');
+    return _wCodes.length;
+  }catch(e){ if(!quiet) toast('载入失败：' + e.message, 'err'); return 0; }
+}
+function wParseCodes(){
+  const box = $('#wCodes');
+  _wCodes = (box ? box.value : '').split(/[\s,，、;；\t]+/).map(s=>s.trim()).filter(Boolean);
+  toast(_wCodes.length ? ('已录入 ' + _wCodes.length + ' 个编码') : '文本里没有编码');
+}
+async function wLookup(cid, quiet){
+  if(!_wCodes.length) return toast('先点「载入该柜清单编码」或粘贴编码', 'err');
+  busy(true, '检索中…', _wCodes.length + ' 个编码');
+  try{
+    _lastRp = await post('/api/report/lookup', { codes:_wCodes, container_id:cid,
+      std_only:false, std_prefer:true });
+    renderWResult();
+    renderBar();
+    if(!quiet){
+      const miss = (_lastRp.missing != null) ? _lastRp.missing
+        : (_lastRp.items || []).filter(x=>!x.found).length;
+      toast('命中 ' + _lastRp.matched + ' · 缺口 ' + miss, 'ok');
+    }
+  }catch(e){ toast('检索失败：' + e.message, 'err'); }
+  busy(false);
+}
+function renderWResult(){
+  const box = $('#wCaiResult');
+  const tip = $('#wPickTip');
+  if(!box) return;
+  const n = pickCount();
+  if(tip) tip.textContent = n ? ('已采用 ' + n + ' 张，会作为报告⑥的用图')
+                              : '还没标记采用 —— 不标记也能出报告（按编码自动取图）';
+  const r = _lastRp;
+  if(!r){ box.innerHTML = ''; return; }
+  const items = (r.items || []).filter(x => x.found);
+  const miss  = (r.items || []).filter(x => !x.found).length;
+  const recN  = items.filter(it => (it.photos || []).some(p => p.recommended)).length;
+
+  box.innerHTML =
+    '<div class="wclbar" style="margin:6px 0">' +
+      '<span class="faint">命中 ' + items.length + ' · 缺口 ' + miss + ' · 已采用 ' + n + ' 张</span>' +
+      '<span class="spacer"></span>' +
+      '<button class="btn sm" id="wAdoptAll"' + (recN ? '' : ' disabled') +
+        ' title="每个编码采用后端推荐的那张（标准图 / 最新 / 高清 / 近标准图）">' +
+        '全部采用建议图（' + recN + '）</button>' +
+      '<button class="btn ghost sm" id="wClearPicks"' + (n ? '' : ' disabled') + '>清空采用</button>' +
+    '</div>' +
+    items.map(it=>{
+      const pick = (_wPicks[it.code_norm] || []).map(String);
+      const shots = (it.photos || []).map(p=>{
+        const isPick = pick.includes(String(p.photo_id));
+        const tag = p.recommended ? '<span class="rec">建议</span>' : '';
+        return '<div class="wcai-shot' + (isPick ? ' pick' : '') + '" data-pid="' + p.photo_id +
+          '" data-code="' + esc(it.code_norm) + '" title="点击' +
+          (isPick ? '取消采用' : '设为报告用图') + (p.reasons && p.reasons.length ? '：' + esc(p.reasons[0]) : '') + '">' +
+          '<img loading="lazy" src="/thumb/' + p.photo_id + '">' +
+          (isPick ? '<span class="rec mine">✓</span>' : tag) + '</div>';
+      }).join('');
+      const rec = (it.photos || []).find(p => p.recommended);
+      return '<div class="wcai-item"><b class="code">' + esc(it.code) + '</b> · ' +
+        (it.photo_count || 0) + ' 张可用' +
+        '<button class="btn ghost sm" data-adopt="' + esc(it.code_norm) + '"' +
+        (rec ? '' : ' disabled') + ' title="采用推荐的那张">采用建议图</button>' +
+        '<div class="wcai-shots">' + shots + '</div></div>';
+    }).join('');
+
+  box.querySelectorAll('.wcai-shot').forEach(el=>el.onclick = ()=>{
+    const code = el.dataset.code, pid = el.dataset.pid;
+    const arr = _wPicks[code] || (_wPicks[code] = []);
+    const i = arr.indexOf(pid);
+    if(i >= 0) arr.splice(i, 1); else arr.push(pid);
+    if(!arr.length) delete _wPicks[code];
+    savePicks();
+    renderWResult();
+    renderBar();                       // ④ 状态（已选 N 张）跟着变
+  });
+  box.querySelectorAll('[data-adopt]').forEach(b=>b.onclick = ()=>{
+    const code = b.dataset.adopt;
+    const it = (r.items || []).find(x => x.code_norm === code);
+    const rec = it && (it.photos || []).find(p => p.recommended);
+    if(!rec) return;
+    _wPicks[code] = [String(rec.photo_id)];
+    savePicks(); renderWResult(); renderBar();
+  });
+  const aa = $('#wAdoptAll');
+  if(aa) aa.onclick = ()=>adoptAllRecommended(r);
+  const cp = $('#wClearPicks');
+  if(cp) cp.onclick = ()=>{
+    if(pickCount() && !window.confirm('清空本柜已选的全部用图？')) return;
+    for(const k of Object.keys(_wPicks)) delete _wPicks[k];
+    savePicks(); renderWResult(); renderBar();
+    toast('已清空采用', 'ok');
+  };
+}
+/* 批量采用：每个编码取后端推荐的那张。
+   ⚠️ 覆盖前必须确认 —— 手动挑过的会被冲掉，而那些往往是老板特意选的。 */
+function adoptAllRecommended(r){
+  const withRec = (r.items || []).filter(x => x.found && (x.photos || []).some(p => p.recommended));
+  if(!withRec.length) return toast('这次检索没有带「建议采用」的结果', 'err');
+  const cur = pickCount();
+  if(cur && !window.confirm('把 ' + withRec.length + ' 个编码全部设为建议图？\n\n' +
+      '会覆盖你已手动指定的 ' + cur + ' 张用图。')) return;
+  withRec.forEach(x=>{
+    const rec = x.photos.find(p => p.recommended);
+    if(rec) _wPicks[x.code_norm] = [String(rec.photo_id)];
+  });
+  savePicks(); renderWResult(); renderBar();
+  toast('已批量采用 ' + withRec.length + ' 个编码的建议图', 'ok');
+}
+
+/* ── ⑤ 生成报告（不含取材）── */
+function detailReport(){
+  return '<div class="wdh">生成选项</div>' +
+    '<div class="genopts">' +
+      '<label><input type="checkbox" id="wReverse" checked> ⑥倒序（对齐样例）</label>' +
+      '<label>画质 <select id="wLong"><option value="1200" selected>1200px（推荐）</option>' +
+        '<option value="1600">1600px</option></select></label>' +
+      '<label title="④选了图就用它；没选则按编码自动取一张">' +
+        '<input type="checkbox" id="wUsePicks" checked> ⑥用④选定的照片</label>' +
+    '</div>' +
+    // 结果卡由**状态**渲染 —— 直接塞 DOM 会被 loadProgress 的重绘冲掉
+    '<div id="wGenResult">' + _genResultHtml + '</div>' +
+    '<div id="wRepBox">' + detailReportList() + '</div>';
+}
+function detailReportList(){
+  if(!_reports) return '<div class="faint">读取报告…</div>';
+  const cno = _prog.container_no;
+  const mine = (_reports.items || []).filter(f => f.container_no === cno);
+  if(!mine.length) return '<div class="faint">这个柜还没生成过报告。</div>';
+  return '<div class="wdh" style="margin-top:12px">本柜历史报告（' + mine.length + '）</div>' +
+    '<div class="wdlist">' + mine.slice(0,5).map(f=>
+      '<div class="row"><span class="nm" title="' + esc(f.name) + '">' + esc(f.name) + '</span>' +
+      '<span class="faint">' + fmtSize(f.bytes) + '</span>' +
+      '<span class="faint">' + esc((f.mtime||'').replace('T',' ').slice(0,16)) + '</span>' +
+      '<a class="btn ghost sm" href="' + esc(f.download) + '">下载</a></div>').join('') + '</div>' +
+    (mine.length > 5
+      ? '<div class="faint" style="margin-top:6px">仅显示 5 份，全部见「报告档案」</div>' : '');
+}
+async function loadReports(){
+  try{ _reports = await api('/api/report/loading-list'); }
+  catch(e){ _reports = { items: [] }; }
+}
+async function genReport(cid){
+  const usePicks = $('#wUsePicks') && $('#wUsePicks').checked;
+  const picks = (usePicks && pickCount()) ? { ..._wPicks } : null;
+  busy(true, '正在生成报告…');
+  try{
+    const r = await post('/api/report/loading-docx', {
+      container_id: cid,
+      reverse: $('#wReverse').checked,
+      long_edge: parseInt($('#wLong').value) || 1200,
+      picks: picks || undefined });
+    _genResultHtml = '<div class="panel" style="margin:8px 0 0">' +
+      '<div class="phead"><h3>已生成 ' + esc(r.container_no) + '</h3></div>' +
+      '<div class="faint">清单 ' + (((r.summary || {}).row_total) ?? '—') + ' 行 · ' +
+        '嵌入图片 ' + r.photos + ' 张 · ' + (r.bytes / 1048576).toFixed(1) + ' MB</div>' +
+      '<div class="row" style="margin-top:8px"><a class="btn sm" href="' + esc(r.download) + '">下载 docx</a>' +
+      '<a class="btn ghost sm" href="#" id="wToReport2">去报告档案</a></div></div>';
+    toast('装柜报告已生成（' + r.photos + ' 图）', 'ok');
+    _reports = null;              // 让本柜历史重新拉（否则看不到刚生成的这份）
+    loadProgress(false);
+  }catch(e){
+    toast('生成失败：' + e.message, 'err');
+    _genResultHtml = '<span class="tag err">生成失败：' + esc(e.message) + '</span>';
+    loadProgress(false);
+  }
+  busy(false);
+}
+
+/* ── 每步的绑定 ── */
+function bindStep(key){
+  const cid = getCid();
+  const goProducts = $('#wToProducts') || $('#wToProducts2');
+  if(goProducts) goProducts.onclick = e=>{ e.preventDefault(); go('products'); };
+
+  if(key === 'container'){
+    const b = $('#wNew'); if(b) b.onclick = openContainerModal;
+    const sw = $('#wSwitch'); if(sw) sw.onclick = ()=>{ const s = $('#wizCid'); if(s) s.focus(); };
+    const sv = $('#wMetaSave'); if(sv) sv.onclick = saveMeta;
+    const rs = $('#wMetaReset'); if(rs) rs.onclick = ()=>{ metaReset(); };
+    $$('#wDetail [data-mf]').forEach(el=>{ el.oninput = metaSync; });
+    metaSync();
+    loadRecent();
+  }
+  if(key === 'checklist'){
+    const b = $('#wImpCl'); if(b) b.onclick = ()=>openImportChecklistModal(cid);
+    const t = $('#wTmpl'); if(t) t.onclick = ()=>{ window.location.href = '/api/products/template'; };
+    bindChecklist(cid);
+  }
+  if(key === 'photos'){
+    const b = $('#wImpPh'); if(b) b.onclick = ()=>openImportPhotosModal(cid);
+    const tb = $('#wToBatches'); if(tb) tb.onclick = e=>{ e.preventDefault(); go('batches'); };
+    loadBatches(); loadGovernInfo();          // 治理面板在这一步里，随用随刷
+    loadWizardPhotos(cid, true);
+    // 筛选控件：改动即刷新（只改显示、不写库）
+    ['wShState','wShKind','wShUsage'].forEach(id=>{
+      const e = $('#'+id); if(e) e.onchange = ()=>loadWizardPhotos(cid, true);
+    });
+    const ql = $('#wShQ');
+    if(ql) ql.addEventListener('keydown', e=>{ if(e.key === 'Enter') loadWizardPhotos(cid, true); });
+    const ul = $('#wShUnlinked');
+    if(ul) ul.onchange = ()=>loadWizardPhotos(cid, true);
+    const gl = $('#wShGroupLink');
+    if(gl) gl.onchange = ()=>loadWizardPhotos(cid, true);
+    const sb = $('#wShSearch'); if(sb) sb.onclick = ()=>loadWizardPhotos(cid, true);
+    const rs = $('#wShReset');
+    if(rs) rs.onclick = ()=>{
+      ['wShState','wShKind','wShUsage'].forEach(id=>{ const e = $('#'+id); if(e) e.value = ''; });
+      if(ql) ql.value = '';
+      if(ul) ul.checked = false;
+      loadWizardPhotos(cid, true);
+    };
+    const mb = $('#wShMore'); if(mb) mb.onclick = ()=>loadWizardPhotos(cid, false);
+  }
+  if(key === 'picks'){
+    const lb = $('#wLoadCodes'); if(lb) lb.onclick = ()=>wLoadCodes(cid, false);
+    const pb = $('#wParse'); if(pb) pb.onclick = wParseCodes;
+    const lk = $('#wLookup2'); if(lk) lk.onclick = ()=>{ _lpFor = ''; wLookup(cid); };
+    loadPicks();
+    const box = $('#wCodes');
+    if(box && _wCodes.length) box.value = _wCodes.join('\n');
+    // 自动：进④就载入本柜清单编码 → 直接检索出图。
+    // 老板点进来是为了「看图挑图」，让他先点两次「载入」再点「检索」是白挡路。
+    // 每个柜只自动跑一次（_lpFor），重复进页面不重刷。
+    if(_lpFor !== cid){
+      _lpFor = cid;
+      wLoadCodes(cid, true).then(n => { if(n) wLookup(cid, true); });
+    }else if(_lastRp){
+      renderWResult();
+    }
+  }
+  if(key === 'report'){
+    const b = $('#wGen'); if(b) b.onclick = ()=>genReport(cid);
+    const toR = $('#wToReport'); if(toR) toR.onclick = e=>{ e.preventDefault(); go('report'); };
+    const toR2 = $('#wToReport2'); if(toR2) toR2.onclick = e=>{ e.preventDefault(); go('report'); };
+    if(!_reports) loadReports().then(()=>{
+      const b2 = $('#wRepBox'); if(b2) b2.innerHTML = detailReportList();
+    });
+  }
+}
+function metaReset(){
+  $$('#wDetail [data-mf]').forEach(el=>{ el.value = _metaDraft[el.dataset.mf] || ''; });
+  metaSync();
+}
+async function bindChecklist(cid){
+  await loadChecklistRows(cid);
+  if(_active !== 'checklist') return;
+  const body = $('#wDetail');
+  if(body) body.innerHTML = detailChecklist();      // 行数据到位后重画表格
+  const bs = $('#wClBatch');
+  if(bs) bs.onchange = async ()=>{
+    if(!confirmLeave()) { bs.value = _clBatch; return; }
+    _clBatch = bs.value; _clFor = '';
+    await bindChecklist(cid);
+  };
+  const sv = $('#wClSave'); if(sv) sv.onclick = saveChecklist;
+  const rs = $('#wClReset'); if(rs) rs.onclick = ()=>{
+    $$('#wizClBody [data-cl]').forEach(el=>{
+      const r = _clRows[+el.dataset.i];
+      el.value = r ? (r[el.dataset.cl] == null ? '' : r[el.dataset.cl]) : '';
+    });
+    clSync();
+  };
+  const pv = $('#wClPrev'); if(pv) pv.onclick = ()=>{
+    if(_clPage <= 0) return; _clPage--; body.innerHTML = detailChecklist(); bindChecklist2();
+  };
+  const nx = $('#wClNext'); if(nx) nx.onclick = ()=>{
+    _clPage++; body.innerHTML = detailChecklist(); bindChecklist2();
+  };
+  bindChecklist2();
+}
+function bindChecklist2(){
+  $$('#wizClBody [data-cl]').forEach(el=>{ el.oninput = clSync; });
+  clSync();
+}
+
+async function loadRecent(){
+  const box = $('#wRecent'); if(!box) return;
+  try{
+    const d = await api('/api/containers');
+    const items = (d.items || []).filter(c => c.container_no !== '_UNCATEGORIZED').slice(0, 5);
+    box.innerHTML = items.length
+      ? '<div class="faint" style="width:100%">最近柜（点一下切换）：</div>' +
+        items.map(c=>'<button class="btn ghost sm wrec" data-cid="' + esc(c.id) + '">' +
+          esc(c.container_no) + (c.checklist_rows ? (' · ' + c.checklist_rows + ' 行') : '') + '</button>').join(' ')
+      : '<div class="faint">还没有其它柜。</div>';
+    $$('#wRecent .wrec').forEach(b=>b.onclick = ()=>setCid(b.dataset.cid));
+  }catch(e){ box.innerHTML = ''; }
+}
+
+/* ── 启动与跨模块跳转 ── */
+onCidChange(()=>{
+  _genResultHtml = ''; _reports = null;
+  _clBatch = ''; _clRows = []; _clFor = '';
+  _lpFor = ''; _lastRp = null; _wCodes = [];   // ④ 的编码池/检索结果是柜的
+  _shOffset = 0;
+  loadPicks();
+  loadProgress(false);
+});
+onTab('wizard', ()=>{ loadContainerOptions(); loadProgress(false); });
+// 资产页的导入/生成动作完成后广播刷新（避免与 wizard 互相 import 成环）
+window.addEventListener('wizard:refresh', ()=>loadProgress(true));
+// 照片库页「去向导③」等跳转请求（自定义事件解耦，避免 batches ↔ wizard 循环依赖）
+window.addEventListener('wizard:goto', e=>{
+  const k = (e.detail || {}).step;
+  if(!k || STEPS.indexOf(k) < 0) return;
+  if(!confirmLeave()) return;
+  _active = k;
+  go('wizard');
+  loadProgress(false);
+});
+
+export function gotoStep(key){ window.dispatchEvent(new CustomEvent('wizard:goto', { detail:{ step:key } })); }
+export { loadProgress, confirmLeave };
