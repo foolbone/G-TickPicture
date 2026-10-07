@@ -555,6 +555,32 @@ td.code{font-family:ui-monospace,Consolas,monospace;font-size:12px}
 .lsec-linked .ldot{background:var(--ok)}
 .lsec-unlinked .ldot{background:var(--warn)}
 .lsec .grid > .faint{padding:10px 0}
+
+/* ── 五档分组选项卡（10-07 第二轮：全部/已关联/未关联/待确认关联/新产品确认）──
+   用选项卡而不是上下分段：五个集合**互相重叠**（待确认、新产品都是「未关联」
+   的子集），分段必须两两互斥做不到；而分段还会把照片区竖向撑开。 */
+.ptabs{display:flex;gap:2px;flex-wrap:wrap;margin-top:8px;
+  border-bottom:1px solid var(--line);padding-bottom:0}
+.ptabs button{border:0;background:none;cursor:pointer;font-size:13px;
+  color:var(--muted);padding:7px 12px;border-bottom:2px solid transparent;
+  margin-bottom:-1px;display:inline-flex;align-items:center;gap:5px}
+.ptabs button:hover{color:var(--text)}
+.ptabs button.on{color:var(--brand-ink);border-bottom-color:var(--brand);
+  font-weight:600}
+/* 徽章数字：0 也要看得见（「这一档确实没有」与「还没查完」要分得开） */
+.ptabs button .n{font-size:11px;background:var(--line-2);color:var(--muted);
+  border-radius:9px;padding:1px 7px;font-weight:600}
+.ptabs button.on .n{background:var(--brand-soft);color:var(--brand-ink)}
+.ptabs button .n[data-zero="1"]{background:transparent;color:var(--faint);
+  border:1px dashed var(--line)}
+
+/* 照片卡上的分组角标：「待确认」「新产品」——在「全部」档里也要一眼看到，
+   不必先切到那一档才发现。放**右上角**：分类角标 .badge 在左上，两个叠一起
+   就都看不清了。 */
+.fbadge{position:absolute;right:6px;top:6px;font-size:10px;font-weight:700;
+  padding:1px 6px;border-radius:4px;pointer-events:none;z-index:2}
+.fbadge.cand{background:var(--warn);color:#fff}
+.fbadge.newp{background:var(--brand);color:#fff}
 .gcard .gshots .shot .meta{display:none}
 
 /* ── 产品库右栏：可能关联的图片候选列表 ── */

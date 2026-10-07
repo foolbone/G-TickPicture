@@ -92,6 +92,19 @@ Flutter `D:\dev\flutter`；SDK `D:\dev\Android\SDK`；JDK21=AS jbr；doctor 全�
 - 🔴 **grid 容器里塞「分组段」必须先摘掉容器的 grid**：`.lsec` 会变成 grid item，
   每段只占一列宽 → 组头被压成竖排。照片页用 `_applyViewClass` 控制，向导③用
   `box.classList.remove/add('grid')`。断言用「段宽/容器宽 > 0.9 + 组头高 10~40px」。
+- 🔴 **照片分组一律用选项卡（`photos.js` 的 `loadPhotoTabs`），不用上下分段**：
+  五档（全部/已关联/未关联/待确认关联/新产品确认）**互相重叠**（后两档是「未关联」的子集），
+  分段要求两两互斥做不到，且会把照片区竖向撑开。两处共用同一份实现，别各写一套。
+- 🔴 **「待确认关联 / 新产品确认」必须复用既有口径**：`cand_photo_ids` 直接取
+  `cand_code_map()` 的键值、`newprod_photo_map` 直接取 `discovered_products()` 的
+  photo_ids —— **重写一遍 OCR/模糊匹配必然与既有页面漂移**。
+- 🔴 **计数徽章与列表条数必须共用 `store.photo_where_sql()`**：各写一份 WHERE，
+  加一个筛选条件就漂一位（铁律 23）。拼 SQL 时两个高频坑：
+  ① 无筛选条件时 frag 为空，直接接 `' AND ...'` 会 `near "AND"` 语法错，要补 `WHERE`；
+  ② `base = 'FROM photos p' + join + where`，**漏 join 会 `no such column: b.container_id`**。
+- 🔴 **慢聚合绝不挂列表主查询**：角标要全库模糊匹配（2738 张冷缓存 6.6s / 热 0.3s），
+  做成 `/api/photos?mark=1` 会把首屏从 0.3s 拖成 6.6s。做成**独立端点**
+  `/api/photo-flags?ids=`，前端渲染后异步补 —— 角标没到就不显示，别画成 0。
 - 报告分页：每页 6 张（2 列×3 行）**显式切表 + 分页符**，不让 Word 自己流长表（它按行高硬断，每页 4~7 张浮动）；
   章节另起一页。`report_gen.page_budget_ok()` 是护栏（标题 0.40 + 3×2.97 ≤ 版心 9.69）——
   装不下会**静默**变成 4 张/页。改格高/页边距/每页张数前先跑它。测试见 `tests/report_paging.py`（探针法验证过会红）。

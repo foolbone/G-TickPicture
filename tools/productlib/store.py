@@ -1949,9 +1949,13 @@ def discovered_products(con, ocr_min_conf=0.85, min_conf=0.60, max_photos=12, ba
             d['raw'] = raw
 
     # A. 多模态读码
+    # ⚠️ `is_dup=0` 是 10-07 补的：重复件（同一批里字节相同的多张）不该出现在
+    #    新产品候选里 —— 确认一次就够，而且候选卡上摆三张一样的缩略图纯属噪声。
+    #    与 _cand_filter_sql 的重复件口径一致，两档分组才互不打架。
     sql_a = ("SELECT id,photo_kind,kind_conf,vision_codes FROM photos"
              " WHERE vision_codes IS NOT NULL"
              " AND vision_codes NOT IN ('', '[]')"
+             " AND is_dup=0"
              " AND id NOT IN (SELECT photo_id FROM links)")
     args_a = []
     if batch_id:
@@ -1981,7 +1985,8 @@ def discovered_products(con, ocr_min_conf=0.85, min_conf=0.60, max_photos=12, ba
     # B. 高置信 OCR token
     sql_b = ('SELECT p.id pid, p.photo_kind, t.raw_text, t.confidence'
              ' FROM ocr_tokens t JOIN photos p ON p.id = t.photo_id'
-             ' WHERE p.id NOT IN (SELECT photo_id FROM links)')
+             ' WHERE p.id NOT IN (SELECT photo_id FROM links)'
+             ' AND p.is_dup=0')
     args_b = []
     if batch_id:
         sql_b += " AND p.batch_id=?"
@@ -2461,6 +2466,213 @@ def confirm_merge(con, code_norm, photo_ids, by='user'):
              evidence='合并建议人工确认', created_by=by)
         n += 1
     return {'code_norm': code_norm, 'linked': n}
+
+
+# ═══════════════════════════════════════════════════════════════════
+# 照片的「待确认关联 / 新产品确认」两个集合（2026-10-07 老板需求）
+#
+# 目标：照片页与向导③要能按「待确认关联」「新产品确认」分组看照片。
+#
+# 🔴 **口径必须与既有页面同源，绝不另写一套判定**（铁律 23：数字对不上
+#    比没有数字更伤信任）：
+#   · 待确认关联 = cand_code_map() 里出现过的照片 —— 与标准产品库列表的
+#     「N 待关」角标、产品详情的「可能关联的图片」**同一份** map
+#     （含人工标记「无关联」的排除，所以标过就不在这组里，与角标同步降）。
+#   · 新产品确认 = discovered_products() 里 photo_ids 的并集 —— 与
+#     「新产品确认」页候选卡**同一份**取数（含忽略名单与置信度门槛）。
+#
+# 两者都**只含未关联照片**（cand_code_map 与 discovered_products 都排除了
+# 已关联的），所以它们是「未关联」的子集，一个选项卡可以同时属于多组。
+# ═══════════════════════════════════════════════════════════════════
+
+_NP_CACHE = {'stamp': None, 'map': None, 'ts': 0.0}
+
+
+def _np_stamp(con):
+    """新产品候选集合的库内容戳。
+
+    ⚠️ 必须算上 `discover_ignore` 的行数：忽略一个候选编码只是从
+    discover_ignore 插一行，不动 photos / ocr_tokens / products ——
+    不计入戳的话，忽略后 60 秒内这里还会把它的照片算进「新产品确认」，
+    老板点了忽略却没反应（与 cand_reject 同源，10-05 踩过）。
+    """
+    return (con.execute('SELECT COUNT(*) FROM discover_ignore').fetchone()[0],
+            con.execute('SELECT COUNT(*) FROM products').fetchone()[0],
+            con.execute('SELECT COUNT(*) FROM links').fetchone()[0],
+            con.execute('SELECT COUNT(*) FROM photos').fetchone()[0],
+            con.execute('SELECT COUNT(*) FROM ocr_tokens').fetchone()[0])
+
+
+def newprod_photo_map(con, force=False):
+    """{photo_id: [候选新产品编码, ...]} —— 「新产品确认」照片分组的数据源。
+
+    取数**直接调 discovered_products()**，不重写一遍 OCR/多模态聚合 ——
+    那个函数已经处理了：排除 products 已有编码、排除装箱单/场景照、
+    置信度门槛（多模态与 OCR 两档）、discover_ignore 忽略名单。
+    重写一遍必然与「新产品确认」页漂移（候选卡没了、照片还挂着）。
+    """
+    import time as _t
+    stamp = _np_stamp(con)
+    now = _t.time()
+    if (not force and _NP_CACHE['map'] is not None
+            and _NP_CACHE['stamp'] == stamp
+            and (now - _NP_CACHE['ts']) < _CAND_TTL_SEC):
+        return _NP_CACHE['map']
+
+    out = {}
+    for it in discovered_products(con):
+        for pid in (it.get('photo_ids') or []):
+            out.setdefault(pid, [])
+            if it['code'] not in out[pid]:
+                out[pid].append(it['code'])
+    _NP_CACHE.update(stamp=stamp, map=out, ts=now)
+    return out
+
+
+def photo_where_sql(state='', kind='', batch='', usage='', unlinked=0,
+                     linked=0, q='', container_id=''):
+    """照片筛选的 WHERE 片段 —— **列表与分组计数共用这一份**。
+
+    🔴 为什么要抽出来（铁律 23 的具体形态）：选项卡徽章上的「共 N 张」和
+    列表里实际渲染的条数如果各写一份 WHERE，加一个筛选条件就必然漂一位 ——
+    而用户看到「未关联 128」下面只有 120 张，第一反应是数据丢了。
+
+    返回 (join_frag, where_frag, args)，拼在 `FROM photos p` 之后。
+    """
+    join = ''
+    frag = ''
+    args = []
+
+    def add(s, a=()):
+        nonlocal frag
+        frag += (' AND ' if frag else ' WHERE ') + s
+        args.extend(a)
+
+    if container_id:
+        join = ' JOIN batches b ON b.id=p.batch_id'
+        add('b.container_id=?', [container_id])
+    if state:
+        add('p.govern_state=?', [state])
+    if kind:
+        add('p.photo_kind=?', [kind])
+    if batch:
+        add('p.batch_id=?', [batch])
+    if usage:
+        if usage == '_unset':
+            add('p.photo_usage IS NULL')
+        else:
+            add('p.photo_usage=?', [usage])
+    if unlinked:
+        add('p.id NOT IN (SELECT photo_id FROM links) AND p.is_dup=0')
+    if linked:
+        add('p.id IN (SELECT photo_id FROM links)')
+    if q:
+        # 复用 store._q_filter —— 与分组视图同一套口径，
+        # 否则「切到分组视图后搜索结果不一样」这种 bug 必然发生。
+        f2, a2 = _q_filter(q)
+        s2 = f2.strip()
+        if s2.upper().startswith('WHERE'):
+            s2 = s2[5:].strip()
+        if s2.startswith('1=1'):
+            s2 = s2[3:].lstrip(' AND ').strip()
+        if s2:
+            add(s2, a2)
+    return join, frag, args
+
+
+def photo_flag_counts(con, container_id='', batch_id=''):
+    """五档分组计数（全部 / 已关联 / 未关联 / 待确认关联 / 新产品确认）。
+
+    [container_id/batch_id] 给了就只数该范围（向导③按柜、照片页按筛选）。
+
+    ⚠️ 「未关联」沿用既有口径（`NOT IN links AND is_dup=0`），所以
+    「待确认 + 新产品」之和 ≤ 未关联 —— 差值是重复照片与场景照。
+    计数与 /api/photos 的筛选**同一个 WHERE 拼装函数**（photo_where_sql），
+    否则徽章数字与列表条数会漂。
+    """
+    join, where, args = photo_where_sql(batch=batch_id,
+                                        container_id=container_id)
+    # ⚠️ join 必须拼进来：container_id 筛在 b.container_id 上，
+    #    漏了 join 就是「no such column: b.container_id」。
+    base = 'FROM photos p' + join + where
+
+    def one(extra, ea=()):
+        # 没有筛选条件时 base 后面直接接 ' AND ...' 会语法错 —— 补一个 WHERE。
+        tail = (' WHERE ' + extra[5:]) if (extra.startswith(' AND ') and not where) \
+            else extra
+        return con.execute('SELECT COUNT(*) ' + base + tail,
+                           list(args) + list(ea)).fetchone()[0]
+
+    all_n = one('')
+    linked = one(' AND p.id IN (SELECT photo_id FROM links)')
+    unlinked = one(' AND p.id NOT IN (SELECT photo_id FROM links) AND p.is_dup=0')
+
+    # 两个「待办」集合是 Python 算的（模糊匹配 / OCR 聚合），落到 SQL 只能
+    # 把 id 集合灌进 IN。单次几百个参数可接受；>999 就分批用 OR 串。
+    scope_pids = None
+    if container_id or batch_id:
+        # 一次性取范围内的 id 集合，再和两个待办集合取交集 ——
+        # ⚠️ 不能只靠外层 SQL 的 WHERE：cand/newprod 的 id 列表是 Python 算的，
+        #    不在这里收窄的话，按柜/按批次筛选后徽章仍会显示全库的数
+        #    （「向导③只看本柜」却挂着别的柜的待确认数 = 数字撒谎）。
+        if container_id:
+            sql = ('SELECT p.id FROM photos p JOIN batches b ON b.id=p.batch_id'
+                   ' WHERE b.container_id=?')
+            par = [container_id]
+            if batch_id:
+                sql += ' AND p.batch_id=?'
+                par.append(batch_id)
+        else:
+            sql = 'SELECT id FROM photos WHERE batch_id=?'
+            par = [batch_id]
+        scope_pids = {r[0] for r in con.execute(sql, par)}
+
+    def _count_in(ids):
+        ids = [i for i in ids if scope_pids is None or i in scope_pids]
+        if not ids:
+            return 0, []
+        parts, ea = [], []
+        for i in range(0, len(ids), 400):
+            chunk = ids[i:i + 400]
+            parts.append('p.id IN (%s)' % ','.join('?' * len(chunk)))
+            ea.extend(chunk)
+        return one(' AND (%s)' % ' OR '.join(parts), ea), ids
+
+    cand_n, cand_ids = _count_in(sorted(cand_photo_ids(con)))
+    np_n, np_ids = _count_in(sorted(newprod_photo_map(con)))
+    return {'all': all_n, 'linked': linked, 'unlinked': unlinked,
+            'cand': cand_n, 'newprod': np_n,
+            'cand_ids': cand_ids, 'newprod_ids': np_ids}
+
+
+def cand_photo_ids(con):
+    """待确认关联照片的 id 集合 = cand_code_map() 里所有 photo_id。
+
+    ⛔ 直接取 map 的键值并集，**不重算** —— 标准产品库列表的「N 待关」
+    角标吃的也是它，两处必须一致。
+    """
+    out = set()
+    for _cn, hits in (cand_code_map(con) or {}).items():
+        out.update(hits.keys())
+    return out
+
+
+def photo_flag_map(con, ids=None):
+    """{photo_id: ['cand'|'newprod', ...]} —— 只算给定照片（不传=全量）。"""
+    ids = list(ids) if ids is not None else None
+    cand = cand_photo_ids(con)
+    np_map = newprod_photo_map(con)
+    pool = ids if ids is not None else sorted(set(cand) | set(np_map))
+    out = {}
+    for pid in pool:
+        tags = []
+        if pid in cand:
+            tags.append('cand')
+        if pid in np_map:
+            tags.append('newprod')
+        if tags:
+            out[pid] = tags
+    return out
 
 
 # ═══════════════════════════════════════════════════════════════════

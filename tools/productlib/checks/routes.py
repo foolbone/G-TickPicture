@@ -87,6 +87,8 @@ ADDED = {
     ('GET', '/api/checklist-batches'): 'report.js（按柜号加载清单）',
     ('GET', '/api/batches/{bid}/products'): 'report.js',
     ('GET', '/api/photos/groups'): 'photos.js（分组聚类视图）',
+    ('GET', '/api/photos/linkstate'): 'photos.js / wizard.js（五档分组计数，选项卡徽章）',
+    ('GET', '/api/photo-flags'): 'photos.js / wizard.js（卡片「待确认 / 新产品」角标，异步补）',
     ('POST', '/api/photos/regroup'): 'photos.js（按时序重算分组）',
     ('POST', '/api/photos/import-auto'): 'photos.js（自动识别格式导入）',
     ('POST', '/api/photos/import-standard'): 'photos.js（标准格式导入）',

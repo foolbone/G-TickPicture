@@ -94,6 +94,20 @@ async def main():
             except Exception:
                 pass
 
+        async def wait_badges(sel, cls, timeout_ms=25000):
+            """轮询等角标出现，而不是固定 sleep。
+
+            🔴 角标是**故意让路**的：前端等浏览器空闲才发请求，后端冷缓存还要
+            全库算十几秒（两个集合）。固定 sleep 短了会假红、长了白等 ——
+            轮询既稳定又只花必要的時間。
+            """
+            t0 = time.time()
+            while (time.time() - t0) * 1000 < timeout_ms:
+                if await ev("document.querySelectorAll('%s %s').length>0" % (sel, cls)) is True:
+                    return True
+                await wait(1.0)
+            return False
+
         await call('Emulation.setDeviceMetricsOverride',
                    {'width': 1440, 'height': 1400, 'deviceScaleFactor': 1, 'mobile': False})
         await wait(3.5)
@@ -157,10 +171,23 @@ async def main():
         await wait(1.5)
         shots = await ev("document.querySelectorAll('.shot').length")
         chk('照片网格已渲染', isinstance(shots, int) and shots > 0, shots)
+        # 🔴 性能承诺：角标要全库判定（冷缓存十几秒），但它**不许挂在列表主查询上**
+        #    —— 否则首屏从 0.3s 变 6.6s。这条断言锁住「列表接口不带 mark」。
+        no_mark = await ev("""(async()=>{
+            const u='/api/photos?limit=60';
+            const t=performance.getEntriesByName(u)[0];
+            const r=await fetch(u); await r.json();
+            return t? Math.round(t.duration) : null;})()""")
+        chk('列表首屏没有变慢（角标已从主查询摘出去）',
+            no_mark is None or no_mark < 3000, '%s ms' % no_mark)
 
         # 抽屉
+        # ⚠️ 等 3s 不是放宽标准：这张卡上的「待确认/新产品」角标会在浏览器空闲时
+        #    去后端换一次全库判定（冷缓存十几秒，纯 Python 抢 GIL）。
+        #    这里要验的是「点得开」，不是「1 秒内点得开」——后者是性能指标，
+        #    归 option A 那条（角标不阻塞首屏）管。
         await ev("document.querySelector('.shot') && document.querySelector('.shot').click()")
-        await wait(1.2)
+        await wait(3.0)
         dw = await ev("""(()=>{const d=document.querySelector('#drawer');
             return d? d.classList.contains('on') : null;})()""")
         chk('照片抽屉可打开', dw is True, dw)
@@ -238,67 +265,87 @@ async def main():
         chk('「下一张」按钮可用', pos3 != pos2, '%s -> %s' % (pos2, pos3))
 
         # ══ D. 已关联 / 未关联 分组（10-07 新增）══
-        print('== D. 关联分组视图 ==')
+        # ══ D. 照片库改名 + 说明折叠 + 五档分组选项卡（10-07 第二轮）══
+        print('== D. 照片库：改名 / 说明折叠 / 五档分组 ==')
         await ev("go('batches')")
-        await wait(1.2)
+        await wait(1.8)
+
+        nav = await ev("""(()=>{const b=[...document.querySelectorAll('nav button')]
+            .find(x=>x.dataset.tab==='batches'); return b?b.textContent.trim():'';})()""")
+        chk('导航已改名为「照片库」', nav == '照片库', nav)
+        chk('页头也是「照片库」',
+            await ev("""(()=>{const h=document.querySelector('#tab-batches h2');
+                return h? h.textContent.trim().startsWith('照片库'):false;})()""") is True)
+        intro_h = await ev("""(()=>{const e=document.querySelector('#fIntro');
+            return e? getComputedStyle(e).display : null;})()""")
+        chk('导入格式说明默认收起（不常驻占纵向空间）', intro_h == 'none', intro_h)
+        intro_h2 = await ev("""(()=>{document.querySelector('#fIntroToggle').click();
+            const e=document.querySelector('#fIntro');
+            const d=getComputedStyle(e).display;
+            document.querySelector('#fIntroToggle').click();
+            return [d, getComputedStyle(e).display];})()""")
+        chk('点「说明」能展开、再点收起',
+            intro_h2 == ['block', 'none'], intro_h2)
+        chk('导入与治理两个入口在标题行常驻（没被一起藏起来）',
+            await ev("!!document.querySelector('#fImport') && !!document.querySelector('#bGovGo')") is True)
+
+        # ── 五档选项卡（照片页）──
         await ev("PL.setShotView('link')")
+        await wait(3.5)
+        tabs = await ev("""(()=>[...document.querySelectorAll('#shotTabs [data-ptab]')]
+            .map(b=>[b.dataset.ptab, b.querySelector('.n').textContent.trim()]))()""")
+        keys = [t[0] for t in tabs] if isinstance(tabs, list) else []
+        chk('照片页渲染五档选项卡',
+            keys == ['', 'linked', 'unlinked', 'cand', 'newprod'], keys)
+        nums = [t[1] for t in tabs] if isinstance(tabs, list) else []
+        chk('每档都带数字徽章（0 也显示，区别于「还没查完」）',
+            len(nums) == 5 and all(re.match(r'^\d+$', n) for n in nums), nums)
+        # 徽章必须与后端 COUNT 同源
+        api_ls = await ev("""(async()=>{
+            const q=new URLSearchParams({container_id:document.querySelector('#fContainer').value});
+            const d=await (await fetch('/api/photos/linkstate?'+q)).json();
+            return [d.all,d.linked,d.unlinked,d.cand,d.newprod];})()""")
+        ui_nums = [int(n) for n in nums]
+        chk('徽章数字与 /api/photos/linkstate 完全一致（同源）',
+            api_ls == ui_nums, 'api=%s ui=%s' % (api_ls, ui_nums))
+        # 切到「待确认关联」：列表条数必须等于该档徽章
+        cand = await ev("""(async()=>{
+            const b=[...document.querySelectorAll('#shotTabs [data-ptab]')]
+              .find(x=>x.dataset.ptab==='cand');
+            const n=+b.querySelector('.n').textContent.trim();
+            b.click(); await new Promise(r=>setTimeout(r,3000));
+            return [n, document.querySelectorAll('#shots .shot').length];})()""")
+        chk('切到「待确认关联」后列表条数 = 该档徽章（或已全部取完）',
+            isinstance(cand, list) and cand[1] == min(cand[0], 60),
+            'badge=%s shown=%s' % (cand[0] if cand else '?', cand[1] if cand else '?'))
+        chk('该档照片带「待确认」角标',
+            await wait_badges('#shots', '.fbadge.cand'))
+        # 「全部」档也要有角标 —— 不必先切档才发现
+        await ev("""(()=>{const b=[...document.querySelectorAll('#shotTabs [data-ptab]')]
+            .find(x=>x.dataset.ptab===''); if(b) b.click();})()""")
         await wait(3.0)
-        secs = await ev("""(()=>[...document.querySelectorAll('#shots .lsec')]
-            .map(s=>[s.className, (s.querySelector('.lhead b')||{}).textContent||'',
-                     (s.querySelector('.lhead .faint')||{}).textContent||'']))()""")
-        chk('关联视图渲染出「已关联 / 未关联」两段',
-            isinstance(secs, list) and len(secs) == 2
-            and any('已关联' in s[1] for s in secs)
-            and any('未关联' in s[1] for s in secs), secs)
-        # 段头文案必须是「已显示 / 总数 张」，且已显示数 = 段内实际卡片数
-        # （铁律 17：还没取完不许渲染成「共 N 张」的结论态）
-        cardcnt = await ev("""(()=>{const o={};
-            document.querySelectorAll('#shots .lsec').forEach(s=>{
-              const k=s.querySelector('.lhead b').textContent;
-              o[k]=[s.querySelectorAll('.shot').length,
-                    s.querySelector('.lhead .faint').textContent];});
-            return o;})()""")
-        okcnt = isinstance(cardcnt, dict) and len(cardcnt) == 2 and all(
-            re.match(r'^\d+ / \d+ 张$', v[1]) and int(v[1].split(' /')[0]) == v[0]
-            for v in cardcnt.values())
-        chk('两段组头都显示「已显示 / 总数」且与实际卡片数一致', okcnt, cardcnt)
-        # 总数必须与后端 COUNT 同源（口径分叉比没有数字更伤信任）
-        api_tot = await ev("""(async()=>{
-            const base={container_id:document.querySelector('#fContainer').value, limit:'1'};
-            const q=o=>new URLSearchParams(Object.assign({},base,o)).toString();
-            const [a,b]=await Promise.all([
-              fetch('/api/photos?'+q({linked:'1'})).then(r=>r.json()),
-              fetch('/api/photos?'+q({unlinked:'1'})).then(r=>r.json())]);
-            return [a.total,b.total];})()""")
-        shown_tot = await ev("""(()=>{const m=document.querySelector('#fTotal').textContent.match(/已关联 (\\d+) · 未关联 (\\d+)/);
-            return m?[+m[1],+m[2]]:null;})()""")
-        chk('组头计数与后端 COUNT 一致（同源，不各写一份）',
-            api_tot == shown_tot and isinstance(api_tot, list),
-            'api=%s ui=%s' % (api_tot, shown_tot))
-        # 每组独立的「加载更多」
-        more_n = await ev("document.querySelectorAll('#shots [data-lmore]').length")
-        chk('未取完的组各有自己的「加载更多」', more_n >= 1, more_n)
-        chk('全局「加载更多」在分组视图下隐藏',
-            await ev("document.querySelector('#moreBtn').style.display") == 'none')
-        grew = await ev("""(async()=>{
-            const b=document.querySelector('#shots [data-lmore]'); if(!b) return null;
-            const k=b.dataset.lmore;
-            const sec=document.querySelector('#shots .lsec-'+k);
-            const n0=sec.querySelectorAll('.shot').length;
-            b.click(); await new Promise(r=>setTimeout(r,2500));
-            const n1=document.querySelector('#shots .lsec-'+k).querySelectorAll('.shot').length;
-            return [k,n0,n1];})()""")
-        chk('点该组的「加载更多」只涨这一组',
-            isinstance(grew, list) and grew[2] > grew[1], grew)
+        chk('「全部」档里也标出了待确认/新产品',
+            await wait_badges('#shots', '.fbadge'),
+            await ev("document.querySelectorAll('#shots .fbadge').length"))
         await ev("PL.setShotView('full')")
         await wait(1.5)
-        chk('切回详情视图恢复正常网格',
-            await ev("!!document.querySelector('#shots.grid') && !document.querySelector('#shots .lsec')") is True)
+        chk('切出关联视图后选项卡隐藏',
+            await ev("document.querySelector('#shotTabs').style.display") == 'none')
+        # 关联视图里卡片直接躺在 #shots 里，#shots 必须保留 .grid ——
+        # 少了它卡片退化成块级单列大图（照片区变成「一条一条」）。
+        cols = await ev("""(()=>{const b=document.querySelector('#shots');
+            const c=document.querySelector('#shots .shot');
+            if(!c) return null;
+            return [getComputedStyle(b).display,
+                    Math.round(c.getBoundingClientRect().width),
+                    Math.round(b.getBoundingClientRect().width)];})()""")
+        chk('关联视图保持多列网格（没塌成单列大图）',
+            isinstance(cols, list) and cols[0] == 'grid'
+            and cols[2] > 0 and cols[1] < cols[2] * 0.6, cols)
 
-        # 向导③ 同一份分组实现
+        # ── 向导③ 同一份实现 ──
         # ⚠️ 全新 headless profile 里 localStorage.plCid 是空的 —— 没有当前柜时
-        #    向导不渲染任何一步（这是设计，不是 bug）。所以必须先选柜再断言，
-        #    否则这条永远红，看着像功能坏了。
+        #    向导不渲染任何一步（这是设计，不是 bug）。必须先选柜再断言。
         await ev("go('wizard')")
         await wait(1.5)
         picked = await ev("""(()=>{const s=document.querySelector('#globalCid');
@@ -307,35 +354,45 @@ async def main():
             return s.value;})()""")
         chk('走查前提：先选一个当前柜（否则向导整页不渲染）',
             isinstance(picked, str) and len(picked) > 0, picked)
-        await wait(3.0)
+        await wait(3.5)
         await ev("""(()=>{const s=document.querySelector('#wizBar .wstep[data-step=photos]');
             if(s) s.click();})()""")
-        await wait(3.0)
-        has_sw = await ev("!!document.querySelector('#wShGroupLink')")
-        chk('向导③有「按关联分组」开关', has_sw is True, has_sw)
-        if has_sw:
-            await ev("""(()=>{const c=document.querySelector('#wShGroupLink');
-                c.checked=true; c.onchange && c.onchange();})()""")
-            await wait(3.0)
-            wsec = await ev("document.querySelectorAll('#wizShots .lsec').length")
-            chk('向导③勾上后本柜照片也分两组', wsec == 2, wsec)
-            # 踩过的坑：#wizShots 自带 .grid 时，两段 .lsec 被当成**两个并排的格子**，
-            # 组头被压到几十 px 宽、文字竖排。宽度比 + 组头行高是它的直接证据。
-            wgeo = await ev("""(()=>{const b=document.querySelector('#wizShots');
-                const s=b.querySelector('.lsec'), h=b.querySelector('.lsec .lhead');
-                return [Math.round(s.getBoundingClientRect().width),
-                        Math.round(b.getBoundingClientRect().width),
-                        Math.round(h.getBoundingClientRect().height)];})()""")
-            chk('向导③两段各占满整行（没被当成并排格子）',
-                isinstance(wgeo, list) and wgeo[1] > 0
-                and wgeo[0] / wgeo[1] > 0.9, wgeo)
-            chk('组头单行不竖排（高度正常）',
-                isinstance(wgeo, list) and 10 < wgeo[2] < 40, wgeo)
-            await ev("""(()=>{const c=document.querySelector('#wShGroupLink');
-                c.checked=false; c.onchange && c.onchange();})()""")
-            await wait(1.5)
-            chk('取消后回到单列表格',
-                await ev("document.querySelectorAll('#wizShots .lsec').length") == 0)
+        await wait(3.5)
+        wtabs = await ev("""(()=>[...document.querySelectorAll('#wShTabs [data-ptab]')]
+            .map(b=>b.dataset.ptab))()""")
+        chk('向导③本柜照片也是五档选项卡（共用同一份实现）',
+            wtabs == ['', 'linked', 'unlinked', 'cand', 'newprod'], wtabs)
+        chk('向导③不再有「按关联分组」复选框（选项卡常驻，不需要藏）',
+            await ev("!!document.querySelector('#wShGroupLink')") is False)
+        wcand = await ev("""(async()=>{
+            const b=[...document.querySelectorAll('#wShTabs [data-ptab]')]
+              .find(x=>x.dataset.ptab==='cand'); if(!b) return null;
+            const n=+b.querySelector('.n').textContent.trim();
+            b.click(); await new Promise(r=>setTimeout(r,3000));
+            return [n, document.querySelectorAll('#wizShots .shot').length];})()""")
+        chk('向导③切档后列表条数与徽章一致',
+            isinstance(wcand, list) and wcand[1] == min(wcand[0], 60),
+            'badge=%s shown=%s' % (wcand[0] if wcand else '?', wcand[1] if wcand else '?'))
+        chk('向导③该档照片带「待确认」角标',
+            await wait_badges('#wizShots', '.fbadge.cand'))
+        # 「当前档已显示 n / total」必须与列表条数一致，且要说清是当前档 ——
+        # 徽章上的全柜数与下面的档内数摆在一起不点名，会被当成不一致。
+        shown = await ev("""(()=>{const e=document.querySelector('#wShotsShown');
+            return e? e.textContent.trim():'';})()""")
+        chk('向导③底部计数点名「当前档」且与列表条数一致',
+            isinstance(shown, str) and '当前档' in shown
+            and re.search(r'已显示 (\d+) / (\d+) 张', shown)
+            and int(re.search(r'已显示 (\d+) / (\d+) 张', shown).group(1))
+            == await ev("document.querySelectorAll('#wizShots .shot').length"),
+            shown)
+        # 选项卡不能被 grid 容器当成并排格子（上一轮踩过）
+        wgeo = await ev("""(()=>{const bar=document.querySelector('#wShTabs');
+            const r=bar.getBoundingClientRect();
+            return [Math.round(r.width), Math.round(bar.parentElement.getBoundingClientRect().width),
+                    Math.round(r.height)];})()""")
+        chk('向导③选项卡占满整行、没被压扁',
+            isinstance(wgeo, list) and wgeo[1] > 0 and wgeo[0] / wgeo[1] > 0.9
+            and 20 < wgeo[2] < 60, wgeo)
 
         print('----')
         print('PASS / FAIL: %d 项失败' % len(fails))

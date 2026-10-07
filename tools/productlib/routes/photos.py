@@ -168,7 +168,8 @@ def api_upload(files: list[UploadFile] = File(...), name: str = Form(''),
 def api_photos(state: str = '', kind: str = '', unlinked: int = 0,
                linked: int = 0,
                batch: str = '', q: str = '', usage: str = '',
-               container_id: str = '', limit: int = 60, offset: int = 0):
+               container_id: str = '', limit: int = 60, offset: int = 0,
+               flag: str = '', mark: int = 0):
     """[linked] 1 = 只要已关联的（10-07 老板：照片要能按「已关联/未关联」分组看）。
 
     ⚠️ 与 `unlinked` 是**两把独立的筛子**，不是同一个开关的两态 —— 前端分组视图
@@ -180,50 +181,90 @@ def api_photos(state: str = '', kind: str = '', unlinked: int = 0,
     它就是一条有效关联，藏起来反而不该。副作用：两组之和 ≤ 该范围总数
     （差值就是被 unlinked 排除掉的重复照片），前端文案因此写
     「共 a+b 张（已关联 a · 未关联 b）」，不声称等于全部。
+
+    [flag]  分组档位（10-07 第二轮）：'' 全部 / linked / unlinked /
+            cand（待确认关联） / newprod（新产品确认）。前两档等价于
+            linked/unlinked 参数（保留参数是为了不破坏老调用方）。
+    [mark]  1 = 每张带上 in_cand / in_newprod 角标（列表页要画「待确认」
+            「新产品」小标签时用；默认关，因为要多算一次映射）。
     """
     c = con()
     try:
+        extra_ids = []
+        if flag == 'cand':
+            extra_ids = sorted(store.cand_photo_ids(c))
+            if not extra_ids:
+                return {'total': 0, 'items': [], 'flag': flag}
+        elif flag == 'newprod':
+            extra_ids = sorted(store.newprod_photo_map(c))
+            if not extra_ids:
+                return {'total': 0, 'items': [], 'flag': flag}
+        join, frag, args = store.photo_where_sql(
+            state=state, kind=kind, batch=batch, usage=usage,
+            unlinked=unlinked, linked=linked, q=q, container_id=container_id)
+        if flag in ('cand', 'newprod'):
+            # id 集合可能上千，IN 参数分批（SQLite 变量上限 999）——
+            # 用 OR 串起来而不是分批查询，避免「总数与列表条数不一致」。
+            parts = []
+            for i in range(0, len(extra_ids), 400):
+                chunk = extra_ids[i:i + 400]
+                parts.append('p.id IN (%s)' % ','.join('?' * len(chunk)))
+                args.extend(chunk)
+            # ⚠️ frag 为空时要补 WHERE —— 直接接 ' AND (...)' 会语法错。
+            frag += (' WHERE ' if not frag.strip() else ' AND ') + '(%s)' % ' OR '.join(parts)
         sql = ('SELECT p.*, (SELECT COUNT(*) FROM links l WHERE l.photo_id=p.id) AS nlink'
-               ' FROM photos p')
-        args = []
-        if container_id:
-            sql += ' JOIN batches b ON b.id=p.batch_id'
-        sql += ' WHERE 1=1'
-        if container_id:
-            sql += ' AND b.container_id=?'
-            args.append(container_id)
-        if state:
-            sql += ' AND p.govern_state=?'
-            args.append(state)
-        if kind:
-            sql += ' AND p.photo_kind=?'
-            args.append(kind)
-        if batch:
-            sql += ' AND p.batch_id=?'
-            args.append(batch)
-        if usage:
-            if usage == '_unset':
-                sql += ' AND p.photo_usage IS NULL'
-            else:
-                sql += ' AND p.photo_usage=?'
-                args.append(usage)
-        if unlinked:
-            sql += ' AND p.id NOT IN (SELECT photo_id FROM links) AND p.is_dup=0'
-        if linked:
-            sql += ' AND p.id IN (SELECT photo_id FROM links)'
-        if q:
-            # 复用 store._q_filter —— 与分组视图同一套口径，
-            # 否则「切到分组视图后搜索结果不一样」这种 bug 必然发生。
-            frag, qargs = store._q_filter(q)
-            sql += frag
-            args += qargs
+               ' FROM photos p' + join + frag)
         total = c.execute(
             'SELECT COUNT(*) FROM (%s)' % sql.replace('SELECT p.*,', 'SELECT p.id,', 1),
-            args).fetchone()[0]
+            list(args)).fetchone()[0]
         sql += ' ORDER BY p.taken_at LIMIT ? OFFSET ?'
-        args += [limit, offset]
-        rows = c.execute(sql, args).fetchall()
-        return {'total': total, 'items': [_photo_out(c, r) for r in rows]}
+        args2 = list(args) + [limit, offset]
+        rows = c.execute(sql, args2).fetchall()
+        items = [_photo_out(c, r) for r in rows]
+        if mark:
+            fm = store.photo_flag_map(c, [r['id'] for r in rows])
+            for it in items:
+                t = fm.get(it['id']) or []
+                it['in_cand'] = 'cand' in t
+                it['in_newprod'] = 'newprod' in t
+        return {'total': total, 'items': items, 'flag': flag}
+    finally:
+        c.close()
+
+
+@router.get('/api/photo-flags')
+def api_photo_flags(ids: str = ''):
+    """给一批照片打「待确认关联 / 新产品确认」角标（ids 逗号分隔）。
+
+    🔴 **独立端点，不做成 /api/photos 的 mark 参数** —— 这两个集合要全库
+    模糊匹配 + OCR 聚合，冷缓存实测 6.6 秒（2738 张照片），缓存命中 0.3 秒。
+    挂在列表主查询上会把照片页首屏从 0.3s 拖成 6.6s，而且用户是「先看到照片
+    再看到角标」更自然。所以：列表照常返回，前端渲染完再异步来补角标。
+    （角标没到之前就是不显示 —— 不显示 ≠ 「没有」，别画成 0。）
+
+    返回 {photo_id: ['cand'|'newprod', ...]}。
+    """
+    ids = [i for i in (ids or '').split(',') if i]
+    if not ids or len(ids) > 500:
+        return {}
+    c = con()
+    try:
+        return store.photo_flag_map(c, ids)
+    finally:
+        c.close()
+
+
+@router.get('/api/photos/linkstate')
+def api_photo_linkstate(container_id: str = '', batch: str = ''):
+    """五档分组计数（全部 / 已关联 / 未关联 / 待确认关联 / 新产品确认）。
+
+    选项卡徽章的数据源 —— 与 /api/photos 列表**共用 `_photo_where_sql`**，
+    徽章数字与列表条数不会漂（各写一份 WHERE 必然漂一位）。
+    """
+    c = con()
+    try:
+        return store.photo_flag_counts(c, container_id=container_id,
+                                       batch_id=batch)
     finally:
         c.close()
 

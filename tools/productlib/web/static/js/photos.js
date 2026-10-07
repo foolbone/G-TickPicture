@@ -8,10 +8,13 @@ import { loadStats } from './home.js';
 
 /* ── 照片 ── */
 /** 一张照片卡片。prevTaken 传入时多显示「与上一张间隔 +3s」——
- *  同组连拍最该看的就是这个数（0~2s = 真的连拍，2min = 中间停过）。 */
+ *  同组连拍最该看的就是这个数（0~2s = 真的连拍，2min = 中间停过）。
+ *  ⚠️ 「待确认 / 新产品」角标**不在这里拼** —— 那两个集合要全库模糊匹配，
+ *  冷缓存 6 秒级；由 applyFlagBadges() 在渲染后异步补，首屏不等它。 */
 function shotCard(p, showLink, stdSet, prevTaken){
   const kind = p.photo_kind || 'unknown';
   const st = p.govern_state==='done' ? 'ok' : (p.govern_state==='failed'?'err':'');
+  const flagHtml = '';
   let codes = [];
   try { codes = (p.vision_codes && p.vision_codes!=='[]') ? JSON.parse(p.vision_codes||'[]') : []; } catch(e){}
   const codeLine = codes.length
@@ -28,6 +31,7 @@ function shotCard(p, showLink, stdSet, prevTaken){
     '<img loading="lazy" src="'+p.thumb+'" alt="">'+
     kindBadge(kind)+
     (stdSet && stdSet.has(p.id) ? '<span class="badge stdb" title="已用此图制作标准图，导出时优先">标</span>':'')+
+    flagHtml+
     (codeLine || '')+
     // 紧凑模式下 hover 才浮出：文件名 / 时间 / 大小
     '<div class="hinfo"><b>'+esc(p.file)+'</b><i>'+metaLine+'</i></div>'+
@@ -39,6 +43,54 @@ function bindShots(sel){
   // 抽屉左右切换要依据「当前网格的顺序」—— 记下序列，切换时不重新请求整个列表
   setDrawerList(cards.map(c=>c.dataset.id));
   cards.forEach(card=>card.onclick=()=>openDrawer(card.dataset.id));
+}
+
+/* ── 「待确认 / 新产品」角标：渲染后异步补 ──────────────────────
+   🔴 为什么单独一次请求而不是 /api/photos?mark=1：
+   那两个集合要全库模糊匹配 + OCR 聚合，实测冷缓存 **6.6 秒**（2738 张照片），
+   挂在列表主查询上会把照片页首屏从 0.3s 拖成 6.6s —— 而且「先看到照片、
+   再看到角标」本来就比等 6 秒更合理。角标没到之前**不显示**（不是显示 0）。
+   第二次起后端缓存命中（60s TTL），实测 0.3s。 */
+const FLAG_TIP = {
+  cand: '读出了像产品库里某个编码，但还没关联 —— 需要你判断要不要关联',
+  newprod: '读出的编码产品库里没有 —— 需要你确认是不是新产品并入库',
+};
+let _flagTimer = null;
+function _flagIdle(fn){
+  // 让路给首屏与用户交互：角标那两个集合冷缓存要全库扫十几秒（纯 Python，
+  // 抢 GIL），跟用户点击抢同一个进程会让「点开一张照片」明显变慢。
+  // 所以等浏览器空闲再发；第一次没算完不显示，2 秒后再补一次。
+  if(typeof requestIdleCallback === 'function') requestIdleCallback(fn, {timeout:2500});
+  else setTimeout(fn, 1200);
+}
+export async function applyFlagBadges(sel){
+  const box = $(sel);
+  if(!box) return;
+  _flagIdle(async ()=>{
+    // ⚠️ 用 box.querySelectorAll 而不是 $$：core.js 的 $$ 只收选择器、不收 root，
+    //    全局查会在「分组」视图里把组内展开的照片也算进来（角标贴错卡片）。
+    const cards = Array.from(box.querySelectorAll('.shot'));
+    const ids = cards.map(c=>c.dataset.id).filter(Boolean);
+    if(!ids.length) return;
+    let d;
+    try{ d = await api('/api/photo-flags?ids=' + ids.join(',')); }
+    catch(e){ return; }               // 角标失败就不画，绝不影响照片本身
+    const tags = Object.entries(d || {});
+    if(!tags.length){
+      // 冷缓存下后端还在算 → 稍后再试一次；两次都没拿到就放弃（不显示 ≠ 没有）
+      clearTimeout(_flagTimer);
+      _flagTimer = setTimeout(()=>applyFlagBadges(sel), 2500);
+      return;
+    }
+    for(const [pid, tl] of tags){
+      const card = cards.find(c=>c.dataset.id === pid);
+      if(!card || card.querySelector('.fbadge')) continue;
+      const html = (tl || []).filter(t=>FLAG_TIP[t])
+        .map(t=>'<span class="fbadge '+(t==='cand'?'cand':'newp')+'" title="'
+                + esc(FLAG_TIP[t]) + '">' + (t==='cand'?'待确认':'新产品') + '</span>').join('');
+      if(html) card.insertAdjacentHTML('beforeend', html);
+    }
+  });
 }
 $('#mask .close').onclick = ()=>{ $('#mask').classList.remove('on'); resetViewer(); };
 $('#mask').onclick = e=>{ if(e.target.id==='mask'){ $('#mask').classList.remove('on'); resetViewer(); } };
@@ -89,6 +141,7 @@ async function loadShots(reset){
   $('#shotsEmpty').style.display = d.total? 'none':'block';
   $('#moreBtn').style.display = (fOffset+60 < d.total)? 'block':'none';
   bindShots('#shots');
+  applyFlagBadges('#shots');
 }
 
 /* ── 分组视图：同货品连拍聚成一组卡片，点开看整组 ── */
@@ -150,87 +203,123 @@ async function loadGroups(reset){
   bindShots('#shots');
 }
 
-/* ── 已关联 / 未关联 分组视图（10-07 老板：本柜照片按关联状态分组看）──
-   ⚠️ 两组**各发一次请求、各自独立分页** —— 不能「取一页再在内存里分」：
-   一屏 60 张可能全是已关联，未关联组就被渲染成 0 张，看着像「没有未关联的」，
-   其实是没取到（铁律 17：「还没查完」≠「没问题」，这里就是它的具体形态）。
-   两组各自带 `x / 总数 张`，总数取自后端 COUNT，不是已取到的条数。 */
+/* ── 五档分组选项卡（10-07 老板第二轮：待确认关联 / 新产品确认 也要能分组看）──
+   五档：全部 / 已关联 / 未关联 / 待确认关联 / 新产品确认。
+
+   为什么改成选项卡而不是上下两段：
+     ① 五个集合**互相重叠**（待确认、新产品都是「未关联」的子集，一张照片
+        可以同时属于三档），上下分段必须两两互斥 —— 做不到就只能重复渲染照片；
+     ② 分段会把照片区竖向撑开，而照片区正是要留大的那块（第一轮反馈）。
+
+   ⚠️ 每档的徽章数字取自后端 COUNT（/api/photos/linkstate），**不是已取到的条数** ——
+   「还没查完」不许渲染成「共 N 张」的结论态（铁律 17）。
+   ⚠️ 「待确认关联」「新产品确认」都是**未关联**的子集，所以它们的和 ≤ 未关联，
+   加起来不等于「全部」是正常的（差值是重复照片、场景照、以及没读出码的照片）。 */
+export const PHOTO_TABS = [
+  {key: '',        label: '全部'},
+  {key: 'linked',  label: '已关联'},
+  {key: 'unlinked',label: '未关联',
+   hint: '还没关联到任何产品，且不是重复照片'},
+  {key: 'cand',    label: '待确认关联',
+   hint: '照片里读出了像产品库里某个编码，但还没关联 —— 需要你判断要不要关联'},
+  {key: 'newprod', label: '新产品确认',
+   hint: '照片里读出的编码产品库里根本没有 —— 需要你确认是不是新产品并入库'},
+];
 const LK_PAGE = 60;
-export function lkInit(){
-  return {linked:{off:0, html:'', n:0, total:0},
-          unlinked:{off:0, html:'', n:0, total:0}};
+export function tabsInit(){
+  return {tab: '', off: 0, html: '', n: 0, total: 0, counts: null};
 }
-function linkSecHtml(st, kind, label){
-  const g = st[kind];
-  return '<div class="lsec lsec-'+kind+'">'+
-    '<div class="lhead"><span class="ldot"></span><b>'+label+'</b>'+
-      '<span class="faint">'+g.n+' / '+g.total+' 张</span>'+
-      (g.n < g.total
-        ? '<button class="btn ghost sm" data-lmore="'+kind+'">加载更多</button>' : '')+
-    '</div>'+
-    '<div class="grid">'+
-      (g.html || '<span class="faint">这一组没有符合条件的照片</span>')+
-    '</div></div>';
+function tabBarHtml(active, counts){
+  return PHOTO_TABS.map(t=>{
+    const k = t.key || 'all';
+    const n = counts ? counts[k] : null;
+    return '<button data-ptab="'+t.key+'" title="'+esc(t.hint || (t.label+'（本筛选范围内）'))+'"'+
+      (t.key===active?' class="on"':'')+'>'+esc(t.label)+
+      (n == null ? '<span class="n" data-zero="1">—</span>'
+                 : ' <span class="n"'+(n?'':' data-zero="1"')+'>'+n+'</span>')+
+      '</button>';
+  }).join('');
 }
 
-/** 通用：把「已关联 / 未关联」两组渲染进 boxSel。
- *  [st]      调用方持有的状态对象（换柜/改筛选时传 reset=true 重建）
- *  [baseQs]  公共筛选（不含 linked/unlinked —— 那两个由本函数按组给）
- *  [onInfo]  拿到 (已关联总数, 未关联总数) 后回调，调用方自己更新计数文案
- * 照片页与向导③共用这一份实现，避免两处各写一套分页口径。 */
-export async function loadLinkGroups(boxSel, baseQs, st, reset, onInfo){
-  const box = $(boxSel);
+/** 五档选项卡通用实现（照片页与向导③共用一份）。
+ *  [o] {bar:选项卡容器选择器, box:照片网格选择器, more:加载更多按钮选择器,
+ *       st:状态对象, baseQs:公共筛选, reset:是否重建, onCounts:计数回调}
+ *  换柜 / 改筛选 → reset:true（徽章与列表一起重算，不留旧数字）。 */
+export async function loadPhotoTabs(o){
+  const box = $(o.box);
   if(!box) return;
-  if(reset || !st.linked){
-    st.linked = {off:0, html:'', n:0, total:0};
-    st.unlinked = {off:0, html:'', n:0, total:0};
+  const st = o.st;
+  // 首次调用或 reset（换柜 / 改筛选）→ 清空重建；「加载更多」reset=false → 追加。
+  // ⚠️ 这两条路必须分开：混了会把已取到的内容清掉（看着像「加载更多没用」）。
+  if(o.reset || st._inited !== true){
+    st.off = 0; st.html = ''; st.n = 0; st.total = 0; st._inited = true;
   }
-  if(reset) box.innerHTML = '<span class="faint">读取中…</span>';
-  const qs = (kind, flag) => new URLSearchParams(Object.assign({}, baseQs,
-    flag, {limit:LK_PAGE, offset:st[kind].off}));
-  let a, b;
+  // ① 徽章：先拿计数（失败时显示「—」而不是 0 —— 0 会被读成「一张都没有」）
   try{
-    [a, b] = await Promise.all([
-      api('/api/photos?'+qs('linked', {linked:1})),
-      api('/api/photos?'+qs('unlinked', {unlinked:1})),
-    ]);
-  }catch(e){
-    box.innerHTML = '<span class="faint">读取失败：'+esc(e.message)+'</span>';
-    return;
-  }
-  for(const pair of [['linked', a], ['unlinked', b]]){
-    const g = st[pair[0]], items = pair[1].items || [];
-    g.total = pair[1].total || 0;
-    g.html += items.map(p=>shotCard(p)).join('');
-    g.n += items.length;
-  }
-  box.innerHTML = linkSecHtml(st, 'linked', '已关联')
-                + linkSecHtml(st, 'unlinked', '未关联');
-  $$(boxSel+' [data-lmore]').forEach(btn=>{
-    btn.onclick = ()=>{ st[btn.dataset.lmore].off += LK_PAGE;
-                        loadLinkGroups(boxSel, baseQs, st, false, onInfo); };
+    const q = new URLSearchParams({
+      container_id: o.baseQs.container_id || '',
+      batch: o.baseQs.batch || ''});
+    st.counts = await api('/api/photos/linkstate?' + q);
+  }catch(e){ st.counts = null; }
+  renderTabBar(o);
+  // ② 当前档的照片
+  const qs = new URLSearchParams(Object.assign({}, o.baseQs,
+    {flag: st.tab, mark: 1, limit: LK_PAGE, offset: st.off}));
+  if(o.reset) box.innerHTML = '<span class="faint">读取中…</span>';
+  let d;
+  try{ d = await api('/api/photos?' + qs); }
+  catch(e){ box.innerHTML = '<span class="faint">读取失败：'+esc(e.message)+'</span>';
+            if(o.onCounts) o.onCounts(st.counts, st); return; }
+  const items = d.items || [];
+  st.html += items.map(p=>shotCard(p)).join('');
+  st.n += items.length;
+  st.off += items.length;
+  st.total = d.total || 0;
+  box.innerHTML = st.html ||
+    '<span class="faint">' + (st.counts ? '这一档没有照片' : '读取中…') + '</span>';
+  bindShots(o.box);
+  applyFlagBadges(o.box);
+  const mb = o.more ? $(o.more) : null;
+  if(mb) mb.style.display = (st.n < st.total) ? '' : 'none';
+  // ⚠️ onCounts 放在**最后**：它要报「已显示 n / total 张」，n 与 total 得是
+  //    当前档的真实值。放在取照片之前会永远显示「已显示 0 / 0 张」。
+  if(o.onCounts) o.onCounts(st.counts, st);
+}
+function renderTabBar(o){
+  const bar = o.bar ? $(o.bar) : null;
+  if(!bar) return;
+  bar.innerHTML = tabBarHtml(o.st.tab, o.st.counts);
+  $$('[data-ptab]', bar).forEach(b=>b.onclick=()=>{
+    const k = b.dataset.ptab;
+    if(o.st.tab === k) return;
+    // ⚠️ total 也要清：它存的是**上一档**的总数，不清就会在切档瞬间
+    //    让「已显示 n / total 张」报出上一档的数字。
+    o.st.tab = k; o.st.off = 0; o.st.html = ''; o.st.n = 0; o.st.total = 0;
+    loadPhotoTabs(Object.assign({}, o, {reset:false}));
   });
-  bindShots(boxSel);
-  if(onInfo) onInfo(st.linked.total, st.unlinked.total);
 }
 
-let _lk = lkInit();
-function loadLinkView(reset){
+let _tabs = tabsInit();
+function loadTabView(reset){
   const base = {
     state:$('#fState').value, kind:$('#fKind').value,
     batch:$('#fBatch').value, usage:$('#fUsage').value,
     q:$('#fQ').value.trim(),
     container_id:(($('#fContainer') && $('#fContainer').value) || '')};
-  return loadLinkGroups('#shots', base, _lk, reset, (a, b)=>{
-    $('#fTotal').textContent = '共 '+(a + b)+' 张（已关联 '+a+' · 未关联 '+b+'）';
-    $('#shotsEmpty').style.display = (a + b) ? 'none' : 'block';
-    $('#moreBtn').style.display = 'none';   // 分组视图由各组自己的按钮翻页
-  });
+  return loadPhotoTabs({
+    bar: '#shotTabs', box: '#shots', more: '#moreBtn',
+    st: _tabs, baseQs: base, reset: reset,
+    onCounts: (c)=>{
+      const t = $('#fTotal');
+      if(t && c) t.textContent = '共 '+c.all+' 张';
+      const se = $('#shotsEmpty');
+      if(se) se.style.display = (c && c.all) ? 'none' : 'block';
+    }});
 }
 
 /* 统一加载入口：按当前视图分发 */
 function loadCurrent(reset){
-  if(_curView==='link') loadLinkView(reset);
+  if(_curView==='link') loadTabView(reset);
   else if(_curView==='group') loadGroups(reset);
   else loadShots(reset);
 }
@@ -245,8 +334,13 @@ function _normView(v){ return _VIEWS.indexOf(v) >= 0 ? v : 'full'; }
 function _applyViewClass(v){
   document.body.classList.toggle('v-compact', v==='compact');
   const box = $('#shots');
-  box.classList.toggle('grid', v!=='group' && v!=='link');
+  // ⚠️ link 视图**也要** grid：选项卡只切内容、不套额外容器，卡片直接躺在
+  //    #shots 里（上一版是两段各带一个内层 .grid）。少了这个 class 卡片会
+  //    退化成块级单列大图 —— 照片区一下变成「一条一条」，正是要避免的。
+  box.classList.toggle('grid', v!=='group');
   box.classList.toggle('glist', v==='group');
+  const tabs = $('#shotTabs');
+  if(tabs) tabs.style.display = (v==='link') ? '' : 'none';
 }
 function setShotView(v){
   v = _normView(v);
@@ -338,6 +432,16 @@ export function openImportPhotosModal(cid){
 }
 $('#fImport').onclick = ()=>openImportPhotosModal();
 
+/* 顶部说明折叠（10-07 第二轮：说明常驻吃掉约 190px，把照片网格挤到折叠线以下）。
+   默认收起 —— 说明是「用得到才查」的内容；导入与治理两个入口提到标题行常驻。 */
+$('#fIntroToggle').onclick = ()=>{
+  const box = $('#fIntro'), btn = $('#fIntroToggle');
+  const open = box.style.display !== 'none';
+  box.style.display = open? 'none' : '';
+  btn.textContent = open? '说明 ▾' : '收起 ▴';
+  btn.setAttribute('aria-expanded', open? 'false' : 'true');
+};
+
 /* ── 按柜筛选（P5 资产化）：照片是资产，要能以柜为主视角翻 ──
    ⚠️ 这是**筛选**，不是锚点 —— 不参与 setCid 广播（锚点只有一个）。 */
 async function loadContainerFilter(){
@@ -359,7 +463,7 @@ $('#fContainerMe').onclick = ()=>{
   $('#fContainer').value = cid; loadCurrent(true);
 };
 
-// ⚠️ loadLinkGroups / lkInit 在定义处就 `export` 了，别再往这里列 ——
+// ⚠️ loadPhotoTabs / tabsInit / PHOTO_TABS 在定义处就 `export` 了，别再往这里列 ——
 //    列一次是 Duplicate export（node --check 直接报错，浏览器整模块挂掉）。
 export { busy, setShotView, shotCard, fOffset, loadShots, loadGroups, loadCurrent,
          loadKinds, bindShots, resetViewer };

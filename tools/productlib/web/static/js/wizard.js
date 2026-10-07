@@ -13,7 +13,7 @@ import { openModal } from './modal.js';
 import { loadContainerOptions, openContainerModal } from './containers.js';
 import { openImportChecklistModal } from './products.js';
 import { openImportPhotosModal, shotCard, bindShots,
-         loadLinkGroups, lkInit } from './photos.js';
+         loadPhotoTabs, tabsInit } from './photos.js';
 import { loadBatches, loadGovernInfo } from './batches.js';
 
 const STEPS = ['container', 'checklist', 'photos', 'picks', 'report'];
@@ -495,7 +495,7 @@ async function saveChecklist(){
    治理到哪、某张照片什么分类、某个编码有没有图，全都查不到。 */
 const SH_PAGE = 60;
 let _shOffset = 0, _shTotal = 0;
-let _wLk = lkInit();      // ③「按关联分组」两组各自的翻页状态
+let _wTabs = tabsInit();      // ③ 五档分组选项卡的翻页/计数状态
 function detailPhotos(){
   const kindOpts = Object.keys(KIND_LABELS)
     .map(k=>'<option value="'+esc(k)+'">'+esc(KIND_LABELS[k])+'</option>').join('');
@@ -512,10 +512,13 @@ function detailPhotos(){
       '<input type="text" id="wShQ" placeholder="搜编码 / 文件名 / 描述" style="min-width:200px" ' +
         'title="同时搜：文件名、大模型描述、大模型读出的编码、已关联的产品编码">' +
       '<label class="faint"><input type="checkbox" id="wShUnlinked"> 只看未关联</label>' +
-      '<label class="faint"><input type="checkbox" id="wShGroupLink"> 按关联分组</label>' +
       '<button class="btn sm" id="wShSearch">查询</button>' +
       '<button class="btn ghost sm" id="wShReset">重置</button>' +
     '</div>' +
+    // 五档分组选项卡（10-07 第二轮）：全部 / 已关联 / 未关联 / 待确认关联 / 新产品确认。
+    // 常驻、不藏在复选框后面 —— 这两档是**要去干活**的入口（确认关联 / 确认新产品），
+    // 藏起来等于没有。徽章数字是后端 COUNT，与下面列表条数同一份 WHERE。
+    '<div class="ptabs" id="wShTabs"></div>' +
     '<div class="wshots"><div class="grid" id="wizShots"></div></div>' +
     '<div class="row" style="margin-top:8px">' +
       '<button class="btn ghost sm" id="wShMore" style="display:none">加载更多</button>' +
@@ -530,46 +533,19 @@ async function loadWizardPhotos(cid, reset){
     container_id: cid,
     state: val('wShState'), kind: val('wShKind'), usage: val('wShUsage'),
     q: val('wShQ').trim()};
-  // 按关联分组：两组各发一次请求、各自独立翻页（实现与照片页共用同一份）
-  if($('#wShGroupLink') && $('#wShGroupLink').checked){
-    // ⚠️ 必须摘掉 #wizShots 自己的 .grid —— 它是 grid 容器时，两段 .lsec
-    //    会被当成**两个并排的格子**（各占一列的宽度），组头直接被压成竖排。
-    //    照片页的关联视图同理（photos.js 的 _applyViewClass 对 link 不加 grid）。
-    box.classList.remove('grid');
-    if(reset) _wLk = lkInit();
-    const mb = $('#wShMore'); if(mb) mb.style.display = 'none';
-    await loadLinkGroups('#wizShots', base, _wLk, reset, (a, b)=>{
+  await loadPhotoTabs({
+    bar: '#wShTabs', box: '#wizShots', more: '#wShMore',
+    st: _wTabs, baseQs: base, reset: reset,
+    onCounts: (c, st)=>{
       const tot = $('#wShotsTotal');
-      if(tot) tot.textContent = '共 ' + (a + b) + ' 张（已关联 ' + a + ' · 未关联 ' + b + '）';
+      if(tot) tot.textContent = (c ? ('共 ' + c.all + ' 张') : '');
       const shown = $('#wShotsShown');
-      if(shown) shown.textContent = (a + b)
-        ? ('已显示 ' + (_wLk.linked.n + _wLk.unlinked.n) + ' / ' + (a + b) + ' 张') : '';
-    });
-    return;
-  }
-  const qs = new URLSearchParams(Object.assign({}, base, {
-    unlinked: ($('#wShUnlinked') && $('#wShUnlinked').checked) ? 1 : 0,
-    limit: SH_PAGE, offset: (reset ? 0 : _shOffset) }));
-  box.classList.add('grid');      // 取消分组后恢复单列网格（分组时被摘掉了）
-  if(reset){ _shOffset = 0; box.innerHTML = '<span class="faint">读取中…</span>'; }
-  try{
-    const d = await api('/api/photos?' + qs);
-    _shTotal = d.total || 0;
-    _shOffset = qs.get('offset') * 1 + (d.items ? d.items.length : 0);
-    const html = d.items.map(p => shotCard(p)).join('');
-    box.innerHTML = reset ? (html || '<span class="faint">没有符合条件的照片。</span>')
-                          : (box.innerHTML + html);
-    bindShots('#wizShots');
-    const tot = $('#wShotsTotal');
-    if(tot) tot.textContent = '共 ' + _shTotal + ' 张' +
-      (val('wShState') || val('wShKind') || val('wShUsage') || val('wShQ').trim() ? '（已筛选）' : '');
-    const shown = $('#wShotsShown');
-    if(shown) shown.textContent = _shTotal ? ('已显示 ' + _shOffset + ' / ' + _shTotal + ' 张') : '';
-    const more = $('#wShMore');
-    if(more) more.style.display = (_shOffset < _shTotal) ? '' : 'none';
-  }catch(e){
-    box.innerHTML = '<span class="faint">读取失败：' + esc(e.message) + '</span>';
-  }
+      // 说清是**当前档**的数字：徽章上的 1060 是全柜，下面的 56 才是这一档，
+      // 两个数摆在一起不点名就会被人当成不一致（铁律 23）。
+      if(shown) shown.textContent = (c && st.total)
+        ? ('当前档「' + (st.tab || '全部') + '」已显示 ' + st.n + ' / ' + st.total + ' 张')
+        : '';
+    }  });
 }
 
 /* ── ④ 选图（原⑤的取材，独立成步）── */
@@ -799,17 +775,19 @@ function bindStep(key){
     if(ql) ql.addEventListener('keydown', e=>{ if(e.key === 'Enter') loadWizardPhotos(cid, true); });
     const ul = $('#wShUnlinked');
     if(ul) ul.onchange = ()=>loadWizardPhotos(cid, true);
-    const gl = $('#wShGroupLink');
-    if(gl) gl.onchange = ()=>loadWizardPhotos(cid, true);
     const sb = $('#wShSearch'); if(sb) sb.onclick = ()=>loadWizardPhotos(cid, true);
     const rs = $('#wShReset');
     if(rs) rs.onclick = ()=>{
       ['wShState','wShKind','wShUsage'].forEach(id=>{ const e = $('#'+id); if(e) e.value = ''; });
       if(ql) ql.value = '';
       if(ul) ul.checked = false;
+      _wTabs = tabsInit();          // 重置也把分组档拨回「全部」
       loadWizardPhotos(cid, true);
     };
-    const mb = $('#wShMore'); if(mb) mb.onclick = ()=>loadWizardPhotos(cid, false);
+    const mb = $('#wShMore');
+    // 「加载更多」：翻的是**当前分组档**，不是当前筛选 —— 必须带 reset=false，
+    // 否则会把已取到的追加内容清掉（铁律：追加与重建是两条路，别混）。
+    if(mb) mb.onclick = ()=>loadWizardPhotos(cid, false);
   }
   if(key === 'picks'){
     const lb = $('#wLoadCodes'); if(lb) lb.onclick = ()=>wLoadCodes(cid, false);

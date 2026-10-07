@@ -68,8 +68,9 @@ async def main():
         await ev("go('batches')")
         await wait(2)
         await ev("PL.setShotView('link')")
-        await wait(4)
-        print('已关联组头 =', await ev("document.querySelector('#shots .lsec-linked .lhead').innerText"))
+        await wait(9)
+        print('选项卡 =', await ev("[...document.querySelectorAll('#shotTabs [data-ptab]')].map(b=>b.textContent.trim())"))
+        print('角标数 =', await ev("document.querySelectorAll('#shots .fbadge').length"))
         await shot('view')
 
         await ev("go('wizard')")
@@ -80,11 +81,11 @@ async def main():
         await wait(3.5)
         await ev("document.querySelector('#wizBar .wstep[data-step=photos]').click()")
         await wait(3)
-        await ev("""(()=>{const c=document.querySelector('#wShGroupLink');
-            c.checked=true; c.onchange&&c.onchange();})()""")
-        await wait(4)
-        print('向导组头 =', await ev("""[...document.querySelectorAll('#wizShots .lhead')]
-            .map(s=>s.innerText.replace(/\\n/g,' | '))"""))
+        await ev("""(()=>{const b=[...document.querySelectorAll('#wShTabs [data-ptab]')]
+            .find(x=>x.dataset.ptab==='cand'); if(b) b.click();})()""")
+        await wait(9)
+        print('向导选项卡 =', await ev("[...document.querySelectorAll('#wShTabs [data-ptab]')].map(b=>b.textContent.trim())"))
+        print('向导角标数 =', await ev("document.querySelectorAll('#wizShots .fbadge').length"))
         await shot('wizard')
         return True
 
