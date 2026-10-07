@@ -24,6 +24,25 @@ export async function loadContainerOptions(){
     const n = c.checklist_rows ? (' · '+c.checklist_rows+' 行') : '';
     return '<option value="'+esc(c.id)+'">'+esc(label)+n+'</option>';
   }).join('');
+  // 🔴 **锚点自愈**（2026-10-07 老板在全新环境用绿色包遇到的崩）：
+  //   localStorage['plCid'] 是按 origin 存的，**跨库共用** —— 在 A 机器/旧库
+  //   选过的柜号，绿色包在 B 机器的空库里照样会被读出来，于是
+  //   `/api/containers/<旧id>/progress` 直接把「柜不存在」抛成 500，
+  //   整页报错「读取向导进度失败：Internal Server Error」。
+  //   柜号是**这个库里的**东西，锚点指向库里没有的柜就是脏数据 —— 这里就地修掉，
+  //   顺带把 toast 说清楚（铁律 16：提示要具体到可操作）。
+  const cur = getCid();
+  if(cur && !items.some(c => c.id === cur)){
+    setCid('');
+    // ⚠️ 这里**只 toast 不长驻提示**：向导页会另外挂一条可关闭的常驻条
+    //    （`renderAnchorWarn`），两处都弹同一句话会重复。
+    //    其他页（照片库/报告档案…）没有常驻条，靠这一下 toast 告知。
+    const where = items.length
+      ? '已经帮你切到「' + (items[0].container_no || '（未分柜）') + '」'
+      : '当前这个柜库里还没有柜 —— 先到「柜」页新建一个';
+    toast('上次选的柜在这个库里没有（换机器/换库后浏览器里还留着旧柜号），' + where,
+          'warn');
+  }
   $$('.ctnSel').forEach(sel=>{
     // 写类（data-anchor）：跟随全局锚点，是唯一真相；
     // 筛选类（资产页按柜筛选）：只填选项，自身 onchange 由页面负责。
@@ -34,6 +53,12 @@ export async function loadContainerOptions(){
       sel.addEventListener('change', ()=>{ setCid(sel.value); });
     }
   });
+  // 自愈后若库里确实有柜，落一个默认柜，避免停在空选择上
+  if(!getCid() && items.length){
+    const first = items[0].id;
+    setCid(first);
+    $$('.ctnSel[data-anchor]').forEach(sel=>{ sel.value = first; });
+  }
   return items;
 }
 

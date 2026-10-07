@@ -23,7 +23,18 @@ WEB = os.path.join(ROOT, 'web')
 HTML = os.path.join(WEB, 'index.html')
 JS_DIR = os.path.join(WEB, 'static', 'js')
 ROUTES_DIR = os.path.join(ROOT, 'routes')
-NODE = r'C:/Users/Bone/.workbuddy/binaries/node/versions/22.22.2-3/node.exe'
+
+
+def _find_node():
+    """探测 node —— **别硬编码具体小版本**（10-07 踩过：写死 22.22.2-3，
+    workbuddy 升级到 22.22.2-6 后两个静态检查双双 FileNotFoundError，
+    报错完全指不到「版本号变了」）。扫目录取最新的一个。"""
+    hits = sorted(glob.glob(
+        r'C:/Users/Bone/.workbuddy/binaries/node/versions/*/node.exe'))
+    return hits[-1] if hits else 'node.exe'
+
+
+NODE = _find_node()
 
 html = io.open(HTML, encoding='utf-8').read()
 js_files = sorted(glob.glob(os.path.join(JS_DIR, '*.js')))

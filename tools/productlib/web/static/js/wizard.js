@@ -40,6 +40,7 @@ let _genResultHtml = '';
 let _wCodes = [];                 // ④ 编码池
 let _wPicks = {};                 // ④ code_norm -> [photo_id,...]
 let _lastRp = null;               // ④ 最近一次检索结果（局部重绘用）
+let _anchorWarn = '';             // 脏柜锚点的持久提示（自愈后仍要看得到）
 let _lpFor = '';                  // ④ 已为哪个柜自动载过编码+检索过（避免每次进都重跑）
 let _clBatch = '', _clRows = [], _clPage = 0, _clFor = '';
 const CL_PAGE = 50;
@@ -96,8 +97,27 @@ async function loadProgress(advance){
   }catch(e){
     // 🔴 404 = 后端没这个端点 —— 十有八九是**服务进程是旧的**（路由在进程启动时
     //    加载、静态文件每请求现读，于是「界面是新的、接口 404」）。别只甩 Not Found。
+    // 🔴 400 + 「柜不存在」= **锚点脏了**：localStorage['plCid'] 按 origin 存、
+    //    跨库共用，换机器/换库后还指着旧库的柜（老板 10-07 用绿色包在全新环境
+    //    撞到，整页 500）。这种就地把锚点清掉并落到第一个柜，别只弹一句报错。
     const raw = (e && e.message) ? e.message : String(e);
     _prog = null;
+    if(/柜不存在/.test(raw)){
+      setCid('');
+      const items = await loadContainerOptions().catch(()=>[]);
+      if(items && items.length){
+        _anchorWarn = '上次选的柜在这个库里没有（换机器或换库后，浏览器里还留着旧柜号「'
+                    + cid + '」），已经帮你切到「' + (items[0].container_no || '（未分柜）')
+                    + '」。若那柜的货确实要继续做，把老版本的 data\\ 整个拷到这个版本目录即可。';
+      }else{
+        _anchorWarn = '上次选的柜在这个库里没有（换机器或换库后，浏览器里还留着旧柜号「'
+                    + cid + '」），而当前这个柜库还没有柜 —— 先到「柜」页新建一个；'
+                    + '若那柜的货确实要继续做，把老版本的 data\\ 整个拷到这个版本目录即可。';
+      }
+      toast(_anchorWarn, 'warn');
+      loadProgress(false);
+      return;
+    }
     _loadErr = /not found|404/i.test(raw)
       ? ('后端没有这个接口（' + raw + '）。多半是服务进程还是旧的 —— ' +
          '路由在进程启动时加载、页面是每次现读的，所以会「界面是新的、接口 404」。' +
@@ -121,7 +141,24 @@ function render(){
   const pct = $('#wizPct');
   if(pct) pct.textContent = _prog ? ('就绪 ' + _prog.ready_pct + '%') : '未选柜';
   renderBar();
+  renderAnchorWarn();
   renderBody();
+}
+
+/* ── 脏柜锚点的持久提示（2026-10-07 绿色包在全新环境崩的那一页）──
+   为什么不能只靠 toast：自愈会把锚点清空 → 递归 loadProgress → 提示被清掉，
+   而 toast 几秒就没了 —— 用户看到的只会是「还没有选柜」，压根不知道
+   「刚才那个柜号为什么不见了」。所以这里挂一条**可关闭的常驻条**。
+   铁律 16：提示要具体到可操作（说清原因 + 下一步）。 */
+function renderAnchorWarn(){
+  const box = $('#wizWarn');
+  if(!box) return;
+  if(!_anchorWarn){ box.style.display = 'none'; box.innerHTML = ''; return; }
+  box.style.display = '';
+  box.innerHTML = '<span class="wi">⚠</span><span>' + esc(_anchorWarn) + '</span>' +
+    '<button class="btn ghost sm" id="wizWarnX">知道了</button>';
+  const x = $('#wizWarnX');
+  if(x) x.onclick = ()=>{ _anchorWarn = ''; renderAnchorWarn(); };
 }
 
 /* ── 步骤条 ── */

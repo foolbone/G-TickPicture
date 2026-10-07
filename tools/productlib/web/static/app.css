@@ -714,6 +714,14 @@ td.code{font-family:ui-monospace,Consolas,monospace;font-size:12px}
 
 /* ── 向导顶部：一行排完（标题 + 节点 + 当前柜 + 就绪度）── */
 .wiztop{padding:10px var(--sp3) !important;margin-bottom:var(--sp3) !important}
+/* 脏柜锚点的常驻提示条（2026-10-07）：自愈后 toast 会消失、_loadErr 会被递归
+   清空，没这条的话用户只看到「还没有选柜」，压根不知道刚才那个柜号去哪了。 */
+#wizWarn{display:flex;align-items:flex-start;gap:8px;margin:0 0 var(--sp3);
+  padding:9px 12px;border:1px solid var(--warn);border-left-width:4px;
+  border-radius:8px;background:var(--warn-soft);color:var(--text);font-size:13px}
+#wizWarn .wi{color:var(--warn);font-weight:700;flex-shrink:0}
+#wizWarn span:nth-child(2){flex:1;min-width:0}
+#wizWarn button{flex-shrink:0}
 .wizbar{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
 .wizttl{font-size:13px;font-weight:600;color:var(--muted);white-space:nowrap}
 /* ── 步骤条：节点做成 pill，编号+名称+关键数字**同一行** ──

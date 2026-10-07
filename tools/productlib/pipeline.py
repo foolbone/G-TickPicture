@@ -170,8 +170,17 @@ def govern_one(con, photo, index, use_vision=True, use_ocr=True):
             if not has:
                 store.add_tokens(con, photo['id'], ocr_texts)
         except Exception as e:  # noqa: BLE001
-            store.set_govern(con, photo['id'], 'failed', kind=kind,
-                             error=str(e)[:200])
+            # 🔴 缺依赖要说清是哪缺了、怎么补（铁律：失败必须给原因）。
+            #   以前这里只写 str(e)，用户看到的是「No module named 'cv2'」——
+            #   不知道那是环境问题、更不知道装哪个包就没了。
+            msg = str(e)
+            try:
+                import pc_ocr_probe as _P
+                if not getattr(_P, 'OCR_AVAILABLE', True):
+                    msg = _P.OCR_MISSING
+            except Exception:  # noqa: BLE001
+                pass
+            store.set_govern(con, photo['id'], 'failed', kind=kind, error=msg[:200])
             return out
 
     # ── OCR 编码匹配（只认精确匹配才自动写；模糊码进人工工作台）──

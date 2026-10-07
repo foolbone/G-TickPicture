@@ -76,9 +76,30 @@ ASSETS = _find_assets()
 import sys
 import time
 
-import cv2
 import numpy as np
-import onnxruntime as ort
+
+# 🔴 cv2 / onnxruntime 是**可选的重型依赖**（opencv 约 60MB、onnxruntime 约 15MB），
+#    之前这里是裸 import，缺一个就 ModuleNotFoundError 整个模块炸 —— 而调用点
+#    （build_library / pipeline）都在 try/except 里，于是**静默降级**成「一张编码
+#    都读不出来」，用户看到的只有「治理读不出编码」，完全不知道是环境缺包
+#    （10-07 实测：这台机器的 opencv/onnxruntime 一起消失了）。
+#    现在改成软失败：置 OCR_AVAILABLE=False + OCR_MISSING 说明原因，
+#    由调用方把原因报给用户（铁律：失败必须给原因）。
+try:
+    import cv2
+    import onnxruntime as ort
+    OCR_AVAILABLE = True
+    OCR_MISSING = ''
+except ImportError as _e:                     # noqa: BLE001
+    cv2 = None
+    ort = None
+    OCR_AVAILABLE = False
+    OCR_MISSING = ('本地 OCR 不可用：缺少 %s。'
+                   '装上即可（或在治理时不勾 OCR，只用多模态视觉识别）：'
+                   'pip install %s'
+                   % (_e.name or '依赖',
+                      'opencv-python onnxruntime'
+                      if 'cv2' in str(_e) else 'onnxruntime'))
 
 # ---------------- 常量（与 OnnxPpOcrEngine.kt 逐项一致） ----------------
 # ⚠️ ASSETS 已在上面的 _find_assets() 里定死（多路径探测）。

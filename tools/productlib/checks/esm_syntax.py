@@ -11,7 +11,24 @@ import tempfile
 
 HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 JS_DIR = os.path.join(HERE, 'web', 'static', 'js')
-NODE = r'C:/Users/Bone/.workbuddy/binaries/node/versions/22.22.2-3/node.exe'
+
+
+def find_node():
+    """探测 node —— **别硬编码具体小版本**。
+
+    🔴 曾把 `versions/22.22.2-3/node.exe` 写死，workbuddy 一升级（→ 22.22.2-6）
+       两个静态检查就双双 FileNotFoundError，而报错完全指不到「版本号变了」
+       —— 看起来像脚本坏了。改成扫目录取最新的一个。
+    """
+    import glob as _g
+    base = r'C:/Users/Bone/.workbuddy/binaries/node/versions'
+    hits = sorted(_g.glob(os.path.join(base, '*', 'node.exe')))
+    if hits:
+        return hits[-1]
+    return 'node.exe'          # 交给 PATH 兜底（找不到时 subprocess 的报错更直白）
+
+
+NODE = find_node()
 
 
 def main():

@@ -42,8 +42,12 @@ CANDIDATES = [
 ]
 
 # 必须能 import 的模块（缺一个打出来的 exe 会在别人机器上炸）
+# 🔴 cv2 / onnxruntime 也在列（2026-10-07 加）：本地 OCR 靠 PP-OCR 的
+#    onnxruntime + opencv，两者合计约 75MB。**曾经不在这里**，
+#    于是在开发机上这两个包一消失，打包照样「成功」，只是产出一个
+#    OCR 静默失灵的包 —— 缺依赖要在打包这一步就炸，不能等用户导入照片才发现。
 REQUIRED = ['PyInstaller', 'fastapi', 'uvicorn', 'PIL', 'docx', 'openpyxl',
-            'xlrd', 'numpy', 'lxml']
+            'xlrd', 'numpy', 'lxml', 'cv2', 'onnxruntime']
 
 
 def log(msg):
@@ -71,7 +75,11 @@ def pick_python():
             return p
         miss = r.stderr.decode('utf8', 'replace').strip().splitlines()[-1:]
         log('跳过 %s（%s）' % (p, miss[0] if miss else '缺依赖'))
-    fail('找不到依赖齐全的 Python。需要：%s' % ', '.join(REQUIRED))
+    fail('找不到依赖齐全的 Python。需要：%s\n'
+         '  其中 cv2 / onnxruntime 是**本地 OCR**（图片治理读编码）用的，约 75MB：\n'
+         '      pip install opencv-python onnxruntime\n'
+         '  缺了也能打包，但产出的包 OCR 会静默失灵（用户只会看到「读不出编码」）。'
+         % ', '.join(REQUIRED))
 
 
 def build(py, clean=False, archive=False):
