@@ -68,6 +68,8 @@
 - 🔴 localStorage['plCid'] 跨库共用：progress 接 ContainerError→400（非404）；containers.js 自愈脏锚点+wizard.js 兜底；提示挂常驻条（toast 被递归重载清掉）。
 - 🔴 检查脚本别硬编码工具小版本：扫目录取最新（node 升 -6 曾 FileNotFoundError）。
 - 报告分页：每页6张(2列×3行)显式切表+分页符；章节另起页；page_budget_ok() 护栏（装不下静默变4张/页）；数 docx 每页图数要数 w:tbl 里 a:blip 引用数非 media 文件数。
+- **命名**：产品库页签/标题 = 「产品库」（原「标准产品库」，10-07 改，18 处）；照片页 = 「照片库」（原「预检照片库」）。🔴 `settings.js` 的 `D:\G-TickPicture\标准产品库` 是**真实目录**，与界面名无关，**永远别改**。
+- 🔴 **柜号解析唯一真源 = `store._container_filter_sql` / `_container_list_sql`**（10-07 修）：口径 ①`container_id`→`containers.container_no`（柜实体，权威）②`batches.container_no` 直接相等（**老库兜底**，没挂 container_id 的批次不能消失）。**`batches.container_no` 是 v3 前的冗余列、早停更**（真实库 13/22 个批次是 NULL，曾让「未分柜」少算 257 件）；三处各写一份必然漂移（铁律 23）。下拉要**列柜实体表每个柜含 0 件空柜**（否则查不了「这柜为什么一件都没有」）；两路命中同柜取 max **不相加**。⚠️ **别断言「各柜之和==总数」**：同产品可属多柜（真实库 447+785，并集 786），正确不变量是「并集 == 总数 - 无归属数」。
 - **监装细分 = AI 建议 + 人工确认**（10-07，commit 01c5f88）：细分挂在治理**已有的那次** vision.classify 上（零额外 API 成本），提示词带 4 组易混对照。🔴 **AI 建议绝不自动生效**：`supervision_tag`=人工确认值（报告唯一依据），`sup_tag_ai/_conf/_reason`=建议+置信度+理由，`sup_tag_confirmed`=人工是否表态（防重跑治理冲掉人工结果）。理由：报告区块④的 4 张柜况代表图从 supervision_tag 挑，**贴错的图会直接印进给客户的正式报告**，比留空危害大。枚举外/自造值丢弃且置信度+理由一起清空（不许「编的值+0.9 高分」）；用途非监装不给细分；三件套同生共死（「算过了不知多准」≠「没算过」）。
 - 🔴 **路由顺序吃掉字面量端点**：`/api/photos/{pid}` 注册在前会把 `'supervision-tags'` 当 pid 吞掉 —— 端点写对、`checks/routes.py` 也绿，但返回的是**照片详情的形状**。字面量路由必须排在 `{pid}` 之前，且要在测试里写死顺序断言（**routes.py 只校验端点存在，抓不到顺序错位**）。
 - 造 productlib 测试数据两条坑：①**必须用 `paths.db_path()`**，别自己拼路径；②服务端会清掉 `path` 指向文件已不存在的照片 → 造 UI 数据必须**真的生成 jpg**，否则缩略图 404、抽屉打不开，每条断言都假失败。
