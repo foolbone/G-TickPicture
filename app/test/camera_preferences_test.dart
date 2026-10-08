@@ -93,9 +93,16 @@ void main() {
       );
     });
 
-    test('超广角 min<1：候选整体仍在 [min,max] 内', () {
+    test('超广角 min<1：广角档 0.6x 进入候选（10-08 缩小诉求）', () {
       expect(
         CameraCaptureService.zoomStepsFor(0.5, 8.0),
+        <double>[0.6, 1.0, 2.0, 5.0],
+      );
+    });
+
+    test('普通镜头 min=1：0.6x 档自动隐藏', () {
+      expect(
+        CameraCaptureService.zoomStepsFor(1.0, 8.0),
         <double>[1.0, 2.0, 5.0],
       );
     });

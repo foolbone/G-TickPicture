@@ -1,12 +1,15 @@
 import 'dart:convert';
+import 'dart:io';
 
 import 'package:drift/drift.dart';
+import 'package:path/path.dart' as p;
 import 'package:uuid/uuid.dart';
 
 import '../../domain/model/assigned_group.dart';
 import '../../domain/model/enums.dart';
 import '../../domain/model/open_group.dart';
 import '../db/database.dart';
+import '../fs/project_paths.dart';
 
 /// 整理页的数据引擎（M3 / §5.4）。
 ///
@@ -43,6 +46,30 @@ class OrganizeRepository {
   /// （不是直接返回）—— 因为第一次可能只处理了它拿到的那批，
   /// 等待期间新落的照片需要被这一轮补上。
   final _regroupLocks = <String, Future<int>>{};
+
+  // ── 补拍保护（2026-10-08 真机报错修复）─────────────────────
+  //
+  // 「补充照片」进行中的目标组。regroup 回收**未指派单张组**的规则与
+  // 它天然相撞：老板最常补拍的恰恰是只有一张照片的组（先拍一张建组、
+  // 再回来补齐）。补拍期间每落一张照片，openGroupsProvider 都会触发
+  // 一轮 regroup —— 目标组一旦被回收（组删了、老照片被挪进新批次组），
+  // 拍完回来 attachPhotosToGroup 就炸「目标组不存在」，新照片被孤在
+  // 一个自动建的小组里 —— 老板看到的就是「一次连拍分成好几个小组」
+  // 加上「拍照保存返回后报错」。
+  //
+  // 语义：保护期内 regroup **跳过**这些组（不回收、不删）；保护由 UI
+  // 在进入/离开补拍流程时显式加解（[protectGroupFromRegroup] /
+  // [unprotectGroup]）。进程被杀后保护自然失效 —— 那时补拍流程也不
+  // 存在了，attach 不会被调用，无副作用。
+  final _protectedGroups = <String>{};
+
+  /// 把 [groupId] 排除在 regroup 的单张组回收之外，直到调用
+  /// [unprotectGroup]。重复调用无害。
+  void protectGroupFromRegroup(String groupId) =>
+      _protectedGroups.add(groupId);
+
+  /// 解除 [protectGroupFromRegroup] 的保护。未保护过时调用无害。
+  void unprotectGroup(String groupId) => _protectedGroups.remove(groupId);
 
   // ─────────────────────────────────────────────────────────
   // 按批次分组落库
@@ -91,13 +118,19 @@ class OrganizeRepository {
   Future<int> _regroupPendingOnce(String projectId) async {
     // ① 候选一：未指派的单张**预检**组（photoCount <= 1 且 itemId IS NULL）。
     //    已确认的组被 itemId IS NULL 挡住 —— 归属是 AssignService 的地盘。
-    final loneGroups = await (_db.select(_db.photoGroups)
-          ..where((t) =>
-              t.projectId.equals(projectId) &
-              t.itemId.isNull() &
-              t.category.equals(PhotoCategory.precheck.code) &
-              t.photoCount.isSmallerOrEqualValue(1)))
-        .get();
+    //    补拍目标组（_protectedGroups）不回收 —— 否则老板补拍拍完回来，
+    //    组没了，attach 直接炸「目标组不存在」（2026-10-08 真机事故）。
+    var loneQuery = _db.select(_db.photoGroups)
+      ..where((t) =>
+          t.projectId.equals(projectId) &
+          t.itemId.isNull() &
+          t.category.equals(PhotoCategory.precheck.code) &
+          t.photoCount.isSmallerOrEqualValue(1));
+    if (_protectedGroups.isNotEmpty) {
+      loneQuery = loneQuery
+        ..where((t) => t.id.isNotIn(_protectedGroups.toList()));
+    }
+    final loneGroups = await loneQuery.get();
     final groupIds = loneGroups.map((g) => g.id).toList();
 
     // ② 候选二：游离照片（group_id IS NULL —— 还没跑过任何一轮成组）。
@@ -751,5 +784,332 @@ class OrganizeRepository {
               t.projectId.equals(projectId) & t.itemId.isNotNull()))
         .watch()
         .map((rows) => rows.map((r) => r.itemId!).toSet());
+  }
+
+  // ─────────────────────────────────────────────────────────
+  // 跨项目搬移（2026-10-08 真机诉求 ③④）
+  // ─────────────────────────────────────────────────────────
+
+  /// 把一个组搬到另一个项目（诉求④「一个项目里的某一组移到另一个项目」）。
+  ///
+  /// 语义与边界：
+  ///  · 只允许**未指派**的预检组 —— 已确认归属的组挂在源项目的货品上，
+  ///    搬走会让交付证据链断裂（要搬先撤销归属）；
+  ///  · 在目标项目里**新建一个批次**承接（source 跟随组来源），
+  ///    组 seq / 照片 seq 都接目标项目当前最大值往后排 ——
+  ///    「seq 是项目内序号」（交付命名靠它）；
+  ///  · 物理文件**搬家不改名**（§6.4「原始文件永不改名」指的是文件名，
+  ///    目录从源项目 raw/ 换到目标项目 raw/）；缩略图与 OCR 缓存随行；
+  ///  · 文件先搬、库后改：库事务失败时把文件搬回去，不留"库说在 A
+  ///    文件在 B"的中间态。
+  Future<void> moveGroupToProject({
+    required String fromProjectId,
+    required String groupId,
+    required String toProjectId,
+  }) async {
+    if (fromProjectId == toProjectId) {
+      throw ArgumentError('目标项目与当前项目相同');
+    }
+
+    final target = await (_db.select(_db.projects)
+          ..where((t) => t.id.equals(toProjectId)))
+        .getSingleOrNull();
+    if (target == null) throw StateError('目标项目不存在');
+
+    final group = await (_db.select(_db.photoGroups)
+          ..where((t) => t.id.equals(groupId)))
+        .getSingleOrNull();
+    if (group == null) throw StateError('组不存在');
+    if (group.projectId != fromProjectId) {
+      throw StateError('组不属于当前项目');
+    }
+    if (group.itemId != null) {
+      throw StateError('该组已确认归属货品，请先撤销归属再移动');
+    }
+    if (group.category != PhotoCategory.precheck.code) {
+      throw StateError('监装组不支持跨项目移动');
+    }
+
+    final photos = await (_db.select(_db.photos)
+          ..where((t) => t.groupId.equals(groupId)))
+        .get();
+    if (photos.isEmpty) {
+      // 空组没有文件要搬，直接换项目归属就行
+      final seq = await _maxGroupSeq(toProjectId) + 1;
+      await (_db.update(_db.photoGroups)..where((t) => t.id.equals(groupId)))
+          .write(PhotoGroupsCompanion(
+        projectId: Value(toProjectId),
+        seq: Value(seq),
+      ));
+      return;
+    }
+
+    // 目标批次：source 跟随组来源（相机 / 相册），立即结束 ——
+    // 搬过去的是"已完成的整批"，不能再被相机续拍续进去。
+    final sessionId = _uuid.v4();
+    final now = DateTime.now().millisecondsSinceEpoch;
+    await _db.into(_db.captureSessions).insert(
+          CaptureSessionsCompanion.insert(
+            id: sessionId,
+            projectId: toProjectId,
+            source: Value(group.origin == GroupOrigin.album.code
+                ? CaptureSource.album.code
+                : CaptureSource.camera.code),
+            startedAt: now,
+            endedAt: Value(now),
+            photoCount: Value(photos.length),
+            note: const Value('跨项目移入'),
+          ),
+        );
+
+    // ── 物理文件搬家（先于库事务；失败可整体搬回）──
+    final moves = <({String from, String to})>[];
+    for (final ph in photos) {
+      moves.add((
+        from: ph.filePath,
+        to: p.join(
+          (await ProjectPaths.rawDir(toProjectId, sessionId)).path,
+          p.basename(ph.filePath),
+        ),
+      ));
+      if (ph.thumbPath != null) {
+        moves.add((
+          from: ph.thumbPath!,
+          to: await ProjectPaths.thumbPath(toProjectId, ph.id),
+        ));
+      }
+      // OCR 缓存名 = {photoId}.json；缺了本来就允许（识别失败的照片没有）
+      final ocrFile = File(p.join(
+          (await ProjectPaths.ocrDir(fromProjectId)).path, '${ph.id}.json'));
+      if (await ocrFile.exists()) {
+        moves.add((
+          from: ocrFile.path,
+          to: p.join((await ProjectPaths.ocrDir(toProjectId)).path,
+              '${ph.id}.json'),
+        ));
+      }
+    }
+    for (final m in moves) {
+      await _moveFile(m.from, m.to);
+    }
+
+    try {
+      await _db.transaction(() async {
+        var photoSeq = await _maxPhotoSeq(toProjectId);
+        for (final ph in photos) {
+          photoSeq++;
+          final newRaw = p.join(
+            (await ProjectPaths.rawDir(toProjectId, sessionId)).path,
+            p.basename(ph.filePath),
+          );
+          await (_db.update(_db.photos)..where((t) => t.id.equals(ph.id)))
+              .write(PhotosCompanion(
+            projectId: Value(toProjectId),
+            sessionId: Value(sessionId),
+            seq: Value(photoSeq),
+            filePath: Value(newRaw),
+            thumbPath: ph.thumbPath == null
+                ? const Value.absent()
+                : Value(await ProjectPaths.thumbPath(toProjectId, ph.id)),
+          ));
+        }
+        await (_db.update(_db.photoGroups)..where((t) => t.id.equals(groupId)))
+            .write(PhotoGroupsCompanion(
+          projectId: Value(toProjectId),
+          sessionId: Value(sessionId),
+          seq: Value(await _maxGroupSeq(toProjectId) + 1),
+        ));
+      });
+    } catch (_) {
+      // 库没改成 —— 把文件搬回去，别留"库说在源项目、文件在目标项目"的悬空态
+      for (final m in moves) {
+        try {
+          await _moveFile(m.to, m.from);
+        } catch (_) {}
+      }
+      rethrow;
+    }
+  }
+
+  /// 把 [fromProjectId] 的**全部**照片 / 组 / 批次 / 交付记录并进
+  /// [toProjectId]（诉求③「项目合并」）。源项目归档（deletedAt 置位，
+  /// 从项目列表消失，但清单与归属审计记录保留 —— 可追溯）。
+  ///
+  /// 边界（合并前必须全部满足，否则拒绝并说明为什么）：
+  ///  · 源项目里不能有**仍处于已归属状态**的组 —— 归属挂在源项目货品上，
+  ///    搬走会让交付证据链断裂；请先撤销归属。
+  ///  · 目标项目不能就是自己。
+  ///
+  /// 批次 id / 组 id / 照片 id 全部原样保留（会话目录整目录搬家，
+  /// 文件不改名）；组 seq / 照片 seq 按时间序接目标项目当前最大值
+  /// 重排 —— 「seq 是项目内序号」。
+  Future<void> mergeProjectInto({
+    required String fromProjectId,
+    required String toProjectId,
+  }) async {
+    if (fromProjectId == toProjectId) {
+      throw ArgumentError('目标项目与源项目相同');
+    }
+    final target = await (_db.select(_db.projects)
+          ..where((t) => t.id.equals(toProjectId)))
+        .getSingleOrNull();
+    if (target == null) throw StateError('目标项目不存在');
+
+    final assigned = await (_db.select(_db.photoGroups)
+          ..where((t) =>
+              t.projectId.equals(fromProjectId) & t.itemId.isNotNull()))
+        .get();
+    if (assigned.isNotEmpty) {
+      throw StateError(
+          '源项目还有 ${assigned.length} 组已确认归属货品，请先撤销归属再合并');
+    }
+
+    final sessions = await (_db.select(_db.captureSessions)
+          ..where((t) => t.projectId.equals(fromProjectId)))
+        .get();
+    final photos = await (_db.select(_db.photos)
+          ..where((t) => t.projectId.equals(fromProjectId)))
+        .get();
+    final groups = await (_db.select(_db.photoGroups)
+          ..where((t) => t.projectId.equals(fromProjectId)))
+        .get();
+
+    // ── 物理文件搬家：批次 raw/ 目录整目录 rename（快、原子）；──
+    //    缩略图 / OCR 缓存按照片逐个搬。
+    for (final s in sessions) {
+      final srcDir = Directory(
+          p.join((await ProjectPaths.projectDir(fromProjectId)).path,
+              'raw', s.id));
+      final dstDir = Directory(
+          p.join((await ProjectPaths.projectDir(toProjectId)).path,
+              'raw', s.id));
+      if (await srcDir.exists()) {
+        try {
+          await srcDir.rename(dstDir.path);
+        } on FileSystemException {
+          // 跨分区等异常：退回逐文件复制
+          await dstDir.create(recursive: true);
+          await for (final e in srcDir.list()) {
+            if (e is File) {
+              final nf = File(p.join(dstDir.path, p.basename(e.path)));
+              await e.copy(nf.path);
+              await e.delete();
+            }
+          }
+          await srcDir.delete();
+        }
+      }
+    }
+    final fileMoves = <({String from, String to})>[];
+    for (final ph in photos) {
+      if (ph.thumbPath != null) {
+        fileMoves.add((
+          from: ph.thumbPath!,
+          to: await ProjectPaths.thumbPath(toProjectId, ph.id),
+        ));
+      }
+      final ocrFile = File(p.join(
+          (await ProjectPaths.ocrDir(fromProjectId)).path, '${ph.id}.json'));
+      if (await ocrFile.exists()) {
+        fileMoves.add((
+          from: ocrFile.path,
+          to: p.join((await ProjectPaths.ocrDir(toProjectId)).path,
+              '${ph.id}.json'),
+        ));
+      }
+    }
+    for (final m in fileMoves) {
+      await _moveFile(m.from, m.to);
+    }
+
+    try {
+      await _db.transaction(() async {
+        final now = DateTime.now().millisecondsSinceEpoch;
+
+        // 新文件路径表（原始文件在目标项目的 raw/{sessionId}/ 下）
+        final rawDirs = <String, String>{
+          for (final s in sessions)
+            s.id:
+                p.join((await ProjectPaths.projectDir(toProjectId)).path,
+                    'raw', s.id),
+        };
+
+        // 照片：换项目 + seq 按原序接目标最大值重排 + 路径改写
+        var photoSeq = await _maxPhotoSeq(toProjectId);
+        for (final ph in photos) {
+          photoSeq++;
+          await (_db.update(_db.photos)..where((t) => t.id.equals(ph.id)))
+              .write(PhotosCompanion(
+            projectId: Value(toProjectId),
+            seq: Value(photoSeq),
+            filePath: Value(
+                p.join(rawDirs[ph.sessionId]!, p.basename(ph.filePath))),
+            thumbPath: ph.thumbPath == null
+                ? const Value.absent()
+                : Value(await ProjectPaths.thumbPath(toProjectId, ph.id)),
+          ));
+        }
+
+        // 组：换项目 + seq 按原相对次序接目标最大值重排
+        var groupSeq = await _maxGroupSeq(toProjectId);
+        final orderedGroups = [...groups]
+          ..sort((a, b) => a.seq.compareTo(b.seq));
+        for (final g in orderedGroups) {
+          groupSeq++;
+          await (_db.update(_db.photoGroups)..where((t) => t.id.equals(g.id)))
+              .write(PhotoGroupsCompanion(
+            projectId: Value(toProjectId),
+            seq: Value(groupSeq),
+          ));
+        }
+
+        // 批次：换项目即可（id 与 photoCount 原样）
+        await (_db.update(_db.captureSessions)
+              ..where((t) => t.projectId.equals(fromProjectId)))
+            .write(CaptureSessionsCompanion(projectId: Value(toProjectId)));
+
+        // 交付记录：历史凭证跟着照片走
+        await (_db.update(_db.deliveries)
+              ..where((t) => t.projectId.equals(fromProjectId)))
+            .write(DeliveriesCompanion(projectId: Value(toProjectId)));
+
+        // 源项目归档（不物理删 —— 清单 / 归属审计记录还要可追溯）
+        await (_db.update(_db.projects)
+              ..where((t) => t.id.equals(fromProjectId)))
+            .write(ProjectsCompanion(deletedAt: Value(now)));
+      });
+    } catch (_) {
+      // 库没改成 —— 把文件搬回去
+      for (final m in fileMoves.reversed) {
+        try {
+          await _moveFile(m.to, m.from);
+        } catch (_) {}
+      }
+      rethrow;
+    }
+  }
+
+  Future<int> _maxPhotoSeq(String projectId) async {
+    final row = await _db.customSelect(
+      'SELECT COALESCE(MAX(seq), 0) AS m FROM photos WHERE project_id = ?',
+      variables: [Variable.withString(projectId)],
+      readsFrom: {_db.photos},
+    ).getSingle();
+    return row.read<int>('m');
+  }
+
+  /// 搬一个文件：优先 rename（同分区零拷贝），跨分区退回 copy+delete。
+  /// 源不存在 = 无事可做（缩略图/OCR 缓存本来就可能缺）。
+  Future<void> _moveFile(String src, String dst) async {
+    if (src == dst) return;
+    final f = File(src);
+    if (!await f.exists()) return;
+    await Directory(p.dirname(dst)).create(recursive: true);
+    try {
+      await f.rename(dst);
+    } on FileSystemException {
+      await f.copy(dst);
+      await f.delete();
+    }
   }
 }

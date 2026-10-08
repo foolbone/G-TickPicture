@@ -4,6 +4,7 @@ import 'dart:io';
 import 'package:camera/camera.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/painting.dart' show Offset;
+import 'package:flutter/services.dart' show MethodChannel;
 
 import '../../core/async_limiter.dart';
 import '../../core/constants.dart';
@@ -93,6 +94,7 @@ class CameraCaptureService implements CaptureService {
 
   final _countController = StreamController<int>.broadcast();
   final _lastShotController = StreamController<String>.broadcast();
+  final _thumbReadyController = StreamController<String>.broadcast();
   var _capturing = false;
   var _disposed = false;
 
@@ -114,6 +116,14 @@ class CameraCaptureService implements CaptureService {
 
   /// 新照片落盘的通知（采集页用它触发缩略图刷新）。
   Stream<String> get lastShotStream => _lastShotController.stream;
+
+  /// 某张照片的**缩略图已生成**的通知（2026-10-08 真机反馈修复）。
+  ///
+  /// 为什么必须单独有一条：[lastShotStream] 在**入库瞬间**就发了，而那时
+  /// `thumbPath` 还是 NULL（缩略图是异步补的）。采集页胶片条只听
+  /// lastShot 的话，刷出来的永远是灰块 —— 之后缩略图好了也没人再通知它，
+  /// 表现就是「拍照后的缩略图没有马上显示出来」。
+  Stream<String> get thumbReadyStream => _thumbReadyController.stream;
 
   // ── 相机控制面状态（UI 只读；写走对应方法）────────────────
 
@@ -209,10 +219,15 @@ class CameraCaptureService implements CaptureService {
     }
 
     // 变焦范围探测：两个通道往返，毫秒级；不支持时回退 [1,1]。
+    // ⚠️ minZoom<1.0 要**如实采纳**（2026-10-08 老板诉求「预览要支持缩小」）
+    //    —— 广角/超广角机型会报 0.5~0.7，原来是硬钳到 1.0，等于把
+    //    镜头本来就有的"看得更全"能力禁掉了。钳 0.5 下限是防御：
+    //    个别 ROM 报 0 时 setZoomLevel(0) 会直接崩。
     try {
       final lo = await c.getMinZoomLevel();
       final hi = await c.getMaxZoomLevel();
-      _minZoom = lo >= 1.0 ? lo : 1.0;
+      // 只有 hi 确实大于 lo 时才信任 <1.0 的 min（个别 ROM 上报异常值）。
+      _minZoom = (lo >= 0.5 && lo < hi) ? lo : 1.0;
       _maxZoom = hi > _minZoom ? hi : _minZoom;
     } catch (_) {
       _minZoom = 1.0;
@@ -342,6 +357,15 @@ class CameraCaptureService implements CaptureService {
       _emitCount();
       _lastShotController.add(photoId);
 
+      // 快门音（2026-10-08 老板诉求）：照片**确认落库**之后才响 ——
+      // 响 = 真的拍上了，这才是"提示成功"。原生用 MediaActionSound
+      // 的 SHUTTER_CLICK（系统相机同款）。失败只记日志，绝不影响拍照。
+      unawaited(
+        const MethodChannel('gtick/gallery')
+            .invokeMethod<void>('playShutter')
+            .catchError((_) {}),
+      );
+
       sw.stop();
       Log.d('Capture', 'shot ok in ${sw.elapsedMilliseconds}ms → ${w.filePath}');
 
@@ -409,6 +433,8 @@ class CameraCaptureService implements CaptureService {
         width: size.$1,
         height: size.$2,
       );
+      // 缩略图已就位 —— 通知胶片条再刷一次（否则它拿到的还是灰块）。
+      if (!_thumbReadyController.isClosed) _thumbReadyController.add(photoId);
     } catch (e) {
       Log.w('Capture', 'enrich failed for $photoId :: $e');
     }
@@ -853,6 +879,7 @@ class CameraCaptureService implements CaptureService {
     _controller = null;
     await _countController.close();
     await _lastShotController.close();
+    await _thumbReadyController.close();
   }
 
   void _emitCount() {

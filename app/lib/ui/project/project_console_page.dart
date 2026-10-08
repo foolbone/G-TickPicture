@@ -13,6 +13,7 @@ import '../../domain/export/export_service.dart';
 import '../../domain/export/export_service_impl.dart';
 import '../../domain/model/delivery_plan.dart';
 import '../../domain/model/delivery_readiness.dart';
+import '../../domain/model/project_summary.dart';
 import '../organize/organize_page.dart';
 import '../widgets/stage_progress.dart';
 
@@ -64,6 +65,97 @@ class _ProjectConsolePageState extends ConsumerState<ProjectConsolePage> {
   void initState() {
     super.initState();
     _tab = widget.initialTab.clamp(0, 1);
+  }
+
+  /// 合并到其他项目（2026-10-08 真机诉求③）。
+  ///
+  /// 把本项目**全部**照片 / 组 / 批次 / 交付记录并进所选项目，本项目
+  /// 归档（从项目列表消失）。两步确认 + 红字强调不可逆 —— 合并是
+  /// 少数"批量动别人数据"的操作，弹窗措辞必须让人看清方向：
+  /// 是「本项目 → 目标项目」，不是反过来。
+  Future<void> _mergeIntoOtherProject(ProjectSummary summary) async {
+    // ⚠️ 不收 BuildContext 参数：参数 context 守不到 State.mounted，
+    // analyze 会报 use_build_context_synchronously（unrelated mounted）。
+    final projects =
+        ref.read(projectListProvider).valueOrNull ?? const <ProjectSummary>[];
+    final others = projects.where((pr) => pr.id != widget.projectId).toList();
+    if (!mounted) return;
+    if (others.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+        content: Text('还没有其他项目 —— 先回首页新建一个，再回来合并。'),
+      ));
+      return;
+    }
+
+    final target = await showModalBottomSheet<ProjectSummary>(
+      context: context,
+      showDragHandle: true,
+      builder: (ctx) => SafeArea(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            ListTile(
+              title: Text('「${summary.name}」合并到哪个项目？'),
+              subtitle: const Text('合并后本项目归档，照片全部进入目标项目'),
+            ),
+            for (final pr in others)
+              ListTile(
+                leading: const Icon(Icons.folder_outlined),
+                title: Text(pr.name),
+                subtitle: Text('${pr.photoTotal} 张'),
+                onTap: () => Navigator.of(ctx).pop(pr),
+              ),
+            const SizedBox(height: 8),
+          ],
+        ),
+      ),
+    );
+    if (target == null || !mounted) return;
+
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('确认合并？'),
+        content: Text(
+          '把「${summary.name}」的全部照片与分组并进「${target.name}」。\n\n'
+          '· 照片、分组、批次、箱号全部随行，序号在目标项目里重排\n'
+          '· 本项目将归档，从项目列表消失\n'
+          '· 若本项目有已确认归属货品的组，合并会被拒绝\n'
+          '· 合并不可自动撤销',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(false),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.of(ctx).pop(true),
+            style: FilledButton.styleFrom(backgroundColor: AppTheme.red),
+            child: const Text('合并'),
+          ),
+        ],
+      ),
+    );
+    if (ok != true || !mounted) return;
+
+    final messenger = ScaffoldMessenger.of(context);
+    try {
+      await ref.read(organizeRepositoryProvider).mergeProjectInto(
+            fromProjectId: widget.projectId,
+            toProjectId: target.id,
+          );
+      if (!mounted) return;
+      messenger.showSnackBar(SnackBar(
+        content: Text('已合并进「${target.name}」—— 本项目已归档'),
+      ));
+      // 回项目列表（本项目已归档，留在本页会看到"项目不存在"）
+      context.go(AppRoutes.projects);
+    } catch (e) {
+      messenger.showSnackBar(SnackBar(
+        content: Text('合并失败：$e'),
+        duration: const Duration(seconds: 5),
+      ));
+    }
   }
 
   @override
@@ -125,6 +217,8 @@ class _ProjectConsolePageState extends ConsumerState<ProjectConsolePage> {
                         '${widget.projectId}/${AppRoutes.import}');
                   } else if (v == 'gallery') {
                     _openGalleryMirror(context, widget.projectId);
+                  } else if (v == 'merge') {
+                    _mergeIntoOtherProject(summary);
                   }
                 },
                 itemBuilder: (_) => [
@@ -141,6 +235,19 @@ class _ProjectConsolePageState extends ConsumerState<ProjectConsolePage> {
                         ],
                       ),
                     ),
+                  // 「合并项目」（2026-10-08 真机诉求③）：把本项目全部
+                  // 照片/组/批次并进另一个项目。低频但重要 —— 分错项目
+                  // 或分两天拍同一批货时，唯一的救回手段。
+                  const PopupMenuItem(
+                    value: 'merge',
+                    child: Row(
+                      children: [
+                        Icon(Icons.merge, size: 18),
+                        SizedBox(width: 8),
+                        Text('合并到其他项目'),
+                      ],
+                    ),
+                  ),
                   const PopupMenuItem(
                     value: 'gallery',
                     child: Row(

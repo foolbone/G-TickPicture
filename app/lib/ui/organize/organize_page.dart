@@ -55,6 +55,10 @@ class _OrganizePageState extends ConsumerState<OrganizePage> {
   bool _mergeMode = false;
   final _picked = <String>{};
 
+  /// 组列表排序（2026-10-08 真机诉求「按箱号排序」）。
+  /// false = 按拍摄时间（默认，现场走动顺序）；true = 按箱号（数字感知）。
+  bool _sortByCarton = false;
+
   /// 当前部类：0 = 预检（默认），1 = 监装（老板 2026-09-27 拍板）。
   ///
   /// 部类回答"这批照片是什么"：预检是货品，监装是装柜过程。
@@ -314,6 +318,24 @@ class _OrganizePageState extends ConsumerState<OrganizePage> {
   Future<void> _addPhotosToGroup(OpenGroup g) async {
     final projectId = widget.projectId;
     final label = '第 ${g.seq} 组';
+    // ⚠️ 补拍全程锁住目标组（2026-10-08 真机事故修复）：单张组在补拍
+    // 期间会被 regroup 当"未指派单张组"回收掉，拍完回来 attach 就炸
+    // 「目标组不存在」，新照片被孤在自动建的小组里。进流程先上保护，
+    // 挂组结束（无论成败）再解除。
+    final repo = ref.read(organizeRepositoryProvider);
+    repo.protectGroupFromRegroup(g.groupId);
+    try {
+      await _addPhotosToGroupInner(g, projectId, label);
+    } finally {
+      repo.unprotectGroup(g.groupId);
+    }
+  }
+
+  Future<void> _addPhotosToGroupInner(
+    OpenGroup g,
+    String projectId,
+    String label,
+  ) async {
 
     final choice = await showModalBottomSheet<String>(
       context: context,
@@ -371,10 +393,17 @@ class _OrganizePageState extends ConsumerState<OrganizePage> {
         SnackBar(content: Text('已把 ${shots.length} 张照片加入$label')),
       );
     } catch (e) {
+      // ⚠️ 提示必须说清「照片没丢」+ 下一步（2026-10-08 真机反馈：
+      // 原文案抛了个 Bad state 给老板看，看不出照片去了哪、该干什么）。
       messenger.showSnackBar(SnackBar(
-        content: Text('照片已拍，但加入组失败：$e\n可在待处理列表里手动合并。'),
-        duration: const Duration(seconds: 4),
+        content: Text(
+          '已拍 ${shots.length} 张，但$label在补拍期间被自动整理调整了，'
+          '照片没有丢 —— 它们已按拍摄批次自动成组，'
+          '如需并回$label，请在照片页长按组卡片拖拽合并。',
+        ),
+        duration: const Duration(seconds: 5),
       ));
+      ref.invalidate(openGroupsProvider(projectId));
     }
   }
 
@@ -542,6 +571,91 @@ class _OrganizePageState extends ConsumerState<OrganizePage> {
     }
   }
 
+  /// 移动整组到另一个项目（2026-10-08 真机诉求④）。
+  ///
+  /// 两步确认（选目标 + 确认框）：搬走的是**整组照片**，误触一次就要
+  /// 去另一个项目里搬回来。库与文件搬移由 OrganizeRepository.moveGroupToProject
+  /// 负责，这里只管选人、确认、汇报结果。
+  Future<void> _moveGroupToProject(OpenGroup g) async {
+    final projects =
+        ref.read(projectListProvider).valueOrNull ?? const <ProjectSummary>[];
+    final others =
+        projects.where((pr) => pr.id != widget.projectId).toList();
+    if (!mounted) return;
+    if (others.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+        content: Text('还没有其他项目 —— 先回首页新建一个，再回来移动这组。'),
+      ));
+      return;
+    }
+
+    final target = await showModalBottomSheet<ProjectSummary>(
+      context: context,
+      builder: (ctx) => SafeArea(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            const SizedBox(height: 6),
+            const ListTile(title: Text('移动到哪个项目？')),
+            for (final pr in others)
+              ListTile(
+                leading: const Icon(Icons.folder_outlined),
+                title: Text(pr.name),
+                onTap: () => Navigator.of(ctx).pop(pr),
+              ),
+            const SizedBox(height: 8),
+          ],
+        ),
+      ),
+    );
+    if (target == null || !mounted) return;
+
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text('移动到「${target.name}」？'),
+        content: Text(
+          '把第 ${g.seq} 组（${g.photos.length} 张'
+          '${(g.carton ?? '').trim().isNotEmpty ? ' · 箱号 ${g.carton}' : ''}）'
+          '移到「${target.name}」。\n\n'
+          '移动后这组照片从本项目消失，在目标项目里继续成组；'
+          '文件、缩略图与箱号都随行。',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(false),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.of(ctx).pop(true),
+            style: FilledButton.styleFrom(backgroundColor: AppTheme.accent),
+            child: const Text('移动'),
+          ),
+        ],
+      ),
+    );
+    if (ok != true || !mounted) return;
+
+    final messenger = ScaffoldMessenger.of(context);
+    try {
+      await ref.read(organizeRepositoryProvider).moveGroupToProject(
+            fromProjectId: widget.projectId,
+            groupId: g.groupId,
+            toProjectId: target.id,
+          );
+      ref.invalidate(openGroupsProvider(widget.projectId));
+      ref.invalidate(projectSummaryProvider(widget.projectId));
+      ref.invalidate(projectPhotoCountProvider(widget.projectId));
+      ref.invalidate(duplicateReportProvider(widget.projectId));
+      messenger.showSnackBar(SnackBar(
+        content: Text(
+            '已把第 ${g.seq} 组（${g.photos.length} 张）移到「${target.name}」'),
+      ));
+    } catch (e) {
+      messenger.showSnackBar(SnackBar(content: Text('移动失败：$e')));
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final groups = ref.watch(openGroupsProvider(widget.projectId));
@@ -669,6 +783,10 @@ class _OrganizePageState extends ConsumerState<OrganizePage> {
             cartonCount: cartonCount,
             mergeMode: _mergeMode,
             onToggleMerge: _mergeMode ? _exitMergeMode : _enterMergeMode,
+            // 2026-10-08 真机诉求：按箱号排序（交付时按箱装车，按箱号
+            // 翻组最顺手）。默认关 —— 保持拍摄时间序。
+            sortByCarton: _sortByCarton,
+            onToggleSort: () => setState(() => _sortByCarton = !_sortByCarton),
           ),
           Expanded(
             child: RefreshIndicator(
@@ -685,7 +803,12 @@ class _OrganizePageState extends ConsumerState<OrganizePage> {
                     hint: '$e',
                   ),
                   data: (list) {
-                    if (list.isEmpty) {
+                    // 2026-10-08 真机诉求「按箱号排序」：默认仍按拍摄时间
+                    // （现场走动顺序），开「按箱号」后已分箱的组按箱号
+                    // 数字感知排序排前面，没分箱的沉底按时间排。
+                    final ordered =
+                        _sortByCarton ? _sortByCartonLabel(list) : list;
+                    if (ordered.isEmpty) {
                       // 空态也要能下拉 —— 用 AlwaysScrollable 让它可滚动
                       return ListView(
                         physics: const AlwaysScrollableScrollPhysics(),
@@ -700,9 +823,9 @@ class _OrganizePageState extends ConsumerState<OrganizePage> {
                     return ListView.builder(
                       physics: const AlwaysScrollableScrollPhysics(),
                       padding: const EdgeInsets.fromLTRB(12, 8, 12, 24),
-                      itemCount: list.length,
+                      itemCount: ordered.length,
                       itemBuilder: (_, i) {
-                        final g = list[i];
+                        final g = ordered[i];
                         return _GroupCard(
                           group: g,
                           mergeMode: _mergeMode,
@@ -717,13 +840,14 @@ class _OrganizePageState extends ConsumerState<OrganizePage> {
                           onDeletePhoto: (photoId) => _deletePhoto(photoId),
                           onDeleteGroup: () =>
                               _deleteGroup(g.groupId, g.seq),
+                          onMoveProject: () => _moveGroupToProject(g),
                           // 拖拽合并：拖到本卡片上就并入本组。
                           // 合并模式下禁用（那时用的是"勾选 + 合并按钮"这套）。
                           onDroppedOn:
                               _mergeMode ? null : (draggedId) => _mergeByDrag(
                                     draggedGroupId: draggedId,
                                     targetGroupId: g.groupId,
-                                    allGroups: list,
+                                    allGroups: ordered,
                                   ),
                         );
                       },
@@ -764,6 +888,8 @@ class _StatusStrip extends StatelessWidget {
     required this.cartonCount,
     required this.mergeMode,
     required this.onToggleMerge,
+    required this.sortByCarton,
+    required this.onToggleSort,
   });
 
   final int groupCount;
@@ -771,6 +897,8 @@ class _StatusStrip extends StatelessWidget {
   final int cartonCount;
   final bool mergeMode;
   final VoidCallback onToggleMerge;
+  final bool sortByCarton;
+  final VoidCallback onToggleSort;
 
   @override
   Widget build(BuildContext context) {
@@ -805,6 +933,28 @@ class _StatusStrip extends StatelessWidget {
               ),
             ],
             const Spacer(),
+            // 排序切换（2026-10-08 真机诉求「按箱号排序」）：
+            // 时间序（默认）↔ 箱号序。只有分过箱才给这个入口 ——
+            // 一个箱号都没有时切过去什么都不会变，是假按钮。
+            if (cartonCount > 0)
+              TextButton.icon(
+                onPressed: onToggleSort,
+                style: TextButton.styleFrom(
+                  padding: const EdgeInsets.symmetric(horizontal: 8),
+                  minimumSize: Size.zero,
+                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                  foregroundColor:
+                      sortByCarton ? AppTheme.accent : AppTheme.textMuted,
+                ),
+                icon: Icon(
+                  sortByCarton ? Icons.inventory_2 : Icons.sort,
+                  size: 15,
+                ),
+                label: Text(
+                  sortByCarton ? '按箱号' : '按时间',
+                  style: const TextStyle(fontSize: 12.5),
+                ),
+              ),
             // 合并 / 退出合并。低频但必须有个固定落点 ——
             // 长按拖拽也能合并，但那招要"发现"才用得上。
             TextButton.icon(
@@ -840,6 +990,66 @@ class _Dot extends StatelessWidget {
       );
 }
 
+/// 按箱号排序（2026-10-08 真机诉求）。
+///
+/// 规则：已分箱的组在前，箱号**数字感知**比较 —— 「702」必须排在
+/// 「1002」前面（字典序会反过来）；箱号里的非数字段（如「A排-702」）
+/// 按字符参与比较。没分箱的沉底，组内按拍摄时间排。
+/// 同箱号的组保持拍摄时间序。
+List<OpenGroup> _sortByCartonLabel(List<OpenGroup> groups) {
+  bool hasCarton(OpenGroup g) => (g.carton ?? '').trim().isNotEmpty;
+  final sorted = [...groups]..sort((a, b) {
+      final ra = hasCarton(a) ? 0 : 1;
+      final rb = hasCarton(b) ? 0 : 1;
+      if (ra != rb) return ra - rb;
+      if (ra == 1) return a.takenAtMs.compareTo(b.takenAtMs);
+      final c = _compareCarton(a.carton!.trim(), b.carton!.trim());
+      if (c != 0) return c;
+      return a.takenAtMs.compareTo(b.takenAtMs);
+    });
+  return sorted;
+}
+
+/// 箱号的数字感知比较：逐段扫，连续数字段按**数值**比（去前导零），
+/// 非数字段按字符码比。「702」 < 「1002」，「箱10」 < 「箱9」不成立 →
+/// 「箱9」 < 「箱10」。
+int _compareCarton(String a, String b) {
+  var i = 0;
+  var j = 0;
+  bool isDigit(int c) => c >= 0x30 && c <= 0x39;
+  while (i < a.length && j < b.length) {
+    final da = isDigit(a.codeUnitAt(i));
+    final db = isDigit(b.codeUnitAt(j));
+    if (da && db) {
+      var i2 = i;
+      while (i2 < a.length && isDigit(a.codeUnitAt(i2))) {
+        i2++;
+      }
+      var j2 = j;
+      while (j2 < b.length && isDigit(b.codeUnitAt(j2))) {
+        j2++;
+      }
+      // 去前导零后：先比有效长度，再比字典序 —— 等价于按数值比，
+      // 但不会溢出（箱号可能是超长数字串）。
+      final ta = a.substring(i, i2).replaceAll(RegExp('^0+'), '');
+      final tb = b.substring(j, j2).replaceAll(RegExp('^0+'), '');
+      final c = ta.length != tb.length
+          ? ta.length.compareTo(tb.length)
+          : ta.compareTo(tb);
+      if (c != 0) return c;
+      i = i2;
+      j = j2;
+    } else {
+      final c = a.codeUnitAt(i).compareTo(b.codeUnitAt(j));
+      if (c != 0) return c;
+      i++;
+      j++;
+    }
+  }
+  // 前缀相同：短的小（「702」 < 「702A」）
+  return (a.length - i).compareTo(b.length - j);
+}
+
 // ═══════════════════════════════════════════════════════════════
 // 组卡片
 // ═══════════════════════════════════════════════════════════════
@@ -857,6 +1067,7 @@ class _GroupCard extends StatelessWidget {
     required this.onMarkSupervision,
     required this.onDeletePhoto,
     required this.onDeleteGroup,
+    required this.onMoveProject,
     this.onDroppedOn,
   });
 
@@ -891,6 +1102,9 @@ class _GroupCard extends StatelessWidget {
 
   /// 删除整组（卡片右上角菜单「删除整组」，M7）。
   final VoidCallback onDeleteGroup;
+
+  /// 移动到其他项目（2026-10-08 真机诉求④）。
+  final VoidCallback onMoveProject;
 
   @override
   Widget build(BuildContext context) {
@@ -980,9 +1194,20 @@ class _GroupCard extends StatelessWidget {
                           const BoxConstraints(minWidth: 28, minHeight: 28),
                       onSelected: (v) {
                         if (v == 'supervise') onMarkSupervision();
+                        if (v == 'moveProject') onMoveProject();
                         if (v == 'delete') onDeleteGroup();
                       },
                       itemBuilder: (_) => [
+                        const PopupMenuItem(
+                          value: 'moveProject',
+                          child: Row(
+                            children: [
+                              Icon(Icons.drive_file_move_outlined, size: 18),
+                              SizedBox(width: 8),
+                              Text('移动到其他项目'),
+                            ],
+                          ),
+                        ),
                         const PopupMenuItem(
                           value: 'supervise',
                           child: Row(
@@ -1059,11 +1284,14 @@ class _GroupCard extends StatelessWidget {
                 // ── 次按钮行 ──
                 // 2026-10-01：指派下线后这行只剩「添加照片」，两个半宽按钮
                 // 变成孤零零一个半宽 —— 索性让它占满整行，卡片也矮了一截。
+                // 2026-10-08 真机反馈「按钮偏小」：36→42 与箱号按钮同高，
+                // 字号 12→13.5 —— 这两个按钮是现场唯一的手动入口，触达
+                // 面积不能比主按钮还小一截。
                 Row(
                   children: [
                     Expanded(
                       child: SizedBox(
-                        height: 36,
+                        height: 42,
                         child: OutlinedButton.icon(
                           onPressed: onAddPhotos,
                           style: OutlinedButton.styleFrom(
@@ -1074,9 +1302,11 @@ class _GroupCard extends StatelessWidget {
                             padding: const EdgeInsets.symmetric(horizontal: 6),
                           ),
                           icon: const Icon(Icons.add_photo_alternate_outlined,
-                              size: 15),
+                              size: 17),
                           label: const Text('补充照片',
-                              style: TextStyle(fontSize: 12)),
+                              style: TextStyle(
+                                  fontSize: 13.5,
+                                  fontWeight: FontWeight.w700)),
                         ),
                       ),
                     ),

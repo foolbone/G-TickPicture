@@ -96,6 +96,7 @@ class _CapturePageState extends ConsumerState<CapturePage>
 
   StreamSubscription<int>? _countSub;
   StreamSubscription<String>? _shotSub;
+  StreamSubscription<String>? _thumbSub;
   var _sessionCount = 0;
   List<FilmFrame> _frames = const [];
 
@@ -119,6 +120,7 @@ class _CapturePageState extends ConsumerState<CapturePage>
     _hudTimer?.cancel();
     _countSub?.cancel();
     _shotSub?.cancel();
+    _thumbSub?.cancel();
     WidgetsBinding.instance.removeObserver(this);
     SystemChrome.setPreferredOrientations(DeviceOrientation.values);
     SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
@@ -197,6 +199,9 @@ class _CapturePageState extends ConsumerState<CapturePage>
         if (mounted) setState(() => _sessionCount = n);
       });
       _shotSub = svc.lastShotStream.listen((_) => unawaited(_refreshFrames()));
+      // 缩略图生成完成也刷一次（2026-10-08）：快门信号到达时 thumbPath 还是
+      // NULL，胶片条会一直停在灰块 —— 真机反馈「拍照后缩略图不马上显示」。
+      _thumbSub = svc.thumbReadyStream.listen((_) => unawaited(_refreshFrames()));
 
       // 续接或新开批次
       await svc.startSession(widget.projectId);

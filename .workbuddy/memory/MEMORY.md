@@ -15,7 +15,7 @@
 - 滚动记忆：dispose 禁碰 MediaQuery；restore 须 await 帧+hasClients 重试；行高公式与 GridView 严格一致。
 
 ## 进度
-- M1~M7、P1~P7 完成，v0.16.0。v0.15 查重(content_hash=大小+前64KB SHA-256前8字节)、v0.15.1 迁移幂等砖化修复、v0.16 查重交互。待办：真机复测、WebDAV、压测1200张/8h。
+- M1~M7、P1~P7 完成，v0.17.0。v0.15 查重(content_hash=大小+前64KB SHA-256前8字节)、v0.15.1 迁移幂等砖化修复、v0.16 查重交互、v0.17 真机反馈9条（相册列名 `_display_name` 修复、补拍归组保护锁=①②同根因、项目合并/组跨项目移动、0.6x广角+快门声、缩略图即时刷新、箱号自然序排序）。待办：真机复测 v0.17、WebDAV、压测1200张/8h。
 
 ## 环境
 - Flutter `D:\dev\flutter`；SDK `D:\dev\Android\SDK`；JDK21。agent 跑 flutter 必走 tools/run_unsandboxed.ps1（EXIT= 行才权威，UTF-16LE 转码）。
@@ -49,6 +49,7 @@
 25. 编辑显式保存+离开拦截（关闭/遮罩/Esc/切产品）；老板不要「N批次未拍到」噪音。
 26. 同组连拍=拍照间隔：GROUP_GAP_SEC=45s 主规则，GROUP_MAX_PHOTOS=30 安全阀；改口径先 dry-run 看组规模。
 27. productlib 关联：自动关联只认 mode=='exact' 且 score≥0.5，最终≥0.70 才写；NO_LINK_KINDS(packing_list/scene) 绝不写；govern_one 与 relink 共用 _match_token。
+28. MediaStore 列名必须带下划线前缀：`_display_name` / `_size`（10-08 真机 `Invalid token` 事故）——写 `display_name`/`size` 旧机能跑、新版媒体模块直接 SQL 分词拒绝；GalleryBridge 的去重查询是尽力而为，失败不挡保存。补拍流程必须 protectGroupFromRegroup/unprotectGroup 包裹（regroup 单张组回收 vs 补拍天然相撞=①②同根因）。
 
 ## productlib（Web 端，零 App 发版）铁律
 - 顶栏永远一行：nav 不换行不收缩，spacer 先塌，topStat/visionPill 截断+title；装饰文字≤1400px 才藏。回归 checks/cdp_header.py。

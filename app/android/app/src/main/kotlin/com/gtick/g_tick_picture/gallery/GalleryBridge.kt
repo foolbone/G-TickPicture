@@ -6,6 +6,8 @@ import android.content.Context
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.media.AudioManager
+import android.media.MediaActionSound
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
@@ -324,7 +326,42 @@ class GalleryBridge(private val context: Context) : MethodChannel.MethodCallHand
                 true
             }
 
+            // 系统快门音（2026-10-08）：照片落库后由 Dart 侧调用。
+            // 体积小、同步返回，不进 IO 协程 —— MediaActionSound 内部自管线程。
+            "playShutter" -> {
+                playShutter()
+                postResult(result) { true }
+            }
+
             else -> result.notImplemented()
+        }
+    }
+
+    /**
+     * 播放系统快门音（2026-10-08 老板诉求：「拍照时需要有快门声音，
+     * 提示用户拍照成功」）。
+     *
+     * 用 [MediaActionSound] 的 SHUTTER_CLICK —— 就是系统相机按快门那个
+     * 声音，用户已经习惯把它理解成"拍上了"。Dart 侧在**照片成功落库**
+     * 之后调用（不是快门按下就响）：响 = 真的存进去了，符合"提示成功"
+     * 的本意。
+     *
+     * 实现细节：
+     *  · [MediaActionSound] 内部自加载，首次 play 会有几十毫秒延迟，
+     *    连拍第 2 张起就是零延迟 —— 可接受，不值得预加载整套。
+     *  · 响了之后不 release（连接拍场景反复重建更贵），挂在桥的生死上。
+     *  · 静音模式/媒体音量为 0 时系统不响 —— 这是用户自己的选择，
+     *    不强行绕过（也不用 ToneGenerator 硬灌）。
+     */
+    private var shutterSound: MediaActionSound? = null
+
+    private fun playShutter() {
+        try {
+            val s = shutterSound ?: MediaActionSound().also { shutterSound = it }
+            s.play(MediaActionSound.SHUTTER_CLICK)
+        } catch (t: Throwable) {
+            // 声音只是提示，绝不因为播放失败让拍照报错
+            Log.w(TAG, "play shutter sound failed", t)
         }
     }
 
@@ -334,6 +371,11 @@ class GalleryBridge(private val context: Context) : MethodChannel.MethodCallHand
      * （已经 insert 成功的都由 MediaStore 自己管生死）。
      */
     fun shutdown() {
+        try {
+            shutterSound?.release()
+            shutterSound = null
+        } catch (_: Throwable) {
+        }
         try {
             job.cancel()
         } catch (_: Throwable) {
@@ -357,37 +399,65 @@ class GalleryBridge(private val context: Context) : MethodChannel.MethodCallHand
      */
     private fun findExistingUri(album: String, displayName: String): String? {
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            // 列名写字面量：常量编译期内联，字面量避免任何 lint NewApi 误报。
-            val selection =
-                "(relative_path = ? OR relative_path = ?) AND display_name = ? AND is_pending = 0"
-            val args = arrayOf(
-                "$ROOT_RELATIVE/$album/",
-                "$ROOT_RELATIVE/$album",
-                displayName,
-            )
-            context.contentResolver.query(
-                MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
-                arrayOf(MediaStore.Images.Media._ID),
-                selection,
-                args,
-                null,
-            )?.use { c ->
-                if (c.moveToFirst()) {
-                    ContentUris.withAppendedId(
-                        MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
-                        c.getLong(0),
-                    ).toString()
-                } else {
-                    null
-                }
+            try {
+                findExistingUriQ(album, displayName)
+            } catch (t: Throwable) {
+                // ⚠️ 去重查询只是**优化**，绝不能变成保存失败的门槛（2026-10-08）：
+                // 真机出现过 ROM 的 MediaProvider 拒绝 selection（Invalid token）。
+                // 查询炸了就当"不存在"继续走插入 —— 最坏结果是多存一份副本，
+                // 代价远小于「一整批照片补存失败」。顺手用实体路径兜一层：
+                // 本 App 写的目录结构固定，File.exists 判得准。
+                Log.w(TAG, "findExistingUri failed, fallback to file check", t)
+                findExistingByFile(album, displayName)
             }
         } else {
-            @Suppress("DEPRECATION")
-            val f = File(
-                Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES),
-                "$ROOT_ALBUM/$album/$displayName",
-            )
-            if (f.exists()) Uri.fromFile(f).toString() else null
+            findExistingByFile(album, displayName)
+        }
+    }
+
+    private fun findExistingByFile(album: String, displayName: String): String? {
+        @Suppress("DEPRECATION")
+        val f = File(
+            Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES),
+            "$ROOT_ALBUM/$album/$displayName",
+        )
+        return if (f.exists()) Uri.fromFile(f).toString() else null
+    }
+
+    /** Android 10+ 的去重查询。列名必须用 MediaStore 的**真实列名**。 */
+    private fun findExistingUriQ(album: String, displayName: String): String? {
+        // ⚠️ 列名必须用 MediaStore 的**真实列名**（2026-10-08 真机报错修复）：
+        //   MediaColumns.DISPLAY_NAME 的常量值是 "_display_name"（带下划线前缀），
+        //   files 表里根本没有 "display_name" 这一列。旧版 MediaProvider 对
+        //   selection 里的旧别名做过兼容映射所以能跑；新版媒体模块
+        //   （Android 11+ 的 MediaProvider APK 随 Play 更新）直接走 SQL 分词器
+        //   校验 → `IllegalArgumentException: Invalid token display_name`
+        //   —— 表现为「补存到相册全部失败：IO_ERROR: Invalid token display_name」。
+        //   写字面量是因为这些常量是 API 29+，避免 lint NewApi 误报；
+        //   但字面量必须与常量**值**一致，不能想当然少写下划线。
+        //   同类修正：`size` → `_size`（见 queryDateTakenByNames）。
+        val selection =
+            "(relative_path = ? OR relative_path = ?) AND _display_name = ? AND is_pending = 0"
+        val args = arrayOf(
+            "$ROOT_RELATIVE/$album/",
+            "$ROOT_RELATIVE/$album",
+            displayName,
+        )
+        return context.contentResolver.query(
+            MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+            arrayOf(MediaStore.Images.Media._ID),
+            selection,
+            args,
+            null,
+        )?.use { c ->
+            if (c.moveToFirst()) {
+                ContentUris.withAppendedId(
+                    MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+                    c.getLong(0),
+                ).toString()
+            } else {
+                null
+            }
         }
     }
 
@@ -586,7 +656,7 @@ class GalleryBridge(private val context: Context) : MethodChannel.MethodCallHand
                             MediaStore.Images.Media.DATE_TAKEN,
                             MediaStore.Images.Media.DATE_ADDED,
                         ),
-                        "display_name = ? AND size = ? AND is_pending = 0",
+                        "_display_name = ? AND _size = ? AND is_pending = 0",
                         arrayOf(name, "$size"),
                         null,
                     )?.use { c ->

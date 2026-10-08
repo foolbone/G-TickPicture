@@ -119,9 +119,14 @@ Future<List<String>> importPaths(
       ref.invalidate(openGroupsProvider(projectId));
     } catch (e) {
       if (!context.mounted) return ids;
+      // 提示必须说清「照片没丢」+ 下一步（2026-10-08）：原来直接把
+      // Bad state 抛给老板，看不出照片去了哪。
       messenger.showSnackBar(SnackBar(
-        content: Text('照片已导入，但加入组失败：$e\n可在「照片」页手动合并。'),
-        duration: const Duration(seconds: 4),
+        content: Text(
+          '已导入 $n 张，但目标组在导入期间被自动整理调整了，照片没有丢'
+          ' —— 它们已按批次自动成组，如需并回，请在照片页长按组卡片拖拽合并。',
+        ),
+        duration: const Duration(seconds: 5),
       ));
       return ids;
     }
