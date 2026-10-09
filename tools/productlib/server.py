@@ -56,7 +56,7 @@ ROOT = paths.app_root()
 from fastapi import FastAPI  # noqa: E402
 from fastapi.staticfiles import StaticFiles  # noqa: E402
 
-APP_VERSION = '0.2.0'
+APP_VERSION = '0.3.0'
 app = FastAPI(title='集刻 产品库', version=APP_VERSION)
 
 
