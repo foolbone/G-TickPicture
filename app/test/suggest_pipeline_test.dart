@@ -414,7 +414,15 @@ void main() {
     test('rerunProject：默认跳过已归属的照片与组', () async {
       final gid1 = await groupOfTwo();
 
-      // 第二组：时间上与第一组隔开（90s > 45s 聚类阈值）→ 独立成组。
+      // 第二组：**真两批** —— 先把已有批次的结束时间回拨出 5 分钟续接
+      // 窗口，否则 startSession 会续用同一批次；10-09 口径下同批次
+      // 整批重聚，两组会并成一组（旧口径「同批也能立第二组」正是
+      // 连拍拆成两组的 bug 行为，不能当测试前提）。
+      // （裸 SQL：本文件刻意不 import drift —— Value 与 matcher 撞名。）
+      await db.customStatement(
+        'UPDATE capture_sessions SET ended_at = ?',
+        [DateTime.now().millisecondsSinceEpoch - 10 * 60 * 1000],
+      );
       final s2 = await capture.startSession(projectId);
       await capture.insertPhotos(projectId, [
         ph(s2, 3, t(100)),

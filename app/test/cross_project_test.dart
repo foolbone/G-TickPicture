@@ -89,6 +89,35 @@ void main() {
     return (s, ids);
   }
 
+  /// 同 [cameraBatch]，但**不回拨结束时间** —— 下一次 startSession 会在
+  /// 5 分钟续接窗口内续用同一批次（补拍的真实节奏）。
+  Future<(String, List<String>)> cameraBatchSameSession(
+    String pid,
+    int n, {
+    int startSeq = 1,
+  }) async {
+    final s = await capture.startSession(pid);
+    final ids = <String>[];
+    for (var i = 1; i <= n; i++) {
+      final takenAt = t(startSeq + i - 1);
+      final dir = await ProjectPaths.rawDir(pid, s);
+      final f = File(
+          p.join(dir.path, 'f_${s.substring(0, 6)}_${startSeq + i - 1}.jpg'));
+      await f.writeAsBytes(List.generate(64, (i) => i));
+      ids.addAll(await capture.insertPhotos(pid, [
+        NewPhoto(
+          sessionId: s,
+          filePath: f.path,
+          seq: startSeq + i - 1,
+          takenAt: takenAt,
+          bytes: 64,
+        ),
+      ]));
+    }
+    await capture.endSession(s);
+    return (s, ids);
+  }
+
   Future<List<PhotoGroup>> groupsOf(String pid) => (db.select(db.photoGroups)
         ..where((g) => g.projectId.equals(pid)))
       .get();
@@ -131,25 +160,30 @@ void main() {
       expect(after.every((x) => x.groupId == targetId), isTrue);
     });
 
-    test('无保护（修复前行为）：单张组被回收，attach 炸「目标组不存在」', () async {
-      await cameraBatch(projA, 1);
+    test('无保护 + 同批补拍：单张组被回收，attach 炸「目标组不存在」', () async {
+      // ⚠️ 必须**同批次**：10-09 起回收口径收窄到「活跃批次」—— 跨批次的
+      // 老组不再被别的批次的 regroup 碰（两批各自成组才符合「一批一组」，
+      // 10-09 真机反馈的另一半）。补拍在 5 分钟续接窗口内续用同一批次
+      // —— 这才是目标组会被回收的真实场景，也是 protectGroupFromRegroup
+      // 存在的理由。
+      await cameraBatchSameSession(projA, 1);
       await organize.regroupPending(projA);
       final targetId = (await groupsOf(projA)).first.id;
 
-      // 不加保护：新批次照片触发 regroup → 单张组被回收
-      await cameraBatch(projA, 2);
+      // 不加保护：同批续拍 2 张触发 regroup → 目标组被回收重聚
+      await cameraBatchSameSession(projA, 2, startSeq: 2);
       await organize.regroupPending(projA);
 
       final g1 = await groupsOf(projA);
       expect(g1.any((x) => x.id == targetId), isFalse,
           reason: '这就是真机事故的机理：目标组被回收掉了');
 
-      // 新照片已被 regroup 聚进新组 —— 把它们全部拿来 attach（模拟老板
-      // 点了「加入第 N 组」返回的那一下），必须炸「目标组不存在」
-      final orphans = (await photosOf(projA)).map((x) => x.id).toList();
-      expect(orphans, isNotEmpty);
+      // 拿全部照片 attach 到已死的组（模拟老板点了「加入第 N 组」
+      // 返回的那一下）→ 必须炸「目标组不存在」
+      final all = (await photosOf(projA)).map((x) => x.id).toList();
+      expect(all, isNotEmpty);
       await expectLater(
-        organize.attachPhotosToGroup(projA, targetId, orphans),
+        organize.attachPhotosToGroup(projA, targetId, all),
         throwsA(isA<StateError>()),
       );
     });

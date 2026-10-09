@@ -219,12 +219,15 @@ void main() {
       expect(await groups(), hasLength(1));
     });
 
-    test('增量：先清一段，再拍几张，新照片只进新组', () async {
+    test('同批续拍：新照片与已有组整批重聚成一组（10-09 口径）', () async {
       await cameraSession(3, gapSec: 10); // t(0,10,20)
       expect(await organize.regroupPending(projectId), 1);
 
-      // 现场继续拍：t(35)，间隔 15s —— 即使时序上像同组，
-      // regroup 也只处理「没有组」的照片，不会去动已成的组
+      // 现场继续拍：startSession 在 5 分钟续接窗口内 → 续用同一批次。
+      // ⚠️ 旧口径（只回收单张组、不动已成的组）在这里断言「两组」——
+      // 那正是 10-09 真机反馈「连拍拆成两组」的同一个行为：
+      // 同批次未指派组按「一批一组」拍板本就该是一组，有新照片落下
+      // 就整批重聚。此测试从守护旧口径改为守护新口径。
       final s = await capture.startSession(projectId);
       await capture.insertPhotos(projectId, [ph(s, 4, t(35))]);
       await capture.endSession(s);
@@ -233,10 +236,67 @@ void main() {
       expect(second, 1);
 
       final gs = await groups();
-      expect(gs, hasLength(2));
-      final old = gs.firstWhere((g) => g.photoCount == 3);
-      final fresh = gs.firstWhere((g) => g.photoCount == 1);
-      expect(old.id, isNot(fresh.id));
+      expect(gs, hasLength(1), reason: '同批次 = 一组（一批一组拍板）');
+      expect(gs.single.photoCount, 4);
+    });
+
+    test('逐张连拍：每拍一张触发一轮 regroup，最终一组 4 张（10-09 真机反馈）',
+        () async {
+      // 真机节奏：相机每落一张照片就触发一轮 regroup。
+      // 旧口径下：{1} → 回收成 {1,2} → {3} 追不上已成组 → {3,4}
+      // → 「两两一组」。新口径下每轮都整批重聚 → 始终一组。
+      final s = await capture.startSession(projectId);
+      for (var i = 1; i <= 4; i++) {
+        await capture.insertPhotos(projectId, [ph(s, i, t(i * 2))]);
+        await organize.regroupPending(projectId);
+      }
+      await capture.endSession(s);
+
+      final gs = await groups();
+      expect(gs, hasLength(1),
+          reason: '同批次连拍 4 张必须是一组 —— 旧口径会拆成两组');
+      expect(gs.single.photoCount, 4);
+      expect((await photos()).map((p) => p.groupId), everyElement(gs.single.id));
+    });
+
+    test('老板指定过箱号的组不被重聚（carton 是人工痕迹）', () async {
+      final (_, ids) = await cameraSession(2);
+      await organize.regroupPending(projectId);
+      final g = (await groups()).single;
+      await (db.update(db.photoGroups)..where((x) => x.id.equals(g.id)))
+          .write(const PhotoGroupsCompanion(carton: Value('BOX-01')));
+
+      // 同批次续拍 1 张（窗口内续接同一批次）→ 触发重聚
+      final s2 = await capture.startSession(projectId);
+      await capture.insertPhotos(projectId, [ph(s2, 3, t(30))]);
+      await capture.endSession(s2);
+      await organize.regroupPending(projectId);
+
+      final gs = await groups();
+      expect(gs, hasLength(2), reason: '箱号组保留，新照片自成一组');
+      final kept = gs.firstWhere((x) => x.id == g.id);
+      expect(kept.carton, 'BOX-01');
+      expect(kept.photoCount, 2, reason: '箱号组的照片不能被拉走');
+      final byId = {for (final p in (await photos())) p.id: p.groupId};
+      expect(byId[ids[0]], g.id);
+      expect(byId[ids[1]], g.id);
+    });
+
+    test('已归属的组不被重聚（itemId 是 AssignService 的地盘）', () async {
+      await cameraSession(2);
+      await organize.regroupPending(projectId);
+      await simulateConfirm((await groups()).single.id);
+
+      // 同批次续拍 1 张 → 触发重聚
+      final s2 = await capture.startSession(projectId);
+      await capture.insertPhotos(projectId, [ph(s2, 3, t(30))]);
+      await capture.endSession(s2);
+      await organize.regroupPending(projectId);
+
+      final gs = await groups();
+      expect(gs, hasLength(2), reason: '归属组保留，新照片自成一组');
+      final kept = gs.firstWhere((x) => x.itemId != null);
+      expect(kept.photoCount, 2);
     });
 
     test('没有待分组照片时返回 0，不建空组', () async {
@@ -282,9 +342,11 @@ void main() {
       expect(await organize.watchPendingPhotoCount(projectId).first, 2);
 
       // 补一轮之后它们就进了组，待办流才看得到
+      //（10-09 口径：同批次整批重聚 → 3+2 张合成一组）
       expect(await organize.regroupPending(projectId), 1);
       expect(await organize.watchPendingPhotoCount(projectId).first, 0);
-      expect(await groups(), hasLength(2));
+      expect(await groups(), hasLength(1));
+      expect((await groups()).single.photoCount, 5);
     });
   });
 
@@ -715,19 +777,23 @@ void main() {
       expect(confirmed.photoCount, 1); // 没被拆
     });
 
-    test('人工合并过的多张组不被自动路径回收', () async {
+    test('自动聚出的多张组在同批新照片落下时整批重聚（10-09 口径）', () async {
+      // ⚠️ 此测试原断言「多张组不动、新照片自己立组」—— 那正是
+      // 10-09 真机反馈「连拍 4 张拆成两组」的行为（本场景就是它的
+      // 前两轮）。这里的多张组是 regroup 自动聚的，不是人工成果；
+      // 真正的人工痕迹（carton / itemId / 补拍保护）各有专门测试
+      // 守护（见「同批续拍」组的三条）。
       await cameraSession(2, gapSec: 10); // 自动聚成一组 2 张
       await organize.regroupPending(projectId);
       final merged = (await groups()).single;
       expect(merged.photoCount, 2);
 
-      await cameraSession(1); // 新照片触发新一轮
+      await cameraSession(1); // 窗口内续接同批次，新照片触发新一轮
       await organize.regroupPending(projectId);
 
       final gs = await groups();
-      final still = gs.firstWhere((g) => g.id == merged.id);
-      expect(still.photoCount, 2); // 多张组（人工/既有成果）不动
-      expect(gs, hasLength(2)); // 新照片自己立组
+      expect(gs, hasLength(1), reason: '同批次 = 一组（一批一组拍板）');
+      expect(gs.single.photoCount, 3);
     });
   });
 

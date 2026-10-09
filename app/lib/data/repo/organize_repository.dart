@@ -104,100 +104,123 @@ class OrganizeRepository {
   /// 【2026-09-29 老板拍板：分组 = 一批一组】
   /// 「选择导入的一批，或者连续拍摄的照片为一组」—— 相册一次导入、
   /// 相机一段连拍（同一个 captureSession）整批成一组，不再按时序间隔
-  /// 拆分。回收口径与旧全量版一致（保守）：
-  ///  · **未指派的单张组** —— 拆掉后连照片一起按批次重组。相机是边拍
-  ///    边触发补组的：第 1 张先到已立成单张组，不回收的话第 2 张永远
-  ///    无法与它合成「连续拍摄的一组」（09-27 分组 BUG 的同款机理）。
-  ///  · **游离照片** —— 收进来按批次成组。
-  ///  · 已确认归属的组、**多张组**（自动聚过或人工合并的成果）——
-  ///    一律不动；旧规则聚出的多张小组想并成批次组，用整理页的合并。
+  /// 拆分。回收口径（2026-10-09 收紧为「整批重聚」）：
+  ///  · **活跃批次**（本轮有游离照片落下的批次）内**未指派、未指定
+  ///    箱号、未保护**的全部组 —— 不限张数，连同游离照片整批重聚。
+  ///    旧口径「只回收单张组」在逐张触发的真实节奏下追不上：连拍
+  ///    4 张会「两两一组」（10-09 真机反馈）。相机是边拍边触发补组
+  ///    的：第 1 张先到已立成组，不让后续照片与它重聚就永远合成
+  ///    不了「连续拍摄的一组」。
+  ///  · 游离照片 —— 收进来按批次成组。
+  ///  · 已确认归属的组（itemId）、老板指定过箱号的组（carton）、
+  ///    补拍目标组（保护集）—— 一律不动。
+  ///  · 非活跃批次（没有新照片落下）不碰 —— 整理阶段没有游离照片，
+  ///    本方法 no-op，手动成果天然安全。
   ///  · 监装照片不参与（category 过滤）—— 它们不与清单对应，
   ///    家是监装照片墙（2026-09-27 部类卫生修复）。
   ///
   /// ⚠️ 外部调用请走 [regroupPending]（带重入锁），不要直接调本方法。
   Future<int> _regroupPendingOnce(String projectId) async {
-    // ① 候选一：未指派的单张**预检**组（photoCount <= 1 且 itemId IS NULL）。
-    //    已确认的组被 itemId IS NULL 挡住 —— 归属是 AssignService 的地盘。
-    //    补拍目标组（_protectedGroups）不回收 —— 否则老板补拍拍完回来，
-    //    组没了，attach 直接炸「目标组不存在」（2026-10-08 真机事故）。
-    var loneQuery = _db.select(_db.photoGroups)
-      ..where((t) =>
-          t.projectId.equals(projectId) &
-          t.itemId.isNull() &
-          t.category.equals(PhotoCategory.precheck.code) &
-          t.photoCount.isSmallerOrEqualValue(1));
-    if (_protectedGroups.isNotEmpty) {
-      loneQuery = loneQuery
-        ..where((t) => t.id.isNotIn(_protectedGroups.toList()));
-    }
-    final loneGroups = await loneQuery.get();
-    final groupIds = loneGroups.map((g) => g.id).toList();
-
-    // ② 候选二：游离照片（group_id IS NULL —— 还没跑过任何一轮成组）。
+    // ① 候选一：游离照片（group_id IS NULL —— 还没跑过任何一轮成组）。
     //    同样只收预检：游离监装照片的家是照片墙，不是组。
+    //    **先取它** —— 游离照片所在的批次决定本轮重组哪些批次：
+    //    只有「本轮有新照片落下的批次」才允许整批重聚。整理阶段没有
+    //    游离照片 → 本方法 no-op → 老板手动合并/设置的成果天然不被碰
+    //    （这是本条口径的安全边界，不能丢）。
     final orphanPhotos = await (_db.select(_db.photos)
           ..where((t) =>
               t.projectId.equals(projectId) &
               t.groupId.isNull() &
               t.category.equals(PhotoCategory.precheck.code)))
         .get();
+    final activeSessions = orphanPhotos.map((p) => p.sessionId).toSet();
 
-    // ③ 被回收组里的照片（组级 itemId IS NULL 时组内照片必然未指派
-    //    —— confirmGroup 同时写组与组内照片；万一数据损坏出现例外，
-    //    group_id 置 NULL 不触碰照片上的 itemId，归属仍可追溯，且
-    //    交付自检（orphan 审计）会如实暴露，不会静默丢归属）。
-    final recycled = groupIds.isEmpty
-        ? const <Photo>[]
-        : await (_db.select(_db.photos)
-              ..where((t) => t.groupId.isIn(groupIds)))
-            .get();
-
-    final candidates = [...recycled, ...orphanPhotos];
-    if (groupIds.isEmpty && candidates.isEmpty) return 0;
-
-    // ④ 按批次（session）分桶 —— 一批一组的最小单元。
-    //    批次来源决定 origin（"照片从哪来"）。
-    final sessions = await (_db.select(_db.captureSessions)
-          ..where((t) => t.projectId.equals(projectId)))
-        .get();
-    final isAlbumBySession = <String, bool>{
-      for (final s in sessions)
-        s.id: s.source == CaptureSource.album.code,
-    };
-
-    final bySession = <String, ({bool isAlbum, List<String> photoIds})>{};
-    for (final p in candidates) {
-      bySession
-          .putIfAbsent(
-            p.sessionId,
-            // 防御：找不到批次记录时按相机批次处理（宁多勿错）
-            () => (isAlbum: isAlbumBySession[p.sessionId] ?? false, photoIds: <String>[]),
-          )
-          .photoIds
-          .add(p.id);
-    }
-
-    // ⑤ 整批成组：一个批次一个组，**不按时序拆分**（2026-09-29 拍板）。
-    final clusters =
-        <({String sessionId, List<String> photoIds, GroupOrigin origin})>[];
-    bySession.forEach((sessionId, bucket) {
-      clusters.add((
-        sessionId: sessionId,
-        photoIds: bucket.photoIds,
-        origin: bucket.isAlbum ? GroupOrigin.album : GroupOrigin.camera,
-      ));
-    });
-
-    // ⑥ 事务落库：拆旧单张组 → 挂新组。⚠️ 全程不触碰 itemId。
-    return _db.transaction(() async {
-      if (groupIds.isNotEmpty) {
-        await (_db.update(_db.photos)..where((t) => t.groupId.isIn(groupIds)))
-            .write(const PhotosCompanion(groupId: Value(null)));
-        await (_db.delete(_db.photoGroups)..where((t) => t.id.isIn(groupIds)))
-            .go();
+    // ② 候选二：**活跃批次**内的未指派、未保护、未指定箱号的**全部**
+    //    预检组 —— **不限张数**。
+    //    2026-10-09 真机反馈：不点补充照片直接连拍 4 张，拆成了两组。
+    //    相机是每拍一张触发一轮 regroup，旧口径「只回收单张组」追不上：
+    //    第 1、2 张聚成 2 张组后，第 3 张的 regroup 不敢动它 → 新建组，
+    //    第 4 张又与第 3 张聚成第二组 → 「两两一组」。而「一批一组」
+    //    （2026-09-29 拍板）的正确口径是：**同批次未指派组本就该是
+    //    一组**，有新照片落下就整批重聚。旧的单张组回收是本条的子集。
+    //    三道边界，一道都不能少：
+    //    · carton IS NULL —— 老板指定过箱号的组是人工成果，不碰；
+    //    · itemId IS NULL —— 归属是 AssignService 的地盘；
+    //    · _protectedGroups —— 补拍目标组（2026-10-08 真机事故修复），
+    //      否则补拍拍完回来组没了，attach 直接炸「目标组不存在」。
+    if (activeSessions.isNotEmpty) {
+      var groupQuery = _db.select(_db.photoGroups)
+        ..where((t) =>
+            t.projectId.equals(projectId) &
+            t.itemId.isNull() &
+            t.carton.isNull() &
+            t.category.equals(PhotoCategory.precheck.code) &
+            t.sessionId.isIn(activeSessions.toList()));
+      if (_protectedGroups.isNotEmpty) {
+        groupQuery = groupQuery
+          ..where((t) => t.id.isNotIn(_protectedGroups.toList()));
       }
-      return _persistClusters(projectId, clusters);
-    });
+      final loneGroups = await groupQuery.get();
+      final groupIds = loneGroups.map((g) => g.id).toList();
+
+      // ③ 被回收组里的照片（组级 itemId IS NULL 时组内照片必然未指派
+      //    —— confirmGroup 同时写组与组内照片；万一数据损坏出现例外，
+      //    group_id 置 NULL 不触碰照片上的 itemId，归属仍可追溯，且
+      //    交付自检（orphan 审计）会如实暴露，不会静默丢归属）。
+      final recycled = groupIds.isEmpty
+          ? const <Photo>[]
+          : await (_db.select(_db.photos)
+                ..where((t) => t.groupId.isIn(groupIds)))
+              .get();
+
+      final candidates = [...recycled, ...orphanPhotos];
+      if (groupIds.isEmpty && candidates.isEmpty) return 0;
+
+      // ④ 按批次（session）分桶 —— 一批一组的最小单元。
+      //    批次来源决定 origin（"照片从哪来"）。
+      final sessions = await (_db.select(_db.captureSessions)
+            ..where((t) => t.projectId.equals(projectId)))
+          .get();
+      final isAlbumBySession = <String, bool>{
+        for (final s in sessions)
+          s.id: s.source == CaptureSource.album.code,
+      };
+
+      final bySession = <String, ({bool isAlbum, List<String> photoIds})>{};
+      for (final p in candidates) {
+        bySession
+            .putIfAbsent(
+              p.sessionId,
+              // 防御：找不到批次记录时按相机批次处理（宁多勿错）
+              () => (isAlbum: isAlbumBySession[p.sessionId] ?? false, photoIds: <String>[]),
+            )
+            .photoIds
+            .add(p.id);
+      }
+
+      // ⑤ 整批成组：一个批次一个组，**不按时序拆分**（2026-09-29 拍板）。
+      final clusters =
+          <({String sessionId, List<String> photoIds, GroupOrigin origin})>[];
+      bySession.forEach((sessionId, bucket) {
+        clusters.add((
+          sessionId: sessionId,
+          photoIds: bucket.photoIds,
+          origin: bucket.isAlbum ? GroupOrigin.album : GroupOrigin.camera,
+        ));
+      });
+
+      // ⑥ 事务落库：拆旧组 → 挂新组。⚠️ 全程不触碰 itemId。
+      return _db.transaction(() async {
+        if (groupIds.isNotEmpty) {
+          await (_db.update(_db.photos)..where((t) => t.groupId.isIn(groupIds)))
+              .write(const PhotosCompanion(groupId: Value(null)));
+          await (_db.delete(_db.photoGroups)..where((t) => t.id.isIn(groupIds)))
+              .go();
+        }
+        return _persistClusters(projectId, clusters);
+      });
+    }
+    return 0;
   }
 
   // ─────────────────────────────────────────────────────────
