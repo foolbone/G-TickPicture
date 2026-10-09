@@ -73,10 +73,13 @@ class AppConst {
 
   /// 变焦快捷档位（倍率，09-26 老板诉求「相机需要支持变焦」）。
   /// 捏合可连续变焦；按钮只给常用档，超出镜头变焦能力的自动隐藏。
-  /// 0.6：2026-10-08 老板诉求「预览要支持缩小」—— 超广角/广角镜头
-  /// 上报 minZoom<1.0 的机型给一个"看得更全"的常用档；普通镜头
-  /// minZoom=1.0 时该档自动隐藏（zoomStepsFor 按能力过滤）。
-  static const List<double> zoomStepCandidates = <double>[0.6, 1, 2, 5];
+  ///
+  /// ⚠️ 这里**只有 ≥1 的放大档**（2026-10-09 修订）：缩小档不写死 0.6。
+  /// 「广角/0.6x」是镜头能力，只能由设备上报的 minZoom 决定 ——
+  /// 写死 0.6 会让"设备只支持到 0.7"的机器显示一个按了没反应的档，
+  /// 也会让"根本不能缩小"的机器看起来少了个功能却不说原因。
+  /// 真实 minZoom 由 [CameraCaptureService.zoomStepsFor] 补在最前面。
+  static const List<double> zoomStepCandidates = <double>[1, 2, 5];
 
   /// 单次连拍的最大张数。防止长按误触拍出上百张。
   static const int burstMaxPhotos = 20;

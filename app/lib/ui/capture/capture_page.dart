@@ -81,8 +81,11 @@ class _CapturePageState extends ConsumerState<CapturePage>
   CameraAspectRatio _aspect = CameraAspectRatio.ratio4_3;
   var _grid = false;
   var _zoom = 1.0;
+  var _minZoom = 1.0;
   var _maxZoom = 1.0;
   List<double> _zoomSteps = const [1.0];
+  var _backLensCount = 1; // 后置镜头颗数（>1 才有"换广角"这件事）
+  var _backLensPosition = 1; // 当前第几颗后置（1 起；0 = 当前是前置）
   double? _pinchBase; // 捏合起点时的倍率
   bool _switching = false; // 正在重建控制器（切画幅）
   String? _hudText; // 临时提示（倍率/闪光/画幅），一抬手就淡出
@@ -218,9 +221,7 @@ class _CapturePageState extends ConsumerState<CapturePage>
         _grid = grid;
         _flash = svc.flashMode;
         _aspect = svc.aspectRatio;
-        _zoom = svc.zoom;
-        _maxZoom = svc.maxZoom;
-        _zoomSteps = CameraCaptureService.zoomStepsFor(svc.minZoom, svc.maxZoom);
+        _syncCameraState(svc);
         _phase = _Phase.ready;
       });
       // 首帧之后把最近几张读出来（胶片条），**不阻塞首屏**
@@ -408,11 +409,14 @@ class _CapturePageState extends ConsumerState<CapturePage>
         // 对焦指示
         if (!_switching && _reticle != null) FocusReticle(offset: _reticle!),
 
-        // 变焦档位（右侧竖排；镜头不支持变焦或只有一个可用档时不出现）
+        // 变焦档位 + 换镜头（右侧竖排）。
+        //
+        // 显示条件（2026-10-09 放宽）：原来只认"能放大"（max>1.05），
+        // 于是"只能缩小"的广角机型（min<1、max≈1）整条档位都不出现 ——
+        // 真机反馈「看不到 0.6x」的一种可能。现在能放大**或**能缩小都出。
         if (!_switching &&
             _phase == _Phase.ready &&
-            _maxZoom > 1.05 &&
-            _zoomSteps.length > 1)
+            (_zoomSteps.length > 1 || _backLensCount > 1))
           Positioned(
             right: 10,
             top: 0,
@@ -421,12 +425,22 @@ class _CapturePageState extends ConsumerState<CapturePage>
               child: Column(
                 mainAxisSize: MainAxisSize.min,
                 children: [
-                  for (final step in _zoomSteps.reversed)
+                  // 换镜头：数码变焦只能放大，"看得更全"必须换一颗镜头。
+                  // 文案只说第几颗，不写"广角"—— 副摄是广角还是长焦由
+                  // 硬件决定，猜错了就是把人往更窄的画面上引。
+                  if (_backLensCount > 1)
                     _ZoomStepButton(
-                      label: '${_zoomStepLabel(step)}x',
-                      active: (_zoom - step).abs() < 0.05,
-                      onTap: () => unawaited(_applyZoomStep(step)),
+                      label: '镜头$_backLensPosition',
+                      active: false,
+                      onTap: () => unawaited(_onSwitchBackLens()),
                     ),
+                  if (_zoomSteps.length > 1)
+                    for (final step in _zoomSteps.reversed)
+                      _ZoomStepButton(
+                        label: '${_zoomStepLabel(step)}x',
+                        active: (_zoom - step).abs() < 0.05,
+                        onTap: () => unawaited(_applyZoomStep(step)),
+                      ),
                 ],
               ),
             ),
@@ -752,11 +766,62 @@ class _CapturePageState extends ConsumerState<CapturePage>
     await svc.switchCamera();
     if (!mounted) return;
     // 换镜头后变焦范围可能不同（广角/长焦），重算档位（服务已回 1x）
+    setState(() => _syncCameraState(svc));
+  }
+
+  /// 把服务的镜头能力同步到界面（开相机 / 换镜头 / 换画幅共用一份）。
+  ///
+  /// 三处各写一遍必然漂移 —— 真机反馈「看不到 0.6x」就是这类漂移的后果：
+  /// 只同步了 max 没同步 min，档位条按 max 判断，广角机型整条消失。
+  void _syncCameraState(CameraCaptureService svc) {
+    _zoom = svc.zoom;
+    _minZoom = svc.minZoom;
+    _maxZoom = svc.maxZoom;
+    _zoomSteps = CameraCaptureService.zoomStepsFor(svc.minZoom, svc.maxZoom);
+    _backLensCount = svc.backLensCount;
+    _backLensPosition = svc.backLensPosition;
+  }
+
+  /// 换一颗后置镜头（广角/副摄）。
+  ///
+  /// 与快门旁的前后翻转不同：这个只在后置里循环，意图是"换视野"而不是
+  /// "换方向"。切镜头必须重建控制器（几百毫秒黑屏），所以用与换画幅
+  /// 相同的全屏提示，避免人以为卡死。
+  Future<void> _onSwitchBackLens() async {
+    final svc = _camera;
+    if (svc == null || _switching) return;
+    HapticFeedback.selectionClick();
     setState(() {
-      _zoom = svc.zoom;
-      _maxZoom = svc.maxZoom;
-      _zoomSteps = CameraCaptureService.zoomStepsFor(svc.minZoom, svc.maxZoom);
+      _switching = true;
+      _hudText = '正在切换镜头…';
     });
+    try {
+      final ok = await svc.switchBackLens();
+      if (!mounted) return;
+      if (!ok) {
+        // 只有一颗后置：明确说出原因和下一步，而不是按了没反应。
+        setState(() {
+          _switching = false;
+          _hudText = '本机只有一颗后置镜头';
+        });
+        _scheduleHudHide();
+        return;
+      }
+      setState(() {
+        _syncCameraState(svc);
+        _switching = false;
+        _hudText = '后置镜头 $_backLensPosition / $_backLensCount';
+      });
+      _scheduleHudHide();
+    } catch (e) {
+      Log.e('CapturePage', 'back lens switch failed: $e');
+      if (!mounted) return;
+      setState(() {
+        _switching = false;
+        _hudText = '镜头切换失败，请重试';
+      });
+      _scheduleHudHide();
+    }
   }
 
   Future<void> _openCameraSettings() async {
@@ -767,6 +832,7 @@ class _CapturePageState extends ConsumerState<CapturePage>
       builder: (_) => _CameraSettingsSheet(
         aspect: _aspect,
         grid: _grid,
+        lens: _lensSummary(),
         onGridChanged: _setGrid,
         onAspectSelected: _onAspectRatioSelected,
       ),
@@ -794,9 +860,7 @@ class _CapturePageState extends ConsumerState<CapturePage>
       if (!mounted) return;
       setState(() {
         _aspect = ratio;
-        _zoom = svc.zoom;
-        _maxZoom = svc.maxZoom;
-        _zoomSteps = CameraCaptureService.zoomStepsFor(svc.minZoom, svc.maxZoom);
+        _syncCameraState(svc);
         _switching = false;
         _hudText = '已切换为 ${ratio.label}';
       });
@@ -830,6 +894,25 @@ class _CapturePageState extends ConsumerState<CapturePage>
   String _zoomStepLabel(double step) => step == step.roundToDouble()
       ? step.toInt().toString()
       : step.toStringAsFixed(1);
+
+  /// 镜头能力一句话（相机设置面板）。
+  ///
+  /// 必须写它，是因为"少了 0.6x"这件事**静默发生**时，人只会以为 App
+  /// 没做。这里把机器的真实能力摆出来，并给出下一步：能换镜头就说换
+  /// 镜头，不能换就明说"没有广角镜头"并指向后退取景 / 相册导入。
+  String _lensSummary() {
+    final range = _minZoom < 0.95
+        ? '${_minZoom.toStringAsFixed(1)}x–${_maxZoom.toStringAsFixed(1)}x'
+        : (_maxZoom > 1.05
+            ? '1x–${_maxZoom.toStringAsFixed(1)}x（只能放大）'
+            : '不支持变焦');
+    if (_backLensCount > 1) {
+      return '后置镜头 $_backLensCount 颗，当前第 $_backLensPosition 颗；'
+          '变焦 $range。右侧「镜头」按钮换一颗 —— 视野更宽的通常是副摄。';
+    }
+    return '后置镜头 1 颗，变焦 $range。本机没有可切换的广角镜头，'
+        '要拍得更全请后退取景，或用系统相机的广角拍完从「相册导入」进来。';
+  }
 
   /// 打开「照片要求说明」（老板 09-27 诉求：采集界面要有照片要求说明）。
   ///
@@ -1158,12 +1241,16 @@ class _CameraSettingsSheet extends StatelessWidget {
   const _CameraSettingsSheet({
     required this.aspect,
     required this.grid,
+    required this.lens,
     required this.onGridChanged,
     required this.onAspectSelected,
   });
 
   final CameraAspectRatio aspect;
   final bool grid;
+
+  /// 本机镜头能力一句话（为什么有/没有 0.6x，下一步怎么办）。
+  final String lens;
   final Future<void> Function(bool) onGridChanged;
   final void Function(CameraAspectRatio) onAspectSelected;
 
@@ -1227,6 +1314,14 @@ class _CameraSettingsSheet extends StatelessWidget {
                     color: Colors.white.withValues(alpha: 0.55),
                     fontSize: 12,
                   ),
+                ),
+              ),
+              const SizedBox(height: 4),
+              Text(
+                lens,
+                style: TextStyle(
+                  color: Colors.white.withValues(alpha: 0.55),
+                  fontSize: 12,
                 ),
               ),
             ],

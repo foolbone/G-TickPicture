@@ -142,6 +142,58 @@ class CameraCaptureService implements CaptureService {
   /// 当前闪光模式。
   FlashMode get flashMode => _flash;
 
+  // ── 镜头（2026-10-09：0.6x 的真身是"另一颗后置镜头"）──────
+  //
+  // 数码变焦只能放大，视野变宽**只能靠换镜头**。超广角在 Android 上有
+  // 两种暴露方式：①聚合进主摄（这时主摄 minZoom 会 <1，走变焦档位即可）；
+  // ②独立成一颗 camera（这时它出现在 availableCameras 里，必须**切镜头**
+  // 才能用上）。真机反馈「看不到 0.6x」的设备属于后者（或压根没有广角），
+  // 所以这里把"后置镜头名单"如实交给界面。
+
+  /// 后置镜头在枚举表里的下标（按系统枚举顺序）。
+  List<int> get backLensIndices => _backLensIndicesOf(_cameras);
+
+  /// 后置镜头数量。1 = 只有主摄（没有可换的广角）。
+  int get backLensCount => backLensIndices.length;
+
+  /// 当前用的第几颗后置镜头（1 起）。当前是前置时返回 0。
+  int get backLensPosition {
+    final i = backLensIndices.indexOf(_lensIndex);
+    return i < 0 ? 0 : i + 1;
+  }
+
+  /// 是否还有另一颗后置镜头可切（广角/副摄）。
+  bool get hasAlternateBackLens => backLensCount > 1;
+
+  /// 切到下一颗后置镜头（循环）。false = 本机只有一颗后置，没得切。
+  ///
+  /// 与 [switchCamera] 的区别：后者在**全部**镜头里循环（会切到前置），
+  /// 这个只在后置里走 —— "我要看得更全"不需要在前置上绕一圈。
+  Future<bool> switchBackLens() async {
+    final next = nextBackLensIndex(_cameras, _lensIndex);
+    if (next < 0) return false;
+    _lensIndex = next;
+    _description = _cameras[next];
+    await _openController(_description!);
+    return true;
+  }
+
+  static List<int> _backLensIndicesOf(List<CameraDescription> cameras) => [
+        for (var i = 0; i < cameras.length; i++)
+          if (cameras[i].lensDirection == CameraLensDirection.back) i,
+      ];
+
+  /// 下一个后置镜头下标；没有可切的（后置 < 2 颗）返回 -1。
+  ///
+  /// 当前是前置时回到第一颗后置 —— 用户点"换镜头"是想继续拍背面场景。
+  @visibleForTesting
+  static int nextBackLensIndex(List<CameraDescription> cameras, int current) {
+    final backs = _backLensIndicesOf(cameras);
+    if (backs.length < 2) return -1;
+    final cur = backs.indexOf(current);
+    return cur < 0 ? backs.first : backs[(cur + 1) % backs.length];
+  }
+
   /// 打开相机。
   ///
   /// ⚠️ 相机初始化是采集页"冷启动到可拍摄 ≤ 2.0s"（§8.1）的主要成本。
@@ -237,6 +289,15 @@ class CameraCaptureService implements CaptureService {
     try {
       await c.setZoomLevel(1.0);
     } catch (_) {}
+
+    // 能力落日志（2026-10-09）：「看不到 0.6x」这类反馈只能靠这一行定位
+    // —— 广角到底是"镜头不支持"还是"我们没给入口"，看 min 与后置颗数即可。
+    Log.i(
+      'Capture',
+      'lens=${desc.name} zoom=[${_minZoom.toStringAsFixed(2)},'
+          ' ${_maxZoom.toStringAsFixed(2)}] backLenses=${backLensIndices.length}'
+          ' cameras=${_cameras.length}',
+    );
 
     if (_disposed) {
       await c.dispose();
@@ -713,10 +774,25 @@ class CameraCaptureService implements CaptureService {
       };
 
   /// 变焦快捷档位：候选里滤掉超出镜头能力的；一个都不剩时保底 1x。
+  ///
+  /// ⚠️ 缩小档（<1x）**只用设备上报的 minZoom，不写死 0.6**（2026-10-09）：
+  /// 「能不能看得更全」是镜头物理能力，写死一个数字就是许诺一个
+  /// 按下去没反应的按钮 —— 真机反馈「看不到 0.6x」的根因正是这里：
+  /// 设备 minZoom=1.0（镜头不支持缩小）时 0.6 被过滤，界面什么都不
+  /// 说，人只看到"少了这个功能"。现在：
+  ///   · minZoom<0.95（镜头能缩小）→ 档位是**设备真实值**（0.5x/0.6x/
+  ///     0.7x…，按上报值显示，不美化）；
+  ///   · minZoom≥0.95（只能放大）→ 只出放大档，缩小这件事交给
+  ///     切广角镜头（[switchBackLens]）—— 那是唯一真能扩大视野的办法。
   static List<double> zoomStepsFor(double minZoom, double maxZoom) {
-    final steps = AppConst.zoomStepCandidates
-        .where((z) => z >= minZoom && z <= maxZoom)
-        .toList();
+    final steps = <double>[];
+    if (minZoom > 0 && minZoom < 0.95) {
+      // 一位小数即可：0.62 这种上报值显示成 0.6x，按下去 clamp 到 0.62。
+      steps.add((minZoom * 10).round() / 10);
+    }
+    for (final z in AppConst.zoomStepCandidates) {
+      if (z >= minZoom && z <= maxZoom && !steps.contains(z)) steps.add(z);
+    }
     if (steps.isEmpty) return const <double>[1.0];
     return steps;
   }
