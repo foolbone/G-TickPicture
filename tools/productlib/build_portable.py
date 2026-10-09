@@ -127,6 +127,16 @@ def post_build(app_dir):
                 '-File "%~dp0启动产品库.ps1"\r\n'
                 'if errorlevel 1 pause\r\n')
     ok('已放入 启动产品库.cmd（双击入口）')
+    # 升级启动器：绿色包里没有 Python，双击 .py 打不开；所以用 .cmd 调 exe
+    # 的 --upgrade 子命令（server.py 接到它后跑 upgrade.main）。exe 同级 data/
+    # 就是默认数据目录 —— 正好是「把老 data\\ 拷进新目录」后的位置。
+    ucmd = os.path.join(app_dir, '升级助手.cmd')
+    with open(ucmd, 'w', encoding='gbk', errors='replace') as f:
+        f.write('@echo off\r\n'
+                'rem 由 build_portable.py 生成：双击即备份+升级库结构+逐表核对\r\n'
+                '"%~dp0集刻产品库.exe" --upgrade\r\n'
+                'if errorlevel 1 pause\r\n')
+    ok('已放入 升级助手.cmd（双击即跑升级流程）')
     # OCR 模型：spec 已收进 _internal/ocr，这里**再放一份到 exe 同级 ocr/**。
     # 为什么要两份：用户能直接替换成更新的模型（改识别率不用重打包），
     # 也符合「资源在包内、用户可覆盖」的惯例。pc_ocr_probe 的探测顺序
@@ -153,9 +163,10 @@ def post_build(app_dir):
             '  这个文件夹里除了 exe，其余都是你的数据（在 data\\ 里）。换新版三步：\n'
             '    1) 把新版本解压到**另一个目录**（别覆盖老的）\n'
             '    2) 把老版本的 data\\ 文件夹整个拷进新版本目录\n'
-            '    3) 双击「升级助手.py」—— 它会先自动备份，再升级库结构，\n'
-            '       最后逐表核对行数。掉了行会明确告诉你，并告诉你怎么还原。\n'
-            '       （也可以双击「集刻产品库.exe --upgrade」跑同一个流程）\n'
+            '    3) 双击「升级助手.cmd」—— 绿色包里没有 Python，所以靠它调\n'
+            '        exe 跑「先自动备份 → 升级库结构 → 逐表核对行数」。掉了行\n'
+            '        会明确告诉你，并告诉你怎么还原。\n'
+            '       （懂命令行的也可以：进到本目录执行 集刻产品库.exe --upgrade）\n'
             '  ⚠️ 不要直接解压覆盖：会把程序文件弄乱；也不要只拷 productlib.db\n'
             '     —— 标准图、报告、缩略图都在 data\\ 目录里，要整个拷。\n'
             '  ⚠️ 升级前先关掉产品库（黑窗口关掉）。\n\n'
@@ -227,12 +238,13 @@ def post_build(app_dir):
 
     # 升级助手：换新版时用它「先备份、再升级、再自检」。放在 exe 同级，
     # 因为它要在**旧数据目录**上跑，不能藏在 _internal 里。
-    # ⚠️ 它是 .py 而不是 .cmd —— 绿色包里没有 Python，靠 exe 自己跑它
-    #    （走 --upgrade 子命令，见 run_server.py）。
+    # 升级逻辑本体：源码 upgrade.py 拷进包，供 exe --upgrade 在内部 import
+    # 运行（冻结包里没有独立 Python，所以现场双击入口是 升级助手.cmd，由它
+    # 调 exe 跑 --upgrade；.py 主要给开发机/源码版直接 `python upgrade.py` 用）。
     up = os.path.join(HERE, 'upgrade.py')
     if os.path.isfile(up):
         shutil.copy2(up, os.path.join(app_dir, '升级助手.py'))
-        ok('已放入 升级助手.py（换新版时双击它；程序内部也能跑：集刻产品库.exe --upgrade）')
+        ok('已放入 升级助手.py（开发机直接 python 跑；现场双击请用 升级助手.cmd）')
 
 
 def make_zip(app_dir):
