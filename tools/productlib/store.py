@@ -288,6 +288,50 @@ def create_container(con, container_no, **fields):
     return dict(con.execute('SELECT * FROM containers WHERE id=?', (cid,)).fetchone())
 
 
+# 建柜表单里「不常变」的那几个字段（2026-10-09 老板需求：记住上次输入）
+# ⚠️ 刻意**不含**柜号 / 封条号 / 到离柜时间 —— 这三个每次必变，
+#    自动带入就是替用户猜，猜错比空着危险得多。
+DEFAULT_FIELDS = ('client_name', 'inspector', 'location', 'product_name')
+
+
+def container_form_defaults(con, recent_limit=8):
+    """建柜表单预填数据：{last:{...}, recent:{字段:[...]}, from_container:柜号}
+
+    🔴 **刻意不新增表、不新增配置文件、不落 localStorage**：
+      「上次输入」= 最近一次建柜那条记录的取值。containers 表里本来就有这些
+      列，再单独存一份就出现两份真源，而且必然漂移（用户事后改了柜信息，
+      默认值还停在旧值上）。跟着 data\\ 走还有个好处：换浏览器、清缓存、
+      换机器都不丢。
+
+    [last]   最近一次建柜的取值（某字段当时留空 → 这里就是空，不擅自拿更早的填）。
+    [recent] 各字段**用过的**取值，去重、最近优先 —— 客户/地点往往在少数几个
+             固定值之间切换，只记「上一次」不够用；给个下拉比手打快，也不打错字。
+    [from_container] 值的来源柜号。前端必须**明示**出来：自动带入要让人知道
+             这是从哪来的、且随时能改（机器不许替用户猜业务）。
+    """
+    last = {k: '' for k in DEFAULT_FIELDS}
+    recent = {k: [] for k in DEFAULT_FIELDS}
+    src_no = ''
+    # 柜是两位数~三位数级别，全量扫最省心；真到几千柜再改成分组 SQL
+    # ⚠️ 必须带 rowid 兜底：`created_at` 只精确到**秒**，同一秒内建两个柜时
+    # 时间戳完全相同，只按 created_at 排序的结果是**不确定的** —— 实测就取到了
+    # 更早建的那个柜当「上次输入」（2026-10-09）。rowid 单调递增，同秒内后
+    # 插入的更大，正好是「更近的那次」。
+    for r in con.execute(
+            'SELECT container_no, client_name, inspector, location, product_name'
+            ' FROM containers ORDER BY created_at DESC, rowid DESC'):
+        if not src_no:
+            src_no = r['container_no'] or ''
+            for k in DEFAULT_FIELDS:
+                last[k] = r[k] or ''
+        for k in DEFAULT_FIELDS:
+            v = (r[k] or '').strip()
+            if v and v not in recent[k] and len(recent[k]) < recent_limit:
+                recent[k].append(v)
+    return {'last': last, 'recent': recent, 'from_container': src_no,
+            'fields': list(DEFAULT_FIELDS)}
+
+
 def list_containers(con, keyword=''):
     """柜列表。带照片/清单/报告生成的可选进度。
 
@@ -3106,14 +3150,62 @@ def export_standard(con, out_dir):
 # 报告写作要的是"每个货品一张拿得出手的图"，所以默认只导建议采用的那张。
 # ═══════════════════════════════════════════════════════════════════
 
+# 自动选图策略（2026-10-09 老板需求：选图时要能选「优先标准图 / 优先最新图」等）。
+# 🔴 'balanced' 必须是默认且**行为与加策略之前逐位一致** —— 既有测试
+#    （units.py）断言了「recommended 是特定那张」，改坏它就是对全量用户的静默回归。
+PICK_STRATEGIES = ('balanced', 'std', 'latest', 'hd', 'near_std')
+PICK_STRATEGY_LABELS = {
+    'balanced': '均衡（标准图 / 最新 / 高清 综合打分）',
+    'std':      '优先标准图',
+    'latest':   '优先最新图',
+    'hd':       '优先高清（同组体积最大）',
+    'near_std': '优先近标准图（与标准参考图最像）',
+}
+
+
+def _pick_ranks(items, meta, con, ref_hash, strategy):
+    """按策略给出每张候选的**主次序**（小的在前）。返回 None = 不额外排序。
+
+    🔴 为什么用「主次序」而不是只调权重：打分最后有 `min(0.99, score)` 封顶，
+    权重一旦加大就全部塌成 0.99 → 全平局 → 主条件反而失效（「优先标准图」
+    变成「优先标准图里最早那张」）。主次序是确定性的名次，不受封顶影响。
+    """
+    if strategy == 'std':
+        return [0 if meta[i['photo_id']]['std'] else 1 for i in items]
+    if strategy == 'latest':
+        _o = sorted(items, key=lambda x: (meta[x['photo_id']]['taken'], x['file']),
+                    reverse=True)
+        _pos = {i['photo_id']: n for n, i in enumerate(_o)}
+        return [_pos[i['photo_id']] for i in items]
+    if strategy == 'hd':
+        _o = sorted(items, key=lambda x: (meta[x['photo_id']]['bytes'], x['file']),
+                    reverse=True)
+        _pos = {i['photo_id']: n for n, i in enumerate(_o)}
+        return [_pos[i['photo_id']] for i in items]
+    if strategy == 'near_std':
+        # 该产品**没有**标准参考图时，这个策略无从谈起 —— 退回均衡排序，
+        # 而不是把「算不出距离」当 0 硬排（那会变成随机优先）。
+        if ref_hash is None:
+            return None
+        out = []
+        for i in items:
+            d = _phash_dist(ref_hash, _phash_by_id(con, i['photo_id']))
+            out.append(999 if d is None else d)
+        return out
+    return None      # balanced：沿用既有打分顺序
+
+
 def report_lookup(con, codes, batch_ids=None, per_code=24,
-                  std_only=False, std_prefer=True, container_id=None):
+                  std_only=False, std_prefer=True, container_id=None,
+                  strategy='balanced'):
     """按编码清单检索报告素材。
 
     [codes]：编码列表（原始字面值即可，内部归一化）。
     [batch_ids]：只在这些照片批次里找；空 = 全库找。
     [std_only]：只返回做过标准图的照片。
     [std_prefer]：标准图在排序中加权（默认 True，关掉后标准图不加权）。
+    [strategy]：自动选图策略（见 PICK_STRATEGIES），默认 balanced = 原有行为。
+        决定 `recommended`（建议采用）给哪一张。
     [container_id] 柜号（10-05）：每个编码额外给 `in_container` / `container_n`
     —— **该柜内**有没有关联照片。缺了它，界面只能报「检索缺口」，用户分不清
     「这个件报告⑥会没有」和「照片在别的批次、与报告无关」两件事（v4.1 分析 P0-3）。
@@ -3199,9 +3291,14 @@ def report_lookup(con, codes, batch_ids=None, per_code=24,
         max_taken = max((r['taken_at'] or '') for r in scoped)
         max_bytes = max((r['bytes'] or 0) for r in scoped)
         items = []
+        meta = {}          # photo_id -> 策略排序用的原始量（不污染返回结构）
         for r in scoped:
             tags, score, reasons = [], 0.50, []
-            if standard_for_photo(con, r['id']):
+            has_std = bool(standard_for_photo(con, r['id']))
+            meta[r['id']] = {'std': 1 if has_std else 0,
+                             'taken': r['taken_at'] or '',
+                             'bytes': r['bytes'] or 0}
+            if has_std:
                 tags.append('标准图')
                 score += std_bonus
                 if std_prefer:
@@ -3236,6 +3333,14 @@ def report_lookup(con, codes, batch_ids=None, per_code=24,
                 it['score'] = round(min(0.99, it['score'] + 0.12), 3)
                 it['reasons'].insert(0, '与标准参考图最接近（差异 %d/64）' % best_d)
                 items.sort(key=lambda x: (-x['score'], x['taken_at'] or '', x['file']))
+        # ── 自动选图策略（2026-10-09）：在既有打分之上再压一个主次序 ──
+        #    balanced 不压（返回 None），排序键与上面两行**逐位一致**，行为不变。
+        _rank = _pick_ranks(items, meta, con, ref_hash, strategy)
+        if _rank is not None:
+            items = [p[1] for p in sorted(
+                zip(_rank, items), key=lambda p: (p[0], -p[1]['score'], p[1]['file']))]
+            items[0]['reasons'].insert(
+                0, '按策略「%s」优先选中' % PICK_STRATEGY_LABELS.get(strategy, strategy))
         items[0]['recommended'] = True
         out.append({
             'input': c, 'found': True,

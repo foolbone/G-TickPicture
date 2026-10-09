@@ -49,20 +49,36 @@ def _codes_from_payload(payload):
 @router.post('/api/report/lookup')
 def api_report_lookup(payload: dict):
     """报告素材检索。body: {codes:[...] | text:'粘贴文本', batch_ids:[...],
-    std_only:bool, std_prefer:bool}"""
+    std_only:bool, std_prefer:bool, strategy:str}
+
+    [strategy] 自动选图策略（默认 balanced）。决定 recommended 给哪一张，
+    同时影响「全部采用建议图」采用到哪张。
+    """
     codes = _codes_from_payload(payload)
     if not codes:
         raise HTTPException(400, '没有可检索的编码')
+    strategy = (payload.get('strategy') or 'balanced').strip()
+    if strategy not in store.PICK_STRATEGIES:
+        # 🔴 明确报错而不是静默回退成 balanced：静默回退会让「我以为选了
+        #    优先标准图、其实还是均衡」变成一个查不出来的错觉。
+        raise HTTPException(400, '未知选图策略：%s（可选：%s）'
+                            % (strategy, ' / '.join(store.PICK_STRATEGIES)))
     c = con()
     try:
         items = store.report_lookup(c, codes,
                                     batch_ids=payload.get('batch_ids') or [],
                                     std_only=bool(payload.get('std_only', False)),
                                     std_prefer=bool(payload.get('std_prefer', True)),
-                                    container_id=(payload.get('container_id') or '').strip() or None)
+                                    container_id=(payload.get('container_id') or '').strip() or None,
+                                    strategy=strategy)
         return {'items': items,
                 'matched': sum(1 for r in items if r['found']),
-                'missing': sum(1 for r in items if not r['found'])}
+                'missing': sum(1 for r in items if not r['found']),
+                # 策略清单由后端下发 —— 前端别自己再写一份，写两份必然漂移
+                'strategy': strategy,
+                'strategy_label': store.PICK_STRATEGY_LABELS.get(strategy, strategy),
+                'strategies': [{'key': k, 'label': store.PICK_STRATEGY_LABELS[k]}
+                               for k in store.PICK_STRATEGIES]}
     finally:
         c.close()
 

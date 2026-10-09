@@ -10,6 +10,9 @@
 import { $, $$, api, post, patch, esc, toast, busy, go, onTab,
          getCid, setCid, onCidChange, KIND_LABELS,
          showWizView, inWizView } from './core.js';
+// ④选图的「看大图」复用照片页那个查看器（同一份实现，别各写一套）。
+// ⚠️ 不会成环：没有任何模块 import wizard.js，drawer.js 也已被 photos.js 等多个模块引用。
+import { openViewer } from './drawer.js';
 import { openModal } from './modal.js';
 import { loadContainerOptions, openContainerModal, loadContainers } from './containers.js';
 import { openImportChecklistModal } from './products.js';
@@ -620,12 +623,25 @@ function wParseCodes(){
   _wCodes = (box ? box.value : '').split(/[\s,，、;；\t]+/).map(s=>s.trim()).filter(Boolean);
   toast(_wCodes.length ? ('已录入 ' + _wCodes.length + ' 个编码') : '文本里没有编码');
 }
+/* ④选图的自动策略。可选清单由**后端下发**（/api/report/lookup 的 strategies），
+   前端不再自己抄一份 —— 抄两份必然漂移。默认 balanced = 原行为。 */
+let _wStrategy = 'balanced';
+let _wStrategies = [];
+function _strategyOptions(){
+  const list = (_wStrategies && _wStrategies.length)
+    ? _wStrategies
+    : [{ key:'balanced', label:'均衡（标准图 / 最新 / 高清 综合打分）' }];
+  return list.map(s => '<option value="'+esc(s.key)+'"' +
+    (s.key === _wStrategy ? ' selected' : '') + '>' + esc(s.label) + '</option>').join('');
+}
+
 async function wLookup(cid, quiet){
   if(!_wCodes.length) return toast('先点「载入该柜清单编码」或粘贴编码', 'err');
   busy(true, '检索中…', _wCodes.length + ' 个编码');
   try{
     _lastRp = await post('/api/report/lookup', { codes:_wCodes, container_id:cid,
-      std_only:false, std_prefer:true });
+      std_only:false, std_prefer:true, strategy:_wStrategy });
+    if(_lastRp.strategies && _lastRp.strategies.length) _wStrategies = _lastRp.strategies;
     renderWResult();
     renderBar();
     if(!quiet){
@@ -653,8 +669,11 @@ function renderWResult(){
     '<div class="wclbar" style="margin:6px 0">' +
       '<span class="faint">命中 ' + items.length + ' · 缺口 ' + miss + ' · 已采用 ' + n + ' 张</span>' +
       '<span class="spacer"></span>' +
+      '<label class="faint" title="决定每个编码「建议采用」哪一张；切换后按新策略重算">' +
+        '自动选图 <select id="wPickStrategy" style="margin-left:4px">' +
+        _strategyOptions() + '</select></label>' +
       '<button class="btn sm" id="wAdoptAll"' + (recN ? '' : ' disabled') +
-        ' title="每个编码采用后端推荐的那张（标准图 / 最新 / 高清 / 近标准图）">' +
+        ' title="每个编码采用后端推荐的那张（按上面选的策略）">' +
         '全部采用建议图（' + recN + '）</button>' +
       '<button class="btn ghost sm" id="wClearPicks"' + (n ? '' : ' disabled') + '>清空采用</button>' +
     '</div>' +
@@ -667,6 +686,12 @@ function renderWResult(){
           '" data-code="' + esc(it.code_norm) + '" title="点击' +
           (isPick ? '取消采用' : '设为报告用图') + (p.reasons && p.reasons.length ? '：' + esc(p.reasons[0]) : '') + '">' +
           '<img loading="lazy" src="/thumb/' + p.photo_id + '">' +
+          // 「看大图」单独一个角标：点图片本身仍是采用/取消（肌肉记忆不能改），
+          // 这个角标只负责放大看细节，且必须 stopPropagation 防止误触发采用。
+          '<span class="wcai-zoom" data-zoom="' + p.photo_id + '"' +
+            ' data-cap="' + esc(it.code || it.code_norm || '') + '"' +
+            ' data-taken="' + esc(p.taken_at || '') + '"' +
+            ' title="看大图（点图片本身 = 设为报告用图）">⤢</span>' +
           (isPick ? '<span class="rec mine">✓</span>' : tag) + '</div>';
       }).join('');
       const rec = (it.photos || []).find(p => p.recommended);
@@ -694,6 +719,19 @@ function renderWResult(){
     if(!rec) return;
     _wPicks[code] = [String(rec.photo_id)];
     savePicks(); renderWResult(); renderBar();
+  });
+  // 切换自动选图策略 → 按新策略重算「建议采用」的那张
+  const ps = $('#wPickStrategy');
+  if(ps) ps.onchange = ()=>{
+    _wStrategy = ps.value;
+    const lb = (_wStrategies.find(s => s.key === _wStrategy) || {}).label || _wStrategy;
+    wLookup(getCid(), true).then(()=>toast('已切换为「' + lb + '」，建议图已重算', 'ok'));
+  };
+  // 看大图：复用照片页那个查看器（自带拍照时间）。
+  // ⚠️ 必须 stopPropagation —— 角标在缩略图内部，不拦会顺带触发「采用/取消」。
+  box.querySelectorAll('[data-zoom]').forEach(el=>el.onclick = (e)=>{
+    e.stopPropagation();
+    openViewer('/img/' + el.dataset.zoom, el.dataset.cap, el.dataset.taken);
   });
   const aa = $('#wAdoptAll');
   if(aa) aa.onclick = ()=>adoptAllRecommended(r);

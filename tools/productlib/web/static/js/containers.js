@@ -110,25 +110,51 @@ $('#cReload').onclick = ()=>{ loadContainers($('#cQ').value.trim()); loadContain
 /* ── 建柜（统一模态 —— 柜页标题区「＋新建柜」与向导①共用同一份实现）──
    内联表单原来紧挨着「搜柜号」筛选框，两个 input 排在一起，
    初次接触分不出哪个是要建、哪个是要查（v5 病灶 A）。 */
-export function openContainerModal(){
+/* 可以带入上次取值的「不常变」字段。
+   ⚠️ 柜号 / 封条号 / 到离柜时间**绝不在内** —— 这三个每次必变，
+   自动带入就是替用户猜，猜错比空着危险得多。 */
+const PREFILL_FIELDS = [['client_name','客户'], ['inspector','Inspector'], ['location','Location']];
+
+export async function openContainerModal(){
+  // 取不到预填值也**不能挡住建柜** —— 拿不到就按空处理，接口异常时照样能建柜。
+  let d = { last:{}, recent:{}, from_container:'' };
+  try{ d = await api('/api/containers/form-defaults'); }catch(_){}
+  const last = d.last || {}, recent = d.recent || {};
+  // 提示里**只列真正填上的字段** —— 说「已带入客户/Inspector/Location」
+  // 而实际只带了客户，是句假话。
+  const filled = PREFILL_FIELDS.filter(f => ((last[f[0]] || '') + '').trim());
+  const hint = (d.from_container && filled.length)
+    ? '<div class="faint" style="margin:0 0 8px">已带入上次建柜（' +
+      esc(d.from_container) + '）的 ' + filled.map(f=>f[1]).join(' / ') +
+      '，可修改</div>'
+    : '';
+  // 历史取值下拉：客户/地点常在几个固定值间切换，只记「上一次」不够用
+  const dls = PREFILL_FIELDS.map(f=>{
+    const vs = recent[f[0]] || [];
+    if(!vs.length) return '';
+    return '<datalist id="dl_' + f[0] + '">' +
+      vs.map(v=>'<option value="'+esc(v)+'"></option>').join('') + '</datalist>';
+  }).join('');
   openModal({
     title: '新建柜',
     width: 520,
     bodyHtml:
+      hint +
       '<label>柜号 *</label>'+
       '<input type="text" name="container_no" placeholder="如 EMCU9914616" maxlength="40">'+
       '<label>封条号</label>'+
       '<input type="text" name="seal_no" placeholder="可后补，会进报告 General Information">'+
       '<label>客户</label>'+
-      '<input type="text" name="client_name" placeholder="可后补">'+
+      '<input type="text" name="client_name" list="dl_client_name" placeholder="可后补" value="'+esc(last.client_name||'')+'">'+
       '<label>Inspector</label>'+
-      '<input type="text" name="inspector" placeholder="可后补">'+
+      '<input type="text" name="inspector" list="dl_inspector" placeholder="可后补" value="'+esc(last.inspector||'')+'">'+
       '<label>Location</label>'+
-      '<input type="text" name="location" placeholder="可后补">'+
+      '<input type="text" name="location" list="dl_location" placeholder="可后补" value="'+esc(last.location||'')+'">'+
       '<label>到柜时间</label>'+
       '<input type="text" name="arrival_at" placeholder="2026-09-27 09:12">'+
       '<label>离柜时间</label>'+
-      '<input type="text" name="departure_at" placeholder="2026-09-27 18:40">',
+      '<input type="text" name="departure_at" placeholder="2026-09-27 18:40">'+
+      dls,
     okText: '创建',
     onOk: async (vals)=>{
       const no = (vals.container_no || '').trim();

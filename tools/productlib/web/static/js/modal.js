@@ -67,6 +67,7 @@ export function openModal(opt){
       close();
     }catch(e){ _showErr(body, (e && e.message) ? e.message : String(e)); okBtn.disabled = false; }
   };
+  _snapshot(ov);          // 记下初值快照（脏值判定要与它比，见 _dirty）
   root().appendChild(ov);
   document.addEventListener('keydown', onKey);
   const first = ov.querySelector('input,select,textarea');
@@ -90,11 +91,24 @@ function _showErr(body, msg){
   }
   box.textContent = msg;
 }
+/** 记下每个控件的初值。「脏不脏」要比的是**有没有改过**，不是「有没有填东西」。 */
+function _snapshot(ov){
+  ov.querySelectorAll('input,textarea,select').forEach(el=>{
+    el.dataset.init = (el.type === 'checkbox') ? (el.checked ? '1' : '0')
+                                               : (el.value || '');
+  });
+}
 function _dirty(ov){
+  // 与初值快照比对（2026-10-09）：原来是「非空即脏」，在建柜表单**预填**了
+  // 上次输入的客户/地点之后，用户一个字没改、点取消也会被拦一句「有未保存
+  // 内容」—— 那是纯噪音（老板明确不吃噪音提示）。快照比对才是「真的改过没」，
+  // 也是本项目既定的离开拦截口径。空输入框的初值是 ''，改了才脏，行为不变。
   let d = false;
   ov.querySelectorAll('input,textarea,select').forEach(el=>{
-    if(el.type === 'checkbox'){ if(el.checked) d = true; }
-    else if((el.value || '').trim() !== '') d = true;
+    const cur = (el.type === 'checkbox') ? (el.checked ? '1' : '0') : (el.value || '');
+    const init = el.dataset.init;
+    if(init === undefined){ if(cur.trim() !== '') d = true; return; }
+    if(cur !== init) d = true;
   });
   return d;
 }

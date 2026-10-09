@@ -17,6 +17,10 @@ const _drawerCache = new Map();  // 已取过的详情，切换时直接复用�
 let _viewerPid = '';
 /** takenAt 传了就显示在图注里 —— 大图也是「展示图片的地方」，同样要能看到
  *  拍照时间（10-05）。缺时间不编造，只显示文件名。 */
+/** 柜作业④「选图」也用这个查看器 —— 两处共用同一份实现，别各写一套。
+ *  ⚠️ 导出在文件**末尾的 export {} 列表**里（第 499 行），此处**不要再写 export** ——
+ *     「定义处 export + 末尾列表里再 export 一次」= Duplicate export，
+ *     会让整个模块图挂掉、全站白屏，而单文件语法检查查不出来（本项目踩过）。 */
 function openViewer(src, cap, takenAt){
   _viewerPid = '';
   const m = String(src||'').match(/\/img\/([^/?]+)/);

@@ -809,6 +809,12 @@ td.code{font-family:ui-monospace,Consolas,monospace;font-size:12px}
   font-size:10px;border-radius:4px;padding:0 5px}
 /* 「建议」= 后端推荐的那张（绿）；「✓」= 已采用（蓝）。两种徽标别混 */
 .wcai-shot .rec:not(.mine){background:rgba(22,163,74,.92)}
+/* ④选图「看大图」角标：放右下角，避开右上角的「建议/✓」徽标。
+   cursor 用 zoom-in 明确它和「点图片=采用」是两件事。 */
+.wcai-zoom{position:absolute;right:2px;bottom:2px;width:20px;height:20px;
+  line-height:20px;text-align:center;border-radius:5px;font-size:12px;
+  background:rgba(0,0,0,.55);color:#fff;cursor:zoom-in}
+.wcai-zoom:hover{background:rgba(0,0,0,.8)}
 .wcai-item{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
 
 /* ════ v6：① 柜信息可编辑 ════ */

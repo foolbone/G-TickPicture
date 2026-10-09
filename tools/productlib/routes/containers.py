@@ -63,6 +63,21 @@ def api_create_container(payload: dict):
         c.close()
 
 
+@router.get('/api/containers/form-defaults')
+def api_container_form_defaults():
+    """建柜表单的预填值（客户 / Inspector / Location 等不常变的字段）。
+
+    ⚠️ **路由顺序**：必须声明在 `/api/containers/{cid}` **之前** ——
+    FastAPI 按注册顺序匹配，放在后面会被 `{cid}` 当成柜号吃掉，
+    报「柜不存在」（这类坑本项目踩过，别再踩）。
+    """
+    c = con()
+    try:
+        return store.container_form_defaults(c)
+    finally:
+        c.close()
+
+
 @router.get('/api/containers/{cid}/checklist')
 def api_container_checklist(cid: str, batch: str = ''):
     """柜下清单行快照（报告 Packing list 的原始数据，柜详情页核对表用）。"""
