@@ -25,6 +25,7 @@ class ShutterButton extends StatefulWidget {
     required this.onLongPressStart,
     required this.onLongPressEnd,
     required this.onSwitchCamera,
+    this.onPressDown,
     this.enabled = true,
     this.busy = false,
   });
@@ -33,6 +34,14 @@ class ShutterButton extends StatefulWidget {
   final VoidCallback onLongPressStart;
   final VoidCallback onLongPressEnd;
   final VoidCallback onSwitchCamera;
+
+  /// **按下瞬间**的回调（手指落下、还没抬起）—— 采集页用它预对焦。
+  ///
+  /// 为什么要有它：对焦是拍照里唯一必须"等"的动作，而按下→抬起这段
+  /// 时间本来就是白等的。把它交给采集页去跑 AF，抬手时焦已经合上，
+  /// 快门就快了。单击和长按都会触发（长按的第一下也是按下去）。
+  final VoidCallback? onPressDown;
+
   final bool enabled;
 
   /// 正在写盘（连拍时的常态）。只用于轻微视觉提示，不禁用点击。
@@ -53,95 +62,107 @@ class _ShutterButtonState extends State<ShutterButton> {
   Widget build(BuildContext context) {
     final dim = !widget.enabled;
 
-    return GestureDetector(
-      behavior: HitTestBehavior.opaque,
-      onTapDown: dim ? null : (_) => setState(() => _pressed = true),
-      onTapUp: dim
-          ? null
-          : (_) {
-              setState(() => _pressed = false);
-              widget.onTap();
-            },
-      onTapCancel: () => setState(() => _pressed = false),
-      onLongPressStart: dim
-          ? null
-          : (_) {
-              setState(() {
-                _pressed = true;
-                _bursting = true;
-              });
-              widget.onLongPressStart();
-            },
-      onLongPressEnd: dim
-          ? null
-          : (_) {
-              setState(() {
-                _pressed = false;
-                _bursting = false;
-              });
-              widget.onLongPressEnd();
-            },
-      // 横向拖动手势用于切镜头。用 onHorizontalDragEnd 而不是
-      // onVerticalDrag，因为手腕挂绳时手指更容易横向抹。
-      onHorizontalDragEnd: dim
-          ? null
-          : (d) {
-              final v = d.primaryVelocity ?? 0;
-              if (v.abs() > 220) widget.onSwitchCamera();
-            },
-      child: SizedBox(
-        width: _outer + 28,
-        height: _outer + 28,
-        child: Stack(
-          alignment: Alignment.center,
-          children: [
-            // 外环
-            AnimatedContainer(
-              duration: const Duration(milliseconds: 90),
-              width: _outer,
-              height: _outer,
-              decoration: BoxDecoration(
-                shape: BoxShape.circle,
-                border: Border.all(
-                  color: dim
-                      ? Colors.white.withValues(alpha: 0.25)
-                      : Colors.white.withValues(alpha: 0.95),
-                  width: 4,
-                ),
-              ),
-            ),
-            // 内芯
-            AnimatedScale(
-              duration: const Duration(milliseconds: 90),
-              scale: _pressed ? 0.9 : 1.0,
-              child: AnimatedContainer(
-                duration: const Duration(milliseconds: 120),
-                width: _inner,
-                height: _inner,
+    // ── 为什么预对焦走 Listener 而不是 GestureDetector ────────────
+    // 本按钮同时认单击/长按/横滑三种手势，它们要进**手势竞技场**分胜负：
+    // 手指落下那一刻胜负未定，`onTapDown` 会被压到竞技场结束才回调 ——
+    // 而竞技场要等抬手或移动才结束，于是"按下就对焦"变成了"抬手才对焦"，
+    // 正好把想抢的那点时间原样浪费掉。
+    //
+    // Listener 拿的是**原始 pointer 事件**，不进竞技场，落下即时回调。
+    // 它不消费事件，下面的 GestureDetector 照旧判定单击/长按/横滑。
+    return Listener(
+      onPointerDown: dim ? null : (_) => widget.onPressDown?.call(),
+      child: GestureDetector(
+        behavior: HitTestBehavior.opaque,
+        onTapDown: dim ? null : (_) => setState(() => _pressed = true),
+        onTapUp: dim
+            ? null
+            : (_) {
+                setState(() => _pressed = false);
+                widget.onTap();
+              },
+        onTapCancel: () => setState(() => _pressed = false),
+        onLongPressStart: dim
+            ? null
+            : (_) {
+                setState(() {
+                  _pressed = true;
+                  _bursting = true;
+                });
+                widget.onLongPressStart();
+              },
+        onLongPressEnd: dim
+            ? null
+            : (_) {
+                setState(() {
+                  _pressed = false;
+                  _bursting = false;
+                });
+                widget.onLongPressEnd();
+              },
+        // 横向拖动手势用于切镜头。用 onHorizontalDragEnd 而不是
+        // onVerticalDrag，因为手腕挂绳时手指更容易横向抹。
+        onHorizontalDragEnd: dim
+            ? null
+            : (d) {
+                final v = d.primaryVelocity ?? 0;
+                if (v.abs() > 220) widget.onSwitchCamera();
+              },
+        child: SizedBox(
+          width: _outer + 28,
+          height: _outer + 28,
+          child: Stack(
+            alignment: Alignment.center,
+            children: [
+              // 外环
+              AnimatedContainer(
+                duration: const Duration(milliseconds: 90),
+                width: _outer,
+                height: _outer,
                 decoration: BoxDecoration(
                   shape: BoxShape.circle,
-                  color: dim
-                      ? Colors.white.withValues(alpha: 0.18)
-                      : _bursting
-                          ? AppTheme.accent
-                          : Colors.white,
-                ),
-                child: _bursting
-                    ? const Icon(Icons.stop_rounded, color: Colors.white, size: 26)
-                    : null,
-              ),
-            ),
-            // 写盘中的极轻提示：只有一圈细弧，不遮挡也不闪烁
-            if (widget.busy && !dim)
-              SizedBox(
-                width: _outer + 14,
-                height: _outer + 14,
-                child: CircularProgressIndicator(
-                  strokeWidth: 1.6,
-                  color: Colors.white.withValues(alpha: 0.5),
+                  border: Border.all(
+                    color: dim
+                        ? Colors.white.withValues(alpha: 0.25)
+                        : Colors.white.withValues(alpha: 0.95),
+                    width: 4,
+                  ),
                 ),
               ),
-          ],
+              // 内芯
+              AnimatedScale(
+                duration: const Duration(milliseconds: 90),
+                scale: _pressed ? 0.9 : 1.0,
+                child: AnimatedContainer(
+                  duration: const Duration(milliseconds: 120),
+                  width: _inner,
+                  height: _inner,
+                  decoration: BoxDecoration(
+                    shape: BoxShape.circle,
+                    color: dim
+                        ? Colors.white.withValues(alpha: 0.18)
+                        : _bursting
+                            ? AppTheme.accent
+                            : Colors.white,
+                  ),
+                  child: _bursting
+                      ? const Icon(Icons.stop_rounded,
+                          color: Colors.white, size: 26)
+                      : null,
+                ),
+              ),
+              // 写盘中的极轻提示：只有一圈细弧，不遮挡也不闪烁
+              if (widget.busy && !dim)
+                SizedBox(
+                  width: _outer + 14,
+                  height: _outer + 14,
+                  child: CircularProgressIndicator(
+                    strokeWidth: 1.6,
+                    color: Colors.white.withValues(alpha: 0.5),
+                  ),
+                ),
+            ],
+          ),
         ),
       ),
     );

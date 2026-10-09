@@ -73,6 +73,12 @@ class _CapturePageState extends ConsumerState<CapturePage>
   String? _blocker; // 唯一允许的两种打断：存储不足 / 写盘失败
   var _bursting = false;
   Offset? _reticle;
+
+  /// 对焦框是否**已合焦**（黄框=对焦中，白框=对上了）。
+  ///
+  /// 现场快速拍时这是"可以拍了"的唯一信号 —— 没有它，点完屏幕只能靠
+  /// 画面自己变清楚来判断，暗处/低对比时那一下很难看出来。
+  var _reticleLocked = false;
   var _readyShots = 0; // 首张之前的快门次数（用于"准备中"文案）
   var _sessionStartedAt = DateTime.now();
 
@@ -204,7 +210,8 @@ class _CapturePageState extends ConsumerState<CapturePage>
       _shotSub = svc.lastShotStream.listen((_) => unawaited(_refreshFrames()));
       // 缩略图生成完成也刷一次（2026-10-08）：快门信号到达时 thumbPath 还是
       // NULL，胶片条会一直停在灰块 —— 真机反馈「拍照后缩略图不马上显示」。
-      _thumbSub = svc.thumbReadyStream.listen((_) => unawaited(_refreshFrames()));
+      _thumbSub =
+          svc.thumbReadyStream.listen((_) => unawaited(_refreshFrames()));
 
       // 续接或新开批次
       await svc.startSession(widget.projectId);
@@ -315,20 +322,20 @@ class _CapturePageState extends ConsumerState<CapturePage>
     _burstSub?.cancel();
     _burstSub = svc
         .burst(
-          widget.projectId,
-          count: AppConst.burstMaxPhotos,
-          intervalMs: AppConst.burstIntervalMs,
-        )
+      widget.projectId,
+      count: AppConst.burstMaxPhotos,
+      intervalMs: AppConst.burstIntervalMs,
+    )
         .listen(
-          (id) {
-            // 组内补拍：连拍同样要收集（退出时挂组）
-            if (widget.intoGroupId != null && id.isNotEmpty) {
-              _groupShots.add(id);
-            }
-          },
-          onError: (Object e) => Log.w('CapturePage', 'burst: $e'),
-          cancelOnError: false,
-        );
+      (id) {
+        // 组内补拍：连拍同样要收集（退出时挂组）
+        if (widget.intoGroupId != null && id.isNotEmpty) {
+          _groupShots.add(id);
+        }
+      },
+      onError: (Object e) => Log.w('CapturePage', 'burst: $e'),
+      cancelOnError: false,
+    );
   }
 
   StreamSubscription<String>? _burstSub;
@@ -347,11 +354,19 @@ class _CapturePageState extends ConsumerState<CapturePage>
     final x = (d.localPosition.dx / size.width).clamp(0.0, 1.0);
     final y = (d.localPosition.dy / size.height).clamp(0.0, 1.0);
 
-    setState(() => _reticle = Offset(x, y));
+    setState(() {
+      _reticle = Offset(x, y);
+      _reticleLocked = false; // 黄框 = 对焦中
+    });
     await svc.focusAt(x, y);
+    if (!mounted) return;
+
+    // 合焦完成 → 白框。focusAt 是 await 到 AF 动作下发/完成的，
+    // 所以这个切换与镜头真的合上焦是同一时刻（不是定时假象）。
+    setState(() => _reticleLocked = true);
 
     // 指示方块自动消失
-    await Future<void>.delayed(const Duration(milliseconds: 820));
+    await Future<void>.delayed(const Duration(milliseconds: 620));
     if (mounted) setState(() => _reticle = null);
   }
 
@@ -361,9 +376,8 @@ class _CapturePageState extends ConsumerState<CapturePage>
     if (!mounted) return;
     // 组内补拍：把本会话拍到的照片 id 带回给整理页（由它挂组）。
     // 普通采集 pop(null)，调用方按"没有补拍"处理。
-    final shots = widget.intoGroupId == null
-        ? null
-        : List<String>.of(_groupShots);
+    final shots =
+        widget.intoGroupId == null ? null : List<String>.of(_groupShots);
     Navigator.of(context).pop(shots);
   }
 
@@ -407,7 +421,8 @@ class _CapturePageState extends ConsumerState<CapturePage>
           FrameOverlay(visible: !_bursting, grid: _grid),
 
         // 对焦指示
-        if (!_switching && _reticle != null) FocusReticle(offset: _reticle!),
+        if (!_switching && _reticle != null)
+          FocusReticle(offset: _reticle!, locked: _reticleLocked),
 
         // 变焦档位 + 换镜头（右侧竖排）。
         //
@@ -665,6 +680,8 @@ class _CapturePageState extends ConsumerState<CapturePage>
                 enabled: ready,
                 busy: _bursting,
                 onTap: _onShutter,
+                // 半按对焦：手指落下就开始对焦，抬手时焦距已合上 → 快门更快
+                onPressDown: () => unawaited(_svc?.prepareFocus()),
                 onLongPressStart: _onBurstStart,
                 onLongPressEnd: _onBurstEnd,
                 onSwitchCamera: () => unawaited(_onSwitchCamera()),
@@ -947,7 +964,8 @@ class _CapturePageState extends ConsumerState<CapturePage>
             const SizedBox(
               width: 26,
               height: 26,
-              child: CircularProgressIndicator(strokeWidth: 2, color: Colors.white70),
+              child: CircularProgressIndicator(
+                  strokeWidth: 2, color: Colors.white70),
             ),
             const SizedBox(height: 14),
             Text(
@@ -1321,6 +1339,16 @@ class _CameraSettingsSheet extends StatelessWidget {
                 lens,
                 style: TextStyle(
                   color: Colors.white.withValues(alpha: 0.55),
+                  fontSize: 12,
+                ),
+              ),
+              const SizedBox(height: 6),
+              const Text(
+                '对焦：镜头连续自动追焦；手指按下快门的瞬间就开始对焦，'
+                '抬手即拍（现场快拍不用等）。想指定焦点就点一下取景框 —— '
+                '黄框是对焦中，转白框就是对上了。',
+                style: TextStyle(
+                  color: Colors.white54,
                   fontSize: 12,
                 ),
               ),

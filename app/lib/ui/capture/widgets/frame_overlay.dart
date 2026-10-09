@@ -164,11 +164,19 @@ class FocusReticle extends StatefulWidget {
     super.key,
     required this.offset,
     this.side = 76,
+    this.locked = false,
   });
 
   /// 预览归一化坐标（0~1）。
   final Offset offset;
   final double side;
+
+  /// 已合焦。黄框（对焦中）→ 白框（对上了）。
+  ///
+  /// 现场快速拍时需要一个"可以拍了"的确认信号；没有它，点完屏幕只能
+  /// 靠画面自己变清楚来判断，暗处/低对比（外包装、木箱、唛头）那一下
+  /// 很难看出来。
+  final bool locked;
 
   @override
   State<FocusReticle> createState() => _FocusReticleState();
@@ -207,7 +215,8 @@ class _FocusReticleState extends State<FocusReticle>
           final t = _c.value;
           // 前 25% 缩入，后 75% 淡出
           final scale = t < 0.25 ? 1.18 - t * 0.72 : 1.0;
-          final opacity = t < 0.25 ? 1.0 : (1 - (t - 0.25) / 0.75).clamp(0.0, 1.0);
+          final opacity =
+              t < 0.25 ? 1.0 : (1 - (t - 0.25) / 0.75).clamp(0.0, 1.0);
 
           return Stack(
             children: [
@@ -223,8 +232,10 @@ class _FocusReticleState extends State<FocusReticle>
                       height: widget.side,
                       decoration: BoxDecoration(
                         border: Border.all(
-                          color: const Color(0xFFFFD24D),
-                          width: 1.6,
+                          color: widget.locked
+                              ? Colors.white
+                              : const Color(0xFFFFD24D),
+                          width: widget.locked ? 2.2 : 1.6,
                         ),
                         borderRadius: BorderRadius.circular(3),
                       ),

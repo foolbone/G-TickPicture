@@ -46,7 +46,8 @@ class CameraCaptureService implements CaptureService {
   /// 运行时由 provider 传入（默认开：P4 老板诉求「拍照要进手机相册」）。
   ///
   /// [prefs] 同理可空：null = 全部用默认值且不持久化（单测/老路径）。
-  CameraCaptureService(this._repo, {GalleryService? gallery, CameraPreferences? prefs})
+  CameraCaptureService(this._repo,
+      {GalleryService? gallery, CameraPreferences? prefs})
       : _gallery = gallery,
         _prefs = prefs;
 
@@ -80,6 +81,11 @@ class CameraCaptureService implements CaptureService {
 
   double _exposure = 0;
   Offset? _focusPoint;
+
+  /// 预对焦节流窗口 —— 详见 [prepareFocus]。
+  static const Duration prepareFocusThrottle = Duration(milliseconds: 350);
+
+  DateTime? _lastPrepareAt;
 
   /// 画幅。默认 4:3（画质优先）。
   CameraAspectRatio _aspect = CameraAspectRatio.ratio4_3;
@@ -232,9 +238,8 @@ class CameraCaptureService implements CaptureService {
   }
 
   int _pickLens(bool preferBack) {
-    final want = preferBack
-        ? CameraLensDirection.back
-        : CameraLensDirection.front;
+    final want =
+        preferBack ? CameraLensDirection.back : CameraLensDirection.front;
     final i = _cameras.indexWhere((c) => c.lensDirection == want);
     return i >= 0 ? i : 0;
   }
@@ -263,6 +268,17 @@ class CameraCaptureService implements CaptureService {
     try {
       await c.setExposureMode(ExposureMode.auto);
     } catch (_) {}
+
+    // 对焦：每次开新控制器都回到"全画面连续自动对焦"。
+    //
+    // ⚠️ 旧对焦点必须清掉：留着它，镜头会一直盯着上一件货的位置，
+    //    换一件货就得再点一次屏幕 —— 现场要快时这是最不该有的动作。
+    //    换镜头/换画幅/切前后摄都走这里，一并覆盖。
+    _focusPoint = null;
+    _lastPrepareAt = null;
+    try {
+      await c.setFocusMode(FocusMode.auto);
+    } catch (_) {/* 个别 ROM 不支持设置对焦模式，靠默认连续 AF 兜底 */}
     if (_exposure != 0) {
       // 换镜头/画幅后曝光补偿不丢 —— 现场调好的明暗不该被一键清零
       try {
@@ -428,7 +444,8 @@ class CameraCaptureService implements CaptureService {
       );
 
       sw.stop();
-      Log.d('Capture', 'shot ok in ${sw.elapsedMilliseconds}ms → ${w.filePath}');
+      Log.d(
+          'Capture', 'shot ok in ${sw.elapsedMilliseconds}ms → ${w.filePath}');
 
       // ③ 缩略图 + 尺寸：**不 await**（异步补，失败不影响入库）
       unawaited(_enrich(projectId, photoId, w.filePath));
@@ -529,7 +546,8 @@ class CameraCaptureService implements CaptureService {
     var done = 0;
     const batchSize = 20;
     while (true) {
-      final missing = await _repo.photosMissingHash(projectId, limit: batchSize);
+      final missing =
+          await _repo.photosMissingHash(projectId, limit: batchSize);
       if (missing.isEmpty) break;
 
       final hashes = await PerfBridge.hashFiles([
@@ -569,7 +587,8 @@ class CameraCaptureService implements CaptureService {
     var done = 0;
     const batchSize = 20;
     while (true) {
-      final missing = await _repo.photosMissingThumb(projectId, limit: batchSize);
+      final missing =
+          await _repo.photosMissingThumb(projectId, limit: batchSize);
       if (missing.isEmpty) break;
 
       final specs = <ThumbSpec>[];
@@ -687,6 +706,45 @@ class CameraCaptureService implements CaptureService {
       Log.d('Capture', 'focusAt unsupported: $e');
     }
   }
+
+  /// 快门**按下瞬间**触发一次对焦 —— 手机上的"半按对焦"。
+  ///
+  /// 为什么要有它：CameraX 在按下快门后自己会跑一次 AF 再出片，
+  /// 暗处/低对比场景（外包装、木箱、唛头）要几百毫秒 —— 现场的手感
+  /// 就是"按下去等一下才拍上，有时还糊"。而手指按下→抬起本来就有
+  /// 100ms 以上白等的时间，用它把 AF 提前跑起来，抬手时焦距已经合上，
+  /// 快门几乎零延迟。这是"现场快速拍照"最省动作的一处。
+  ///
+  /// 三条纪律：
+  ///  · 不画对焦框 —— 焦点不是用户主动选的，凭空冒个方块是干扰；
+  ///  · 不动曝光   —— 按下瞬间画面明暗跳一下很吓人；
+  ///  · 有节流     —— 连拍/手抖时不重复触发（AF 反复重启只会更慢）。
+  @override
+  Future<void> prepareFocus() async {
+    final c = _controller;
+    if (c == null || !c.value.isInitialized) return;
+    final now = DateTime.now();
+    if (!shouldPrepareFocus(_lastPrepareAt, now)) return;
+    _lastPrepareAt = now;
+    try {
+      await c.setFocusPoint(focusTargetFor(_focusPoint));
+    } catch (e) {
+      // 不支持任意点对焦的机型：静默退回全画面连续 AF。
+      Log.d('Capture', 'prepareFocus unsupported: $e');
+    }
+  }
+
+  /// 预对焦点：有用户点过的对焦点就复用它（那是刚被指定的位置），
+  /// 否则用画面中心。
+  ///
+  /// 抽成静态纯函数是为了单测能直接验 —— 本类的实例方法依赖真相机。
+  @visibleForTesting
+  static Offset focusTargetFor(Offset? last) => last ?? const Offset(0.5, 0.5);
+
+  /// 节流判定：距上次预对焦不足 [prepareFocusThrottle] 就不再触发。
+  @visibleForTesting
+  static bool shouldPrepareFocus(DateTime? last, DateTime now) =>
+      last == null || now.difference(last) >= prepareFocusThrottle;
 
   @override
   Future<void> setExposureCompensation(double ev) async {
@@ -860,7 +918,8 @@ class CameraCaptureService implements CaptureService {
           (takenAts != null && i < takenAts.length) ? takenAts[i] : null;
       // 有覆盖值时**不再读 EXIF** —— 相册导入的 takenAts 来自 MediaStore
       // DATE_TAKEN，比 EXIF 更可靠，且省掉一次文件读取。
-      final takenAt = override ?? await PhotoExif.takenAt(path) ?? stat.modified;
+      final takenAt =
+          override ?? await PhotoExif.takenAt(path) ?? stat.modified;
 
       final ext = _ext(path);
       final dst = await ProjectPaths.importedFile(

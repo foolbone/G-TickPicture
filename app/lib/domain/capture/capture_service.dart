@@ -54,6 +54,14 @@ abstract interface class CaptureService {
   /// 对焦/测光到预览坐标（0.0~1.0）。
   Future<void> focusAt(double x, double y);
 
+  /// 快门按下瞬间触发一次对焦（"半按对焦"，2026-10-09 现场快拍诉求）。
+  ///
+  /// 把 AF 提前到"手指按下→抬起"这段白等的时间里跑，抬手时焦距已合上，
+  /// 快门几乎没有延迟。不动曝光、不画对焦框、带节流（连拍不重复触发）。
+  ///
+  /// 相机未就绪或机型不支持时静默 no-op —— 预对焦是加速项，不是必经步骤。
+  Future<void> prepareFocus();
+
   /// 设置曝光补偿（-4.0 ~ 4.0）。
   Future<void> setExposureCompensation(double ev);
 
