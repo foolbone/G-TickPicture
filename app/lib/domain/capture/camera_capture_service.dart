@@ -11,6 +11,7 @@ import '../../core/constants.dart';
 import '../../core/device_tier.dart';
 import '../../core/logger.dart';
 import '../../core/perf_bridge.dart';
+import '../../core/serial_queue.dart';
 import '../../data/fs/photo_exif.dart';
 import '../../data/fs/photo_file_sink.dart';
 import '../../data/fs/project_paths.dart';
@@ -101,8 +102,30 @@ class CameraCaptureService implements CaptureService {
   final _countController = StreamController<int>.broadcast();
   final _lastShotController = StreamController<String>.broadcast();
   final _thumbReadyController = StreamController<String>.broadcast();
+  final _errorController = StreamController<CaptureError>.broadcast();
   var _capturing = false;
   var _disposed = false;
+
+  /// 落盘 + 入库的串行队列（2026-10-09 拍照流水线）。
+  ///
+  /// 队列保证 seq 与入库顺序严格一致（并发写会乱序），也保证
+  /// `endSession`/`dispose` 前能把已拍到的张全部落完。
+  final SerialQueue _sink = SerialQueue();
+
+  /// 本次连拍累计丢张数。连拍结束才上报 —— 逐张报会刷屏。
+  var _burstDropped = 0;
+
+  /// 连拍期间是否已把焦点锁住（结束时要恢复自动对焦）。
+  var _burstFocusLocked = false;
+
+  @override
+  Stream<CaptureError> get errorStream => _errorController.stream;
+
+  /// 还在写盘/入库的张数。UI 用它显示"正在保存…"。
+  int get pendingSaves => _sink.pending;
+
+  /// 用户是否手动指定过对焦点。连拍时据此决定要不要锁焦（并在 UI 上说明）。
+  bool get hasFocusPoint => _focusPoint != null;
 
   // ─────────────────────────────────────────────────────────
   // 生命周期
@@ -367,6 +390,11 @@ class CameraCaptureService implements CaptureService {
 
   @override
   Future<void> endSession() async {
+    // ⚠️ 必须先 drain：照片已拍下、还在落盘队列里。此时就 endSession
+    // 会关掉批次，队列里那几张随后才写进来 —— 表现是"退出后张数少几张"，
+    // 而且照片文件在、库里没有，交付时成了"缺口"。
+    await _sink.drain();
+
     final id = _sessionId;
     _sessionId = null;
     _sessionCount = 0;
@@ -386,91 +414,148 @@ class CameraCaptureService implements CaptureService {
     return _shoot(projectId).then((id) => id ?? '');
   }
 
-  /// 拍一张。返回新照片的 id；[skipIfBusy] 用于连拍（丢了不报错）。
+  /// 拍一张。返回新照片的 id；[skipIfBusy] 用于连拍（丢张会计数并上报）。
+  ///
+  /// ── 流水线（2026-10-09「全面提升拍照体验」的核心改造）────────
+  /// 原来这里是**一整条 await 链**：取帧 → 写文件 → 入库，期间
+  /// `_capturing` 一直被占着。两个后果，都能在现场看见：
+  ///   ① 连拍每张的实际周期 = 相机耗时 **+ 磁盘耗时 + 400ms 间隔**，
+  ///      而 `burst()` 又按 400ms 固定间隔发起 —— 上一张没落完就直接
+  ///      `skipIfBusy` **静默丢掉**，20 张实际可能只拍到十几张；
+  ///   ② 写 4~8MB + flush 跑在主 isolate 上，按下快门到出图之间
+  ///      UI 是卡的（低配机上肉眼可见"点一下顿一下"）。
+  ///
+  /// 改法：**只 await 到取帧**，剩下的落盘/入库排进 [_sink] 串行队列，
+  /// 写文件本身在后台 isolate（见 `PhotoFileSink.writeRaw`）。
+  /// 串行保证 seq 与入库顺序严格一致；`endSession`/`dispose` 前 drain
+  /// 保证最后几张不会在关批次后才落盘。
+  ///
+  /// 返回的 id 要等入库完成才有 —— 因为补拍模式要拿它挂组。返回得晚
+  /// 不影响连点：`_capturing` 在取帧结束就释放了。
   Future<String?> _shoot(String projectId, {bool skipIfBusy = false}) async {
     final c = _controller;
     if (c == null || !c.value.isInitialized) {
       Log.w('Capture', 'shoot skipped: camera not ready');
+      _reportError(CaptureErrorKind.shot, 'camera not ready');
       return null;
     }
     if (_capturing) {
-      // 连拍时"上一张还在写盘"是正常现象，静默跳过而不是排队 ——
-      // 排队会让连拍看起来"按了没反应"。
-      if (skipIfBusy) return null;
+      // 连拍时"上一张还没取完帧"是正常现象。跳过而不是排队 ——
+      // 排队会让连拍节奏失控（越拍越慢）。但**必须记账**：
+      // 丢张不给提示，现场表现就是"我按了 20 下怎么只有 12 张"。
+      if (skipIfBusy) {
+        _burstDropped++;
+        return null;
+      }
     }
-    _capturing = true;
-    final sw = Stopwatch()..start();
 
+    // ── ① 取帧：这段是唯一必须同步等的相机动作 ──
+    final sw = Stopwatch()..start();
+    final Uint8List bytes;
     try {
       final shot = await c.takePicture();
-      final bytes = await shot.readAsBytes();
+      bytes = await shot.readAsBytes();
+    } on CameraException catch (e) {
+      Log.w('Capture', 'takePicture failed: ${e.code} / ${e.description}');
+      _reportError(CaptureErrorKind.shot, '${e.code}/${e.description}');
+      return null;
+    } finally {
+      // 锁在这里就放：相机已经出帧了，磁盘爱多慢慢去。
+      _capturing = false;
+    }
 
-      final session = _sessionId ?? await startSession(projectId);
-      final takenAt = DateTime.now();
-      final seq = _nextSeq++;
+    final session = _sessionId ?? await startSession(projectId);
+    final takenAt = DateTime.now();
+    final seq = _nextSeq++;
+    final done = Completer<String>();
 
-      // ① 原图直写（含 flush），主线程只收路径 —— §8.1 的 400ms 预算落点
-      final w = await PhotoFileSink.writeRaw(
+    // ── ② 落盘 + 入库：串行队列，主线程不等 ──
+    _sink.add(
+      () => _persist(
         projectId: projectId,
-        sessionId: session,
+        session: session,
         takenAt: takenAt,
         seq: seq,
         bytes: bytes,
-      );
+        sw: sw,
+        done: done,
+      ),
+      onError: (e, st) {
+        Log.e('Capture', 'write failed', e, st);
+        _reportError(CaptureErrorKind.write, '$e');
+        if (!done.isCompleted) done.complete('');
+      },
+    );
+    return done.future;
+  }
 
-      // ② 入库（item_id 为空，state = unassigned）
-      final ids = await _repo.insertPhotos(projectId, [
-        NewPhoto(
-          sessionId: session,
-          filePath: w.filePath,
-          seq: seq,
-          takenAt: takenAt,
-          bytes: w.bytes,
-        ),
-      ]);
-      final photoId = ids.first;
+  /// 队列内的一环：原图直写（含 flush）→ 入库 → 派发派生任务。
+  ///
+  /// 原图直写、不改名、不转码（§6.4）—— 相机已经给了 JPEG，
+  /// 再编码一次只会掉画质又费电。
+  Future<void> _persist({
+    required String projectId,
+    required String session,
+    required DateTime takenAt,
+    required int seq,
+    required Uint8List bytes,
+    required Stopwatch sw,
+    required Completer<String> done,
+  }) async {
+    final w = await PhotoFileSink.writeRaw(
+      projectId: projectId,
+      sessionId: session,
+      takenAt: takenAt,
+      seq: seq,
+      bytes: bytes,
+    );
 
-      _sessionCount++;
-      _emitCount();
-      _lastShotController.add(photoId);
+    // 入库（item_id 为空，state = unassigned）
+    final ids = await _repo.insertPhotos(projectId, [
+      NewPhoto(
+        sessionId: session,
+        filePath: w.filePath,
+        seq: seq,
+        takenAt: takenAt,
+        bytes: w.bytes,
+      ),
+    ]);
+    final photoId = ids.first;
 
-      // 快门音（2026-10-08 老板诉求）：照片**确认落库**之后才响 ——
-      // 响 = 真的拍上了，这才是"提示成功"。原生用 MediaActionSound
-      // 的 SHUTTER_CLICK（系统相机同款）。失败只记日志，绝不影响拍照。
-      unawaited(
-        const MethodChannel('gtick/gallery')
-            .invokeMethod<void>('playShutter')
-            .catchError((_) {}),
-      );
+    _sessionCount++;
+    _emitCount();
+    _lastShotController.add(photoId);
 
-      sw.stop();
-      Log.d(
-          'Capture', 'shot ok in ${sw.elapsedMilliseconds}ms → ${w.filePath}');
+    // 快门音（2026-10-08 老板诉求）：照片**确认落库**之后才响 ——
+    // 响 = 真的拍上了，这才是"提示成功"。原生用 MediaActionSound
+    // 的 SHUTTER_CLICK（系统相机同款）。失败只记日志，绝不影响拍照。
+    unawaited(
+      const MethodChannel('gtick/gallery')
+          .invokeMethod<void>('playShutter')
+          .catchError((_) {}),
+    );
 
-      // ③ 缩略图 + 尺寸：**不 await**（异步补，失败不影响入库）
-      unawaited(_enrich(projectId, photoId, w.filePath));
+    sw.stop();
+    Log.d('Capture', 'shot ok in ${sw.elapsedMilliseconds}ms → ${w.filePath}');
 
-      // ④ 相册镜像：同样不 await。哪怕复制慢半拍，也绝不拖住下一张快门
-      //    —— 它排 ③ 后面，失败静默（GalleryService 纪律 2）。
-      unawaited(_toGallery(projectId, w.filePath, takenAt));
+    // 缩略图 + 尺寸：**不 await**（异步补，失败不影响入库）
+    unawaited(_enrich(projectId, photoId, w.filePath));
 
-      // ⑤ 内容指纹（查重用，2026-10-04）：同样不 await。
-      //    刚拍完的文件在页缓存里，读 64KB 是微秒级；等它算完只会
-      //    让快门下一张迟到。失败留 NULL —— backfillHashes 会补。
-      unawaited(_hashOne(photoId, w.filePath));
+    // 相册镜像：同样不 await。哪怕复制慢半拍，也绝不拖住下一张快门
+    //    —— 它排 缩略图 后面，失败静默（GalleryService 纪律 2）。
+    unawaited(_toGallery(projectId, w.filePath, takenAt));
 
-      return photoId;
-    } on CameraException catch (e) {
-      Log.w('Capture', 'takePicture failed: ${e.code} / ${e.description}');
-      return null;
-    } catch (e, st) {
-      // §8.2「采集过程中真的写失败」→ 上抛给 UI 做全屏红条 + 暂停采集。
-      // 这里是**少数允许打断采集**的情况：写不进去就必须让人知道。
-      Log.e('Capture', 'write failed', e, st);
-      rethrow;
-    } finally {
-      _capturing = false;
-    }
+    // 内容指纹（查重用，2026-10-04）：同样不 await。
+    //    刚拍完的文件在页缓存里，读 64KB 是微秒级；等它算完只会
+    //    让快门下一张迟到。失败留 NULL —— backfillHashes 会补。
+    unawaited(_hashOne(photoId, w.filePath));
+
+    if (!done.isCompleted) done.complete(photoId);
+  }
+
+  void _reportError(CaptureErrorKind kind, String message, {int? count}) {
+    if (_errorController.isClosed) return;
+    _errorController.add(CaptureError(kind, message, count: count));
   }
 
   /// 缩略图 + 尺寸回填。
@@ -670,12 +755,62 @@ class CameraCaptureService implements CaptureService {
     // 用 Stream 而不是 Future.wait 的理由：UI 要能一张一张地
     // 看到张数跳动（那是现场唯一的反馈），而不是等全部拍完才动。
     final n = count.clamp(1, AppConst.burstMaxPhotos);
-    for (var i = 0; i < n; i++) {
-      final id = await _shoot(projectId, skipIfBusy: true);
-      if (id != null && id.isNotEmpty) yield id;
-      if (i < n - 1) {
-        await Future<void>.delayed(Duration(milliseconds: intervalMs));
+    _burstDropped = 0;
+    await _lockFocusForBurst();
+    try {
+      for (var i = 0; i < n; i++) {
+        final id = await _shoot(projectId, skipIfBusy: true);
+        if (id != null && id.isNotEmpty) yield id;
+        if (i < n - 1) {
+          await Future<void>.delayed(Duration(milliseconds: intervalMs));
+        }
       }
+    } finally {
+      await _unlockFocusAfterBurst();
+      // 丢张必须在连拍**结束后**一次性报：逐张提示会在 400ms 的节奏里
+      // 刷屏，用户根本来不及看，结束时的汇总才有意义。
+      if (_burstDropped > 0) {
+        _reportError(
+          CaptureErrorKind.burstDropped,
+          'burst dropped $_burstDropped',
+          count: _burstDropped,
+        );
+      }
+      _burstDropped = 0;
+    }
+  }
+
+  /// 连拍前锁焦：把焦点钉在用户点过的那个点上，别让镜头在连拍中途追焦。
+  ///
+  /// 理由：一批一组 = 同一件货。连拍时拍的是**同一件货的不同角度**，
+  /// 距离几乎不变 —— 追焦不但没必要，还会因为中途重新对焦把某几张拍糊
+  /// （系统相机的"连拍"同样是锁焦的）。
+  ///
+  /// 只在用户**点过对焦点**时才锁：没点过就别替他决定，让镜头连续
+  /// 追焦更稳。锁失败（机型不支持）静默 —— 只是少一个优化，不是故障。
+  Future<void> _lockFocusForBurst() async {
+    final c = _controller;
+    final p = _focusPoint;
+    if (c == null || !c.value.isInitialized || p == null) return;
+    try {
+      await c.setFocusPoint(p);
+      await c.setFocusMode(FocusMode.locked);
+      _burstFocusLocked = true;
+      Log.d('Capture', 'burst focus locked at ${p.dx.toStringAsFixed(2)},'
+          '${p.dy.toStringAsFixed(2)}');
+    } catch (e) {
+      Log.d('Capture', 'burst focus lock unsupported: $e');
+    }
+  }
+
+  /// 连拍结束/中止后恢复自动对焦（锁着走出会导致后面换场景永远糊）。
+  Future<void> _unlockFocusAfterBurst() async {
+    if (!_burstFocusLocked) return;
+    _burstFocusLocked = false;
+    try {
+      await _controller?.setFocusMode(FocusMode.auto);
+    } catch (e) {
+      Log.d('Capture', 'burst focus unlock failed: $e');
     }
   }
 
@@ -1010,11 +1145,16 @@ class CameraCaptureService implements CaptureService {
   Future<void> dispose() async {
     _disposed = true;
     _sessionId = null;
+    // 队列排空再放相机：正在写的文件用的是项目目录，与相机无关，
+    // 但入库完会把张数/事件发出去 —— 排在 dispose 之后发就等于丢事件。
+    await _sink.drain();
+    await _unlockFocusAfterBurst();
     await _controller?.dispose();
     _controller = null;
     await _countController.close();
     await _lastShotController.close();
     await _thumbReadyController.close();
+    await _errorController.close();
   }
 
   void _emitCount() {

@@ -72,6 +72,9 @@ class _CapturePageState extends ConsumerState<CapturePage>
   var _phase = _Phase.init;
   String? _blocker; // 唯一允许的两种打断：存储不足 / 写盘失败
   var _bursting = false;
+
+  /// 本次连拍是否会锁焦（= 用户点过对焦点）。UI 在连拍条上说明。
+  bool _burstLocksFocus = false;
   Offset? _reticle;
 
   /// 对焦框是否**已合焦**（黄框=对焦中，白框=对上了）。
@@ -94,8 +97,11 @@ class _CapturePageState extends ConsumerState<CapturePage>
   var _backLensPosition = 1; // 当前第几颗后置（1 起；0 = 当前是前置）
   double? _pinchBase; // 捏合起点时的倍率
   bool _switching = false; // 正在重建控制器（切画幅）
-  String? _hudText; // 临时提示（倍率/闪光/画幅），一抬手就淡出
+  String? _hudText; // 临时提示（倍率/闪光/画幅/失败），一抬手就淡出
   Timer? _hudTimer;
+
+  /// 快门黑闪（按下瞬间的物理反馈，见 [_playShutterFlash]）。
+  bool _shutterFlash = false;
 
   /// 拍照指引条是否可见（老板 09-27 诉求）。
   ///
@@ -106,6 +112,7 @@ class _CapturePageState extends ConsumerState<CapturePage>
   StreamSubscription<int>? _countSub;
   StreamSubscription<String>? _shotSub;
   StreamSubscription<String>? _thumbSub;
+  StreamSubscription<CaptureError>? _errorSub;
   var _sessionCount = 0;
   List<FilmFrame> _frames = const [];
 
@@ -130,6 +137,7 @@ class _CapturePageState extends ConsumerState<CapturePage>
     _countSub?.cancel();
     _shotSub?.cancel();
     _thumbSub?.cancel();
+    _errorSub?.cancel();
     WidgetsBinding.instance.removeObserver(this);
     SystemChrome.setPreferredOrientations(DeviceOrientation.values);
     SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
@@ -212,6 +220,9 @@ class _CapturePageState extends ConsumerState<CapturePage>
       // NULL，胶片条会一直停在灰块 —— 真机反馈「拍照后缩略图不马上显示」。
       _thumbSub =
           svc.thumbReadyStream.listen((_) => unawaited(_refreshFrames()));
+      // 失败上报（写盘/单张/连拍丢张）—— 静默失败在采集现场等于"照片
+      // 凭空少了"。分派见 [_onCaptureError]。
+      _errorSub = svc.errorStream.listen(_onCaptureError);
 
       // 续接或新开批次
       await svc.startSession(widget.projectId);
@@ -292,6 +303,9 @@ class _CapturePageState extends ConsumerState<CapturePage>
     if (svc == null || _phase != _Phase.ready) return;
     HapticFeedback.lightImpact();
     _readyShots++;
+    // 黑闪与快门音都放在"按下"这一刻：它们是**按下的反馈**，
+    // 放在"落库成功"就晚了半拍（而且落库已改成后台队列）。
+    unawaited(_playShutterFlash());
 
     try {
       final id = await svc.capture(widget.projectId);
@@ -315,7 +329,12 @@ class _CapturePageState extends ConsumerState<CapturePage>
   void _onBurstStart() {
     final svc = _svc;
     if (svc == null || _phase != _Phase.ready) return;
-    setState(() => _bursting = true);
+    setState(() {
+      _bursting = true;
+      // 点过对焦点 → 连拍会锁焦（同一件货连拍不该中途追焦）。把这件事
+      // 说出来：锁焦期间画面不会自动重新对焦，这是"看得见的差异"。
+      _burstLocksFocus = _camera?.hasFocusPoint ?? false;
+    });
     HapticFeedback.mediumImpact();
 
     // 长按连拍：松手即停（用一个可取消的订阅）
@@ -372,6 +391,12 @@ class _CapturePageState extends ConsumerState<CapturePage>
 
   Future<void> _onFinish() async {
     HapticFeedback.mediumImpact();
+    // 落盘已改成后台队列：点"结束采集"时可能还有几张在写。如实说明，
+    // 否则用户会看到"结束按钮按下去没反应"（实际是在等写盘）。
+    final pend = _camera?.pendingSaves ?? 0;
+    if (pend > 0) {
+      _showHudFor('正在保存 $pend 张…', const Duration(seconds: 2));
+    }
     await _svc?.endSession();
     if (!mounted) return;
     // 组内补拍：把本会话拍到的照片 id 带回给整理页（由它挂组）。
@@ -534,6 +559,15 @@ class _CapturePageState extends ConsumerState<CapturePage>
 
         // 初始化遮罩（只在准备阶段出现，且不含任何进度文案以外的信息）
         if (_phase != _Phase.ready) _buildPreparingOverlay(),
+
+        // 快门黑闪：盖在最上层（连准备遮罩之上），只有 120ms。
+        // IgnorePointer —— 它绝不能吃掉这一下点击，否则会吞掉连拍。
+        if (_shutterFlash)
+          const Positioned.fill(
+            child: IgnorePointer(
+              child: ColoredBox(color: Color(0x24000000)),
+            ),
+          ),
       ],
     );
   }
@@ -593,15 +627,15 @@ class _CapturePageState extends ConsumerState<CapturePage>
           ),
           const SizedBox(width: 8),
           if (_bursting)
-            const _GlassChip(
+            _GlassChip(
               child: Row(
                 mainAxisSize: MainAxisSize.min,
                 children: [
-                  Icon(Icons.burst_mode, size: 14, color: Colors.white),
-                  SizedBox(width: 4),
+                  const Icon(Icons.burst_mode, size: 14, color: Colors.white),
+                  const SizedBox(width: 4),
                   Text(
-                    '连拍中',
-                    style: TextStyle(
+                    _burstLocksFocus ? '连拍中 · 锁焦' : '连拍中',
+                    style: const TextStyle(
                       color: Colors.white,
                       fontSize: 11.5,
                       fontWeight: FontWeight.w600,
@@ -898,6 +932,51 @@ class _CapturePageState extends ConsumerState<CapturePage>
   void _showHud(String text) {
     _hudTimer?.cancel();
     if (mounted) setState(() => _hudText = text);
+  }
+
+  /// 失败提示（2026-10-09 拍照链路体检）。
+  ///
+  /// 三种失败给三种**可执行**的下一步 —— 只说"失败"等于让人猜：
+  ///  · 写盘失败 → 停采集（全屏红条，已有）—— 数据在丢，不能装作没事；
+  ///  · 这张没拍上 → 「再按一次快门」；
+  ///  · 连拍丢张 → 说清丢了多少、能怎么补。
+  void _onCaptureError(CaptureError e) {
+    Log.w('CapturePage', 'capture error ${e.kind.name}: ${e.message}');
+    if (!mounted) return;
+    switch (e.kind) {
+      case CaptureErrorKind.write:
+        setState(() {
+          _phase = _Phase.blocked;
+          _blocker = 'write';
+        });
+      case CaptureErrorKind.shot:
+      case CaptureErrorKind.burstDropped:
+        // 读数类提示要停留得够久（900ms 一闪而过等于没说）。
+        _showHudFor(e.hint, const Duration(seconds: 3));
+    }
+  }
+
+  /// 停留更久的 HUD（错误类提示要读得完，900ms 一闪而过等于没说）。
+  void _showHudFor(String text, Duration keep) {
+    _hudTimer?.cancel();
+    setState(() => _hudText = text);
+    _hudTimer = Timer(keep, () {
+      if (mounted) setState(() => _hudText = null);
+    });
+  }
+
+  /// 快门黑闪（拍照的"实感"来源之一）。
+  ///
+  /// 为什么需要：按下去只有按钮内芯缩一下，画面毫无反应 —— 现场戴手套
+  /// 单手操作时，人判断"这一下有没有拍上"靠的是**听到咔嚓 + 画面一暗**
+  /// 这两个物理反馈。系统相机都有这一下。
+  ///
+  /// 只暗 14%、120ms：够被感知，又不至于让人以为按错了重拍。
+  Future<void> _playShutterFlash() async {
+    if (!mounted) return;
+    setState(() => _shutterFlash = true);
+    await Future<void>.delayed(const Duration(milliseconds: 120));
+    if (mounted) setState(() => _shutterFlash = false);
   }
 
   void _scheduleHudHide() {

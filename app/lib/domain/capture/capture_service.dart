@@ -7,6 +7,48 @@ import 'dart:async';
 /// 主观感受就是"卡死"——进度条不改变耗时，但改变"是否可信"。
 typedef ImportProgress = void Function(int done, int total);
 
+/// 采集过程中出问题的**种类**。
+///
+/// 采集期禁弹窗，但"按了快门没反应"绝不能只有一行日志 —— 用户只会
+/// 以为手机卡了然后狂点（现场还可能误触连拍）。所以失败必须分类上报，
+/// 由 UI 决定给什么动作（§5.2 禁的是系统主动打断，不是可操作提示）。
+enum CaptureErrorKind {
+  /// 写文件/入库失败 —— 真正的硬故障，采集必须停（数据在丢）。
+  write,
+
+  /// 这一张没拍成（相机忙、对焦未完成、存储瞬时异常）。
+  /// 现场动作：再按一次快门。
+  shot,
+
+  /// 连拍期间有张没拍成（相机来不及）。现场动作：可以再连拍一次补。
+  burstDropped,
+}
+
+/// 一次采集错误。UI 拿它换算成一句**可执行**的话。
+class CaptureError {
+  const CaptureError(this.kind, this.message, {this.count});
+
+  final CaptureErrorKind kind;
+
+  /// 技术描述（给日志与排查用；**不要**直接原样显示给用户）。
+  final String message;
+
+  /// [CaptureErrorKind.burstDropped] 用：这次连拍丢了多少张。
+  final int? count;
+
+  /// 面向用户的提示：**必须带下一步动作**。
+  ///
+  /// ⚠️ 文案住在这里而不是 UI：提示口径一旦有两份（页面一份、
+  /// 提醒一份）就会漂 —— 而"照片少了但没人告诉"是这类工具最伤人的
+  /// 一种 bug（铁律 23 的同源精神）。
+  String get hint => switch (kind) {
+        CaptureErrorKind.write => '保存失败 · 已暂停拍摄，请检查存储空间',
+        CaptureErrorKind.shot => '这张没拍上 · 请再按一次快门',
+        CaptureErrorKind.burstDropped =>
+          '连拍有 ${count ?? 0} 张没拍成 · 可以再连拍一次补',
+      };
+}
+
 /// 采集服务 —— M2 实现见 `camera_capture_service.dart`。
 ///
 /// 接口刻意**没有任何识别/建议相关的方法**。
@@ -105,6 +147,13 @@ abstract interface class CaptureService {
 
   /// 暂停当前批次（释放相机，保留 session 与计数）。
   Future<void> pauseSession();
+
+  /// 错误上报流（写盘失败 / 单张没拍成 / 连拍丢张）。
+  ///
+  /// 为什么不靠返回值：落盘已改成后台队列（见 `SerialQueue`），失败
+  /// 发生在**快门返回之后**——没有返回值可挂。静默失败在采集现场等于
+  /// "照片凭空少了"。
+  Stream<CaptureError> get errorStream;
 
   /// 结束当前批次。
   Future<void> endSession();

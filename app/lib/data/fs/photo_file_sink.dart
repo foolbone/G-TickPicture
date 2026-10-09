@@ -75,16 +75,23 @@ class PhotoFileSink {
     required Uint8List bytes,
   }) async {
     final dir = await ProjectPaths.rawDir(projectId, sessionId);
-    final file = File(p.join(dir.path, ProjectPaths.rawFileName(takenAt, seq)));
+    final path = p.join(dir.path, ProjectPaths.rawFileName(takenAt, seq));
 
-    // flush: true —— 断电/杀进程后文件仍是完整可读的（指标 11）
-    await file.writeAsBytes(bytes, flush: true);
-
-    final actual = await file.length();
+    // ⚠️ 写入放**后台 isolate**（2026-10-09 拍照链路体检）：一张 4:3 原图
+    // 4~8MB，`writeAsBytes + flush` 留在主 isolate 会把 UI 卡住几十到几百
+    // 毫秒 —— 现场表现是"每按一下快门顿一下"，连拍时尤其明显。跨 isolate
+    // 传 Uint8List 会拷贝一次（8MB 约几 ms），远比主线程同步写盘划算；
+    // 这也是铁律「批量文件 IO 同步 + 后台 isolate」的落点。
+    // flush: true —— 断电/杀进程后文件仍是完整可读的（指标 11）。
+    final actual = await Isolate.run(() {
+      final f = File(path);
+      f.writeAsBytesSync(bytes, flush: true);
+      return f.lengthSync();
+    });
 
     return WriteResult(
-      filePath: file.path,
-      thumbPath: await ProjectPaths.thumbPath(projectId, _stem(file.path)),
+      filePath: path,
+      thumbPath: await ProjectPaths.thumbPath(projectId, _stem(path)),
       bytes: actual,
       width: null,
       height: null,
