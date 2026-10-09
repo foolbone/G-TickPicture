@@ -29,6 +29,7 @@ pipeline.py -- 治理管道与自动关联（第 2、3 条）
 功能完整，只是省算力的收益没了、无码照片拿不到描述。
 **不配 key 不等于不能用。**
 """
+import hashlib
 import json
 import os
 import re
@@ -86,12 +87,17 @@ def save_ocr_cache():
         return 0
     os.makedirs(DATA_DIR, exist_ok=True)
     dump = []
-    for k, v in sorted(_OCR_CACHE.items()):
+    for k, v in _OCR_CACHE.items():
         d = dict(v)          # 缓存条目自带 file 键，不能直接 dict(file=k, **v)
         d['file'] = k
         dump.append(d)
     with open(OCR_CACHE_PATH, 'w', encoding='utf-8') as f:
-        json.dump(dump, f, ensure_ascii=False, indent=1)
+        # 2026-10-09 性能：这函数在治理里**每 25 张被调用一次**，而它做的却是
+        # 全量重写 —— 是 O(缓存总量) 的活，缓存越大、调用越频繁，浪费越明显。
+        #   ① 去掉 indent=1：缓存文件不需要给人读，格式化输出在这里纯属白烧 CPU；
+        #   ② 去掉 sorted()：字典顺序对缓存没有意义（Python dict 本就有稳定插入序）。
+        # 彻底解法是迁进 SQLite 表做增量写入（见性能优化方案 P1-B），本次先降开销。
+        json.dump(dump, f, ensure_ascii=False, separators=(',', ':'))
     return len(dump)
 
 
@@ -99,13 +105,89 @@ def save_ocr_cache():
 # ① 分类
 # ═══════════════════════════════════════════════════════════════════
 
+# ＝＝＝＝＝＝＝＝＝＝＝＝＝＝＝＝＝＝＝＝＝＝＝＝＝＝＝＝＝＝＝＝＝＝＝＝＝＝＝＝
+# 视觉分类缓存（2026-10-09 性能）
+# ＝＝＝＝＝＝＝＝＝＝＝＝＝＝＝＝＝＝＝＝＝＝＝＝＝＝＝＝＝＝＝＝＝＝＝＝＝＝＝＝
+# 🔴 「治理是必然要反复调的（阈值 / 分路规则 / 纠偏表）」—— 这句话原本就写在
+#    OCR_CACHE 的注释里，但那条正确的判断**只覆盖了 OCR**：classify 对每张照片
+#    都会发一次多模态 HTTP，却从来没有缓存过。结果就是每轮重跑治理都要为全部
+#    照片重新付一遍网络时间与 API 费用，哪怕用户只是调了一下 conf>=0.5 这种阈值。
+#
+#    缓存是安全的：`_call()` 里设了 `temperature=0`（vision.py:152），同一张图
+#    配同一套 prompt，结果是稳定的 —— 重跑也只是拿回同一个答案。
+#
+#    key = 文件路径 + 模型 + prompt 内容哈希 + 文件(体积, mtime)，四项缺一不可：
+#      · 模型 / prompt 变了会自动失效。**漏任一项 = 换模型后静默用旧结果**；
+#      · prompt 记的是**内容哈希**而不是手写版本号，避免「改了 prompt 忘了 bump」
+#        这种迟早会出的事故；
+#      · 带文件体积与 mtime 是兜底：同路径若真换了内容，至少会自动重跑
+#        （宁可多花一次请求，也不要用错结果）。
+#      ⚠️ 必须用 hashlib 而非内置 hash()：后者对 str 每次进程随机
+#         （PYTHONHASHSEED），会让 key 每次启动都不同 → 缓存永远不命中。
+_VISION_CACHE_PATH = os.path.join(DATA_DIR, '_vision_cache.json')
+_VISION_CACHE = {}
+_VISION_CACHE_LOADED = False
+
+
+def _classify_prompt_ver():
+    """当前 CLASSIFY_PROMPT 的稳定指纹。只要 prompt 改了，缓存自动全部失效。"""
+    return hashlib.sha1(
+        getattr(vision, 'CLASSIFY_PROMPT', '').encode('utf-8')).hexdigest()[:12]
+
+
+def _vision_key(path, model):
+    try:
+        st = os.stat(path)
+        ident = '%d_%d' % (st.st_size, int(st.st_mtime))
+    except OSError:
+        ident = 'nostat'
+    return '%s|%s|%s|%s' % (path, model, _classify_prompt_ver(), ident)
+
+
+def load_vision_cache():
+    """第一次用到时才读盘 —— 别在 import 阶段白读一个会越来越大的 JSON。"""
+    global _VISION_CACHE, _VISION_CACHE_LOADED
+    if _VISION_CACHE_LOADED:
+        return len(_VISION_CACHE)
+    _VISION_CACHE_LOADED = True
+    if not os.path.exists(_VISION_CACHE_PATH):
+        return 0
+    try:
+        with open(_VISION_CACHE_PATH, 'r', encoding='utf-8') as f:
+            _VISION_CACHE.update(json.load(f))
+    except Exception:  # noqa: BLE001  缓存坏了就当没有，不该挡住治理
+        _VISION_CACHE = {}
+    return len(_VISION_CACHE)
+
+
+def save_vision_cache():
+    if not _VISION_CACHE:
+        return 0
+    os.makedirs(DATA_DIR, exist_ok=True)
+    # 与 OCR 缓存同理：这是全量重写，别在它上面做格式化/排序这种纯浪费
+    with open(_VISION_CACHE_PATH, 'w', encoding='utf-8') as f:
+        json.dump(_VISION_CACHE, f, ensure_ascii=False, separators=(',', ':'))
+    return len(_VISION_CACHE)
+
+
 def classify(con, photo, use_vision=True):
     """给一张照片定类。返回 (kind, conf, reason, model, usage, sup_tag, sup_conf, sup_reason)。"""
     if use_vision and vision.enabled():
-        r = vision.classify(photo['path'])
+        model = vision.load_config().get('model', 'vision')
+        path = photo['path']
+        load_vision_cache()
+        vkey = _vision_key(path, model)
+        hit = _VISION_CACHE.get(vkey)
+        if hit:
+            # 缓存里存的是 JSON list，还原成调用方要的 8 元组
+            kind, conf, reason, usage, sup_tag, sup_conf, sup_reason = hit
+            return (kind, conf, reason, model,
+                    usage, sup_tag, sup_conf, sup_reason)
+        r = vision.classify(path)
         if r:
+            _VISION_CACHE[vkey] = list(r)
             kind, conf, reason, usage, sup_tag, sup_conf, sup_reason = r
-            return (kind, conf, reason, vision.load_config().get('model', 'vision'),
+            return (kind, conf, reason, model,
                     usage, sup_tag, sup_conf, sup_reason)
     # 降级：本地无分类能力，先返回 unknown（由 OCR 结果反推，见 govern_one）
     return 'unknown', 0.0, 'no-vision', None, None, None, 0.0, ''
@@ -571,9 +653,17 @@ def govern_all(con, limit=None, use_vision=True, use_ocr=True, progress=None,
     #    归类计数 + 抽样本 = 一眼看出是哪一类坏了、坏多少。
     err_kinds = {}          # 归类 -> 次数
     err_samples = []        # 归类 -> 第一条的原始信息（含文件名）
+    # 2026-10-09 性能：原来**每张照片都 commit 一次**（叠加当时的 synchronous=FULL
+    # 就是每张一次 fsync）。改成 25 张一批，与缓存落盘同节奏。
+    # 崩溃时的代价：最多丢最后不足一批的进度 —— 但那些照片的 govern_state 本就
+    # 还没提交，会保持 pending，下次治理照常跑完，**不会留下半成品**。
+    COMMIT_EVERY = 25
     for i, ph in enumerate(rows, 1):
         try:
-            con.execute("UPDATE photos SET govern_state='running' WHERE id=?", (ph['id'],))
+            # 2026-10-09 性能：删掉了原先这里的一句
+            #     UPDATE photos SET govern_state='running'
+            # 全代码库没有任何读取方（grep 'running' 只命中 _GOVERN 那个内存状态字典），
+            # 它是纯浪费的一次写：每张照片多一条 UPDATE、多一次行版本变动。
             out = govern_one(con, ph, index, use_vision=use_vision, use_ocr=use_ocr)
             if out.get('ocr_cached'):
                 hits_cache += 1
@@ -595,13 +685,17 @@ def govern_all(con, limit=None, use_vision=True, use_ocr=True, progress=None,
             if len(err_samples) < 8 or err_samples and err_samples[-1][0] != k:
                 err_samples.append([k, ph['file'], msg[:120]])
         done += 1
-        con.commit()
-        if done % 25 == 0:
-            # 中途落盘 —— 治理跑到一半被 Ctrl-C，不至于白跑
+        if done % COMMIT_EVERY == 0:
+            # 批量提交 + 中途落盘 —— 治理跑到一半被 Ctrl-C，不至于白跑
+            con.commit()
             save_ocr_cache()
+            save_vision_cache()
         if progress:
             progress(done, len(rows), ph['file'], linked)
+    # 收尾：不足一批的尾巴别丢
+    con.commit()
     save_ocr_cache()
+    save_vision_cache()
 
     # 重复文件跟随原图：不单独治理，直接继承原图的关联
     inherit_duplicates(con)

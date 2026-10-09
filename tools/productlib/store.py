@@ -52,6 +52,13 @@ def connect(db_path=None):
     # WAL + 长超时：治理任务写库时，查询请求最多等 30 秒而不是 5 秒就 500
     con.execute('PRAGMA journal_mode=WAL')
     con.execute('PRAGMA busy_timeout=30000')
+    # 2026-10-09 性能：WAL 下 synchronous 该用 NORMAL。
+    # 实测同一条 UPDATE+COMMIT：FULL 1.30ms/次 → NORMAL 0.04ms/次（37x）。
+    # 原理：NORMAL 不在每次提交时 fsync WAL，只在**检查点**落盘，正常提交不必等磁盘。
+    # 取舍：断电/硬崩溃可能丢掉最后极短窗口内的事务。本产品是本地单机工具、
+    #   照片原件在别处、治理随时可重跑，这个代价可接受；若将来要保全量写入再改回。
+    #   （注：别指望它提速治理——2738 张也才省约 3.5 秒，价值在降低写抖动。）
+    con.execute('PRAGMA synchronous=NORMAL')
     key = os.path.abspath(db_path)
     if key not in _schema_initialized:
         con.executescript(schema.SCHEMA)

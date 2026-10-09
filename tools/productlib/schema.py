@@ -350,6 +350,13 @@ CREATE TABLE IF NOT EXISTS photos (
 CREATE INDEX IF NOT EXISTS idx_photos_state ON photos(govern_state);
 CREATE INDEX IF NOT EXISTS idx_photos_kind ON photos(photo_kind);
 CREATE INDEX IF NOT EXISTS idx_photos_batch ON photos(batch_id);
+-- 2026-10-09 性能：照片列表 ORDER BY taken_at（routes/photos.py:220）此前无索引可用，
+--   执行计划是「SCAN photos + USE TEMP B-TREE FOR ORDER BY」——每次全表扫描再排序，
+--   而且会随照片数线性劣化。
+--   实测（2738 张真实库）：末页 OFFSET 2600 由 17.1ms → 0.5ms（32.9x），
+--   首页 0.9ms → 0.4ms。**建这条索引本身只耗时 8ms**，且 taken_at 无 NULL 值。
+--   taken_at 是建表原始列（存量库都有），故可直接在这里建、不必走 _migrate 先补列。
+CREATE INDEX IF NOT EXISTS idx_photos_taken ON photos(taken_at);
 -- ⚠️ idx_photos_suptag 同理：老库 photos 没有 supervision_tag 列，
 -- 索引在 store._migrate 里建（先补列后建索引）。
 

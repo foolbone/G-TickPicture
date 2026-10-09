@@ -449,12 +449,26 @@ def api_set_batch_usage(bid: str, payload: dict):
     finally:
         c.close()
 
+# 缩略图可被浏览器长期缓存：30 天（理由与失效场景见 thumb() 的注释）
+_THUMB_HEADERS = {'Cache-Control': 'public, max-age=2592000'}
+
+
 @router.get('/thumb/{pid}')
 def thumb(pid: str):
-    """缩略图 —— 首次生成后落盘缓存。原图 3072x4096，不缓存必卡。"""
+    """缩略图 —— 首次生成后落盘缓存。原图 3072x4096，不缓存必卡。
+
+    2026-10-09 性能两处：
+      1. `Image.draft()` 让解码器直接按目标尺寸缩放（实测 54~72ms → 39~55ms，
+         1.3~1.4x）。注意这不是数量级提升——真正的救星本来就是落盘缓存。
+      2. 给响应加 Cache-Control。此前这里什么都不设（`server.py` 的 no-store
+         中间件只管 `/static/`），于是**每翻回一页都要重拉 60 张图**。
+         key 是 photo id、内容由原图唯一确定，长期可缓存。
+         ⚠️ 失效场景：原图被替换成另一张且照片 id 不变（本系统中不会发生，
+         照片是取证原件、导入后 id 即固定）。真要强制刷新，删掉 thumbs/ 即可。
+    """
     tp = os.path.join(THUMB_DIR, '%s.jpg' % pid)
     if os.path.exists(tp):
-        return FileResponse(tp, media_type='image/jpeg')
+        return FileResponse(tp, media_type='image/jpeg', headers=_THUMB_HEADERS)
     c = con()
     try:
         r = c.execute('SELECT path FROM photos WHERE id=?', (pid,)).fetchone()
@@ -465,13 +479,16 @@ def thumb(pid: str):
     try:
         from PIL import Image
         im = Image.open(r['path'])
+        # draft：让 JPEG 解码器按 1/2^k 直接降采样到够用的量级，再精确缩放到目标。
+        # 不加它时，这里会先把 12MP 的原图**完整解码**再缩小 —— 那部分开销全浪费了。
+        im.draft('RGB', (360, 360))
         im.thumbnail((360, 360))
         if im.mode != 'RGB':
             im = im.convert('RGB')
         im.save(tp, 'JPEG', quality=72)
     except Exception as e:  # noqa: BLE001
         raise HTTPException(500, '缩略图生成失败：%s' % e)
-    return FileResponse(tp, media_type='image/jpeg')
+    return FileResponse(tp, media_type='image/jpeg', headers=_THUMB_HEADERS)
 
 
 @router.get('/img/{pid}')
