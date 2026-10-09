@@ -589,6 +589,10 @@ class _OrganizePageState extends ConsumerState<OrganizePage> {
       return;
     }
 
+    // ⚠️ 列表必须可滚动（2026-10-09 真机反馈）：项目一多 Column 直排
+    // 就超出屏幕 —— 最后一行被裁一半、剩下的项目既看不到也点不到。
+    // 标题固定，列表交给 Flexible+ListView(shrinkWrap)：项目少时高度
+    // 照旧包住内容，多时在面板内滚动，两不误。
     final target = await showModalBottomSheet<ProjectSummary>(
       context: context,
       builder: (ctx) => SafeArea(
@@ -597,12 +601,20 @@ class _OrganizePageState extends ConsumerState<OrganizePage> {
           children: [
             const SizedBox(height: 6),
             const ListTile(title: Text('移动到哪个项目？')),
-            for (final pr in others)
-              ListTile(
-                leading: const Icon(Icons.folder_outlined),
-                title: Text(pr.name),
-                onTap: () => Navigator.of(ctx).pop(pr),
+            Flexible(
+              child: ListView(
+                shrinkWrap: true,
+                children: [
+                  for (final pr in others)
+                    ListTile(
+                      leading: const Icon(Icons.folder_outlined),
+                      title: Text(pr.name),
+                      subtitle: Text('${pr.photoTotal} 张'),
+                      onTap: () => Navigator.of(ctx).pop(pr),
+                    ),
+                ],
               ),
+            ),
             const SizedBox(height: 8),
           ],
         ),
