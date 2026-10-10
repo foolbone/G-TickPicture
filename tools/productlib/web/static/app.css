@@ -834,6 +834,25 @@ td.code{font-family:ui-monospace,Consolas,monospace;font-size:12px}
 .wclbar{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:8px}
 .wclbar select{max-width:320px}
 .wclbar .wdirty{color:var(--warn);font-size:12px}
+/* ④选图 · 柜级统计条：两组数字（编码维度 / 照片维度）+ 命中占比条。
+   数字全部来自后端 steps.picks.stats，前端不另算。 */
+.wpstat{border:1px solid var(--line);border-radius:8px;background:var(--panel-2);
+  padding:10px 12px;margin-bottom:10px}
+.wpstat-row{display:flex;align-items:flex-end;gap:18px;flex-wrap:wrap}
+.wpstat-row+.wpstat-row{margin-top:8px;padding-top:8px;border-top:1px dashed var(--line)}
+.wpstat-c{display:flex;flex-direction:column;line-height:1.35;white-space:nowrap}
+.wpstat-c b{font-size:17px;font-weight:600}
+.wpstat-c em{font-style:normal;font-size:11px;color:var(--muted)}
+.wpstat-c.ok b{color:var(--ok)}
+.wpstat-c.warn b{color:var(--warn)}
+.wpstat-c.std b{color:var(--brand-ink)}
+.wpstat-rate{margin-left:auto;font-size:12px;color:var(--muted);white-space:nowrap}
+.wpstat-rate b{font-size:15px;color:var(--text);margin-left:2px}
+.wpstat-bar{height:6px;border-radius:4px;background:var(--line-2);
+  margin:8px 0 2px;overflow:hidden}
+.wpstat-bar i{display:block;height:100%;background:var(--ok);border-radius:4px}
+.wpstat .faint{font-size:11px;margin-top:6px}
+.wpstat .faint b{color:var(--muted);font-weight:600}
 .wclwrap{max-height:420px;overflow:auto;border:1px solid var(--line);border-radius:8px}
 .wclwrap table{font-size:12px;min-width:820px}
 .wclwrap th{position:sticky;top:0;z-index:1}

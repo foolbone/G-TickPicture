@@ -525,6 +525,64 @@ def container_detail(con, cid):
     return d
 
 
+def container_picks_stats(con, cid):
+    """④选图的柜级统计：编码维度 + 照片维度，一次算完。
+
+    🔴 口径必须与 `report_lookup` 的 `found` **同源** —— 否则统计条上的
+    「命中」和下面检索列表里的「命中 N」必然对不上（铁律 23：
+    提醒数字与详情必须同源）。lookup 判 found 的条件是：
+      编码在 products 里存在 **且** 有关联照片（副本不算）。
+    所以这里 `with_photo` 走 links JOIN photos 且 is_dup=0，一条不多一条不少。
+
+    照片维度只算**本柜导入的**照片（batches.container_id 限定，is_dup=0）：
+      photo_total  本柜照片张数
+      photo_linked 其中已关联到编码的（= 命中照片）
+      std_photos   其中已做成标准图的（= 命中标准图，含裁剪/上传两类）
+    标准图按 src_photo_id 反查；手动上传那类 src_photo_id 是哨兵值
+    （UPLOAD_SENTINEL，不是真实照片 id），不会被误当成照片命中。
+    """
+    codes = [r['cn'] for r in con.execute(
+        'SELECT DISTINCT cr.code_norm AS cn FROM checklist_rows cr'
+        ' JOIN batches b ON b.id=cr.batch_id'
+        " WHERE b.container_id=? AND IFNULL(cr.code_norm,'')<>''", (cid,)).fetchall()]
+    total = len(codes)
+    in_lib = 0
+    with_photo = 0
+    for i in range(0, total, 400):
+        chunk = codes[i:i + 400]
+        qs = ','.join('?' * len(chunk))
+        in_lib += con.execute(
+            'SELECT COUNT(*) FROM products WHERE code_norm IN (%s)' % qs,
+            chunk).fetchone()[0]
+        with_photo += con.execute(
+            'SELECT COUNT(DISTINCT l.code_norm) FROM links l'
+            ' JOIN photos p ON p.id=l.photo_id'
+            ' WHERE l.code_norm IN (%s) AND IFNULL(p.is_dup,0)=0' % qs,
+            chunk).fetchone()[0]
+
+    ph = con.execute(
+        'SELECT COUNT(*) AS t,'
+        ' SUM(CASE WHEN l.photo_id IS NOT NULL THEN 1 ELSE 0 END) AS linked,'
+        ' SUM(CASE WHEN s.photo_id IS NOT NULL THEN 1 ELSE 0 END) AS std'
+        ' FROM photos p JOIN batches b ON b.id=p.batch_id'
+        ' LEFT JOIN (SELECT DISTINCT photo_id FROM links) l ON l.photo_id=p.id'
+        ' LEFT JOIN (SELECT DISTINCT src_photo_id AS photo_id FROM standard_images'
+        "            WHERE IFNULL(src_photo_id,'')<>'') s ON s.photo_id=p.id"
+        ' WHERE b.container_id=? AND IFNULL(p.is_dup,0)=0', (cid,)).fetchone()
+
+    photo_total = ph['t'] or 0
+    return {
+        'codes_total': total,
+        'in_lib': in_lib,
+        'with_photo': with_photo,
+        'missing': max(total - with_photo, 0),
+        'hit_rate': (round(100.0 * with_photo / total, 1) if total else 0.0),
+        'photo_total': photo_total,
+        'photo_linked': ph['linked'] or 0,
+        'std_photos': ph['std'] or 0,
+    }
+
+
 def container_progress(con, cid):
     """向导五步就绪度 —— 唯一数据源（复用具象聚合，零 schema 改动）。
 
@@ -631,6 +689,13 @@ def container_progress(con, cid):
             'done': files > 0,
             'summary': ('已生成 %d 份' % files) if files else '未生成',
             'files': files, 'last_at': last_at,
+        },
+        # ④选图是唯一的**客户端**步骤（后端不存采用状态），这里只下发柜级统计，
+        # 口径与 report_lookup 同源。放进 progress 是为了让老板一进④就看见
+        # 总数/缺口/占比，不必先点一次检索才知道要补多少。
+        'picks': {
+            'done': False,
+            'stats': container_picks_stats(con, cid),
         },
     }
     return {'container_id': cid, 'container_no': cno, 'is_uncategorized': is_unc,

@@ -184,6 +184,8 @@ function renderBar(){
     _active = el.dataset.step;
     render();
   });
+  // 采用/清空都会走 renderBar —— 顺手刷新统计条里「已采用」那一格
+  _updPickStat();
 }
 
 function renderBody(){
@@ -284,8 +286,16 @@ function statusHtml(key){
   }
   if(key === 'picks'){
     const n = pickCount();
-    return n ? '<span class="tag ok">已选 ' + n + ' 张</span>'
-             : '<span class="faint">未选 —— 可跳过，报告会按编码自动取图</span>';
+    const s = (P.picks && P.picks.stats) || null;
+    // 命中/缺口用后端柜级统计（与列表同源），别在本地另算
+    const hit = s && s.codes_total
+      ? '<span class="tag ' + (s.missing ? 'warn' : 'ok') + '">命中 ' + s.with_photo +
+        '/' + s.codes_total + '（' + s.hit_rate + '%）· 缺口 ' + s.missing + '</span>' +
+        '<span class="faint">本柜照片 ' + s.photo_total + ' 张 · 已关联 ' +
+        s.photo_linked + ' · 标准图 ' + s.std_photos + '</span>'
+      : '';
+    return (n ? '<span class="tag ok">已选 ' + n + ' 张</span>'
+              : '<span class="faint">未选 —— 可跳过，报告会按编码自动取图</span>') + hit;
   }
   if(key === 'report') return '<span class="tag">' + P.report.summary + '</span>';
   return '';
@@ -590,9 +600,58 @@ async function loadWizardPhotos(cid, reset){
 }
 
 /* ── ④ 选图（原⑤的取材，独立成步）── */
+
+/* 柜级统计条：本柜**全量**，进④就有，不必先点检索。
+   🔴 数字全部由后端 `/api/containers/{cid}/progress` 的 steps.picks.stats 下发，
+   与下面检索列表的「命中」同源 —— 前端只负责显示，**绝不在本地另算一套**
+   （算两套必然漂移：铁律 23）。
+   「已采用」是唯一的客户端状态（采用结果存在 localStorage），所以单独一格，
+   且必须在采用/清空后跟着变。 */
+function _picksStats(){
+  return (_prog && _prog.steps && _prog.steps.picks && _prog.steps.picks.stats) || null;
+}
+function _statCell(n, label, cls){
+  return '<span class="wpstat-c' + (cls ? ' ' + cls : '') + '"><b>' + n + '</b><em>' +
+    esc(label) + '</em></span>';
+}
+function picksStatsHtml(){
+  const s = _picksStats();
+  if(!s || !s.codes_total)
+    return '<div class="wpstat"><div class="faint">这个柜还没有清单编码 —— 先到②导入清单。</div></div>';
+  const cc = Object.keys(_wPicks).length;
+  return '<div class="wpstat">' +
+    '<div class="wpstat-row">' +
+      _statCell(s.codes_total, '清单编码（种）') +
+      _statCell(s.in_lib, '产品库已有（种）') +
+      _statCell(s.with_photo, '有照片·命中（种）', 'ok') +
+      _statCell(s.missing, '缺口（种）', s.missing ? 'warn' : 'ok') +
+      '<span class="wpstat-rate">命中占比 <b>' + s.hit_rate + '%</b></span>' +
+    '</div>' +
+    '<div class="wpstat-bar" title="命中 ' + s.with_photo + ' / 清单 ' + s.codes_total + '">' +
+      '<i style="width:' + s.hit_rate + '%"></i></div>' +
+    '<div class="wpstat-row">' +
+      _statCell(s.photo_total, '本柜照片（张）') +
+      _statCell(s.photo_linked, '其中已关联·命中（张）', 'ok') +
+      _statCell(s.std_photos, '其中标准图（张）', 'std') +
+      '<span class="wpstat-c" id="wPickStatAdopt">' + _adoptCellHtml(cc) + '</span>' +
+    '</div>' +
+    '<div class="faint">上面是<b>本柜全量</b>；下面列表是<b>本次检索</b>的编码范围，' +
+      '两者范围可能不同（比如只粘了几个编码）。</div>' +
+  '</div>';
+}
+function _adoptCellHtml(cc){
+  const n = pickCount();
+  return '<b' + (n ? ' class="ok"' : '') + '>' + cc + '</b><em>已采用（' + n + ' 张）</em>';
+}
+/* 采用/清空后刷新「已采用」那一格 —— 统计条其余数字是柜级全量，不受采用影响。 */
+function _updPickStat(){
+  const el = $('#wPickStatAdopt');
+  if(el) el.innerHTML = _adoptCellHtml(Object.keys(_wPicks).length);
+}
 function detailPicks(){
   const blocked = _prog.steps.checklist.row_total === 0;
   return '<div class="wdh">给报告挑用图<span class="faint">一个编码可多张；不选则按编码自动取一张</span></div>' +
+    picksStatsHtml() +
     '<div class="row"><textarea id="wCodes" rows="3" placeholder="粘贴货品编码，每行一个" ' +
       (blocked ? 'disabled ' : '') + 'style="flex:1"></textarea></div>' +
     '<div class="row" style="margin-top:6px">' +
