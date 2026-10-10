@@ -31,7 +31,10 @@ PORT = int(os.environ.get('PL_PORT', '8795'))
 CDP_PORT = int(os.environ.get('PL_CDP', '9355'))
 HOME = os.path.join(tempfile.gettempdir(), 'pl_cdp_picksstats_edge')
 DBHOME = os.path.join(tempfile.gettempdir(), 'pl_cdp_picksstats_db')
-URL = 'http://127.0.0.1:%d/' % PORT
+# 指向**已跑起来的服务**（打包版 exe）时不自起源码服务，其余断言照跑 ——
+# 同一套判据既能验源码也能验绿包，不写两份。PORT 也要指到那个端口（造数据用）。
+EXT = os.environ.get('PL_EXT_URL', '').strip() or None
+URL = EXT or ('http://127.0.0.1:%d/' % PORT)
 PY = os.environ.get('PL_PY') or sys.executable
 REPO = os.path.dirname(os.path.dirname(os.path.dirname(
     os.path.dirname(os.path.abspath(__file__)))))
@@ -91,11 +94,13 @@ shutil.rmtree(DBHOME, ignore_errors=True)
 os.makedirs(HOME, exist_ok=True)
 os.makedirs(DBHOME, exist_ok=True)
 
-srv = subprocess.Popen(
-    [PY, '-m', 'tools.productlib.server', '--port', str(PORT)],
-    env={**os.environ, 'PL_HOME': DBHOME}, cwd=REPO,
-    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-time.sleep(6)
+srv = None
+if not EXT:
+    srv = subprocess.Popen(
+        [PY, '-m', 'tools.productlib.server', '--port', str(PORT)],
+        env={**os.environ, 'PL_HOME': DBHOME}, cwd=REPO,
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    time.sleep(6)
 
 # ── 造数据：建柜 → 导真实清单 → 传照片 → 关联若干 ──
 CNO = 'PICKS10001'
@@ -105,7 +110,8 @@ code, c = post_json('/api/containers', {'container_no': CNO, 'seal_no': 'S1',
 cid = (c or {}).get('id')
 chk('0 建柜', bool(cid), c if not isinstance(c, dict) else c.get('container_no'))
 if not cid:
-    srv.terminate(); sys.exit(1)
+    if srv: srv.terminate()
+    sys.exit(1)
 
 code, r = post_file('/api/products/import', {'container_id': cid},
                     [('file', XLSX, os.path.basename(XLSX))])
@@ -144,7 +150,8 @@ stats = (http_json('/api/containers/%s/progress' % cid) or {}).get('steps', {}) 
         .get('picks', {}).get('stats')
 chk('0 后端下发 picks.stats', bool(stats) and stats.get('codes_total', 0) > 0, stats)
 if not stats:
-    srv.terminate(); sys.exit(1)
+    if srv: srv.terminate()
+    sys.exit(1)
 
 edge = subprocess.Popen(
     [EDGE, '--headless=new', '--disable-gpu', '--no-sandbox',
@@ -269,7 +276,7 @@ finally:
         edge.terminate()
     except Exception:  # noqa: BLE001
         pass
-    srv.terminate()
+    if srv: srv.terminate()
 
 print()
 print('PASS' if (res and not fails) else ('FAIL %d 项' % len(fails)))
