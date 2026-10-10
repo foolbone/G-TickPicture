@@ -459,7 +459,7 @@ CREATE TABLE IF NOT EXISTS standard_images (
     code_norm     TEXT NOT NULL,
     src_photo_id  TEXT NOT NULL,
     kind          TEXT NOT NULL,      -- 类别（决定导出文件名的类别标识）
-    file          TEXT NOT NULL,      -- 绝对路径（productlib/data/standard/）
+    file          TEXT NOT NULL,      -- 绝对路径（productlib/data/standard/<编码>/<类别>[_n].jpg）
     width         INTEGER,
     height        INTEGER,
     created_at    TEXT NOT NULL,

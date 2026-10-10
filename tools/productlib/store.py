@@ -191,6 +191,9 @@ def _migrate(con):
     con.commit()
 
     # v3：老批次归柜。把还挂在 container_no 上的批次按柜号建 containers 并回填。
+    # 标准图落盘布局迁移：扁平 <sid>.jpg → <编码>/<类别>.jpg（幂等，失败不崩）
+    _migrate_standard_layout(con)
+
     _migrate_containers(con)
 
 
@@ -2989,6 +2992,87 @@ def photo_flag_map(con, ids=None):
 # 标准图（场景 4 的"标准格式"：人工裁剪/编辑后的标准资产）
 # ═══════════════════════════════════════════════════════════════════
 
+# 文件名里的类别标识（与 schema.PHOTO_KINDS 对应，取人可读的中文）
+KIND_FILE_LABEL = {
+    'label': '标识卡', 'product': '产品', 'packaging': '包装',
+    'packing_list': '清单', 'scene': '场景', 'unknown': '照片',
+}
+
+_BAD_FN = re.compile(r'[\\/:*?"<>|]')
+
+
+def _safe_code_dir(code_norm):
+    """产品编码做标准图文件夹名（归一化后已是大写字母数字，仍兜底去非法字符）。"""
+    s = _BAD_FN.sub('_', (code_norm or '').strip())
+    return s or 'UNKNOWN'
+
+
+def _standard_subdir(code_norm):
+    """某产品的标准图目录：data/standard/<编码>/。"""
+    return os.path.join(STANDARD_DIR, _safe_code_dir(code_norm))
+
+
+def _next_standard_filename(subdir, label):
+    """给定产品文件夹与类别标签，返回下一个不冲突的 <label>[_n].jpg 文件名。
+
+    同类第 1 张不带序号，第 2 张起加 _n；扫描文件夹判定（不查库，避免读写竞态）。
+    """
+    base = _BAD_FN.sub('_', label or '照片')
+    if not os.path.exists(os.path.join(subdir, base + '.jpg')):
+        return base + '.jpg'
+    n = 2
+    while os.path.exists(os.path.join(subdir, '%s_%d.jpg' % (base, n))):
+        n += 1
+    return '%s_%d.jpg' % (base, n)
+
+
+def _try_rmdir_empty(d):
+    """删掉空文件夹（产品标准图删光后不留空目录）。忽略失败。"""
+    try:
+        if d and os.path.isdir(d) and not os.listdir(d):
+            os.rmdir(d)
+    except OSError:
+        pass
+
+
+def _migrate_standard_layout(con):
+    """把历史的扁平标准图（data/standard/<sid>.jpg）搬进 data/standard/<编码>/。
+
+    🔴 幂等：已在子文件夹里的行跳过；文件已不存在则只修正路径不报错；
+       单条失败不阻断其余（保留原路径，文件仍在原地）。**绝不抛异常**——
+       这是 connect() 启动链路上的步骤，崩了整个产品库起不来。
+    """
+    import shutil
+    rows = con.execute(
+        'SELECT id,code_norm,kind,file FROM standard_images').fetchall()
+    moved = 0
+    for r in rows:
+        fp = r['file'] or ''
+        # 只处理「直接躺在 STANDARD_DIR 下的扁平文件」；已在子目录的跳过
+        if not fp or os.path.dirname(os.path.abspath(fp)) != os.path.abspath(STANDARD_DIR):
+            continue
+        subdir = _standard_subdir(r['code_norm'] or 'UNKNOWN')
+        os.makedirs(subdir, exist_ok=True)
+        label = KIND_FILE_LABEL.get(r['kind'], '照片')
+        fname = _next_standard_filename(subdir, label)
+        dst = os.path.join(subdir, fname)
+        try:
+            if os.path.exists(fp):
+                if os.path.abspath(fp) != os.path.abspath(dst):
+                    shutil.move(fp, dst)
+                fp = dst
+            con.execute('UPDATE standard_images SET file=? WHERE id=?', (fp, r['id']))
+            moved += 1
+        except Exception:  # noqa: BLE001 —— 单条失败不阻断启动
+            try:
+                con.execute('UPDATE standard_images SET file=? WHERE id=?',
+                            (r['file'] or fp, r['id']))
+            except Exception:
+                pass
+    if moved:
+        con.commit()
+
+
 def add_standard_image(con, code_norm, src_photo_id, kind, jpg_bytes,
                        width=None, height=None, by='user', origin=None,
                        orig_name=None):
@@ -3001,9 +3085,18 @@ def add_standard_image(con, code_norm, src_photo_id, kind, jpg_bytes,
     if kind not in schema.PHOTO_KINDS:
         kind = 'unknown'
     origin = origin if origin in ('crop', 'upload') else 'crop'
-    os.makedirs(STANDARD_DIR, exist_ok=True)
-    sid = uuid.uuid4().hex[:12]
-    fp = os.path.join(STANDARD_DIR, sid + '.jpg')
+    sid = uuid.uuid4().hex[:12]   # 行主键（与文件名脱钩，文件名走可读的类别命名）
+    # 🔴 落盘布局：data/standard/<编码>/<类别>[_n].jpg（一个产品一个文件夹，
+    #   方便人工在磁盘上按产品浏览/管理标准图）。详见 _migrate_standard_layout。
+    subdir = _standard_subdir(code_norm)
+    os.makedirs(subdir, exist_ok=True)
+    label = KIND_FILE_LABEL.get(kind, '照片')
+    fname = _next_standard_filename(subdir, label)
+    fp = os.path.join(subdir, fname)
+    # 极端并发兜底：理论上同类第 2 张已被 _n 隔开，这里再防一次覆盖
+    while os.path.exists(fp):
+        fname = '%s_%s.jpg' % (os.path.splitext(fname)[0], uuid.uuid4().hex[:6])
+        fp = os.path.join(subdir, fname)
     with open(fp, 'wb') as f:
         f.write(jpg_bytes)
     con.execute(
@@ -3094,15 +3187,17 @@ def standard_for_photo(con, photo_id):
 
 
 def delete_standard_image(con, sid):
-    """删除标准图（记录 + 文件）。"""
+    """删除标准图（记录 + 文件 + 空掉的产品文件夹）。"""
     r = con.execute('SELECT file FROM standard_images WHERE id=?', (sid,)).fetchone()
     if not r:
         return 0
     con.execute('DELETE FROM standard_images WHERE id=?', (sid,))
     con.commit()
+    fp = r['file']
     try:
-        if r['file'] and os.path.exists(r['file']):
-            os.remove(r['file'])
+        if fp and os.path.exists(fp):
+            os.remove(fp)
+            _try_rmdir_empty(os.path.dirname(fp))   # 这产品没标准图了就删空目录
     except OSError:
         pass
     return 1
@@ -3112,14 +3207,8 @@ def delete_standard_image(con, sid):
 # 标准库落盘（场景 4：人工审核确认的产品库 → 本地目录）
 # ═══════════════════════════════════════════════════════════════════
 
-# 文件名里的类别标识（与 schema.PHOTO_KINDS 对应，取人可读的中文）
-KIND_FILE_LABEL = {
-    'label': '标识卡', 'product': '产品', 'packaging': '包装',
-    'packing_list': '清单', 'scene': '场景', 'unknown': '照片',
-}
-
-_BAD_FN = re.compile(r'[\\/:*?"<>|]')
-
+# 文件名里的类别标识（KIND_FILE_LABEL / _BAD_FN 已上移到标准图区块顶部，
+# 与 add_standard_image 共用 —— 这里不再重复定义）。
 
 def export_standard(con, out_dir):
     """把已审核（confirmed）产品的照片与标准图复制到 out_dir。
