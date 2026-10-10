@@ -3,6 +3,7 @@ package com.gtick.g_tick_picture
 import com.gtick.g_tick_picture.gallery.GalleryBridge
 import com.gtick.g_tick_picture.perf.PerfBridge
 import com.gtick.g_tick_picture.ppocr.PpOcrBridge
+import com.gtick.g_tick_picture.sensor.SensorBridge
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
@@ -26,6 +27,7 @@ class MainActivity : FlutterActivity() {
     private var ocrBridge: PpOcrBridge? = null
     private var galleryBridge: GalleryBridge? = null
     private var perfBridge: PerfBridge? = null
+    private var sensorBridge: SensorBridge? = null
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
@@ -47,6 +49,13 @@ class MainActivity : FlutterActivity() {
         perfBridge = perf
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, PERF_CHANNEL)
             .setMethodCallHandler(perf)
+
+        // 手抖检测（加速度计）。与上面三个桥同生命周期：
+        // 不 stop 的话监听器会一直挂在进程里，一天下来是实打实的耗电。
+        val sensor = SensorBridge(applicationContext)
+        sensorBridge = sensor
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, SENSOR_CHANNEL)
+            .setMethodCallHandler(sensor)
     }
 
     override fun cleanUpFlutterEngine(flutterEngine: FlutterEngine) {
@@ -56,6 +65,8 @@ class MainActivity : FlutterActivity() {
         galleryBridge = null
         perfBridge?.shutdown()
         perfBridge = null
+        sensorBridge?.shutdown()
+        sensorBridge = null
         super.cleanUpFlutterEngine(flutterEngine)
     }
 
@@ -63,5 +74,6 @@ class MainActivity : FlutterActivity() {
         const val OCR_CHANNEL = "gtick/ppocr"
         const val GALLERY_CHANNEL = "gtick/gallery"
         const val PERF_CHANNEL = "gtick/perf"
+        const val SENSOR_CHANNEL = "gtick/sensors"
     }
 }

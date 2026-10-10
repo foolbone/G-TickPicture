@@ -124,6 +124,45 @@ class GalleryBridge(private val context: Context) : MethodChannel.MethodCallHand
                 }
             }
 
+            // ── 删除相册镜像（2026-10-10 v0.19.0「拍后回看·重拍」）──
+            // 重拍 = 原图/缩略图/库行一起删（PhotoDeletionService），相册里
+            // 那份镜像也要跟着走，否则相册会留下"拍废的那张"。只删
+            // **本 App 自己插入**的条目（按 ROOT_ALBUM/album/displayName 定位，
+            // 与 savePhoto 的写入路径严格对偶）—— 绝不按通配符删别人的图。
+            // 尽力而为：删不到（已手动清过 / 查询被 ROM 拒）返回 deleted=false，
+            // Dart 侧静默 —— 相册多一张旧图远小于让重拍卡住。
+            "deletePhoto" -> {
+                val displayName = call.argument<String>("displayName")
+                if (displayName.isNullOrEmpty()) {
+                    result.error("BAD_ARGS", "displayName 必填", null)
+                    return
+                }
+                val album = call.argument<String>("album")?.trim()?.takeIf { it.isNotEmpty() }
+                    ?: ROOT_ALBUM
+                scope.launch {
+                    try {
+                        val existing = findExistingUri(album, displayName)
+                        if (existing == null) {
+                            postResult(result) { mapOf("deleted" to false) }
+                            return@launch
+                        }
+                        val deleted = if (existing.startsWith("content:")) {
+                            // content:// 条目：delete 返回删除行数（>0 即成功）
+                            context.contentResolver.delete(Uri.parse(existing), null, null) > 0
+                        } else {
+                            // Android 8/9 路径：findExistingByFile 返回 file:// uri，
+                            // File.delete() 本身就返回 Boolean（别再拿去和 0 比较）
+                            File(Uri.parse(existing).path ?: "").delete()
+                        }
+                        Log.i(TAG, "gallery mirror delete: $album/$displayName -> $deleted")
+                        postResult(result) { mapOf("deleted" to deleted) }
+                    } catch (t: Throwable) {
+                        Log.e(TAG, "deletePhoto failed: $album/$displayName", t)
+                        postError(result, "DELETE_ERROR", t.message ?: t.javaClass.simpleName)
+                    }
+                }
+            }
+
             // ── 微信导入（M5.1 · 老板 09-27 拍板：采集时可从微信聊天记录导入）──
             // 只读**公共媒体库**里 owner=com.tencent.mm 的图片（微信里
             // 「保存」过的图 / 微信共享目录）。聊天记录的原图缓存在

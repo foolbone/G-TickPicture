@@ -110,6 +110,18 @@ class PhotoDeletionService {
         }
       }
 
+      // ②.5 批次张数同步递减（2026-10-10 v0.19.0）：photos.session_id
+      //      非空外键，删除行前拿。photo_count 是 capture_sessions 的
+      //      冗余计数，不递减的话「本次 128 张」在删一张后就虚高 1。
+      //      拍后回看·重拍（刚入库就删）是主要调用场景；整理期删除
+      //      已归属批次里的照片同样适用，口径一致。
+      await _db.customStatement(
+        'UPDATE capture_sessions SET photo_count = '
+        'CASE WHEN photo_count > 0 THEN photo_count - 1 ELSE 0 END '
+        'WHERE id = ?',
+        [photo.sessionId],
+      );
+
       // ③ 删照片行本身
       await (_db.delete(_db.photos)
             ..where((t) => t.id.equals(photoId)))

@@ -191,6 +191,31 @@ class GalleryService {
     return res != null;
   }
 
+  /// 删除一张照片在相册里的**镜像**（2026-10-10 v0.19.0「拍后回看·重拍」）。
+  ///
+  /// 与 [save] 严格对偶：按 `相册/{album}/{basename(srcPath)}` 定位，
+  /// 原生只删本 App 自己插入的条目。返回是否真的删掉了。
+  ///
+  /// **不抛、不弹窗**（纪律 2）：删不到（本来就没存进去 / 已被手动清 /
+  /// ROM 拒绝）就返回 false，绝不能让"重拍"这个主动作被镜像删除卡住
+  /// —— 相册多一张废图是可接受的代价。
+  Future<bool> deleteMirror({
+    required String srcPath,
+    required String album,
+  }) async {
+    if (!_isAndroid) return false;
+    try {
+      final res = await _channel.invokeMethod<Object?>('deletePhoto', {
+        'album': safeFolderName(album),
+        'displayName': p.basename(srcPath),
+      });
+      return res is Map && res['deleted'] == true;
+    } catch (e) {
+      Log.w('Gallery', 'delete mirror failed: $srcPath :: $e');
+      return false;
+    }
+  }
+
   /// 确认当前能否写入相册。需要权限且尚未授权时，申请一次。
   ///
   /// Android 10+ 不需要任何权限（分区存储下 App 插自己的图是免权操作），

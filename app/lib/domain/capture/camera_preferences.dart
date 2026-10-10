@@ -48,6 +48,7 @@ class CameraPreferences {
   static const _kAspect = 'camera.aspect_ratio';
   static const _kFlash = 'camera.flash_mode';
   static const _kGrid = 'camera.grid_lines';
+  static const _kReview = 'camera.review_after_shot';
 
   /// 画幅。默认 4:3（画质优先 —— 老板 09-26 诉求的直接落点）。
   Future<CameraAspectRatio> aspectRatio() async {
@@ -83,5 +84,17 @@ class CameraPreferences {
 
   Future<void> setGridLines(bool value) async {
     await (await _prefs).setBool(_kGrid, value);
+  }
+
+  /// 拍后回看（2026-10-10 v0.19.0）。**默认开**。
+  ///
+  /// 为什么默认开：拍完那张糊没糊，当场看一眼是系统相机的默认动作 ——
+  /// 收工才发现整批糊了，现场一天白跑。关掉留给"节奏优先"的人，
+  /// 不是为了让默认值变成关（与相册镜像开关同一取向，纪律 3）。
+  Future<bool> reviewAfterShot() async =>
+      (await _prefs).getBool(_kReview) ?? true;
+
+  Future<void> setReviewAfterShot(bool value) async {
+    await (await _prefs).setBool(_kReview, value);
   }
 }

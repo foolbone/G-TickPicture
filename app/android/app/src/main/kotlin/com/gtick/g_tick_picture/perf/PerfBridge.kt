@@ -213,7 +213,11 @@ class PerfBridge(private val context: Context) : MethodChannel.MethodCallHandler
                 scaled.compress(Bitmap.CompressFormat.JPEG, quality, out)
                 out.flush()
             }
-            return mapOf("ok" to true, "w" to tw, "h" to th)
+            // 平均亮度顺手算（2026-10-10「弱光提示」）：此刻像素已在内存里，
+            // 遍历一遍是微秒级；若放到 Dart 侧就得**再解码一次**整图，
+            // 那才是真贵。luma 只用于提示"光线够不够"，不参与任何画面修改
+            // —— 取证原图一个像素都不许动。
+            return mapOf("ok" to true, "w" to tw, "h" to th, "luma" to avgLuma(scaled))
         } catch (t: Throwable) {
             android.util.Log.w(TAG, "makeThumb failed: $src :: ${t.message}")
             return fail()
@@ -229,7 +233,47 @@ class PerfBridge(private val context: Context) : MethodChannel.MethodCallHandler
         }
     }
 
-    private fun fail(): Map<String, Any?> = mapOf("ok" to false, "w" to 0, "h" to 0)
+    /**
+     * 平均亮度（0~255，Rec.601 luma）。
+     *
+     * 只给**缩略图**用：调用点保证位图长边 ≤ px（默认 256），
+     * 一次 getPixels 最多几万像素。上界保护是为了防止将来有人拿它
+     * 去量整图 —— 那样一次就分配几十 MB，属于不该发生的事。
+     *
+     * 采样：像素总数超过上限时按步长跳采（亮度是统计量，跳采不影响结论）。
+     * 失败返回 null —— 亮度查不到就**不提示**，绝不猜一个数（纪律 17）。
+     */
+    private fun avgLuma(bmp: Bitmap): Int? {
+        return try {
+            val w = bmp.width
+            val h = bmp.height
+            if (w <= 0 || h <= 0) return null
+            val total = w * h
+            val maxPx = 120_000
+            val step = if (total > maxPx) (total + maxPx - 1) / maxPx else 1
+            val buf = IntArray(total)
+            bmp.getPixels(buf, 0, w, 0, 0, w, h)
+            var sum = 0L
+            var n = 0
+            var i = 0
+            while (i < total) {
+                val c = buf[i]
+                val r = (c shr 16) and 0xFF
+                val g = (c shr 8) and 0xFF
+                val b = c and 0xFF
+                sum += (r * 299 + g * 587 + b * 114) / 1000
+                n++
+                i += step
+            }
+            if (n == 0) null else (sum / n).toInt()
+        } catch (t: Throwable) {
+            android.util.Log.w(TAG, "avgLuma failed :: ${t.message}")
+            null
+        }
+    }
+
+    private fun fail(): Map<String, Any?> =
+        mapOf("ok" to false, "w" to 0, "h" to 0, "luma" to null)
 
     /**
      * 批量压缩交付照片。**串行**执行 —— 一张 12MP 的 ARGB_8888 位图 48MB，

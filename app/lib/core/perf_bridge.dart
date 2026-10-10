@@ -58,11 +58,23 @@ class ThumbJob {
 }
 
 class ThumbResult {
-  const ThumbResult({required this.ok, required this.width, required this.height});
+  const ThumbResult({
+    required this.ok,
+    required this.width,
+    required this.height,
+    this.luma,
+  });
 
   final bool ok;
   final int width;
   final int height;
+
+  /// 平均亮度（0~255，Rec.601 luma）。**null = 没量到**（解码失败 /
+  /// 老版本原生不支持）。
+  ///
+  /// 只用于「光线够不够」的提示，**绝不参与任何画面修改** ——
+  /// 取证原图一个像素都不许动（2026-10-10 拍照体验对标）。
+  final int? luma;
 }
 
 /// 一个交付照片压缩任务（原生侧串行执行）。
@@ -156,6 +168,8 @@ class PerfBridge {
               ok: (row['ok'] as bool?) ?? false,
               width: (row['w'] as num?)?.toInt() ?? 0,
               height: (row['h'] as num?)?.toInt() ?? 0,
+              // 老版本原生不回 luma → null。查不到就当没量到，不猜。
+              luma: (row['luma'] as num?)?.toInt(),
             )
           else
             const ThumbResult(ok: false, width: 0, height: 0),

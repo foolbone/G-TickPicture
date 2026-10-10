@@ -41,11 +41,32 @@ class ThumbSpec {
   final int longEdge;
 }
 
-/// 缩略图生成结果。
+/// 缩略图生成结果（isolate 内部用）。
 class _ThumbResult {
-  const _ThumbResult(this.width, this.height);
+  const _ThumbResult(this.width, this.height, {this.luma});
   final int width;
   final int height;
+  final int? luma;
+}
+
+/// 缩略图生成的**对外**结果：尺寸 + 平均亮度。
+///
+/// [luma] 的用途只有一处 —— 判断「刚拍的这张光线够不够」（2026-10-10
+/// 拍照体验对标）。它是**统计量**，不是画面：任何情况下都不许拿它去
+/// 改原图一个像素（取证原始性）。
+class ThumbOutcome {
+  const ThumbOutcome({
+    required this.width,
+    required this.height,
+    this.luma,
+  });
+
+  final int width;
+  final int height;
+
+  /// 平均亮度 0~255；null = 没量到（解码失败 / 原生老版本）。
+  /// **没量到就当不知道，绝不填默认值**（纪律 17）。
+  final int? luma;
 }
 
 /// 照片落盘 / 缩略图生成（设计方案 §8.1 性能目标）。
@@ -125,7 +146,7 @@ class PhotoFileSink {
   ///      堆。实测一张 12MP 的图：原生 ~40ms / Dart isolate ~300ms + 几十 MB。
   ///   ② **原生失败才回退 isolate** —— HEIC / 通道异常 / 桌面调试环境。
   ///      缩略图只影响列表观感，两条路都失败就返回 null，绝不拖住入库。
-  static Future<(int, int)?> makeThumbnail({
+  static Future<ThumbOutcome?> makeThumbnail({
     required String srcPath,
     required String dstPath,
     int longEdge = AppConst.thumbLongEdge,
@@ -146,10 +167,10 @@ class PhotoFileSink {
   /// 返回 false、目录创建失败等情况下都会出现"报成功但没文件" —— 一旦把这
   /// 种路径写进库，列表就会拿着一个永远打不开的路径去显示，看起来就是
   /// "缩略图全都显示不出来"。所以这里必须 `stat` 一次确认非空。
-  static Future<List<(int, int)?>> makeThumbnails(List<ThumbSpec> jobs) async {
+  static Future<List<ThumbOutcome?>> makeThumbnails(List<ThumbSpec> jobs) async {
     if (jobs.isEmpty) return const [];
 
-    final out = List<(int, int)?>.filled(jobs.length, null);
+    final out = List<ThumbOutcome?>.filled(jobs.length, null);
     final retry = <int>[];
 
     try {
@@ -166,7 +187,7 @@ class PhotoFileSink {
         for (var i = 0; i < jobs.length; i++) {
           final r = native[i];
           if (r.ok && r.width > 0 && r.height > 0 && _nonEmpty(jobs[i].dstPath)) {
-            out[i] = (r.width, r.height);
+            out[i] = ThumbOutcome(width: r.width, height: r.height, luma: r.luma);
           } else {
             retry.add(i);
           }
@@ -198,13 +219,13 @@ class PhotoFileSink {
   }
 
   /// Dart isolate 回退路径（原生不可用 / 该张失败）。
-  static Future<(int, int)?> _viaIsolate(ThumbSpec job) async {
+  static Future<ThumbOutcome?> _viaIsolate(ThumbSpec job) async {
     try {
       final r = await Isolate.run(() => _generate(job));
       // 0×0 = 解码失败（`_generate` 的失败返回值）。返回 null 而不是把
       // 0 写进库 —— 否则列表会拿一个"存在但为空"的缩略图路径去显示。
       if (r.width <= 0 || r.height <= 0) return null;
-      return (r.width, r.height);
+      return ThumbOutcome(width: r.width, height: r.height, luma: r.luma);
     } catch (e) {
       Log.w('PhotoFileSink', 'thumbnail failed: ${job.srcPath} :: $e');
       return null;
@@ -256,7 +277,31 @@ class PhotoFileSink {
       flush: true,
     );
 
-    return _ThumbResult(tw, th);
+    // ④ 亮度顺手算（2026-10-10「弱光提示」）：与原生 avgLuma 同口径
+    //    （Rec.601），此刻像素已在内存里，遍历一张 ≤256 长边的缩略图是
+    //    毫秒级；若放到 Dart 主线程事后量，就得**再解码一次**整图。
+    //    没量到（理论上不会）就返回 null —— 上层按"不知道"处理，不猜。
+    return _ThumbResult(tw, th, luma: _avgLuma(thumb));
+  }
+
+  /// Dart 侧平均亮度（0~255，Rec.601）—— 原生 [PerfBridge] 同款口径。
+  ///
+  /// 只对**缩略图**用：调用点保证长边 ≤ thumbLongEdge（256），全图遍历
+  /// 约几万像素。与原生一致：失败/空图返回 null，绝不猜一个数。
+  static int? _avgLuma(img.Image thumb) {
+    try {
+      var sum = 0;
+      var n = 0;
+      for (final px in thumb) {
+        sum += (px.r * 299 + px.g * 587 + px.b * 114) ~/ 1000;
+        n++;
+      }
+      if (n == 0) return null;
+      return sum ~/ n;
+    } catch (e) {
+      Log.w('PhotoFileSink', 'avgLuma failed: $e');
+      return null;
+    }
   }
 
   /// 缩略图缓存是否还在。

@@ -83,6 +83,33 @@ class CameraCaptureService implements CaptureService {
   double _exposure = 0;
   Offset? _focusPoint;
 
+  // ── 暗光自动曝光补偿（2026-10-10 v0.19.0「HDR 的能力内等价物」）──
+  //
+  // 为什么不是 HDR：camera 包的 Dart API 没有 HDR/RAW 开关（插件架构
+  // 限制，升版本也拿不到 —— 2026-10-10 已核实 camera 0.12.x 要 Dart 3.9+，
+  // 且 Dart 层依旧不暴露）。等价物是真实相机参数：拍完从缩略图量出
+  // 平均亮度（PerfBridge 顺算，零额外解码），暗了就自动加曝光补偿，
+  // 下一张直接受益 —— 也就是"半自动的 AE 微调"，与用户手动补偿并存。
+  //
+  // 取证边界：只动**相机参数**（改变下一张的成像），绝不改已拍的文件
+  // —— 已落盘的原图一个像素都不许动。
+
+  /// 当前自动补偿档（EV，0 = 没加）。叠加在用户手动 [_exposure] 之上。
+  double _autoEv = 0;
+
+  /// 设备曝光补偿能力（EV 范围与步长）。max<=step<=0 视为不支持。
+  double _minEv = 0;
+  double _maxEv = 0;
+  double _evStep = 0;
+
+  /// 弱光提示节流：连拍同一暗场景会连续量出暗图，90 秒内只提示一次。
+  DateTime? _lastLowLightHintAt;
+
+  final _hintController = StreamController<CaptureHint>.broadcast();
+
+  /// 状况提示流（弱光等）。与 [errorStream] 的区别见 [CaptureHint]。
+  Stream<CaptureHint> get hintStream => _hintController.stream;
+
   /// 预对焦节流窗口 —— 详见 [prepareFocus]。
   static const Duration prepareFocusThrottle = Duration(milliseconds: 350);
 
@@ -302,12 +329,36 @@ class CameraCaptureService implements CaptureService {
     try {
       await c.setFocusMode(FocusMode.auto);
     } catch (_) {/* 个别 ROM 不支持设置对焦模式，靠默认连续 AF 兜底 */}
-    if (_exposure != 0) {
-      // 换镜头/画幅后曝光补偿不丢 —— 现场调好的明暗不该被一键清零
+    if (_exposure != 0 || _autoEv != 0) {
+      // 换镜头/画幅后曝光补偿不丢 —— 现场调好的明暗不该被一键清零。
+      // 手动档 + 自动档一起重放；总档位钳在设备能力范围内。
       try {
-        await c.setExposureOffset(_exposure);
+        final total = (_exposure + _autoEv).clamp(-8.0, 8.0);
+        await c.setExposureOffset(total);
       } catch (_) {}
     }
+
+    // 曝光补偿能力探测（2026-10-10 暗光自动补偿）：三个通道往返毫秒级。
+    // step<=0 或 max<=step 视为不支持 —— 不支持的机器 autoEv 恒为 0，
+    // 提示也不发（能力探测失败 ≠ 暗光，别拿补偿失败吓人）。
+    try {
+      final lo = await c.getMinExposureOffset();
+      final hi = await c.getMaxExposureOffset();
+      final st = await c.getExposureOffsetStepSize();
+      _minEv = lo;
+      _maxEv = hi;
+      _evStep = st > 0 ? st : 0;
+      if (_evStep <= 0 || _maxEv <= _evStep) {
+        _evStep = 0;
+        _maxEv = 0;
+      }
+    } catch (_) {
+      _minEv = 0;
+      _maxEv = 0;
+      _evStep = 0;
+    }
+    Log.d('Capture', 'ev compensation: [$_minEv, $_maxEv] step=$_evStep'
+        ' autoEv=$_autoEv');
 
     // 变焦范围探测：两个通道往返，毫秒级；不支持时回退 [1,1]。
     // ⚠️ minZoom<1.0 要**如实采纳**（2026-10-08 老板诉求「预览要支持缩小」）
@@ -394,6 +445,19 @@ class CameraCaptureService implements CaptureService {
     // 会关掉批次，队列里那几张随后才写进来 —— 表现是"退出后张数少几张"，
     // 而且照片文件在、库里没有，交付时成了"缺口"。
     await _sink.drain();
+
+    // 自动曝光补偿档随批次结束归零：暗光批次结束后，下一个项目（可能
+    // 光线正常）不该背上上一场的补档 —— 残留会让白天第一张过曝。
+    // 用户手动档 [_exposure] 保留（那是人调的，批次语义上跨场次有效）。
+    if (_autoEv != 0) {
+      _autoEv = 0;
+      final c = _controller;
+      if (c != null && c.value.isInitialized) {
+        try {
+          await c.setExposureOffset(_exposure);
+        } catch (_) {}
+      }
+    }
 
     final id = _sessionId;
     _sessionId = null;
@@ -593,9 +657,12 @@ class CameraCaptureService implements CaptureService {
       await _repo.patchMediaInfo(
         photoId,
         thumbPath: dst,
-        width: size.$1,
-        height: size.$2,
+        width: size.width,
+        height: size.height,
       );
+      // 弱光判定 + 暗光自动曝光补偿（2026-10-10）：亮度是生成缩略图时
+      // 原生/isolate 顺算的，这里零成本拿到。没量到（null）就当不知道。
+      _onLumaMeasured(size.luma);
       // 缩略图已就位 —— 通知胶片条再刷一次（否则它拿到的还是灰块）。
       if (!_thumbReadyController.isClosed) _thumbReadyController.add(photoId);
     } catch (e) {
@@ -694,8 +761,8 @@ class CameraCaptureService implements CaptureService {
         await _repo.patchMediaInfo(
           missing[i].id,
           thumbPath: specs[i].dstPath,
-          width: s.$1,
-          height: s.$2,
+          width: s.width,
+          height: s.height,
         );
         done++;
       }
@@ -887,10 +954,110 @@ class CameraCaptureService implements CaptureService {
     if (c == null || !c.value.isInitialized) return;
     _exposure = ev.clamp(-4.0, 4.0);
     try {
-      await c.setExposureOffset(_exposure);
+      await c.setExposureOffset(_exposure + _autoEv);
     } catch (e) {
       Log.d('Capture', 'setExposure unsupported: $e');
     }
+  }
+
+  // ── 暗光自动曝光补偿（v0.19.0，与 [CaptureHintKind.lowLight] 配套）──
+
+  /// 由一张图的亮度算出下一个自动补偿档。**纯函数**（单测直接验）。
+  ///
+  /// 口径：
+  ///  · 亮度没量到（null）→ 不动 —— **不知道 ≠ 要补偿**（纪律 17）；
+  ///  · 设备不支持（step/max ≤ 0）→ 恒为 0，永远不动；
+  ///  · 暗（< [AppConst.lowLightLuma]）→ 加一档，钳到 [AppConst.autoEvMax]；
+  ///  · 亮（> [AppConst.autoEvBrightLuma]）且有残留 → 退一档回 0；
+  ///  · 中间带 → 不动（防止在阈值附近抖动）。
+  @visibleForTesting
+  static double nextAutoEv({
+    required double current,
+    required int? luma,
+    required double step,
+    required double maxBoost,
+    required int darkBelow,
+    required int brightAbove,
+  }) {
+    if (luma == null || step <= 0 || maxBoost <= 0) return current;
+    if (luma < darkBelow) {
+      final next = current + step;
+      return next > maxBoost ? maxBoost : next;
+    }
+    if (luma > brightAbove && current > 0) {
+      final next = current - step;
+      return next < 0 ? 0 : next;
+    }
+    return current;
+  }
+
+  /// 一张照片量出亮度后的处理：调自动补偿档 + 按节流发弱光提示。
+  ///
+  /// 时序说明：缩略图在入库后异步生成（约快门后 0.5~2s），所以补偿
+  /// 生效在**下一张** —— 连拍同一件货/同一片暗区正是受益场景。
+  void _onLumaMeasured(int? luma) {
+    if (luma == null) return;
+
+    final before = _autoEv;
+    // ⚠️ 闸门优先：设备不支持（_evStep/_maxEv ≤ 0）→ 原样传 0，
+    //    nextAutoEv 恒返回 current —— "不支持就不动"。在这里回退成
+    //    AppConst 常量会击穿闸门（算加了档、下发又被 clamp 成 0）。
+    //  · step：取 max(硬件步长, 0.5) —— 0.1 一档要拍 15 张才爬到顶，
+    //    自动补偿是"下一张受益"的慢反馈，爬太慢等于没用；
+    //  · maxBoost：取 min(设备上限, 1.5) —— 1.5 是产品上限（取证宁暗
+    //    勿失真），设备范围只是硬边界不是目标。
+    final step = _evStep <= 0
+        ? 0.0
+        : (_evStep > AppConst.autoEvStep ? _evStep : AppConst.autoEvStep);
+    final maxBoost = _maxEv <= 0
+        ? 0.0
+        : (_maxEv < AppConst.autoEvMax ? _maxEv : AppConst.autoEvMax);
+    final next = nextAutoEv(
+      current: _autoEv,
+      luma: luma,
+      step: step,
+      maxBoost: maxBoost,
+      darkBelow: AppConst.lowLightLuma,
+      brightAbove: AppConst.autoEvBrightLuma,
+    );
+
+    // maxBoost 取值说明见上方 step/maxBoost 的注释（闸门与上限口径）。
+    if (next != before) {
+      _autoEv = next;
+      Log.i('Capture', 'auto ev: $before → $next (luma=$luma)');
+      unawaited(_applyAutoEv());
+    }
+
+    // 弱光提示（节流 90s：连拍同一暗场景会连续量出暗图，逐张报是噪音）。
+    final now = DateTime.now();
+    final last = _lastLowLightHintAt;
+    final throttled = last != null && now.difference(last) < const Duration(seconds: 90);
+    if (!throttled && luma < AppConst.veryLowLightLuma) {
+      _lastLowLightHintAt = now;
+      _emitHint(CaptureHintKind.veryLowLight, 'luma=$luma');
+    } else if (!throttled && luma < AppConst.lowLightLuma) {
+      _lastLowLightHintAt = now;
+      _emitHint(CaptureHintKind.lowLight, 'luma=$luma');
+    }
+  }
+
+  /// 把 手动档+自动档 的总补偿下发到相机（失败静默：补偿失败不该
+  /// 让拍照停下来，下一张顶多还是暗的）。
+  Future<void> _applyAutoEv() async {
+    final c = _controller;
+    if (c == null || !c.value.isInitialized) return;
+    final total = (_exposure + _autoEv).clamp(_minEv, _maxEv);
+    try {
+      await c.setExposureOffset(total);
+    } catch (e) {
+      Log.d('Capture', 'auto ev apply failed: $e');
+    }
+  }
+
+  void _emitHint(CaptureHintKind kind, String message) {
+    if (_hintController.isClosed) return;
+    _hintController.add(CaptureHint(kind, message));
+    Log.i('Capture', 'hint ${kind.name}: $message');
   }
 
   // ── 变焦 / 闪光 / 画幅（09-26 老板诉求）──────────────────
@@ -1155,6 +1322,7 @@ class CameraCaptureService implements CaptureService {
     await _lastShotController.close();
     await _thumbReadyController.close();
     await _errorController.close();
+    await _hintController.close();
   }
 
   void _emitCount() {

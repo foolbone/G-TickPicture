@@ -15,13 +15,15 @@ void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
   group('CameraPreferences', () {
-    test('默认值：4:3 / 闪光关 / 网格关', () async {
+    test('默认值：4:3 / 闪光关 / 网格关 / 拍后回看开', () async {
       SharedPreferences.setMockInitialValues({});
       final p = CameraPreferences();
 
       expect(await p.aspectRatio(), CameraAspectRatio.ratio4_3);
       expect(await p.flashMode(), FlashMode.off);
       expect(await p.gridLines(), isFalse);
+      // 回看默认开：拍糊当场知道是默认动作，关掉留给节奏优先的人
+      expect(await p.reviewAfterShot(), isTrue);
     });
 
     test('set/get 往返', () async {
@@ -31,10 +33,12 @@ void main() {
       await p.setAspectRatio(CameraAspectRatio.ratio16_9);
       await p.setFlashMode(FlashMode.torch);
       await p.setGridLines(true);
+      await p.setReviewAfterShot(false);
 
       expect(await p.aspectRatio(), CameraAspectRatio.ratio16_9);
       expect(await p.flashMode(), FlashMode.torch);
       expect(await p.gridLines(), isTrue);
+      expect(await p.reviewAfterShot(), isFalse);
     });
 
     test('未知存储值防御：一律回落默认（老版本升级无键也走这条）', () async {

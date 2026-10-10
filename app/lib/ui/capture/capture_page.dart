@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io' show File;
 
 import 'package:camera/camera.dart';
 import 'package:flutter/material.dart';
@@ -10,9 +11,11 @@ import '../../app/providers.dart';
 import '../../app/theme.dart';
 import '../../core/constants.dart';
 import '../../core/logger.dart';
+import '../../core/sensor_bridge.dart';
 import '../../domain/capture/camera_capture_service.dart';
 import '../../domain/capture/camera_preferences.dart';
 import '../../domain/capture/capture_service.dart';
+import '../../domain/capture/gallery_service.dart';
 import '../../domain/model/enums.dart';
 import '../../domain/model/project_summary.dart';
 import 'widgets/film_strip.dart';
@@ -109,10 +112,28 @@ class _CapturePageState extends ConsumerState<CapturePage>
   /// 因为"这张该拍什么"是每次作业都要对齐的一件事，不该被永久关掉。
   var _guideVisible = true;
 
+  // ── 拍后回看（2026-10-10 v0.19.0）────────────────────────
+  // 非空 = 正在回看刚拍的这张。回看是全屏覆盖层：按"保留"关掉继续拍，
+  // 按"重拍"删掉（库行+原图+缩略图+相册镜像）后继续拍。连拍不弹
+  // （burst 的 id 走 stream，不经过 [_onShutter] 的回看分支）。
+  String? _reviewPhotoId;
+  String? _reviewPath;
+
+  /// 重拍删除进行中（防双击连删）。
+  var _reviewBusy = false;
+
+  /// 「拍后回看」开关（偏好，默认开；_boot 时读一次）。
+  var _reviewEnabled = true;
+
+  // ── 手抖提示（2026-10-10 v0.19.0）────────────────────────
+  /// 上次手抖提示的时刻（节流 4s：快门连按时只提示第一次）。
+  DateTime? _lastShakeHintAt;
+
   StreamSubscription<int>? _countSub;
   StreamSubscription<String>? _shotSub;
   StreamSubscription<String>? _thumbSub;
   StreamSubscription<CaptureError>? _errorSub;
+  StreamSubscription<CaptureHint>? _hintSub;
   var _sessionCount = 0;
   List<FilmFrame> _frames = const [];
 
@@ -138,6 +159,9 @@ class _CapturePageState extends ConsumerState<CapturePage>
     _shotSub?.cancel();
     _thumbSub?.cancel();
     _errorSub?.cancel();
+    _hintSub?.cancel();
+    // 加速度计随页面离开立刻停（常开是实打实的耗电，R1b 续航指标）。
+    unawaited(ShakeSensor.stop());
     WidgetsBinding.instance.removeObserver(this);
     SystemChrome.setPreferredOrientations(DeviceOrientation.values);
     SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
@@ -155,8 +179,11 @@ class _CapturePageState extends ConsumerState<CapturePage>
       case AppLifecycleState.paused:
       case AppLifecycleState.hidden:
         unawaited(_svc?.pauseSession());
+        // 后台不采样 —— 加速度计常开耗电，且后台也拍不了照。
+        unawaited(ShakeSensor.stop());
       case AppLifecycleState.resumed:
         unawaited(_resume());
+        unawaited(ShakeSensor.start());
       case AppLifecycleState.detached:
         break;
     }
@@ -223,6 +250,14 @@ class _CapturePageState extends ConsumerState<CapturePage>
       // 失败上报（写盘/单张/连拍丢张）—— 静默失败在采集现场等于"照片
       // 凭空少了"。分派见 [_onCaptureError]。
       _errorSub = svc.errorStream.listen(_onCaptureError);
+      // 状况提示（弱光等）—— 拍上了但环境值得知道。与错误同用 HUD 展示。
+      _hintSub = svc.hintStream.listen((h) {
+        if (mounted) _showHudFor(h.hint, const Duration(seconds: 3));
+      });
+
+      // 手抖检测：页面可见期间采样（离开/切后台停，见 dispose/生命周期）。
+      // 返回 false = 本机没有加速度计，之后 jerk 恒 null，分级闭嘴。
+      unawaited(ShakeSensor.start());
 
       // 续接或新开批次
       await svc.startSession(widget.projectId);
@@ -234,9 +269,14 @@ class _CapturePageState extends ConsumerState<CapturePage>
       try {
         grid = await ref.read(cameraPreferencesProvider).gridLines();
       } catch (_) {}
+      var review = true;
+      try {
+        review = await ref.read(cameraPreferencesProvider).reviewAfterShot();
+      } catch (_) {}
       if (!mounted) return;
       setState(() {
         _grid = grid;
+        _reviewEnabled = review;
         _flash = svc.flashMode;
         _aspect = svc.aspectRatio;
         _syncCameraState(svc);
@@ -312,8 +352,13 @@ class _CapturePageState extends ConsumerState<CapturePage>
       if (id.isEmpty) {
         // 相机偶发失败（对焦未完成等）—— 静默，不打扰。
         Log.d('CapturePage', 'capture returned empty');
-      } else if (widget.intoGroupId != null) {
-        _groupShots.add(id);
+      } else {
+        if (widget.intoGroupId != null) {
+          _groupShots.add(id);
+        }
+        // 拍后回看（2026-10-10）：单拍才弹，连拍不弹（连拍拍的是同一件
+        // 货的不同角度，逐张打断等于把连拍废掉）。开关在偏好里。
+        unawaited(_maybeShowReview(id));
       }
     } catch (e) {
       // §8.2「采集过程中真的写失败」→ 暂停采集（少数允许打断的情况）
@@ -326,6 +371,100 @@ class _CapturePageState extends ConsumerState<CapturePage>
     }
   }
 
+  // ── 手抖提示（2026-10-10 v0.19.0）────────────────────────
+
+  /// 快门按下瞬间 / 连拍开始时查一次抖动。**只有 heavy 才提示** ——
+  /// mild 提示是噪音（提示必须可操作，铁律 16），节流 4 秒防快门连按刷屏。
+  Future<void> _checkShake() async {
+    if (_phase != _Phase.ready) return;
+    final level = shakeLevelOf(await ShakeSensor.jerk());
+    if (level != ShakeLevel.heavy) return;
+    final now = DateTime.now();
+    final last = _lastShakeHintAt;
+    if (last != null && now.difference(last) < const Duration(seconds: 4)) {
+      return;
+    }
+    _lastShakeHintAt = now;
+    if (mounted) {
+      _showHudFor('手抖明显 · 画面容易糊，稳一下再按', const Duration(seconds: 2));
+    }
+  }
+
+  // ── 拍后回看（2026-10-10 v0.19.0）────────────────────────
+
+  /// 拍完弹出原图回看。四个闸门：
+  ///  · 连拍不弹（[_onShutter] 之外没有调用点，这里再防一层时序竞态）；
+  ///  · 开关关了不弹；
+  ///  · 已经在回看不弹（上一张还没决定，又拍了一张 —— 不可能：回看层
+  ///    挡住了快门，但防御性保留）；
+  ///  · 照片行查不到（异常时序）不弹。
+  Future<void> _maybeShowReview(String photoId) async {
+    if (!_reviewEnabled || _reviewPhotoId != null) return;
+    final photo = await ref.read(captureRepositoryProvider).getPhoto(photoId);
+    if (!mounted || photo == null || _reviewPhotoId != null) return;
+    setState(() {
+      _reviewPhotoId = photoId;
+      _reviewPath = photo.filePath;
+    });
+  }
+
+  /// 「保留」：关掉回看继续拍。
+  void _onReviewKeep() {
+    setState(() {
+      _reviewPhotoId = null;
+      _reviewPath = null;
+      _reviewBusy = false;
+    });
+  }
+
+  /// 「重拍」：删掉这张（库行 + 原图 + 缩略图 + 相册镜像）后继续拍。
+  ///
+  /// 删除复用 [PhotoDeletionService]（整理页同款：事务删行 + 尽力删文件
+  /// + 组连带 —— 重拍场景下这张还没归属，连带分支天然为空）。
+  /// 相册镜像先删（删完 DB 行文件名就查不到了），失败静默 —— 相册里
+  /// 多一张废图，远小于让重拍卡住。
+  Future<void> _onReviewRetake() async {
+    final id = _reviewPhotoId;
+    final path = _reviewPath;
+    if (id == null || _reviewBusy) return;
+    setState(() => _reviewBusy = true);
+    try {
+      if (path != null && path.isNotEmpty) {
+        try {
+          final name = await ref
+              .read(captureRepositoryProvider)
+              .projectName(widget.projectId);
+          await ref.read(galleryServiceProvider).deleteMirror(
+                srcPath: path,
+                album: GalleryService.safeFolderName(name),
+              );
+        } catch (e) {
+          Log.w('CapturePage', 'mirror delete failed: $e');
+        }
+      }
+      await ref.read(photoDeletionServiceProvider).deletePhoto(id);
+      if (mounted) {
+        _showHudFor('已删掉，请重拍', const Duration(milliseconds: 900));
+      }
+    } catch (e) {
+      Log.e('CapturePage', 'retake delete failed: $e');
+      if (mounted) {
+        // 删失败：照片还在库里（删除是事务，行没删成），不能当没拍过 ——
+        // 明说并**保留回看层**，让人能再按一次重试。
+        _showHudFor('删除失败 · 可再试一次，或退出后在整理页删', const Duration(seconds: 3));
+        setState(() => _reviewBusy = false);
+      }
+      return;
+    }
+    if (!mounted) return;
+    setState(() {
+      _reviewPhotoId = null;
+      _reviewPath = null;
+      _reviewBusy = false;
+    });
+    unawaited(_refreshFrames());
+  }
+
   void _onBurstStart() {
     final svc = _svc;
     if (svc == null || _phase != _Phase.ready) return;
@@ -336,6 +475,8 @@ class _CapturePageState extends ConsumerState<CapturePage>
       _burstLocksFocus = _camera?.hasFocusPoint ?? false;
     });
     HapticFeedback.mediumImpact();
+    // 连拍开始这一下也查抖动：边走边连拍是最容易整批糊的场景。
+    unawaited(_checkShake());
 
     // 长按连拍：松手即停（用一个可取消的订阅）
     _burstSub?.cancel();
@@ -568,6 +709,16 @@ class _CapturePageState extends ConsumerState<CapturePage>
               child: ColoredBox(color: Color(0x24000000)),
             ),
           ),
+
+        // 拍后回看（2026-10-10）：真正的最顶层。全屏覆盖，快门被挡住
+        // —— 回看没决定之前不能拍下一张（这层存在的意义）。
+        if (_reviewPath != null)
+          _ReviewOverlay(
+            path: _reviewPath!,
+            busy: _reviewBusy,
+            onKeep: _onReviewKeep,
+            onRetake: _onReviewRetake,
+          ),
       ],
     );
   }
@@ -715,7 +866,11 @@ class _CapturePageState extends ConsumerState<CapturePage>
                 busy: _bursting,
                 onTap: _onShutter,
                 // 半按对焦：手指落下就开始对焦，抬手时焦距已合上 → 快门更快
-                onPressDown: () => unawaited(_svc?.prepareFocus()),
+                // 顺手查一次抖动：按下这刻手在抖，拍出来就是糊的。
+                onPressDown: () {
+                  unawaited(_svc?.prepareFocus());
+                  unawaited(_checkShake());
+                },
                 onLongPressStart: _onBurstStart,
                 onLongPressEnd: _onBurstEnd,
                 onSwitchCamera: () => unawaited(_onSwitchCamera()),
@@ -883,8 +1038,10 @@ class _CapturePageState extends ConsumerState<CapturePage>
       builder: (_) => _CameraSettingsSheet(
         aspect: _aspect,
         grid: _grid,
+        review: _reviewEnabled,
         lens: _lensSummary(),
         onGridChanged: _setGrid,
+        onReviewChanged: _setReview,
         onAspectSelected: _onAspectRatioSelected,
       ),
     );
@@ -895,6 +1052,13 @@ class _CapturePageState extends ConsumerState<CapturePage>
       await ref.read(cameraPreferencesProvider).setGridLines(value);
     } catch (_) {}
     if (mounted) setState(() => _grid = value);
+  }
+
+  Future<void> _setReview(bool value) async {
+    try {
+      await ref.read(cameraPreferencesProvider).setReviewAfterShot(value);
+    } catch (_) {}
+    if (mounted) setState(() => _reviewEnabled = value);
   }
 
   /// 设置面板选了新画幅：先收面板 → 全屏提示 → 重建控制器。
@@ -1338,17 +1502,23 @@ class _CameraSettingsSheet extends StatelessWidget {
   const _CameraSettingsSheet({
     required this.aspect,
     required this.grid,
+    required this.review,
     required this.lens,
     required this.onGridChanged,
+    required this.onReviewChanged,
     required this.onAspectSelected,
   });
 
   final CameraAspectRatio aspect;
   final bool grid;
 
+  /// 拍后回看开关（2026-10-10 v0.19.0）。
+  final bool review;
+
   /// 本机镜头能力一句话（为什么有/没有 0.6x，下一步怎么办）。
   final String lens;
   final Future<void> Function(bool) onGridChanged;
+  final Future<void> Function(bool) onReviewChanged;
   final void Function(CameraAspectRatio) onAspectSelected;
 
   @override
@@ -1407,6 +1577,29 @@ class _CameraSettingsSheet extends StatelessWidget {
                 ),
                 subtitle: Text(
                   '辅助对准水平与三分位，仅取景显示，不进照片',
+                  style: TextStyle(
+                    color: Colors.white.withValues(alpha: 0.55),
+                    fontSize: 12,
+                  ),
+                ),
+              ),
+              SwitchListTile(
+                contentPadding: EdgeInsets.zero,
+                dense: true,
+                value: review,
+                onChanged: (v) => onReviewChanged(v),
+                activeColor: AppTheme.accent,
+                title: const Text(
+                  '拍后回看',
+                  style: TextStyle(
+                    color: Colors.white,
+                    fontSize: 14.5,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+                subtitle: Text(
+                  '每拍一张显示刚拍的照片，当场决定保留或重拍；'
+                  '追求速度可关闭（连拍不受影响）',
                   style: TextStyle(
                     color: Colors.white.withValues(alpha: 0.55),
                     fontSize: 12,
@@ -1700,7 +1893,6 @@ class _RuleSection extends StatelessWidget {
     required this.hint,
     required this.rules,
   });
-
   final String title;
   final String hint;
   final List<_GuideRule> rules;
@@ -1755,6 +1947,107 @@ class _RuleSection extends StatelessWidget {
             ),
           ),
       ],
+    );
+  }
+}
+
+/// 拍后回看覆盖层（2026-10-10 v0.19.0）。
+///
+/// 全屏黑底 + 原图 contain + 「重拍 / 保留」。它是 Stack 最顶层，
+/// 出现期间快门被物理挡住 —— "上一张还没决定"时不能拍下一张，
+/// 否则重拍的语义（删掉这张重拍一张）就乱了。
+///
+/// 原图加载纪律（铁律 13）：`cacheWidth` 限定解码宽度（1440 ≈ 屏幕宽的
+/// 3 倍余量），绝不让一张 12MP 原图整幅解码进内存 —— 回看是高频动作，
+/// 连拍几十次就是几十次全图解码，低配机直接 OOM。
+class _ReviewOverlay extends StatelessWidget {
+  const _ReviewOverlay({
+    required this.path,
+    required this.busy,
+    required this.onKeep,
+    required this.onRetake,
+  });
+
+  final String path;
+  final bool busy;
+  final VoidCallback onKeep;
+  final VoidCallback onRetake;
+
+  @override
+  Widget build(BuildContext context) {
+    return ColoredBox(
+      color: Colors.black.withValues(alpha: 0.94),
+      child: SafeArea(
+        child: Column(
+          children: [
+            const Padding(
+              padding: EdgeInsets.only(top: 14, bottom: 6),
+              child: Text(
+                '拍好了吗？',
+                style: TextStyle(
+                  color: Colors.white,
+                  fontSize: 15,
+                  fontWeight: FontWeight.w700,
+                ),
+              ),
+            ),
+            const Text(
+              '重拍会删掉这张（含相册里的副本），拍糊 / 拍漏就重来',
+              style: TextStyle(color: Colors.white38, fontSize: 11.5),
+            ),
+            Expanded(
+              child: Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                child: Image.file(
+                  File(path),
+                  cacheWidth: 1440,
+                  fit: BoxFit.contain,
+                  // 原图文件异常（被清/占用）不该把采集页卡死 —— 给一句
+                  // 说明，人可以选"保留"继续干活，之后在整理页处理。
+                  errorBuilder: (_, __, ___) => const Center(
+                    child: Text(
+                      '照片文件读取失败\n仍会保留在相册整理中',
+                      textAlign: TextAlign.center,
+                      style: TextStyle(color: Colors.white54, fontSize: 13),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+            Padding(
+              padding: const EdgeInsets.fromLTRB(24, 4, 24, 18),
+              child: Row(
+                children: [
+                  Expanded(
+                    child: OutlinedButton.icon(
+                      onPressed: busy ? null : onRetake,
+                      style: OutlinedButton.styleFrom(
+                        foregroundColor: const Color(0xFFFF6B6B),
+                        side: const BorderSide(color: Color(0xFFFF6B6B)),
+                        minimumSize: const Size(0, AppTheme.minTapTarget),
+                      ),
+                      icon: const Icon(Icons.replay_outlined, size: 20),
+                      label: const Text('重拍', style: TextStyle(fontSize: 15)),
+                    ),
+                  ),
+                  const SizedBox(width: 16),
+                  Expanded(
+                    child: FilledButton.icon(
+                      onPressed: busy ? null : onKeep,
+                      style: FilledButton.styleFrom(
+                        backgroundColor: AppTheme.accent,
+                        minimumSize: const Size(0, AppTheme.minTapTarget),
+                      ),
+                      icon: const Icon(Icons.check_outlined, size: 20),
+                      label: const Text('保留', style: TextStyle(fontSize: 15)),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ],
+        ),
+      ),
     );
   }
 }

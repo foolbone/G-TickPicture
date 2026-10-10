@@ -49,6 +49,37 @@ class CaptureError {
       };
 }
 
+/// 一次采集**状况提示**（不是错误 —— 拍摄本身成功了，是环境提醒）。
+///
+/// 与 [CaptureError] 的区别：错误 = 这张没拍上/没存上，必须处理；
+/// 提示 = 拍上了，但光线这类环境因素值得知道。文案同住这里
+/// （铁律 23：提示口径不许有两份），且必须**可操作**（铁律 16）。
+enum CaptureHintKind {
+  /// 光线不足（缩略图平均亮度低于 AppConst.lowLightLuma）。
+  /// 自动曝光补偿已开始加档，但仍暗时提示换位/开灯。
+  lowLight,
+
+  /// 光线很差（低于 AppConst.veryLowLightLuma）—— 强提示。
+  veryLowLight,
+}
+
+/// 一次状况提示。UI 拿 [hint] 直接显示（短暂 HUD，不打断拍摄）。
+class CaptureHint {
+  const CaptureHint(this.kind, this.message);
+
+  final CaptureHintKind kind;
+
+  /// 技术描述（日志用）。
+  final String message;
+
+  /// 面向用户的一句话，必须带下一步。
+  String get hint => switch (kind) {
+        CaptureHintKind.lowLight =>
+          '光线较暗 · 已自动提高曝光，仍暗建议开灯或换角度',
+        CaptureHintKind.veryLowLight => '光线很差 · 建议开灯或换亮处再拍',
+      };
+}
+
 /// 采集服务 —— M2 实现见 `camera_capture_service.dart`。
 ///
 /// 接口刻意**没有任何识别/建议相关的方法**。

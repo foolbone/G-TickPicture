@@ -165,8 +165,11 @@ void main() {
 
       expect(nativeCalls, 1, reason: '必须走一次原生批量通道');
       expect(size, isNotNull);
-      expect(size!.$1, 240);
-      expect(size.$2, 180);
+      // v0.19.0 起返回 ThumbOutcome（带 luma），不再是 (int,int) record
+      expect(size!.width, 240);
+      expect(size.height, 180);
+      // mock 原生没回 luma → null（没量到 ≠ 0，纪律 17）
+      expect(size.luma, isNull);
     });
 
     test('原生失败时回退 isolate 且不抛', () async {
