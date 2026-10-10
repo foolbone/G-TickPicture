@@ -190,11 +190,31 @@ def _migrate(con):
                    WHERE source_batch IS NOT NULL AND source_batch != '' ''')
     con.commit()
 
-    # v3：老批次归柜。把还挂在 container_no 上的批次按柜号建 containers 并回填。
     # 标准图落盘布局迁移：扁平 <sid>.jpg → <编码>/<类别>.jpg（幂等，失败不崩）
     _migrate_standard_layout(con)
 
+    # v3：老批次归柜。把还挂在 container_no 上的批次按柜号建 containers 并回填。
     _migrate_containers(con)
+
+    # 2026-10-10：历史清单导入的新产品漏记 product_batch（upsert_products 的
+    # continue 在关联写入之前）→ 老库里「按柜号筛产品」大面积为 0。
+    # 从 checklist_rows（清单原行快照，code_norm+batch_id 都在）幂等回填。
+    _migrate_product_batch_backfill(con)
+
+
+def _migrate_product_batch_backfill(con):
+    """从 checklist_rows 回填 product_batch（历史导入的新产品漏关联修复）。
+
+    幂等：INSERT OR IGNORE，主键 (code_norm,batch_id) 已存在就跳过。
+    checklist_rows 是清单**原行**快照，code_norm+batch_id 天然成对 ——
+    它就是「这个产品被这份清单带进过哪个柜」的权威证据。
+    """
+    con.execute('''INSERT OR IGNORE INTO product_batch(code_norm,batch_id,created_at)
+                   SELECT DISTINCT cr.code_norm, cr.batch_id, cr.created_at
+                   FROM checklist_rows cr
+                   WHERE cr.code_norm IS NOT NULL AND TRIM(cr.code_norm) != ''
+                     AND cr.batch_id IS NOT NULL''')
+    con.commit()
 
 
 def _migrate_containers(con):
@@ -682,10 +702,15 @@ def upsert_products(con, rows, batch_id=None, replace=False):
                  clean['brand'], clean['material'], clean['category'], clean['remark'],
                  'confirmed', batch_id, ts, ts))
             added += 1
+            # 🔴 新增产品**也必须**记 product_batch（2026-10-10 老板报「柜号下拉
+            #    筛出 0 件」的根因之一）：此前 continue 跳到关联写入之前，清单
+            #    导入的新产品从不过 product_batch → 首次导入的柜在
+            #    _container_filter_sql 主路上永远查不到（没照片链接时整柜 0 件）。
+            if batch_id:
+                con.execute('INSERT OR IGNORE INTO product_batch(code_norm,batch_id,created_at)'
+                            ' VALUES (?,?,?)', (cn, batch_id, ts))
             # ⚠️ 必须 continue —— 新增行没有旧值可 merge。
             #    漏了会掉进下面的 merge 分支读 exist[k] → TypeError。
-            #    走带 batch_id 的导入时 INSERT 后不 commit 就 return，
-            #    所以这行 bug 一直没被 import_checklist_file 触发。
             continue
         # 无论新增还是已存在，都记录产品↔批次关联（多对多，同一产品可在多个柜号出现）
         if batch_id:

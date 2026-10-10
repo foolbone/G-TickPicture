@@ -191,6 +191,14 @@ def api_photos(state: str = '', kind: str = '', unlinked: int = 0,
     c = con()
     try:
         extra_ids = []
+        # 🔴 flag 的前两档必须翻译成 linked/unlinked 筛子（docstring 声称
+        #    「等价于 linked/unlinked 参数」，但此前代码只处理 cand/newprod，
+        #    前端选项卡只传 flag、不传 linked/unlinked → 两档都返回全部照片，
+        #    「已关联/未关联」选项卡看到的是同一批 = 筛选失效）。
+        if flag == 'linked':
+            linked = 1
+        elif flag == 'unlinked':
+            unlinked = 1
         if flag == 'cand':
             extra_ids = sorted(store.cand_photo_ids(c))
             if not extra_ids:
