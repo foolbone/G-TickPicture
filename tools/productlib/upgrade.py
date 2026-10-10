@@ -103,19 +103,29 @@ def snapshot(db_path):
 # ═══════════════════════════════════════════════════════════════════
 
 def upgrade(data_dir):
-    """用当前代码打开库 → 触发幂等迁移。
+    """用当前代码直接跑幂等迁移（不依赖 store.connect 的进程内缓存）。
 
     为什么可以放心：schema.py 里全是 `CREATE TABLE IF NOT EXISTS`，
     store._migrate 里全是 `ALTER TABLE ... ADD COLUMN`（且都有 `_has_col`
     幂等探针）——**没有任何 DROP / DELETE / UPDATE 已有数据**。
+
+    ⚠️ 不用 store.connect：它的迁移受 `_schema_initialized` 缓存保护，
+    同进程里若先前 connect 过该库，再次 connect 会跳过迁移。升级必须
+    **每次都真跑一遍**迁移（幂等探针保证安全），所以用原始连接显式
+    executescript(SCHEMA) + store._migrate。
     """
     db = os.path.join(data_dir, 'productlib.db')
     if not os.path.isfile(db):
         fail('找不到数据库：%s' % db)
-    # 强制走指定目录（paths.data_dir 是 import 期定死的，这里直接传路径给 connect）
     t0 = time.time()
-    con = store.connect(db)
-    con.close()
+    con = sqlite3.connect(db, timeout=30)
+    try:
+        con.execute('PRAGMA journal_mode=WAL')
+        con.executescript(schema.SCHEMA)   # CREATE TABLE IF NOT EXISTS（幂等）
+        store._migrate(con)                # 增量补列/索引（幂等探针）
+        con.commit()
+    finally:
+        con.close()
     ok('库结构已升级到当前版本，用时 %.2f 秒' % (time.time() - t0))
 
 
@@ -216,6 +226,11 @@ def main(argv=None):
         fail('找不到数据库文件。若这是**第一次**使用绿色包（还没有数据），'
              '直接双击「启动产品库.cmd」即可，它会自动建库。')
 
+    # 已是最新 → 不备份、不改库（避免每次重跑都复制一份 data\\ 备份）
+    if not store.needs_migration(db):
+        ok('库结构已是最新，无需升级（不重复备份）。直接启动产品库即可。')
+        return 0
+
     before = snapshot(db)
     ok('升级前已读取基线：%d 张表 / 共 %d 行'
        % (len(before), sum(before.values())))
@@ -253,6 +268,47 @@ def main(argv=None):
         print('       4. 重新双击启动产品库.cmd')
         print('       备份位置：%s' % bak)
     return 0
+
+
+def auto_upgrade(data_dir, quiet=False):
+    """启动即用的「无感升级」入口：只在**确实待迁移**时才备份+迁移+核对。
+
+    老板只要「解压新包 → 拷 data\\ → 双击启动产品库.cmd」就完成升级，
+    不用再单独跑升级助手。与 server.main 的正常启动分支集成（见 server.py）。
+
+    返回 dict：
+      {'needed': False}                                      —— 已是最新，啥也没做
+                                                            （无备份、无打扰）
+      {'needed': True, 'backup': 路径, 'failed': False}      —— 已安全升级
+      {'needed': True, 'backup': 路径, 'failed': True,
+       'error': ...}                                         —— 核对未过，调用方应
+                                                            **拒绝启动**（带着坏库跑
+                                                            比不跑更糟），并提示用
+                                                            backup 还原
+
+    ⚠️ backup 在 migration **之前**做（拷的是迁移前的旧库），还原后一定能
+    回到升级前的状态。
+    """
+    db = os.path.join(data_dir, 'productlib.db')
+    if not os.path.isfile(db):
+        return {'needed': False}            # 首次使用，connect() 会建全新库
+    if not store.needs_migration(db):
+        return {'needed': False}            # 已是最新，静默跳过（不备份、不打扰）
+    if not quiet:
+        log('检测到旧版库结构，启动前自动升级（先备份，再迁移，再核对行数）')
+    before = snapshot(db)
+    bak = backup(data_dir)                  # 迁移前先备份（关键）
+    try:
+        upgrade(data_dir)                   # 触发幂等迁移（store.connect 内部跑 _migrate）
+        selfcheck(data_dir, before)         # 掉行会 sys.exit(1)
+        smoke(data_dir)
+    except SystemExit:
+        return {'needed': True, 'backup': bak, 'failed': True,
+                'error': '升级后逐表核对未通过，请用备份还原后再启动'}
+    except Exception as e:                  # 任何意外都不要静默吞掉
+        return {'needed': True, 'backup': bak, 'failed': True,
+                'error': '升级过程异常：%s' % e}
+    return {'needed': True, 'backup': bak, 'failed': False}
 
 
 if __name__ == '__main__':

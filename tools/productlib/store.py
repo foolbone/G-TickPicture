@@ -110,11 +110,20 @@ def _migrate(con):
     if 'photo_usage' not in pcols:
         # 照片用途分类：监装 / 预检 / NULL
         con.execute('ALTER TABLE photos ADD COLUMN photo_usage TEXT')
+        con.commit()
+    # 🔴 这两个索引的建表 ALTER 原先和「加列」绑在同一段 `if` 里；后来列被
+    #   并进 schema.SCHEMA（photos 表直接带这两列），`if 'photo_usage' not in
+    #   pcols` 恒为 False → 索引永远不建。结果：新库、老库都缺 idx_photos_usage
+    #   / idx_photos_carton，按用途/箱号筛选退化成全表扫描。改用 _has_index 保证
+    #   存在（与下面的 idx_photos_suptag / idx_photos_supai 同模式）。
+    if not _has_index(con, 'idx_photos_usage'):
         con.execute('CREATE INDEX IF NOT EXISTS idx_photos_usage ON photos(photo_usage)')
         con.commit()
     if 'carton_no' not in pcols:
         # 箱号：标准采集格式 {柜号}/预检/{箱号}/照片.jpg 中自动提取
         con.execute('ALTER TABLE photos ADD COLUMN carton_no TEXT')
+        con.commit()
+    if not _has_index(con, 'idx_photos_carton'):
         con.execute('CREATE INDEX IF NOT EXISTS idx_photos_carton ON photos(carton_no)')
         con.commit()
     if 'supervision_tag' not in pcols:
@@ -225,6 +234,59 @@ def _migrate_containers(con):
                      AND (container_no IS NULL OR TRIM(container_no) = '') ''',
                 (schema.UNCATEGORIZED_NO,))
     con.commit()
+
+
+def needs_migration(db_path=None):
+    """当前代码要求的库结构，与磁盘上的库是否不一致（是否还有待迁移项）。
+
+    用于「启动即无感升级」：只在**真需要**时才备份+迁移+核对，避免每次启动
+    都复制一份 data\\ 备份（那会很快塞满磁盘）。返回 False 的几种情况：
+      · 库文件不存在（connect() 会建全新库，谈不上迁移）
+      · 库已具备当前代码要求的所有 表/列/索引
+
+    🔴 与 store._migrate 添加的「表/列/索引」一一对应。_migrate 里**新增**
+    ALTER 时，这里必须同步补上对应存在性检查，否则新版本发布后「是否需要
+    升级」会误判为否 → 跳过备份 → 退化成 connect() 的静默无备份迁移
+    （正是 2026-10-10 要修的坑）。tests/auto_upgrade.py 用「缺一列的旧库」
+    卡住这个漂移：改 _migrate 加列忘了改这里，测试立刻红。
+    """
+    db_path = db_path or DEFAULT_DB
+    if not os.path.isfile(db_path):
+        return False
+    con = sqlite3.connect(db_path, timeout=5)
+    try:
+        tables = {r[0] for r in con.execute(
+            "SELECT name FROM sqlite_master WHERE type='table'")}
+        for t in ('products', 'containers', 'batches', 'photos', 'ocr_tokens',
+                  'links', 'runs', 'discover_ignore', 'cand_reject',
+                  'product_batch', 'standard_images', 'checklist_rows'):
+            if t not in tables:
+                return True
+        def _cols(t):
+            return {r[1] for r in con.execute('PRAGMA table_info(%s)' % t)}
+        if 'review_state' not in _cols('products'):
+            return True
+        for c in ('manual_skip', 'skip_at', 'skip_by', 'vision_meta',
+                  'photo_usage', 'carton_no', 'supervision_tag', 'sup_tag_ai',
+                  'sup_tag_ai_conf', 'sup_tag_ai_reason', 'sup_tag_confirmed'):
+            if c not in _cols('photos'):
+                return True
+        for c in ('origin', 'orig_name'):
+            if c not in _cols('standard_images'):
+                return True
+        for c in ('container_no', 'container_id'):
+            if c not in _cols('batches'):
+                return True
+        idx = {r[0] for r in con.execute(
+            "SELECT name FROM sqlite_master WHERE type='index'")}
+        for i in ('idx_photos_usage', 'idx_photos_carton', 'idx_photos_suptag',
+                  'idx_photos_supai', 'idx_batches_container', 'idx_batches_ctn',
+                  'idx_pb_batch', 'idx_pb_code'):
+            if i not in idx:
+                return True
+        return False
+    finally:
+        con.close()
 
 
 def assign_batch_container(con, batch_id, container_id):

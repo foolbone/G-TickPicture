@@ -56,7 +56,7 @@ ROOT = paths.app_root()
 from fastapi import FastAPI  # noqa: E402
 from fastapi.staticfiles import StaticFiles  # noqa: E402
 
-APP_VERSION = '0.4.1'
+APP_VERSION = '0.4.2'
 app = FastAPI(title='集刻 产品库', version=APP_VERSION)
 
 
@@ -172,6 +172,31 @@ def main():
         # ⚠️ 必须去掉 --data 再 exec，否则子进程又看到它 → 又 exec → 无限重启
         _say('[ .. ] 以数据目录 %s 重启…' % os.path.abspath(a.data))
         raise SystemExit(subprocess.call([sys.executable] + argv))
+
+    # ── 启动即无感升级 ──────────────────────────────────────────────────
+    # 老板只要「解压新包 → 拷 data\\ → 双击启动产品库.cmd」就完成升级，
+    # 不用再单独跑升级助手。关键：只在**确实待迁移**时才备份+迁移+核对
+    # （needs_migration 判 False 就直接跳过），否则每次启动都复制一份 data\\
+    # 备份会很快塞满磁盘。失败则**拒绝启动**（带着坏库跑比不跑更糟），
+    # 并提示用刚做的备份还原。
+    try:
+        from tools.productlib import upgrade as _up
+    except ImportError:
+        _say('[FAIL] 升级模块没打进包里（构建时漏了 upgrade.py）')
+        return 2
+    _dd = a.data or paths.data_dir()
+    try:
+        res = _up.auto_upgrade(_dd)
+    except Exception as _e:
+        _say('[FAIL] 启动前自动升级异常：%s' % _e)
+        return 3
+    if res.get('failed'):
+        _say('[FAIL] 库自动升级未通过：%s' % res.get('error', ''))
+        if res.get('backup'):
+            _say('       请用备份还原：%s' % res['backup'])
+        return 3
+    if res.get('needed'):
+        _say('[ OK ] 已自动升级库结构（升级前已备份到：%s）' % res.get('backup'))
 
     port, moved = _pick_port(a.port, a.host)
     if port is None:
