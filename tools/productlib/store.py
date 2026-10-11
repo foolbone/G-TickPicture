@@ -281,9 +281,11 @@ def _migrate_containers(con):
             "SELECT DISTINCT container_no FROM batches"
             " WHERE container_no IS NOT NULL AND TRIM(container_no) != ''"
             " AND container_no NOT IN (SELECT container_no FROM containers)"):
+        # 🔴 用下标 r[0]：_migrate 也被 upgrade.py 的**裸连接**调用，
+        #    那条连接没有 row_factory（见 upgrade.upgrade 的注释）。
         con.execute('INSERT OR IGNORE INTO containers'
                     '(id, container_no, created_at, updated_at) VALUES (?,?,?,?)',
-                    (uuid.uuid4().hex[:12], r['container_no'], ts, ts))
+                    (uuid.uuid4().hex[:12], r[0], ts, ts))
     # 2. 兜底柜（没有柜号的批次）
     n_blank = con.execute(
         "SELECT COUNT(*) FROM batches"
@@ -3339,13 +3341,17 @@ def _migrate_standard_layout(con):
         'SELECT id,code_norm,kind,file FROM standard_images').fetchall()
     moved = 0
     for r in rows:
-        fp = r['file'] or ''
+        # 🔴 全用下标：_migrate 也被 upgrade.py 的**裸连接**调用（无 row_factory），
+        #    这里用 r['file'] 会抛 "tuple indices must be integers" —— 而且它抛在
+        #    **启动链路上**，整个产品库起不来。2026-10-11 发 v0.7.0 时实测踩到。
+        sid, cnorm, kind, sfile = r[0], r[1], r[2], r[3]
+        fp = sfile or ''
         # 只处理「直接躺在 STANDARD_DIR 下的扁平文件」；已在子目录的跳过
         if not fp or os.path.dirname(os.path.abspath(fp)) != os.path.abspath(STANDARD_DIR):
             continue
-        subdir = _standard_subdir(r['code_norm'] or 'UNKNOWN')
+        subdir = _standard_subdir(cnorm or 'UNKNOWN')
         os.makedirs(subdir, exist_ok=True)
-        label = KIND_FILE_LABEL.get(r['kind'], '照片')
+        label = KIND_FILE_LABEL.get(kind, '照片')
         fname = _next_standard_filename(subdir, label)
         dst = os.path.join(subdir, fname)
         try:
@@ -3353,12 +3359,12 @@ def _migrate_standard_layout(con):
                 if os.path.abspath(fp) != os.path.abspath(dst):
                     shutil.move(fp, dst)
                 fp = dst
-            con.execute('UPDATE standard_images SET file=? WHERE id=?', (fp, r['id']))
+            con.execute('UPDATE standard_images SET file=? WHERE id=?', (fp, sid))
             moved += 1
         except Exception:  # noqa: BLE001 —— 单条失败不阻断启动
             try:
                 con.execute('UPDATE standard_images SET file=? WHERE id=?',
-                            (r['file'] or fp, r['id']))
+                            (sfile or fp, sid))
             except Exception:
                 pass
     if moved:

@@ -119,6 +119,13 @@ def upgrade(data_dir):
         fail('找不到数据库：%s' % db)
     t0 = time.time()
     con = sqlite3.connect(db, timeout=30)
+    # 🔴 必须与 store.connect 一样设 row_factory=sqlite3.Row：_migrate 链路上
+    #    只要有一处用了命名访问（r['x']），裸连接就会抛
+    #    "tuple indices must be integers or slices, not str"，而它抛在**启动
+    #    链路**上 —— 服务直接拒启动（2026-10-11 发 v0.7.0 时真实旧库实测踩到：
+    #    _migrate_standard_layout 里的 r['file']）。
+    #    一行设置给整条迁移链兜底，比逐处改用下标更抗后续新增代码。
+    con.row_factory = sqlite3.Row
     try:
         con.execute('PRAGMA journal_mode=WAL')
         con.executescript(schema.SCHEMA)   # CREATE TABLE IF NOT EXISTS（幂等）

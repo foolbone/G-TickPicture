@@ -19,6 +19,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(
     os.path.dirname(os.path.dirname(os.path.abspath(__file__))))))
 from tools.productlib import store, paths   # noqa: E402
 from tools.productlib import upgrade        # noqa: E402
+from tools.productlib import schema as schema_mod   # noqa: E402
 
 FAILS = []
 
@@ -81,6 +82,59 @@ rc = upgrade.main(['--data', data])
 n_after = len([d for d in os.listdir(parent) if '备份' in d])
 check(rc == 0, 'upgrade.main 在已最新库上返回 0')
 check(n_after == n_before, 'upgrade.main 对已最新库不重复备份')
+
+
+# ── 5) 🔴 裸连接跑完整 _migrate（复刻 upgrade.upgrade 的调用方式）──────────
+# 2026-10-11 发 v0.7.0 时实测踩到：upgrade.py 用**裸连接** sqlite3.connect
+# 调 store._migrate，那条连接没有 row_factory=sqlite3.Row；而
+# _migrate_standard_layout 里用了 r['file'] 命名访问 → 抛
+# "tuple indices must be integers or slices, not str" → 服务**拒启动**。
+#
+# 为什么之前没炸：所有既有测试都走 store.connect（它设了 row_factory），
+# 只有打包版的「启动即无感升级」这条路径是裸连接。而它炸的条件是
+# 「库里还有没迁移过的扁平标准图」—— 空库/新库测不出来。
+#
+# 这条测试刻意不走 store.connect，直接复刻 upgrade.upgrade 的三行。
+legacy = os.path.join(root, 'legacy_std.db')
+std_dir = os.path.join(root, 'std_flat')          # 标准图的「扁平」根目录
+os.makedirs(std_dir, exist_ok=True)
+flat_png = os.path.join(std_dir, 'sid1.jpg')       # 直接躺在根下 = 待迁移的旧布局
+with open(flat_png, 'wb') as f:
+    f.write(b'\xff\xd8\xff\xe0stub')
+store.STANDARD_DIR = std_dir                       # 让迁移认这个根
+lc = sqlite3.connect(legacy)
+lc.executescript(schema_mod.SCHEMA)
+lc.execute("INSERT INTO standard_images(id,code_norm,kind,file,src_photo_id,created_at)"
+           " VALUES('sid1','ABC123','product',?,'ph1',?)", (flat_png, '2026-10-01'))
+lc.execute("INSERT INTO photos(id,file,path,batch_id,taken_at,time_src,bytes,md5,"
+           "width,height,group_idx,govern_state,created_at)"
+           " VALUES('ph1','a.jpg','a.jpg','b1','2026-10-01T10:00:00','mtime',1,'m',"
+           "100,100,0,'done','2026-10-01')")
+lc.execute("INSERT INTO batches(id,name,kind,created_at,container_no)"
+           " VALUES('b1','旧批次','photos','2026-10-01','OLD_CNT')")
+lc.commit(); lc.close()
+
+lc = sqlite3.connect(legacy)          # 裸连接：无 row_factory，与 upgrade.py 一致
+try:
+    lc.execute('PRAGMA journal_mode=WAL')
+    lc.executescript(schema_mod.SCHEMA)
+    store._migrate(lc)                # ← 以前在这里炸
+    lc.commit()
+    ok_bare = True
+    err = ''
+except Exception as e:               # noqa: BLE001
+    ok_bare = False
+    err = repr(e)
+finally:
+    lc.close()
+check(ok_bare, '裸连接（upgrade.py 的调用方式）跑完整 _migrate 不抛：%s' % err)
+lc = sqlite3.connect(legacy)
+new_file = lc.execute("SELECT file FROM standard_images WHERE id='sid1'").fetchone()[0]
+n_null = lc.execute('SELECT COUNT(*) FROM photos WHERE import_seq IS NULL').fetchone()[0]
+lc.close()
+check(os.path.dirname(os.path.abspath(new_file)) != os.path.abspath(std_dir),
+      '裸连接迁移里扁平标准图也照常搬进了产品文件夹：%s' % new_file)
+check(n_null == 0, '裸连接迁移把 import_seq 也回填了（NULL %d）' % n_null)
 
 
 print()
