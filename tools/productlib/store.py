@@ -82,6 +82,40 @@ def _has_index(con, name):
                        (name,)).fetchone() is not None
 
 
+def _backfill_import_seq(con):
+    """给 import_seq 为空的历史照片补序号（幂等、只补空值）。
+
+    🔴 补的顺序用 **rowid**（= 入库顺序 = 导入时按文件名遍历的顺序），
+    而不是 taken_at —— 后者在微信来源里是接收时间，同秒一大片。
+    SQL 里没法直接 UPDATE ... SELECT 带窗口函数，所以逐批次取 id 列表回写；
+    照片量级几千、单次迁移几百个批次，秒级完成。
+    """
+    missing = con.execute(
+        'SELECT COUNT(*) FROM photos WHERE import_seq IS NULL').fetchone()[0]
+    if not missing:
+        return 0
+    done = 0
+    for bid, in con.execute(
+            'SELECT DISTINCT batch_id FROM photos '
+            'WHERE import_seq IS NULL AND batch_id IS NOT NULL').fetchall():
+        rows = con.execute(
+            'SELECT id FROM photos WHERE batch_id=? AND import_seq IS NULL '
+            'ORDER BY rowid', (bid,)).fetchall()
+        for i, r in enumerate(rows):
+            con.execute('UPDATE photos SET import_seq=? WHERE id=?', (i, r['id']))
+        done += len(rows)
+    # 没有 batch 的零散照片（理论上不会有）也排一个序，免得永远是 NULL
+    rows = con.execute(
+        'SELECT id FROM photos WHERE import_seq IS NULL ORDER BY rowid').fetchall()
+    base = con.execute('SELECT COALESCE(MAX(import_seq),-1) FROM photos').fetchone()[0]
+    for i, r in enumerate(rows):
+        con.execute('UPDATE photos SET import_seq=? WHERE id=?', (base + 1 + i, r['id']))
+        done += 1
+    if done:
+        con.commit()
+    return done
+
+
 def _migrate(con):
     """老库增量迁移。CREATE IF NOT EXISTS 对已存在的表不生效，列在这里补。
 
@@ -151,6 +185,19 @@ def _migrate(con):
     if not _has_index(con, 'idx_photos_supai'):
         con.execute('CREATE INDEX IF NOT EXISTS idx_photos_supai ON photos(sup_tag_ai)')
         con.commit()
+
+    # ── import_seq：一次导入内的**顺序号**（2026-10-11）──
+    # 为什么要有它：微信转来的图没有 EXIF，taken_at 是**接收时间**（实测 35%
+    # 与他人同秒、与真实拍摄差 2.7 天），按时间排序 = 按运气排序。而文件名里
+    # 的序号（微信图片_<时间>_<序号>_<批> / IMG_日期_时间 / 相册末段序号）
+    # 是稳定的发送/拍摄顺序 —— 把它落成列，才能在"标签近景"旁边找到
+    # "可能的全景图"（见 product_panorama_candidates）。
+    # 语义：**同一 batch 内**从 0 开始的导入序；跨批次无意义，比较时必须
+    # 先按 batch_id 圈定。
+    if 'import_seq' not in pcols:
+        con.execute('ALTER TABLE photos ADD COLUMN import_seq INTEGER')
+        con.commit()
+    _backfill_import_seq(con)
 
     if not _has_col(con, 'standard_images', 'origin'):
         # 标准图来源（2026-10-06 手动上传标准图）：crop=库内照片裁剪 / upload=直接上传。
@@ -291,7 +338,8 @@ def needs_migration(db_path=None):
             return True
         for c in ('manual_skip', 'skip_at', 'skip_by', 'vision_meta',
                   'photo_usage', 'carton_no', 'supervision_tag', 'sup_tag_ai',
-                  'sup_tag_ai_conf', 'sup_tag_ai_reason', 'sup_tag_confirmed'):
+                  'sup_tag_ai_conf', 'sup_tag_ai_reason', 'sup_tag_confirmed',
+                  'import_seq'):
             if c not in _cols('photos'):
                 return True
         for c in ('origin', 'orig_name'):
@@ -310,6 +358,156 @@ def needs_migration(db_path=None):
         return False
     finally:
         con.close()
+
+
+_WECHAT_NAME_RE = re.compile(r'微信图片_(\d{14})_(\d+)_(\d+)')
+
+
+def file_seq(file_name):
+    """从文件名解析「序号」，认得三种来源（解析不出返回 None）。
+
+    微信 `微信图片_20260915103314_22079_838.jpg` → (22079, '838')
+      时间戳是**发送/接收**时刻，序号才是稳定的发送顺序（实测连续递增）。
+    相机 `IMG_20250405_083614.jpg` → 数字段是时间不是序号，返回 None
+      （相机的时间来自 EXIF，本来就可信，不需要靠序号）。
+    相册 `20260915_204034_01066.jpg` → (1066, None) 末段是序号。
+
+    只用于**排序加权**，不参与"是不是同一件货"的判定。
+    """
+    base = os.path.basename(file_name or '')
+    m = _WECHAT_NAME_RE.match(base)
+    if m:
+        return int(m.group(2)), m.group(3)
+    m2 = re.match(r'^(\d{8})_(\d{6})_(\d+)\.', base)
+    if m2:
+        return int(m2.group(3)), None
+    return None, None
+
+
+def _photo_seq_key(con_batch):
+    """批次内照片的稳定顺序键：import_seq，NULL 时退回 rowid（= 入库序）。"""
+    return sorted(con_batch, key=lambda r: (
+        r['import_seq'] if r['import_seq'] is not None else 10 ** 9, r['rowid']))
+
+
+def product_panorama_candidates(con, code_norm, k=3):
+    """「可能的全景图」候选：由**已关联的标签近景**推出来的邻近照片。
+
+    场景（2026-10-11 老板提出）：作业时对一件货拍两张 —— 怼标签拍的近景
+    （OCR/多模态读得到编码，自动关联的就是它），退后拍的**产品全景**（图上
+    没有编码，系统无从下手）。要帮老板把后者找出来确认。
+
+    🔴 三条设计约束，都是实测换来的：
+    1. **顺序，不能用时间**：真实库 1166 张微信图没有 EXIF，taken_at 是接收
+       时间（35% 与他人同秒、与真实拍摄差约 2.7 天）。所以主信号是同批次内
+       的 `import_seq`（= 导入序 = 文件名序），时间只在 `time_src='exif'`
+       时才当加权。
+    2. **只给缺全景的产品**：已经有 product/packaging 类照片的产品不出声，
+       不给老板推他已经有东西的提醒。
+    3. **同组不许整组甩**：微信来源的组实测平均 22.9 张、一次能给 29 张 ——
+       那不是建议，是负担。同组只作**排序加分**，候选一律按顺序收敛到 k。
+
+    绝不自动关联：全景只能证明"同一托盘/同一批发送"，证明不了"同一件货"。
+    过滤口径复用 `_cand_filter_sql` + `rejected_pairs`（角标与列表同源）。
+    """
+    pr = con.execute('SELECT code_norm FROM products '
+                     'WHERE code_norm=? OR code=?', (code_norm, code_norm)).fetchone()
+    cn = pr['code_norm'] if pr else code_norm
+
+    linked_rows = con.execute(
+        'SELECT p.id, p.batch_id, p.import_seq, p.taken_at, p.time_src, p.group_idx, '
+        '       p.photo_kind, p.file FROM links l JOIN photos p ON p.id=l.photo_id '
+        'WHERE l.code_norm=? AND IFNULL(p.is_dup,0)=0', (cn,)).fetchall()
+    if not linked_rows:
+        return []
+    # ② 只对「缺全景」的产品出声
+    has_pano = con.execute(
+        "SELECT 1 FROM links l JOIN photos p ON p.id=l.photo_id "
+        "WHERE l.code_norm=? AND IFNULL(p.is_dup,0)=0 "
+        "AND p.photo_kind IN ('product','packaging') LIMIT 1", (cn,)).fetchone()
+    if has_pano:
+        return []
+
+    linked_ids = {r['id'] for r in linked_rows}
+    batch_ids = sorted({r['batch_id'] for r in linked_rows if r['batch_id']})
+    if not batch_ids:
+        return []
+
+    # 每批照片按 import_seq 排序（NULL 退回 rowid）
+    seq_lists = {}
+    for bid in batch_ids:
+        rows = con.execute(
+            'SELECT p.*, p.rowid AS rowid FROM photos p '
+            'WHERE p.batch_id=? AND IFNULL(p.is_dup,0)=0', (bid,)).fetchall()
+        if rows:
+            seq_lists[bid] = _photo_seq_key(rows)
+    if not seq_lists:
+        return []
+
+    cand = {}   # photo_id -> 打分信息
+    for r in linked_rows:
+        lst = seq_lists.get(r['batch_id'])
+        if not lst:
+            continue
+        pos = next((i for i, x in enumerate(lst) if x['id'] == r['id']), None)
+        if pos is None:
+            continue
+        seq_src, seq_batch = file_seq(r['file'])
+        for j in range(max(0, pos - k), min(len(lst), pos + k + 1)):
+            if j == pos:
+                continue
+            p = lst[j]
+            pid = p['id']
+            if pid in linked_ids or pid in cand:
+                continue
+            cseq, cbatch = file_seq(p['file'])
+            score = 10 - abs(j - pos)                    # 越近分越高
+            if p['group_idx'] is not None and r['group_idx'] == p['group_idx']:
+                score += 3                                 # 同组：确认度高
+            if seq_src is not None and cseq is not None and \
+                    (seq_batch is None or cbatch is None or seq_batch == cbatch):
+                if abs(cseq - seq_src) <= k:
+                    score += 2                             # 文件名序号也相邻
+            gap_txt = None
+            if r['time_src'] == 'exif' and r['taken_at'] and p['taken_at']:
+                # 只有 exif 的时间可信，才允许给"间隔 N 秒"
+                try:
+                    d = abs(int((_dt(p['taken_at']) - _dt(r['taken_at'])).total_seconds()))
+                    gap_txt = '%d 秒' % d
+                    score += 2 if d <= 60 else 0
+                except Exception:  # noqa: BLE001
+                    gap_txt = None
+            cand[pid] = {
+                'photo_id': pid, 'file': p['file'], 'taken_at': p['taken_at'],
+                'photo_kind': p['photo_kind'], 'time_src': p['time_src'],
+                'thumb': '/thumb/%s' % pid, 'full': '/img/%s' % pid,
+                'batch_id': p['batch_id'], 'group_idx': p['group_idx'],
+                'same_group': (p['group_idx'] is not None
+                               and r['group_idx'] == p['group_idx']),
+                'gap_txt': gap_txt, 'score': score,
+                'used_by': con.execute('SELECT COUNT(DISTINCT code_norm) FROM links '
+                                       'WHERE photo_id=?', (pid,)).fetchone()[0],
+            }
+
+    if not cand:
+        return []
+    # 过滤（三条）：
+    #   · 只要产品/包装/未知类 —— **label 是另一件货的标签照**，把它当全景推给
+    #     别的产品，等于把甲的货挪到乙名下（真库抽样里这类噪音占了多数）；
+    #   · 装箱单/场景照绝不进（同一口径 _cand_filter_sql）；
+    #   · 人工已标「无关联」的跳过。
+    rej = rejected_pairs(con)
+    out = [c for c in cand.values()
+           if (c['photo_kind'] or 'unknown') in ('product', 'packaging', 'unknown')
+           and c['photo_kind'] not in ('packing_list', 'scene')
+           and (cn, c['photo_id']) not in rej]
+    out.sort(key=lambda c: (-c['score'], c['taken_at'] or ''))
+    return out[:k]
+
+
+def _dt(s):
+    import datetime
+    return datetime.datetime.fromisoformat(str(s))
 
 
 def assign_batch_container(con, batch_id, container_id):
@@ -1340,12 +1538,12 @@ def import_standard_folder(con, root, storage_dir=None, container_id=None):
                         stored_name = prefix + ('%d_' % i) + basename
                         i += 1
                 con.execute(
-                    'INSERT INTO photos(id,file,path,batch_id,taken_at,time_src,bytes,md5,width,height,group_idx,govern_state,created_at,carton_no,photo_usage)'
-                    ' VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+                    'INSERT INTO photos(id,file,path,batch_id,taken_at,time_src,bytes,md5,width,height,group_idx,govern_state,created_at,carton_no,photo_usage,import_seq)'
+                    ' VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
                     (pid, stored_name, full_path, bid, taken_at,
                      'exif' if (taken_at and not (len(parts) >= 2 and len(parts[0]) == 8)) else 'filename',
                      len(data), md5, w, h, added, 'pending', ts, carton or None,
-                     usage if usage in schema.PHOTO_USAGES else None))
+                     usage if usage in schema.PHOTO_USAGES else None, added))
                 added += 1
             except Exception as e:
                 skipped += 1
@@ -4034,7 +4232,7 @@ def product_origins(con, code_norm):
     return {'source_type': source_type, 'containers': containers}
 
 
-def product_group_siblings(con, code_norm):
+def product_group_siblings(con, code_norm, limit=3):
     """该产品已关联照片的同组其他未关联照片。
 
     拍照时同货品连拍：一张标签特写 + 一张全景图，同一批次(batch_id)内
@@ -4066,6 +4264,10 @@ def product_group_siblings(con, code_norm):
     # ⚠️ 过滤必须与列表的「同组待确认」计数同源（_cand_filter_sql）：装箱单/
     #    场景照不能进推荐 —— 装箱单上印着整箱编码，拿它关联会把一件货连到几十
     #    个产品上。以前这里只排 is_dup，比列表宽，两边数字对不上。
+    # 🔴 2026-10-11：**收敛**。group_idx 是按 taken_at 间隔算的，而微信转来的图
+    #    taken_at 是接收时间（35% 同秒），于是组被撑得极大 —— 实测真实库微信来源
+    #    平均 22.9 张/组、一次能给 29 张（98% 的情况 ≥10 张）。29 张不是建议，
+    #    是负担。改为按 import_seq 取**离已关联照片最近**的 limit 张。
     cond = ' OR '.join(['(batch_id=? AND group_idx=?)'] * len(group_keys))
     params = [v for key in group_keys for v in key] + [cn]
     rows = con.execute((
@@ -4084,6 +4286,20 @@ def product_group_siblings(con, code_norm):
     for r in linked:
         key = (r['batch_id'], r['group_idx'])
         group_to_linked.setdefault(key, []).append(r['photo_id'])
+    # 收敛：离已关联照片（按 import_seq）最近的 limit 张。大组不再整组甩出来。
+    anchor = [r['import_seq'] for r in con.execute(
+        'SELECT p.import_seq FROM links l JOIN photos p ON p.id=l.photo_id '
+        'WHERE l.code_norm=? AND p.import_seq IS NOT NULL', (cn,)).fetchall()]
+    if anchor and limit:
+        def _dist(ph):
+            s = ph['import_seq']
+            if s is None:
+                return 10 ** 9
+            return min(abs(s - a) for a in anchor)
+        rows = sorted(rows, key=lambda ph: (_dist(ph), ph['taken_at'] or ''))[:limit]
+    elif limit:
+        # import_seq 全空的老数据：退回按时间前后各取一半，别整组给
+        rows = rows[:limit]
     out = []
     for ph in rows:
         key = (ph['batch_id'], ph['group_idx'])

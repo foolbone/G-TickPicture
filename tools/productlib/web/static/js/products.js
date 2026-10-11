@@ -219,7 +219,8 @@ async function openProduct(code){
   const stdSet = new Set(d.standard_photo_ids||[]);
   // 标题区给足信息：编码 + 品名/规格 + 各类计数，一眼判断这个产品的素材齐不齐
   const _f = prod || {};
-  const _cands = (cand.items||[]).length + (cand.group_siblings||[]).length;
+  const _cands = (cand.items||[]).length + (cand.group_siblings||[]).length
+                + (cand.panoramas||[]).length;
   $('#pTitle').innerHTML = '<span class="code">'+esc(code)+'</span>'+
     (_f.name? ' <span class="muted">'+esc(_f.name)+'</span>' : '')+
     (_f.spec? ' <span class="faint">'+esc(_f.spec)+'</span>' : '')+
@@ -379,6 +380,43 @@ async function openProduct(code){
             '</div>'+
             '<button class="btn sm ghost" data-cand-link="'+c.photo_id+'" data-code="'+esc(code)+'">单张关联</button>'+
             '<button class="btn sm ghost" data-rej="'+c.photo_id+'" data-code="'+esc(code)+'" title="标记为无关联：之后不在可能关联的图片里显示，可撤销">无关联</button>'+
+          '</div>';
+        }).join('')+'</div></div></div>';
+    }
+
+    // ④-2 可能的全景图（2026-10-11）：由已关联的**标签近景**推出来的邻近照片。
+    //    产品本体照/包装照上没有编码，系统认不出来，只能"建议 + 人工确认"。
+    //    ⚠️ 展示按时间可信度自适应：只有相机原图(exif)才写「间隔 N 秒」——
+    //       微信转来的图 taken_at 是**接收**时间（实测 35% 同秒、与拍摄差 2.7 天），
+    //       写秒数就是给假数字，一律改成"同组 / 紧邻"这种序列关系。
+    const panos = (cand.panoramas||[]);
+    if(panos.length){
+      html += '<div class="bgroup confirm-col" style="border-color:#0F766E">'+
+        '<div class="bgh" style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">'+
+        '<span class="tag" style="background:#ccfbf1;color:#0f766e">可能的全景图</span>'+
+        '<span class="faint">· '+panos.length+' 张待确认 · 这张产品本体照可能还没拍全</span>'+
+        '</div>'+
+        '<div class="confirm-body">'+
+        '<div class="faint" style="font-size:12px;margin:4px 0 6px">'+
+          '系统只能按拍照顺序猜，<b>请对着图确认</b>是这一件货的全景 —— 认错了点「无关联」。</div>'+
+        '<div class="cand-list">'+panos.map(s=>{
+          const relTag = s.same_group
+            ? '<span class="tag ok">同组连拍</span>'
+            : (s.gap_txt ? '<span class="tag">间隔 '+esc(s.gap_txt)+'</span>'
+                         : '<span class="tag">紧邻拍摄</span>');
+          const usedTag = (s.used_by || 0) > 0
+            ? '<span class="tag warn" title="这张全景可能装着不止一件货（整托盘常常如此）">已用于 '+s.used_by+' 个产品</span>' : '';
+          return '<div class="cand-item">'+
+            '<img loading="lazy" src="'+s.thumb+'" data-full="'+s.photo_id+'" class="cand-thumb">'+
+            '<div class="cand-info">'+
+              '<div class="cand-row">'+relTag+
+              '<span class="faint">'+(s.photo_kind? kindName(s.photo_kind):'未分类')+'</span>'+
+              usedTag+'</div>'+
+              '<div class="faint" style="margin-top:3px">'+esc(s.file)+
+                (s.gap_txt ? '' : ' · 顺序在近景旁边')+'</div>'+
+            '</div>'+
+            '<button class="btn sm ghost" data-cand-link="'+s.photo_id+'" data-code="'+esc(code)+'">单张关联</button>'+
+            '<button class="btn sm ghost" data-rej="'+s.photo_id+'" data-code="'+esc(code)+'" title="标记为无关联：之后不再推荐，可撤销">无关联</button>'+
           '</div>';
         }).join('')+'</div></div></div>';
     }

@@ -259,10 +259,15 @@ def api_product_photos(code: str):
 def api_product_candidates(code: str):
     """该产品编码的候选未关联照片。
 
-    包含两类推荐：
+    包含三类推荐：
     - items：读码匹配到的候选照片（「可能关联的图片」）
     - group_siblings：已关联照片的同组其他照片（标签特写+全景图连拍，
-      强语义推荐，优先展示）
+      强语义推荐，优先展示）。🔴 2026-10-11 已**收敛**：按 import_seq 取最近 3 张
+      （原先整组给，微信来源实测一次 29 张）。
+    - panoramas：**可能的全景图** —— 由已关联的标签近景推出来的邻近照片
+      （产品本体照/包装照，照片上没编码所以系统认不出来，只能"建议 + 人工确认"）。
+      只在该产品**缺**产品/包装类照片时给，顺序走 import_seq 而不是 taken_at
+      （微信转来的图没有 EXIF，时间是接收时间）。
     - rejected：被人工标记「无关联」的（默认不返回，前端按需单查）
     """
     c = con()
@@ -274,8 +279,10 @@ def api_product_candidates(code: str):
         cn = p['code_norm']
         items = store.product_candidates(c, cn)
         siblings = store.product_group_siblings(c, cn)
+        panos = store.product_panorama_candidates(c, cn)
         return {'items': items, 'total': len(items),
-                'group_siblings': siblings, 'sibling_total': len(siblings)}
+                'group_siblings': siblings, 'sibling_total': len(siblings),
+                'panoramas': panos, 'panorama_total': len(panos)}
     finally:
         c.close()
 

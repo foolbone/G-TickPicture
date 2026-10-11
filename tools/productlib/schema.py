@@ -333,6 +333,11 @@ CREATE TABLE IF NOT EXISTS photos (
     photo_usage   TEXT,
     -- 箱号：标准采集格式 {柜号}/预检/{箱号}/照片.jpg 中自动提取的箱号
     carton_no     TEXT,
+    -- 一次导入内的顺序号（2026-10-11）：同一 batch 内从 0 开始。
+    -- 微信转来的图没有 EXIF、taken_at 是接收时间（35% 同秒），靠时间排序
+    -- 等于靠运气；文件名里的序号（微信图片_..._<序号>_<批> / IMG_日期_时间 /
+    -- 相册末段）才是稳定的发送/拍摄顺序。见 store.product_panorama_candidates。
+    import_seq    INTEGER,
     -- 监装照片的语义细分（2026-10-05 v3，装柜报告需要）。
     -- 只有 photo_usage='监装' 时有意义；NULL = 未细分（报告里按 other 处理）。
     -- 柜况 4 图 = tag 的 4 个取值（empty/container_side/container_seal/container_lock）
