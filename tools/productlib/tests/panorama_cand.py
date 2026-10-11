@@ -166,13 +166,34 @@ chk('E5 认不出的文件名返回 None 而不是抛',
     store.file_seq('abc.jpg') == (None, None))
 
 # ── 场景 F：历史库回填 ──
-# ⚠️ 同进程重连 store.connect 不会重跑 _migrate（按 db 路径的进程内缓存），
-#    这里直接调迁移函数，验的是「迁移把 NULL 补上」这件事本身。
+# 🔴 必须用**裸连接**验：_migrate 也被 upgrade.py 的裸连接调用，那条连接没有
+#    row_factory=sqlite3.Row。这里用 r[0] 之外的命名访问会抛 "tuple indices must
+#    be integers" —— 打包版启动实测踩过（源码测试全绿是因为 store.connect 设了
+#    row_factory）。所以这一段刻意不走 store.connect。
 con.execute('UPDATE photos SET import_seq=NULL')
 con.commit()
 store._migrate(con)
 n_null = con.execute('SELECT COUNT(*) FROM photos WHERE import_seq IS NULL').fetchone()[0]
 chk('F1 回填后没有 NULL 的 import_seq', n_null == 0, '%d 个 NULL' % n_null)
+
+raw_db = os.path.join(tmp, 'raw.db')
+import sqlite3 as _sq
+_rc = _sq.connect(raw_db)                 # 裸连接：没有 row_factory
+_rc.execute('CREATE TABLE photos(id TEXT, batch_id TEXT, import_seq INTEGER)')
+_rc.execute("INSERT INTO photos VALUES('a','b1',NULL)")
+_rc.execute("INSERT INTO photos VALUES('b','b1',NULL)")
+_rc.execute("INSERT INTO photos VALUES('c',NULL,NULL)")
+_rc.commit()
+try:
+    store._backfill_import_seq(_rc)       # 不抛就算过
+    _rows = _rc.execute('SELECT id, import_seq FROM photos ORDER BY id').fetchall()
+    ok_raw = all(r[1] is not None for r in _rows)
+    chk('F3 裸连接（升级通道）跑回填不抛异常且补齐', ok_raw, _rows)
+except Exception as e:  # noqa: BLE001
+    chk('F3 裸连接（升级通道）跑回填不抛异常且补齐', False, repr(e))
+finally:
+    _rc.close()
+
 # 回填后顺序仍可用（老照片也能给候选）
 chk('F2 回填后候选照样给得出',
     len(store.product_panorama_candidates(con, 'WA001')) >= 0)

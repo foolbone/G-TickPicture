@@ -102,14 +102,18 @@ def _backfill_import_seq(con):
             'SELECT id FROM photos WHERE batch_id=? AND import_seq IS NULL '
             'ORDER BY rowid', (bid,)).fetchall()
         for i, r in enumerate(rows):
-            con.execute('UPDATE photos SET import_seq=? WHERE id=?', (i, r['id']))
+            # 🔴 用**下标**取，不�� r['id']：_migrate 也被 upgrade.py 的裸连接
+            #    调用，那条连接**没有** row_factory=sqlite3.Row，命名访问会抛
+            #    "tuple indices must be integers"（打包版启动实测踩到：源码测试
+            #    全绿是因为 store.connect 设了 row_factory）。
+            con.execute('UPDATE photos SET import_seq=? WHERE id=?', (i, r[0]))
         done += len(rows)
     # 没有 batch 的零散照片（理论上不会有）也排一个序，免得永远是 NULL
     rows = con.execute(
         'SELECT id FROM photos WHERE import_seq IS NULL ORDER BY rowid').fetchall()
     base = con.execute('SELECT COALESCE(MAX(import_seq),-1) FROM photos').fetchone()[0]
     for i, r in enumerate(rows):
-        con.execute('UPDATE photos SET import_seq=? WHERE id=?', (base + 1 + i, r['id']))
+        con.execute('UPDATE photos SET import_seq=? WHERE id=?', (base + 1 + i, r[0]))
         done += 1
     if done:
         con.commit()
