@@ -89,6 +89,15 @@ def thumb_dir():
     return os.path.join(data_dir(), 'thumbs')
 
 
+def view_dir():
+    """详情页/抽屉用的「预览图」缓存目录（长边受限的缩放版，非原图）。
+
+    为什么要有它：抽屉主区原本直接取原图（/img/<id>），真实库单张 3.8~21MB，
+    冷加载实测 4.5s —— 左右切换一张卡一次。预览图约 200~400KB，差一个数量级。
+    """
+    return os.path.join(data_dir(), 'view')
+
+
 def standard_dir():
     """标准图资产目录（标准产品库上传/裁剪的图）。"""
     return os.path.join(data_dir(), 'standard')
@@ -109,7 +118,8 @@ def db_path():
 
 def ensure_dirs():
     """建好所有可写目录。**幂等**（makedirs exist_ok）。"""
-    for d in (data_dir(), upload_dir(), thumb_dir(), standard_dir(), reports_dir()):
+    for d in (data_dir(), upload_dir(), thumb_dir(), view_dir(),
+              standard_dir(), reports_dir()):
         os.makedirs(d, exist_ok=True)
     return data_dir()
 

@@ -15,7 +15,7 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 
 # deps 放最前：它负责 sys.path 引导
 from tools.productlib.deps import (  # noqa: F401
-    DATA_DIR, ROOT, THUMB_DIR, UPLOAD_DIR, WEB_DIR,
+    DATA_DIR, ROOT, THUMB_DIR, UPLOAD_DIR, VIEW_DIR, WEB_DIR,
     _GOVERN, _LOCK, _photo_out, _run_govern, con,
 )
 from tools.productlib import pipeline, schema, store, vision
@@ -459,6 +459,8 @@ def api_set_batch_usage(bid: str, payload: dict):
 
 # 缩略图可被浏览器长期缓存：30 天（理由与失效场景见 thumb() 的注释）
 _THUMB_HEADERS = {'Cache-Control': 'public, max-age=2592000'}
+# 预览图同理：key 是 (photo id, 长边)，内容由原图唯一确定
+_VIEW_HEADERS = {'Cache-Control': 'public, max-age=2592000'}
 
 
 @router.get('/thumb/{pid}')
@@ -500,7 +502,14 @@ def thumb(pid: str):
 
 
 @router.get('/img/{pid}')
-def img(pid: str):
+def img(pid: str, w: int = 0):
+    """原图。带 ?w=<长边> 时返回**预览图**（缩放版，落盘缓存，快一个数量级）。
+
+    🔴 为什么必须有 ?w：抽屉/详情页左右切换时原本直接取原图，真实库单张
+    3.8~21MB，冷加载实测 4.47s（同一张的 /thumb 只要 0.02s）——
+    「点下一张卡一下」就是这么来的。预览图长边 1600、约 200~400KB。
+    看细节（点击放大）仍走不带 w 的原图，两者分工不同，不能合并。
+    """
     c = con()
     try:
         r = c.execute('SELECT path FROM photos WHERE id=?', (pid,)).fetchone()
@@ -508,7 +517,31 @@ def img(pid: str):
         c.close()
     if not r or not os.path.exists(r['path']):
         raise HTTPException(404, '文件不在磁盘上')
-    return FileResponse(r['path'], media_type='image/jpeg')
+    if w and w > 0:
+        return _scaled(r['path'], pid, min(int(w), 4000))
+    # 原图同样可长期缓存：照片是取证原件、导入后 id 即固定、内容不会变
+    return FileResponse(r['path'], media_type='image/jpeg',
+                        headers={'Cache-Control': 'public, max-age=2592000'})
+
+
+def _scaled(src_path, pid, long_edge):
+    """生成（或复用）一张长边受限的预览图。与 thumb() 同思路：落盘缓存是主力。"""
+    vdir = VIEW_DIR
+    os.makedirs(vdir, exist_ok=True)
+    vp = os.path.join(vdir, '%s_%d.jpg' % (pid, long_edge))
+    if os.path.exists(vp):
+        return FileResponse(vp, media_type='image/jpeg', headers=_VIEW_HEADERS)
+    try:
+        from PIL import Image
+        im = Image.open(src_path)
+        im.draft('RGB', (long_edge, long_edge))
+        im.thumbnail((long_edge, long_edge))
+        if im.mode != 'RGB':
+            im = im.convert('RGB')
+        im.save(vp, 'JPEG', quality=82, optimize=True)
+    except Exception as e:  # noqa: BLE001
+        raise HTTPException(500, '预览图生成失败：%s' % e)
+    return FileResponse(vp, media_type='image/jpeg', headers=_VIEW_HEADERS)
 
 # ═══════════════════════════════════════════════════════════════════
 # 目录浏览（供前端"选择目录"弹窗使用）

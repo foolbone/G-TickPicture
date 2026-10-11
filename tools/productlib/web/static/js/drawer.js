@@ -25,7 +25,18 @@ function openViewer(src, cap, takenAt){
   _viewerPid = '';
   const m = String(src||'').match(/\/img\/([^/?]+)/);
   if(m) _viewerPid = m[1];
-  $('#maskImg').src = src;
+  const el = $('#maskImg');
+  el.src = src;
+  // 看大图要的是细节（原图），但原图 4MB 冷加载要好几秒 ——
+  // 先用已缓存的预览图顶上，原图到位再换，别让人对着空白等。
+  if(_viewerPid){
+    el.src = '/img/' + _viewerPid + '?w=1600';
+    const big = new Image();
+    big.onload = ()=>{
+      if(_viewerPid === m[1] && $('#mask').classList.contains('on')) el.src = src;
+    };
+    big.src = src;
+  }
   $('#maskCap').textContent = takenAt
     ? ((cap? cap+' · ':'')+fmtTaken(takenAt, {full:true}))
     : (cap || '');
@@ -36,6 +47,23 @@ function openViewer(src, cap, takenAt){
   if(btn) btn.style.display = _viewerPid ? '' : 'none';
 }
 
+/* 抽屉大图渐进加载：先缩略图占位，再换预览图。
+   ⚠️ 换之前必须核对 data-pid —— 连点「下一张」时会同时有几个请求在飞，
+   不核对就会用上一张的图盖住当前这张（看着像"图跳错了"）。 */
+function _dwImgProgressive(p){
+  const img = $('#dwImg');
+  if(!img) return;
+  const view = p.view || p.full;
+  if(!p.thumb || view === p.thumb) return;
+  img.src = p.thumb;
+  const pre = new Image();
+  pre.onload = ()=>{
+    const cur = $('#dwImg');
+    if(cur && cur.dataset.pid === String(p.id)) cur.src = view;
+  };
+  pre.src = view;
+}
+
 async function openDrawer(pid){
   let p = _drawerCache.get(pid);
   if(!p){
@@ -44,11 +72,19 @@ async function openDrawer(pid){
     _drawerCache.set(pid, p);
   }
   _drawerIdx = _drawerList.indexOf(pid);
-  // 预取相邻两张：切换时几乎无感
+  // 预取相邻两张：详情 JSON + **图片本身**都要预取，否则切过去还是现下大图。
+  // 图片用 Image() 预热浏览器缓存，真正切换时命中缓存 = 秒开。
   [-1, 1].forEach(d=>{
     const nid = _drawerList[_drawerIdx + d];
-    if(nid && !_drawerCache.has(nid)){
-      api('/api/photos/'+nid).then(x=>_drawerCache.set(nid, x)).catch(()=>{});
+    if(!nid) return;
+    if(!_drawerCache.has(nid)){
+      api('/api/photos/'+nid).then(x=>{
+        _drawerCache.set(nid, x);
+        const im = new Image(); im.src = x.view || x.full;    // 预热
+      }).catch(()=>{});
+    } else {
+      const c = _drawerCache.get(nid);
+      const im = new Image(); im.src = c.view || c.full;
     }
   });
   const has = _drawerList.length > 1;
@@ -73,7 +109,11 @@ async function openDrawer(pid){
   //   ③ 末区：识别细节（OCR / 描述 / 同组），默认可折叠
   let html = '';
   html += '<div class="dw-main">';
-  html += '<div class="dw-imgwrap"><img id="dwImg" src="'+p.full+'" data-full="'+p.full+'">'+
+  // 🔴 显示用 view（长边受限的预览图），**不是**原图：原图 3.8~21MB，
+  //    切换上一张/下一张时每次重下整张，实测冷加载 4.47s —— 卡就是这么来的。
+  //    data-full 留着原图，点它才是「看细节」。
+  html += '<div class="dw-imgwrap"><img id="dwImg" data-pid="'+esc(p.id)+'" src="'+
+          esc(p.view||p.thumb||p.full)+'" data-full="'+esc(p.full)+'">'+
           '<div class="dw-zoomhint" title="点击看大图">点击看大图</div></div>';
 
   // 来源信息放在大图正下方 —— 柜号批次是「这张照片从哪来」的第一答案
@@ -281,6 +321,10 @@ async function openDrawer(pid){
   $('#dwFile').textContent = p.file;
   $('#dwBody').innerHTML = html;
   $('#drawer').classList.add('on');
+
+  // 大图「先模糊后清晰」：缩略图（~20KB，几乎必定已缓存）先顶上，
+  // 预览图到位再换。慢盘/大图上这一下是「立刻有画面」和「白等几秒」的区别。
+  _dwImgProgressive(p);
 
   // 用途分类：切换即保存
   const usageSel = $('#dwUsage');

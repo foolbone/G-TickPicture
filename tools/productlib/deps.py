@@ -26,11 +26,12 @@ ROOT = paths.app_root()
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
-from tools.productlib import pipeline, store  # noqa: E402
+from tools.productlib import pipeline, schema, store  # noqa: E402
 
 DATA_DIR = paths.data_dir()
 UPLOAD_DIR = paths.upload_dir()
 THUMB_DIR = paths.thumb_dir()
+VIEW_DIR = paths.view_dir()
 STANDARD_DIR = paths.standard_dir()
 REPORT_DIR = paths.reports_dir()
 WEB_DIR = paths.web_dir()
@@ -84,9 +85,15 @@ def _run_govern(limit, use_vision, use_ocr, reset=False, batch_id=None,
 # ═══════════════════════════════════════════════════════════════════
 
 def _photo_out(c, r):
-    """统一照片输出结构。加 thumb/full 的 URL，前端不必自己拼。"""
+    """统一照片输出结构。加 thumb/view/full 的 URL，前端不必自己拼。
+
+    [view] 长边受限的预览图 —— 抽屉/详情**显示**用这个，不要直接上原图：
+    真实库单张 3.8~21MB，原图冷加载实测 4.47s，左右切换会一张卡一次。
+    [full] 原图 —— 只在「点击看细节」时用。
+    """
     d = dict(r)
     d['thumb'] = '/thumb/%s' % r['id']
+    d['view'] = '/img/%s?w=%d' % (r['id'], schema.VIEW_LONG_EDGE)
     d['full'] = '/img/%s' % r['id']
     d['size_mb'] = round((r['bytes'] or 0) / 1048576, 2)
     return d

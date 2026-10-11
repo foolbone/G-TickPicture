@@ -72,6 +72,9 @@ ADDED = {
     ('POST', '/api/containers/{cid}/reassign'): '柜详情（未分柜批次改挂）',
     ('GET', '/api/containers/{cid}/checklist'): '柜详情（核对清单表）',
     ('GET', '/api/containers/{cid}/progress'): '作业向导 web/static/js/wizard.js（五步就绪度）',
+    # 建柜表单默认值：记住上次输入的客户/Inspector/Location（10-09 加端点时漏登记）
+    ('GET', '/api/containers/form-defaults'):
+        'containers.js 建柜弹窗（预填上次输入 + 历史值下拉）',
     ('POST', '/api/checklist/rows/check'): '柜详情（人工核对 Loading Qty / 结论）',
     ('POST', '/api/photos/supervision-tag'): '照片页监装筛选（批量打标签）',
     ('GET', '/api/photos/supervision-tags'): '照片页监装筛选（标签字典与计数）',
