@@ -294,6 +294,88 @@ if len(d['checks']) >= 2:
 else:
     chk('R35 picks 多图', False, 'fixture 不足两张核对照')
 
+# ══════════════════════════════════════════════════════════════════
+# picks 新格式：监装照人工指定（2026-10-11 老板「④选图没看到监装照」）
+#   {'trucks': [pid...]}   ⑦ 只出指定的，顺序跟点选一致；[] = 明确留空
+#   {'conds': {tag: pid}}  ④ 每类指定；tag 不符/不属于本柜 → 拒绝（保自动）
+#   不带 trucks 键 = 没表态 → 自动（旧行为）。'codes' 键与旧平铺格式并存。
+# ══════════════════════════════════════════════════════════════════
+_s0, _s4, _s5 = sup[0], sup[4], sup[5]     # empty_container / other / truck_head
+d_t = store.loading_report_data(con, c1['id'], picks={'trucks': [_s5]})
+chk('SP1 trucks 指定一张：⑦ 只出这张',
+    d_t['summary']['truck_photos'] == 1 and d_t['trucks'][0]['photo_id'] == _s5,
+    d_t['summary']['truck_photos'])
+d_t2 = store.loading_report_data(con, c1['id'], picks={'trucks': [_s4, _s5]})
+chk('SP2 trucks 顺序跟人工点选一致（other 在前、truck_head 在后）',
+    [t['photo_id'] for t in d_t2['trucks']] == [_s4, _s5],
+    [t['photo_id'] for t in d_t2['trucks']])
+d_t3 = store.loading_report_data(con, c1['id'], picks={'trucks': []})
+chk('SP3 trucks=[]：明确留空（⑦ 为 0，与「没表态」是两个决定）',
+    d_t3['summary']['truck_photos'] == 0, d_t3['summary']['truck_photos'])
+d_t4 = store.loading_report_data(con, c1['id'], picks={'trucks': ['999999', pre[0]]})
+chk('SP4 trucks 混入不存在/非监装 id：静默丢弃不炸',
+    d_t4['summary']['truck_photos'] == 0, d_t4['summary']['truck_photos'])
+chk('SP5 不带 trucks 键 = 没表态 → 自动（仍 2 张）',
+    store.loading_report_data(con, c1['id'])['summary']['truck_photos'] == 2)
+
+
+def _photo_path(pid):
+    return con.execute('SELECT path FROM photos WHERE id=?',
+                       (pid,)).fetchone()['path']
+
+
+# ④ 柜况指定：给 S4 也标成 empty_container → 该 tag 有两张候选，auto=最新一张
+store.set_supervision_tag(con, [_s4], 'empty_container')
+con.commit()
+_ec = [r['id'] for r in con.execute(
+    'SELECT p.id FROM photos p JOIN batches b ON b.id=p.batch_id'
+    ' WHERE b.container_id=? AND p.is_dup=0'
+    " AND IFNULL(p.supervision_tag,'other')='empty_container'"
+    ' ORDER BY p.taken_at DESC, p.created_at DESC', (c1['id'],))]
+chk('SP6 empty_container 现在有两张候选', len(_ec) == 2, _ec)
+d_c = store.loading_report_data(con, c1['id'])
+chk('SP7 自动 = 每类最新一张（④ 不动就用它）',
+    d_c['conditions']['empty_container'] == _photo_path(_ec[0]),
+    '%s vs %s' % (os.path.basename(str(d_c['conditions']['empty_container'])),
+                  os.path.basename(_photo_path(_ec[0]))))
+d_c2 = store.loading_report_data(
+    con, c1['id'], picks={'conds': {'empty_container': str(_ec[1])}})
+chk('SP8 conds 指定另一张：④ 换成人工选的那张',
+    d_c2['conditions']['empty_container'] == _photo_path(_ec[1]),
+    os.path.basename(str(d_c2['conditions']['empty_container'])))
+d_c3 = store.loading_report_data(
+    con, c1['id'], picks={'conds': {'empty_container': str(_s5)}})
+chk('SP9 conds 塞 truck_head 的照片进 empty_container 槽：拒绝（tag 不符）',
+    d_c3['conditions']['empty_container'] == _photo_path(_ec[0]),
+    '槽位图注会印进报告，tag 不符绝不静默换图')
+d_c4 = store.loading_report_data(
+    con, c1['id'], picks={'codes': {_c0['code']: _c0['photo_id']},
+                          'conds': {'empty_container': str(_ec[1])}})
+chk('SP10 codes + conds 同传：⑥ 照常覆盖、④ 也生效',
+    any(c['code'] == _c0['code'] and c['photo_id'] == _c0['photo_id']
+        for c in d_c4['checks'])
+    and d_c4['conditions']['empty_container'] == _photo_path(_ec[1]))
+
+# supervision_photos_of：④选图「监装照片」区块的数据源（分组口径后端下发）
+sp = store.supervision_photos_of(con, c1['id'])
+chk('SP11 分组 = 柜况4类 + 卡车3类', len(sp['groups']) == 7,
+    [g['tag'] for g in sp['groups']])
+chk('SP12 kind 归属：柜况组 cond、卡车组 truck',
+    all((g['kind'] == 'cond') == (g['tag'] in schema.CONTAINER_CONDITION_TAGS)
+        for g in sp['groups']))
+chk('SP13 只收本柜监装照（预检 2 张不混入；S4 改标后 total=6）',
+    sp['total'] == 6, sp['total'])
+chk('SP14 组内最新在前（每组第一张 = 自动默认）',
+    all([i['photo_id'] for i in g['items']] ==
+        [i['photo_id'] for i in sorted(g['items'], key=lambda x: x['taken_at'],
+                                       reverse=True)]
+        for g in sp['groups'] if len(g['items']) > 1))
+try:
+    store.supervision_photos_of(con, 'NO-SUCH-CID')
+    chk('SP15 柜不存在 → ContainerError', False, '没抛')
+except store.ContainerError:
+    chk('SP15 柜不存在 → ContainerError', True)
+
 # 同编码多箱：给该编码再补一行、箱号不同 → 图注必须把两个箱都列出来
 _c0 = d['checks'][0]
 con.execute(

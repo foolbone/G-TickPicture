@@ -11,8 +11,11 @@ import urllib.request
 import websockets
 
 EDGE = r'C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe'
-URL = 'http://127.0.0.1:8765/'
-PORT = 9337
+# ⚠️ 验**新代码**别打 8765（铁律 20）：8765 常驻的是旧进程 —— 路由在启动时
+#    加载，新端点 404。PL_PORT 指到干净端口（配套 PL_HOME 起隔离实例）。
+PORT = int(os.environ.get('PL_PORT', '8765'))      # 产品库服务端口
+CDP_PORT = int(os.environ.get('PL_CDP', '9337'))   # Edge 调试端口
+URL = os.environ.get('PL_URL', '') or ('http://127.0.0.1:%d/' % PORT)
 TMP = os.path.join(tempfile.gettempdir(), 'pl_cdp4')
 # 真源 = web/static/js/main.js 实际 import 的那批（web_contract.py 的「模块闭包」同一份）。
 # 旧清单里还挂着 review / merge —— 那两个已在 v5/v6 改造中失联（没有页面、没有 loader），
@@ -33,15 +36,20 @@ def chk(name, cond, info=''):
 shutil.rmtree(TMP, ignore_errors=True)
 os.makedirs(TMP, exist_ok=True)
 proc = subprocess.Popen([EDGE, '--headless=new', '--disable-gpu', '--no-sandbox',
-                         '--remote-debugging-port=%d' % PORT, '--user-data-dir=' + TMP,
+                         # 🔴 本机 shell 有 http_proxy（127.0.0.1:4562）时，Edge 会把
+                         #    localhost 也丢给代理 → chrome-error 白屏 → 全部假红。
+                         #    调试的是本机服务，一律直连。
+                         '--no-proxy-server',
+                         '--remote-debugging-port=%d' % CDP_PORT, '--user-data-dir=' + TMP,
                          '--window-size=1440,1400', URL],
                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
 def http_json(path, retries=40):
+    """只打 CDP 调试端口（/json/version、/json/list）。"""
     for _ in range(retries):
         try:
-            with urllib.request.urlopen('http://127.0.0.1:%d%s' % (PORT, path), timeout=3) as r:
+            with urllib.request.urlopen('http://127.0.0.1:%d%s' % (CDP_PORT, path), timeout=3) as r:
                 return json.loads(r.read().decode('utf-8'))
         except Exception:
             time.sleep(0.5)
@@ -52,7 +60,12 @@ async def main():
     if not http_json('/json/version'):
         print('[FAIL] 调试端口未就绪')
         return False
-    page = next((t for t in http_json('/json/list') if t.get('type') == 'page'), None)
+    pages = [t for t in (http_json('/json/list') or []) if t.get('type') == 'page']
+    # 🔴 别闭眼拿第一个 page：Edge 带 extension 时会先挂一个
+    #    edge://sync-confirmation-dialog 页 —— 对着它 evaluate 全是 null，
+    #    整个检查就「全红但其实代码没毛病」。必须挑**应用 URL** 的那个页。
+    page = next((t for t in pages if t.get('url', '').startswith(URL)), None) \
+        or (pages[0] if pages else None)
     if not page:
         print('[FAIL] 找不到 page')
         return False
@@ -159,7 +172,7 @@ async def main():
             n404 = len([e for e in events
                         if e.get('method') == 'Network.responseReceived'
                         and e['params']['response']['status'] >= 400
-                        and e['params']['response']['url'].startswith('http://127.0.0.1:8765/api')])
+                        and e['params']['response']['url'].startswith(URL + 'api')])
             chk('  ├ 无 API 报错', n404 == 0, n404)
 
         # ══ C. 既有功能 ══

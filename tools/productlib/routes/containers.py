@@ -102,6 +102,22 @@ def api_container_checklist(cid: str, batch: str = ''):
         c.close()
 
 
+@router.get('/api/containers/{cid}/supervision-photos')
+def api_container_supervision_photos(cid: str):
+    """④选图的「监装照片」候选：本柜监装照按 tag 分组（柜况④/卡车⑦）。
+
+    柜详情接口里的 condition_photos 只有「每 tag 自动取的最新一张」，
+    老板要在选图步骤**看见并换掉**它们 —— 这里给全量候选。
+    """
+    c = con()
+    try:
+        return store.supervision_photos_of(c, cid)
+    except store.ContainerError as e:
+        _err(e)
+    finally:
+        c.close()
+
+
 @router.get('/api/containers/{cid}')
 def api_container_detail(cid: str):
     """柜详情聚合面板：元数据 + 批次 + 行数 + 照片统计 + 柜况候选图。

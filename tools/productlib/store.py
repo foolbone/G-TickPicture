@@ -729,6 +729,34 @@ def container_detail(con, cid):
     return d
 
 
+def supervision_photos_of(con, cid):
+    """④选图的「监装照片」候选：本柜 photo_usage='监装' 的全部照片按 tag 分组。
+
+    报告里监装照分两个去处（schema.SUPERVISION_TAGS 的分工）：
+      kind='cond'  柜况 4 槽位（报告④）—— 每类**一张**代表图，默认取最新
+      kind='truck' 卡车 3 类（报告⑦）—— 全部进报告，人工可增删
+    组内最新在前（taken_at DESC），第一张即「自动」默认 —— 前端不用再猜。
+    不筛选 supervision_tag IS NULL：NULL 按归 'other'（报告口径一致，
+    见 loading_report_data 的 IFNULL(...,'other')）。
+    """
+    _container_row(con, cid)      # 柜不存在 → ContainerError（与其他端点一致）
+    rows = con.execute(
+        'SELECT p.id, p.taken_at, IFNULL(p.supervision_tag,\'other\') AS tag'
+        ' FROM photos p JOIN batches b ON b.id=p.batch_id'
+        " WHERE b.container_id=? AND p.photo_usage='监装' AND p.is_dup=0"
+        ' ORDER BY p.taken_at DESC, p.id DESC', (cid,)).fetchall()
+    groups = []
+    for tag in schema.CONTAINER_CONDITION_TAGS + schema.TRUCK_PICTURE_TAGS:
+        groups.append({
+            'tag': tag,
+            'label': schema.SUPERVISION_TAGS.get(tag, tag),
+            'kind': 'cond' if tag in schema.CONTAINER_CONDITION_TAGS else 'truck',
+            'items': [{'photo_id': r['id'], 'taken_at': r['taken_at']}
+                      for r in rows if r['tag'] == tag],
+        })
+    return {'groups': groups, 'total': len(rows)}
+
+
 def container_picks_stats(con, cid):
     """④选图的柜级统计：编码维度 + 照片维度，一次算完。
 
@@ -4344,7 +4372,9 @@ def loading_report_data(con, container_id, reverse_checks=True, picks=None):
       images    后端内部用的 {photo_id: 绝对路径}（含标准图替换）
 
     [reverse_checks] ⑥ 是否倒序（样例是从清单尾部往回排；老板可能要求正序）
-    [picks]          {code_norm: photo_id} 人工指定每个编码用哪张当核对照
+    [picks]          人工指定用图。旧格式 {code_norm: photo_id}（⑥核对照）；
+                     新格式 {'codes': {...}, 'trucks': [photo_id,...]（⑦，None=自动）,
+                             'conds': {tag: photo_id}（④柜况每类指定）}
     """
     d = container_detail(con, container_id)
     cno = d['container_no']
@@ -4371,7 +4401,23 @@ def loading_report_data(con, container_id, reverse_checks=True, picks=None):
 
     # ── 区块⑥：已关联到本柜清单编码的预检照片 ─────────────────
     codes = {r['code_norm'] for r in rows if r['code_norm']}
+    # picks 两种格式（2026-10-11 扩展）：
+    #   旧 {code_norm: photo_id|list}          —— 只有⑥核对照
+    #   新 {'codes': {...}, 'trucks': [...],   —— ⑥ + 监装照（⑦指定哪些 /
+    #       'conds': {tag: photo_id}}             ④柜况每类指定哪张）
+    # trucks=None = 人工没表态（自动：TRUCK_PICTURE_TAGS 全进）；
+    # trucks=[] = 明确一张都不要（⑦ 整节省略）。这两种必须区分，
+    # 「没选」和「选了又全取消」是两个决定。
     picks = picks or {}
+    if isinstance(picks, dict) and ('codes' in picks or 'trucks' in picks
+                                    or 'conds' in picks):
+        code_picks = picks.get('codes') or {}
+        truck_ids = picks.get('trucks')
+        cond_picks = picks.get('conds') or {}
+    else:
+        code_picks = picks
+        truck_ids = None
+        cond_picks = {}
     # 一个编码的清单行：品名取第一条；**箱号收全**（10-06：同一编码可能分装在
     # 多个箱里，图注要把它们都列出来，而不是只报第一个箱）
     head = {}
@@ -4405,7 +4451,7 @@ def loading_report_data(con, container_id, reverse_checks=True, picks=None):
         # [picks] **叠加覆盖**且支持多张（10-05 只覆盖一张；10-06 老板要求一个
         # 编码可多图）：值可以是 photo_id 或 [photo_id, ...]。
         merged = {cn: list(v) for cn, v in auto.items()}
-        for cn, val in (picks or {}).items():
+        for cn, val in (code_picks or {}).items():
             if cn not in codes:
                 continue
             want = [val] if isinstance(val, str) else list(val or [])
@@ -4442,21 +4488,51 @@ def loading_report_data(con, container_id, reverse_checks=True, picks=None):
         checks.reverse()
 
     # ── 区块⑦：监装照（卡车头/装柜过程/其他）────────────────────
+    # 人工指定（picks.trucks = [photo_id,...]）→ 只出指定的这几张，
+    # 顺序跟人工点的顺序一致；id 不属于本柜监装照的静默丢弃（防脏数据）。
+    # 没表态（trucks=None）→ 自动：TRUCK_PICTURE_TAGS 全部进。
     trucks = []
-    qmarks = ','.join('?' * len(schema.TRUCK_PICTURE_TAGS))
-    for r in con.execute(
-            'SELECT id, path, supervision_tag, taken_at FROM photos'
-            ' WHERE batch_id IN (SELECT id FROM batches WHERE container_id=?)'
-            "   AND photo_usage='监装' AND is_dup=0"
-            '   AND IFNULL(supervision_tag,\'other\') IN (%s)'
-            ' ORDER BY taken_at' % qmarks,
-            [container_id] + list(schema.TRUCK_PICTURE_TAGS)):
-        images[r['id']] = r['path']
-        trucks.append({'photo_id': r['id'], 'tag': r['supervision_tag'] or 'other',
-                       'taken_at': r['taken_at'],
-                       'path': _report_image_path(con, r['id'], images)})
+    if truck_ids is not None:
+        want = [str(x) for x in (truck_ids or []) if x]
+        if want:
+            qs_t = ','.join('?' * len(want))
+            rows_t = {str(r['id']): r for r in con.execute(
+                'SELECT id, path, supervision_tag, taken_at FROM photos'
+                ' WHERE id IN (%s)' % qs_t, want)}
+            for pid in want:
+                r = rows_t.get(pid)
+                if not r:
+                    continue
+                chk = con.execute(
+                    'SELECT 1 FROM photos p JOIN batches b ON b.id=p.batch_id'
+                    ' WHERE p.id=? AND b.container_id=?'
+                    " AND p.photo_usage='监装' AND p.is_dup=0",
+                    (pid, container_id)).fetchone()
+                if not chk:
+                    continue
+                images[r['id']] = r['path']
+                trucks.append({'photo_id': r['id'],
+                               'tag': r['supervision_tag'] or 'other',
+                               'taken_at': r['taken_at'],
+                               'path': _report_image_path(con, r['id'], images)})
+    else:
+        qmarks = ','.join('?' * len(schema.TRUCK_PICTURE_TAGS))
+        for r in con.execute(
+                'SELECT id, path, supervision_tag, taken_at FROM photos'
+                ' WHERE batch_id IN (SELECT id FROM batches WHERE container_id=?)'
+                "   AND photo_usage='监装' AND is_dup=0"
+                '   AND IFNULL(supervision_tag,\'other\') IN (%s)'
+                ' ORDER BY taken_at' % qmarks,
+                [container_id] + list(schema.TRUCK_PICTURE_TAGS)):
+            images[r['id']] = r['path']
+            trucks.append({'photo_id': r['id'], 'tag': r['supervision_tag'] or 'other',
+                           'taken_at': r['taken_at'],
+                           'path': _report_image_path(con, r['id'], images)})
 
     # ── 区块④：柜况代表图 ─────────────────────────────────────
+    # 人工指定（picks.conds = {tag: photo_id}）覆盖「tag 最新一张」的自动值；
+    # 校验这张照片真的属于本柜且 supervision_tag 就是这个 tag —— 槽位标签
+    # 会直接印进报告（④ 的图注是固定文案），挂错图比留空严重。
     conditions = {}
     for tag, row in (d.get('condition_photos') or {}).items():
         if not row:
@@ -4464,6 +4540,18 @@ def loading_report_data(con, container_id, reverse_checks=True, picks=None):
             continue
         images[row['id']] = row['path']
         conditions[tag] = _report_image_path(con, row['id'], images)
+    for tag, pid in (cond_picks or {}).items():
+        if tag not in schema.CONTAINER_CONDITION_TAGS or not pid:
+            continue
+        row = con.execute(
+            'SELECT p.id, p.path FROM photos p'
+            ' JOIN batches b ON b.id=p.batch_id'
+            ' WHERE p.id=? AND b.container_id=? AND p.is_dup=0'
+            "   AND IFNULL(p.supervision_tag,'other')=?",
+            (pid, container_id, tag)).fetchone()
+        if row:
+            images[row['id']] = row['path']
+            conditions[tag] = _report_image_path(con, row['id'], images)
 
     # ── 汇总 ─────────────────────────────────────────────────
     def _tot(key):

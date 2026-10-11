@@ -121,6 +121,17 @@ chk('P10 版心装得下「标题 + 3 行照片」（装不下会静默掉成 4 
        report_gen.SECTION_TITLE_H_IN + 3 * report_gen.PHOTO_ROW_H_IN,
        report_gen.CONTENT_H_IN))
 
+# ── P14 纸型必须是 A4（2026-10-11 真实报告事故）──────────────────
+# python-docx 默认模板是 Letter（8.5×11"）。以前 build_loading_report 只设
+# 页边距不设纸型，版心高只有 9.0"，第三行照片被顶到下一页 = 每页 4 张，
+# 而 page_budget_ok 按 A4 算恒绿 —— 只有查生成产物的 pgSz 才抓得到。
+from docx import Document as _Doc  # noqa: E402
+_sec = _Doc(out).sections[0]
+_w, _h = _sec.page_width.inches, _sec.page_height.inches
+chk('P14 纸型 = A4（Letter 会让版心只剩 9.0"、每页静默掉成 4 张）',
+    abs(_w - report_gen.PAGE_W_IN) < 0.01 and abs(_h - report_gen.PAGE_H_IN) < 0.01,
+    '实际 %.2f x %.2f' % (_w, _h))
+
 # ── 对照组：证明上面这批断言**真会红**（不分页时应该是 1 张长表）──
 from docx import Document  # noqa: E402
 d2 = Document()

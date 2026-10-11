@@ -578,6 +578,13 @@ def build_loading_report(data, out_path, template=None, long_edge=PHOTO_LONG_EDG
 
     doc = Document()
     sec = doc.sections[0]
+    # 🔴 纸型必须**显式设 A4**（2026-10-11 真实报告抓到）：python-docx 的
+    #    默认模板是 Letter（8.5×11"），只设页边距不设纸型，版心高只剩
+    #    11 - 2 = 9.0"，装不下「标题带 + 3 行照片」（9.45"），第三行被
+    #    Word 顶到下一页 —— 每页静默掉成 4 张，而 page_budget_ok 按 A4
+    #    算永远是绿的。下面两个常量本来就是按 A4 样例实测的，这里对齐。
+    sec.page_width = Inches(PAGE_W_IN)
+    sec.page_height = Inches(PAGE_H_IN)
     sec.left_margin = Inches(0.75)
     sec.right_margin = Inches(0.75)
     sec.top_margin = Inches(1.0)

@@ -71,6 +71,8 @@ ADDED = {
     ('PUT', '/api/containers/{cid}'): '柜详情（编辑柜信息）',
     ('POST', '/api/containers/{cid}/reassign'): '柜详情（未分柜批次改挂）',
     ('GET', '/api/containers/{cid}/checklist'): '柜详情（核对清单表）',
+    ('GET', '/api/containers/{cid}/supervision-photos'):
+        'wizard.js ④选图（监装照片分组候选：柜况④/卡车⑦人工指定）',
     ('GET', '/api/containers/{cid}/progress'): '作业向导 web/static/js/wizard.js（五步就绪度）',
     # 建柜表单默认值：记住上次输入的客户/Inspector/Location（10-09 加端点时漏登记）
     ('GET', '/api/containers/form-defaults'):

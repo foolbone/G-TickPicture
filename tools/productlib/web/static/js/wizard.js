@@ -29,7 +29,7 @@ const META = {
   photos:    { n: '③', name: '照片',
     desc: '导入照片 → 跑治理 → 浏览照片，三件事在这一步里做完。柜号以顶部「当前柜」为准。' },
   picks:     { n: '④', name: '选图',
-    desc: '为报告的 Quantity check 区块挑每件货的用图。不选也能出报告 —— 那时按编码自动取一张。' },
+    desc: '为报告挑用图：每件货的核对照（Quantity check），以及监装照片（柜况④每类一张、卡车⑦多选）。都不选也能出报告 —— 那时按编码/最新照片自动取。' },
   report:    { n: '⑤', name: '生成报告',
     desc: '按柜出装柜报告（Packing list + Quantity check + 柜况 / 卡车照片）。' },
 };
@@ -65,6 +65,35 @@ function loadPicks(){
   if(raw){ try{ Object.assign(_wPicks, JSON.parse(raw) || {}); }catch(e){} }
 }
 
+/* ④ 监装照片（报告④柜况每类一张 / ⑦卡车多选）。与编码采用分开存 ——
+   两类决定互相独立，而且必须能区分「没动过」（= 后端自动取，不传
+   trucks/conds 键）和「选了又全取消」（= ⑦ 明确留空）。所以落盘的是
+   一个独立 key：key 存在 = 人工动过监装照。 */
+let _supGroups = null;            // /supervision-photos 的分组缓存（渲染用）
+let _wTrucks = [];                // ⑦ 选中的 photo_id（按点选顺序）
+let _wConds = {};                 // ④ tag -> photo_id（每类一张）
+const SUP_KEY = cid => 'wizPicksSup:' + cid;
+function supTouched(){
+  try{ return !!localStorage.getItem(SUP_KEY(getCid())); }catch(e){ return false; }
+}
+function saveSup(){
+  try{ localStorage.setItem(SUP_KEY(getCid()),
+    JSON.stringify({ trucks: _wTrucks, conds: _wConds })); }catch(e){}
+}
+function loadSup(){
+  _wTrucks = []; _wConds = {};
+  let raw = null;
+  try{ raw = localStorage.getItem(SUP_KEY(getCid())); }catch(e){}
+  if(raw){ try{ const d = JSON.parse(raw) || {};
+    if(Array.isArray(d.trucks)) _wTrucks = d.trucks.map(String);
+    if(d.conds && typeof d.conds === 'object') _wConds = d.conds;
+  }catch(e){} }
+}
+function resetSup(){
+  _wTrucks = []; _wConds = {};
+  try{ localStorage.removeItem(SUP_KEY(getCid())); }catch(e){}
+}
+
 /* ── 每步状态：把后端 5 个 steps 重新映射到 UI 的 5 步 ── */
 function stepState(key){
   if(!_prog) return { done:false, summary:'—' };
@@ -79,7 +108,7 @@ function stepState(key){
   }
   if(key === 'picks'){
     if(P.checklist.row_total === 0) return { done:false, summary:'先完成②', blocked:true };
-    const n = pickCount();
+    const n = pickCount() + _wTrucks.length + Object.keys(_wConds).length;
     return { done: n > 0, summary: n ? ('已选 ' + n + ' 张') : '未选（可跳过）' };
   }
   if(key === 'report') return { done:P.report.done, summary:P.report.summary };
@@ -659,7 +688,90 @@ function detailPicks(){
       '<button class="btn ghost sm" id="wParse"' + (blocked ? ' disabled' : '') + '>解析文本</button>' +
       '<span class="spacer"></span><span class="faint" id="wPickTip"></span>' +
     '</div>' +
+    /* 监装照片：老板 10-11 反馈「选图时没看到监装的照片」——④柜况/⑦卡车
+       以前全在报告里自动取，界面上根本看不见。现在给全量候选：柜况每类
+       点一张（第一张标「自动」= 不点也是它），卡车点选进⑦。 */
+    '<div class="wdh" style="margin-top:14px">监装照片' +
+      '<span class="faint">柜况④每类挑一张 · 卡车⑦点选进报告；不动 = 自动取</span>' +
+      '<span class="spacer"></span>' +
+      '<button class="btn ghost sm" id="wSupReset"' + (supTouched() ? '' : ' disabled') +
+      ' title="清掉人工指定，报告④⑦回到自动取图">恢复自动</button></div>' +
+    '<div id="wSupBox"><div class="faint">读取监装照片…</div></div>' +
     '<div id="wCaiResult" class="wgen-result"></div>';
+}
+/* ── ④ 的监装照片区块：候选来自后端分组（柜况4类+卡车3类，组内最新在前）──
+   🔴 分组口径（哪些 tag 是柜况、哪些进⑦、tag 中文名）由后端下发，前端
+   不抄第二份 —— 抄两份必然漂移（铁律 23 的 JS 版）。 */
+async function loadSupPhotos(cid){
+  if(!cid){ _supGroups = null; renderSup(); return; }
+  try{
+    _supGroups = await api('/api/containers/' + cid + '/supervision-photos');
+  }catch(e){
+    _supGroups = null;
+    renderSup('读取监装照片失败：' + e.message);
+    return;
+  }
+  renderSup();
+}
+function _supShot(p, kind, tag, label){
+  const picked = kind === 'cond' ? (String(_wConds[tag] || '') === String(p.photo_id))
+                                 : _wTrucks.includes(String(p.photo_id));
+  // cond 组第一张 = taken_at 最新的 = 后端不点时的自动值 → 标「自动」
+  const mark = picked ? '<span class="rec mine">✓' + (kind === 'cond' ? '④' : '⑦') + '</span>'
+                      : (p.auto ? '<span class="rec">自动</span>' : '');
+  return '<div class="wcai-shot' + (picked ? ' pick' : '') + '" data-sup="' + p.photo_id +
+    '" data-kind="' + kind + '" data-tag="' + esc(tag) +
+    '" title="' + (kind === 'cond' ? '设为报告④「' + label + '」这张' : '加入/移出报告⑦') + '">' +
+    '<img loading="lazy" src="/thumb/' + p.photo_id + '">' +
+    '<span class="wcai-zoom" data-supzoom="' + p.photo_id +
+    '" data-cap="' + esc(label) + '" data-taken="' + esc(p.taken_at || '') +
+    '" title="看大图（点图片本身 = 选定）">⤢</span>' +
+    mark + '</div>';
+}
+function renderSup(errText){
+  const box = $('#wSupBox');
+  if(!box) return;
+  const rs = $('#wSupReset');
+  if(rs) rs.disabled = !supTouched();
+  if(errText){ box.innerHTML = '<span class="tag err">' + esc(errText) + '</span>'; return; }
+  if(!_supGroups){ box.innerHTML = '<div class="faint">读取监装照片…</div>'; return; }
+  if(!_supGroups.total){
+    box.innerHTML = '<div class="faint">本柜还没有监装照片 —— 到③照片步骤导入（用途 = 监装）。' +
+      '有了之后：柜况④每类自动取最新一张，卡车⑦全部进报告。</div>';
+    return;
+  }
+  box.innerHTML = _supGroups.groups.filter(g => g.items.length).map(g =>
+    '<div class="wcai-item"><b class="code">' + esc(g.label) + '</b> · ' +
+    (g.kind === 'cond' ? '报告④（每类一张）' : '报告⑦') +
+    ' · ' + g.items.length + ' 张' +
+    '<div class="wcai-shots">' + g.items.map((p, i) =>
+      _supShot({ photo_id: p.photo_id, taken_at: p.taken_at,
+                 auto: g.kind === 'cond' && i === 0 }, g.kind, g.tag, g.label)
+    ).join('') + '</div></div>').join('');
+  box.querySelectorAll('[data-sup]').forEach(el=>el.onclick = ()=>{
+    const pid = String(el.dataset.sup), kind = el.dataset.kind, tag = el.dataset.tag;
+    if(kind === 'cond'){
+      if(String(_wConds[tag] || '') === pid) delete _wConds[tag];
+      else _wConds[tag] = pid;
+    }else{
+      const i = _wTrucks.indexOf(pid);
+      if(i >= 0) _wTrucks.splice(i, 1); else _wTrucks.push(pid);
+    }
+    saveSup(); renderSup(); renderBar();   // 步骤条「已选 N 张」跟着变
+  });
+  // 看大图：复用照片页查看器；必须 stopPropagation（角标在缩略图内部）
+  box.querySelectorAll('[data-supzoom]').forEach(el=>el.onclick = (e)=>{
+    e.stopPropagation();
+    openViewer('/img/' + el.dataset.supzoom, el.dataset.cap, el.dataset.taken);
+  });
+}
+function bindSupReset(){
+  const rs = $('#wSupReset');
+  if(rs) rs.onclick = ()=>{
+    if(supTouched() && !window.confirm('清掉监装照片的人工指定？\n\n报告④回到每类最新一张，⑦回到全部监装照。')) return;
+    resetSup(); renderSup(); renderBar();
+    toast('监装照片已恢复自动取图', 'ok');
+  };
 }
 async function wLoadCodes(cid, quiet){
   try{
@@ -852,7 +964,14 @@ async function loadReports(){
 }
 async function genReport(cid){
   const usePicks = $('#wUsePicks') && $('#wUsePicks').checked;
-  const picks = (usePicks && pickCount()) ? { ..._wPicks } : null;
+  // picks 新格式 {codes, trucks, conds}：只在「真动过」时才带对应键 ——
+  // trucks: [] 是「明确一张都不要」（⑦ 留空），没动过则不带键（后端自动取）。
+  // 监装照没动过但编码选了 → 只带 codes，监装照照旧自动。
+  const sup = supTouched();
+  const picks = (usePicks && (pickCount() || sup)) ? Object.assign(
+    pickCount() ? { codes: { ..._wPicks } } : {},
+    sup ? { trucks: _wTrucks.slice(), conds: { ..._wConds } } : {}
+  ) : null;
   busy(true, '正在生成报告…');
   try{
     const r = await post('/api/report/loading-docx', {
@@ -929,6 +1048,9 @@ function bindStep(key){
     const pb = $('#wParse'); if(pb) pb.onclick = wParseCodes;
     const lk = $('#wLookup2'); if(lk) lk.onclick = ()=>{ _lpFor = ''; wLookup(cid); };
     loadPicks();
+    loadSup();
+    loadSupPhotos(cid);
+    bindSupReset();
     const box = $('#wCodes');
     if(box && _wCodes.length) box.value = _wCodes.join('\n');
     // 自动：进④就载入本柜清单编码 → 直接检索出图。
@@ -1006,7 +1128,9 @@ onCidChange(()=>{
   _clBatch = ''; _clRows = []; _clFor = '';
   _lpFor = ''; _lastRp = null; _wCodes = [];   // ④ 的编码池/检索结果是柜的
   _shOffset = 0;
+  _supGroups = null;                            // 监装照片候选同样是柜的
   loadPicks();
+  loadSup();
   loadProgress(false);
 });
 // 🔴 柜作业已经**并进柜页**，不再是独立 tab（2026-10-08）。
