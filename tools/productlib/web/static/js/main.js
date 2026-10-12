@@ -30,7 +30,6 @@ import { loadShots, setShotView } from './photos.js';
 import { loadProducts } from './products.js';
 import { openDrawer } from './drawer.js';
 import { loadDiscover } from './discover.js';
-import { loadReportBatches } from './report.js';
 
 /* ── 调试 / 端到端出口 ──
    ES module 作用域外（浏览器控制台、CDP 自动化脚本）拿不到模块内函数，
@@ -38,7 +37,7 @@ import { loadReportBatches } from './report.js';
 window.PL = {
   go, loadStats, loadBatches, loadGovernInfo, openBatches, closeBatches,
   loadShots, setShotView, loadProducts, openDrawer,
-  loadDiscover, loadReportBatches,
+  loadDiscover,
   loadContainers, openContainer, loadContainerOptions,
   openModal,                                     // 统一模态（e2e / 控制台用）
 };
@@ -53,16 +52,13 @@ loadContainerOptions();   // 所有 .ctnSel 柜下拉（导入 / 清单 / 报告
 // （照片导入的目录选择已随模态移到 photos.js 的 openImportPhotosModal 里，
 //   模态元素是要时才建的，不能在启动时 attach）
 attachDirPicker('stdFolder', 'stdPickDir');
-attachDirPicker('rpDir', 'rpPickDir');
 attachDirPicker('stdExpDir', 'stdPickDir');
-
-// 报告导出目录记忆
-try{ const d = localStorage.getItem('rpDir'); if(d) $('#rpDir').value = d; }catch(e){}
+// 素材包导出目录（rpDir）随 ②取材 一并移除 —— 报告档案页没有导出功能了。
 
 // `/` 聚焦当前页搜索框
 document.addEventListener('keydown', e=>{
   if(e.key==='/' && document.activeElement.tagName!=='INPUT' && document.activeElement.tagName!=='TEXTAREA'){
-    const t = $('section.on #pQ') || $('section.on #rpText');
+    const t = $('section.on #pQ') || $('section.on #rfQ');
     if(t){ e.preventDefault(); t.focus(); }
   }
 });

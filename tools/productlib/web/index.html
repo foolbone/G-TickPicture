@@ -27,10 +27,10 @@
       <button data-tab="set">设置</button>
     </nav>
     <div class="spacer"></div>
-    <!-- 宽度 196px：实测最长真实文案「EMCU9914616 · 1003 行」需 179px（含箭头与内边距），
-         留出 5 位数行数的余量；窄窗口由 #globalCid 的 min-width 兜底收缩。 -->
-    <select id="globalCid" class="ctnSel" data-anchor="1" data-empty-label="选择柜…"
-            style="width:196px" title="当前柜（全流程主线）—— 切换它，全站以这个柜为准"></select>
+    <!-- 2026-10-11 老板要求：去掉顶部的「当前柜」全局选择器 —— 每个页面都各自
+         有柜选择器（柜作业 #wizCid、报告① #lrContainer），两个入口会让用户
+         混淆和选择冲突。全局锚点状态（localStorage plCid + core.setCid）保留，
+         只是不再从顶栏设置；各页自己的选择器照常同步/设置锚点。 -->
     <span class="pill" id="topStat">加载中…</span>
     <span class="pill" id="visionPill">多模态：检查中</span>
   </div>
@@ -293,7 +293,7 @@
         导入时自动识别两种格式：① 标准采集格式 <code>.../预检/{箱号}/照片.jpg</code>
         → 记录箱号、按照片目录分批次；② 普通照片目录 → 整目录一个批次。
         两者都做 MD5 去重、按 EXIF 时间分组。
-        <br><b>柜号一律以顶部「当前柜」为准</b>，照片目录叫什么名字不影响归属
+        <br><b>柜号一律以「当前柜」为准</b>（在柜作业或报告①里切换），照片目录叫什么名字不影响归属
         （程序不会拿目录名当柜号，也不会自动建柜）。
         <br>导入照片、按批次跑治理、查看本柜照片，都在
         <b>「柜作业 → ③ 照片」</b>这一步里完成；这里专注浏览与逐条打标。
@@ -303,11 +303,12 @@
     <div class="panel">
       <div class="phead"><h3>照片浏览<span class="sub">按柜 / 批次 / 状态 / 分类筛选</span></h3></div>
       <div class="toolbar">
-        <!-- 按柜筛选：这是**筛选**，不是全局柜锚点（锚点只有一个，在顶栏） -->
+        <!-- 按柜筛选：这是**筛选**，不是全局柜锚点（锚点在柜作业/报告①里设） -->
         <select id="fContainer" style="width:170px" title="按柜筛选照片（筛选归筛选，当前柜归锚点）">
           <option value="">全部柜</option>
         </select>
-        <button class="btn ghost sm" id="fContainerMe" title="把筛选切到顶部「当前柜」">只看当前柜</button>
+        <!-- 2026-10-11 老板要求：去掉「只看当前柜」（顶部全局选择器已删，
+             这个按钮跟着失去了意义；按柜筛选仍保留在上面下拉里） -->
         <select id="fBatch" style="min-width:200px"><option value="">全部批次</option></select>
         <select id="fState">
           <option value="">全部状态</option>
@@ -390,141 +391,11 @@
     </div><!-- /rt-dc -->
   </section>
 
-  <!-- ════ 报告中心（v4.1）：三步选项卡 ① 选柜 ② 取材 ③ 生成与历史 ════
-       老板第二轮拍板（10-05）：原来的四步竖向铺开把页面拉得很长，
-       ③生成 与 ④已生成 合并成一步，三步改成**选项卡** —— 一次只显示一步，
-       每步徽章常显状态（行数 / 命中 / 份数），页面不再长。 -->
+  <!-- ════ 报告档案（2026-10-11 精简）：只保留「已生成报告」的档案 ════
+       老板要求：三步取材/生成流程（①选柜②取材③生成）整段去掉，生成入口
+       也去掉 —— 出报告只走「柜作业⑤」（选项、用图都在那边配），
+       这里只负责档案：概览卡 + 按柜/文件名筛选 + 下载/删除。 -->
   <section id="tab-report">
-   <div class="rtabs" id="lrTabs">
-     <div class="rt on" data-lr="1">① 选柜 <span class="n" id="lrN1">—</span></div>
-     <div class="rt" data-lr="2">② 取材 <span class="n" id="lrN2">未检索</span></div>
-     <div class="rt" data-lr="3">③ 生成与历史 <span class="n" id="lrN3">—</span></div>
-   </div>
-
-   <!-- ① 选柜与就绪度 -->
-   <div id="lr-p1" class="lrstep">
-   <div class="panel" id="lrPanel">
-    <div class="phead">
-      <h3>选柜与就绪度<span class="sub">报告按柜出 —— 先选柜，再核对还差什么</span></h3>
-      <span class="spacer"></span>
-      <button class="btn ghost sm" id="lrPreview">检查就绪度</button>
-      <button class="btn ghost sm" id="lrNext2" title="去②取材：按货品编码找照片">下一步：取材 →</button>
-    </div>
-    <div class="row">
-      <select id="lrContainer" class="ctnSel" data-anchor="1" style="min-width:240px"><option value="">选择柜…</option></select>
-      <span class="faint" id="lrHint">选柜后点「检查就绪度」：会列出清单行数、未核对行、核对照与柜况图的缺口。</span>
-    </div>
-    <div id="lrPreviewBox" style="margin-top:8px"></div>
-   </div>
-   </div>
-
-   <!-- ② 取材（原「预检照片检索」：检索只是报告取材的一个环节。
-        v4.2：柜跟随①（删掉第二个柜下拉）· 编码可搜索 · 采用状态摆在明面） -->
-   <div id="lr-p2" class="lrstep" style="display:none">
-   <div class="split2">
-    <!-- 左：配置常驻 -->
-    <div class="col-l">
-    <div class="panel">
-      <div class="phead">
-        <h3>货品清单<span class="sub">默认载入①所选柜的清单编码，也可粘贴 / 从清单表提取</span></h3>
-        <span class="spacer"></span>
-        <span class="tag" id="rpCodeCount">0 个编码</span>
-      </div>
-      <div class="row" style="margin-bottom:8px">
-        <input type="text" id="rpCodeQ" placeholder="在已载入编码里搜索" style="flex:1;min-width:160px">
-        <button class="btn ghost sm" id="rpReloadCodes" title="重新从①的柜载入清单编码（会清掉当前编码池）">载入该柜清单编码</button>
-      </div>
-      <!-- 宽度撑满 + 高度固定，与上方行、下方按钮行左右对齐 -->
-      <textarea id="rpText" rows="5" placeholder="粘贴编码，每行一个，如：&#10;103011013388A&#10;103011013389B"></textarea>
-      <div class="row" style="margin-top:8px">
-        <button class="btn sm" id="rpParse">解析文本</button>
-        <button class="btn ghost sm" id="rpImport">从清单表提取</button>
-        <input type="file" id="rpFile" accept=".xls,.xlsx" hidden>
-        <span class="spacer"></span>
-        <button class="btn ghost sm" id="rpClear">清空</button>
-      </div>
-      <div class="rp-codes-wrap">
-        <div class="rp-codes" id="rpCodes"><div class="empty sm"><div class="ec">📋</div><div class="et">还没有编码</div><div class="es">回到①选柜后点「载入该柜清单编码」</div></div></div>
-      </div>
-      <div class="row" id="rpPickTip" style="margin-top:8px"></div>
-    </div>
-
-    <div class="panel">
-      <div class="phead">
-        <h3>检索范围<span class="sub">只管「显示哪些照片」，不影响报告用图</span></h3>
-        <span class="spacer"></span>
-        <button class="btn ghost sm" id="rpBatchAll">全选</button>
-        <button class="btn ghost sm" id="rpBatchNone">清空</button>
-        <button class="btn sm" id="rpBatchLatest" title="只查最新导入的批次">只选最新</button>
-      </div>
-      <div class="row" style="margin-bottom:8px">
-        <label class="faint"><input type="checkbox" id="rpStdOnly" title="只返回做过标准图的照片"> 只看标准图</label>
-        <label class="faint"><input type="checkbox" id="rpStdPrefer" checked title="标准图在结果中排最前（默认开启）"> 优先标准图</label>
-      </div>
-      <div class="rp-batches" id="rpBatches"><span class="faint">加载批次中…</span></div>
-      <div class="row" style="margin-top:12px">
-        <button class="btn" id="rpGo">开始检索</button>
-        <button class="btn ghost sm" id="lrNext3" title="去③生成：用②标记「采用」的照片出报告">下一步：生成 →</button>
-      </div>
-      <div class="faint" style="margin-top:6px" id="rpHint">检索给每张照片打建议标签与理由：标准图 / 最新 / 高清 / 近标准图，并标出建议采用的一张。</div>
-    </div>
-    </div><!-- /col-l -->
-
-    <!-- 右：结果实时渲染 -->
-    <div class="col-r">
-    <div id="rpResult"></div>
-    <div class="empty" id="rpEmpty" style="display:none">
-      <div class="ec">📋</div>
-      <div class="et">还没有检索结果</div>
-      <div class="es">左边粘贴 / 导入货品编码，选好批次后点「开始检索」</div>
-    </div>
-
-    <div class="panel" id="rpExportPanel" style="display:none">
-      <div class="phead"><h3>另存素材包<span class="sub">同一次取材的另一种出口：{序号}_{编码}/ 子文件夹 + report_index.csv + report.html</span></h3></div>
-      <div class="row">
-        <input type="text" id="rpDir" placeholder="导出目录，如 D:\检索素材_0927" style="flex:1;min-width:280px">
-        <button class="btn ghost sm" id="rpPickDir" style="margin-left:6px">选择目录</button>
-        <button class="btn" id="rpExport">导出</button>
-      </div>
-      <div class="row" style="margin-top:8px">
-        <label class="faint"><input type="checkbox" id="rpAll"> 导出全部检索到的照片（默认只导采用的那张）</label>
-        <span class="faint">长边</span>
-        <select id="rpLong" style="width:150px">
-          <option value="1600" selected>1600（推荐）</option>
-          <option value="2048">2048</option>
-          <option value="0">原图（不压缩）</option>
-        </select>
-      </div>
-      <div class="faint" style="margin-top:8px" id="rpExpMsg"></div>
-    </div>
-    </div><!-- /col-r -->
-   </div><!-- /split2 -->
-   </div><!-- /lr-p2 -->
-
-   <!-- ③ 生成 + 已生成报告（合并：生成完就在下面看到，不用切页） -->
-   <div id="lr-p3" class="lrstep" style="display:none">
-   <div class="panel">
-    <div class="phead">
-      <h3>生成装柜报告<span class="sub">Packing list + Quantity check + 柜况/卡车照片</span></h3>
-      <span class="spacer"></span>
-      <label class="faint" title="样例报告的 Quantity check 是从清单尾部往回排的；默认对齐样例"><input type="checkbox" id="lrReverse" checked> ⑥倒序（对齐样例）</label>
-      <label class="faint" title="②里标记「采用」的照片会作为区块⑥的用图；取消勾选则按每件货自动取一张"><input type="checkbox" id="lrUsePicks" checked> ⑥用取材选中的照片</label>
-      <span class="faint">画质</span>
-      <select id="lrLong" style="width:130px">
-        <option value="1200" selected>1200px（推荐）</option>
-        <option value="1600">1600px（更清晰）</option>
-      </select>
-      <button class="btn" id="lrGen">生成 docx</button>
-    </div>
-    <div class="row">
-      <span class="faint" id="lrMsg"></span>
-    </div>
-    <div id="lrResult" style="margin-top:8px"></div>
-   </div>
-
-   <!-- 报告档案（v5 6.3）：四段骨架 —— 标题区 / 概览卡 / 筛选条 / 结果区。
-        柜号**不再**从文件名现算（前端自己写一份正则必然与后端漂移），
-        直接用后端 /api/report/loading-list 给的 container_no 字段。 -->
    <div class="panel">
     <div class="phead page-head">
       <h2>报告档案<span class="sub">已生成的装柜报告＝资产 —— 按柜检索，上一版可直接再下载</span></h2>
@@ -542,7 +413,7 @@
       <span class="spacer"></span>
       <span class="faint" id="rpFilesTotal"></span>
     </div>
-    <div class="scroller" style="max-height:320px">
+    <div class="scroller" style="max-height:480px">
       <table>
         <thead><tr><th>报告文件</th><th style="width:140px">柜号</th>
           <th style="width:110px">大小</th>
@@ -551,11 +422,10 @@
       </table>
       <div class="empty sm" id="rpFilesEmpty" style="display:none">
         <div class="ec">📄</div><div class="et">还没有生成过报告</div>
-        <div class="es">到「柜作业⑤」生成，生成完就会出现在这里</div>
+        <div class="es">到「柜」页进一个柜作业，第⑤步生成；生成完就会出现在这里</div>
       </div>
     </div>
    </div>
-   </div><!-- /lr-p3 -->
   </section>
 
 

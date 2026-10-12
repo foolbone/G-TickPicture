@@ -362,13 +362,12 @@ async def main():
         # ⚠️ 柜作业已并进柜页：选完柜还要 enterWizard() 才会显示作业视图。
         await ev("go('containers')")
         await wait(1.5)
-        picked = await ev("""(()=>{const s=document.querySelector('#globalCid');
-            if(!s||s.options.length<2) return '';
-            s.selectedIndex=1; s.dispatchEvent(new Event('change',{bubbles:true}));
-            return s.value;})()""")
-        chk('走查前提：先选一个当前柜（否则柜作业整页不渲染）',
-            isinstance(picked, str) and len(picked) > 0, picked)
-        await ev("enterWizard('')")
+        # 🔴 顶栏 #globalCid 已删（2026-10-11：每页有自己的柜选择器，避免混淆）。
+        #    锚点改从柜列表第一行的「柜作业」进 —— enterWizard(cid) 会 setCid。
+        picked = await ev("""(()=>{const b=document.querySelector('[data-c-wiz]');
+            return b ? b.getAttribute('data-c-wiz') : '';})()""")
+        chk('走查前提：柜列表里至少有一个柜可进作业', isinstance(picked, str) and len(picked) > 0, picked)
+        await ev("enterWizard(%s)" % json.dumps(picked or '', ensure_ascii=False))
         await wait(3.5)
         await ev("""(()=>{const s=document.querySelector('#wizBar .wstep[data-step=photos]');
             if(s) s.click();})()""")

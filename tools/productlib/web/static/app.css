@@ -26,7 +26,7 @@ a{color:var(--brand);text-decoration:none}
 
 /* ── 顶栏 ── */
 /* 顶栏 —— **必须永远一行**（10-07 老板截图：「设置」被挤到第二行、压出底边框）。
-   排版优先级：品牌 > 导航 > 当前柜 > 状态胶囊。
+   排版优先级：品牌 > 导航 > 状态胶囊。（顶栏柜选择器已删，柜切换在各页自己的选择器里）
    nav 不换行、不收缩（收缩就会换行）；宽度不够时先让 .spacer 塌到 0，
    再让右侧胶囊截断（ellipsis + title 兜住全文），绝不把导航挤成两行。 */
 header{background:var(--panel);border-bottom:1px solid var(--line);
@@ -40,8 +40,8 @@ nav button{background:none;border:0;padding:8px 11px;border-radius:8px;
 nav button:hover{background:var(--line-2);color:var(--text)}
 nav button.on{background:var(--brand-soft);color:var(--brand);font-weight:600}
 .spacer{flex:1 1 auto;min-width:0}
-/* 右侧状态区：可收缩 + 截断，是整条顶栏唯一「让位」的地方 */
-#globalCid{flex:0 1 auto;min-width:130px}
+/* 右侧状态区：可收缩 + 截断，是整条顶栏唯一「让位」的地方
+   （#globalCid 已删 —— 顶栏不再放柜选择器，见 index.html 顶栏注释） */
 #topStat,#visionPill{flex:0 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis}
 .pill{font-size:12px;color:var(--muted);background:var(--line-2);
   border-radius:20px;padding:4px 12px;white-space:nowrap}
@@ -597,14 +597,13 @@ td.code{font-family:ui-monospace,Consolas,monospace;font-size:12px}
 /* ── 响应式 ── */
 @media(max-width:1100px){main{max-width:100%}}
 /* 顶栏让位带：1400 以下先摘掉**装饰性**文字（副标题、模型名），
-   它们的全文都挂在 title 上，不丢信息；导航与「当前柜」任何时候都完整。 */
+   它们的全文都挂在 title 上，不丢信息；导航任何时候都完整。 */
 @media(max-width:1400px){
   .brand small{display:none}
   #visionPill .vm{display:none}
 }
 @media(max-width:1180px){
   #topStat{max-width:140px}
-  #globalCid{min-width:112px}
 }
 @media(max-width:640px){
   .hrow{gap:10px;height:auto;padding:8px 0;flex-wrap:wrap}
@@ -868,6 +867,14 @@ td.code{font-family:ui-monospace,Consolas,monospace;font-size:12px}
   padding:3px 10px;font-size:12px;cursor:pointer;color:var(--text)}
 .wclpager button:disabled{opacity:.45;cursor:not-allowed}
 .wclnote{font-size:11px;color:var(--faint);margin-top:6px}
+/* ── ③ 监装照片 · 细分确认（2026-10-11）── */
+.wsuprow{display:flex;gap:10px;align-items:flex-start;padding:8px 0;
+  border-bottom:1px dashed var(--line)}
+.wsuprow:last-child{border-bottom:0}
+.wsuprow img{width:96px;height:72px;object-fit:cover;border-radius:6px;
+  border:1px solid var(--line);cursor:zoom-in;flex:0 0 auto}
+.wsupinfo{flex:1;min-width:0}
+.wsupinfo select{max-width:220px}
 
 /* ════ v6：③ 向导内的照片网格 ════ */
 .wshots .grid{grid-template-columns:repeat(auto-fill,minmax(96px,1fr));gap:8px}

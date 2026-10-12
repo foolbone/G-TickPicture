@@ -376,6 +376,35 @@ try:
 except store.ContainerError:
     chk('SP15 柜不存在 → ContainerError', True)
 
+# supervision_pending_of：③治理「监装细分确认」待办（2026-10-11）
+# fixture 里 6 张监装照全部 set_supervision_tag 过（confirmed=1）→ 先清一张的确认位
+con.execute("UPDATE photos SET sup_tag_confirmed=0, sup_tag_ai='truck_head',"
+            ' sup_tag_ai_conf=0.82, sup_tag_ai_reason=? WHERE id=?',
+            ('测试建议', sup[4]))
+con.commit()
+pend = store.supervision_pending_of(con, c1['id'])
+chk('SP16 待办含「监装但未确认细分」的 1 张',
+    pend['total'] == 1 and pend['items'][0]['photo_id'] == sup[4],
+    (pend['total'], [x['photo_id'] for x in pend['items']]))
+chk('SP17 待办带 AI 建议（枚举内 + 置信度）',
+    pend['items'][0]['ai_tag'] == 'truck_head' and abs(pend['items'][0]['ai_conf'] - 0.82) < 1e-6,
+    pend['items'][0])
+chk('SP18 labels 由后端下发（7 个枚举全量）',
+    len(pend.get('labels', {})) == len(schema.SUPERVISION_TAGS), list(pend.get('labels', {})))
+# 用途未分类但模型给了建议 → 也在待办里（B 类：先标用途再确认细分）
+con.execute("UPDATE photos SET photo_usage='', sup_tag_ai='container_seal',"
+            ' sup_tag_ai_conf=0.7, sup_tag_confirmed=0 WHERE id=?', (sup[5],))
+con.commit()
+pend2 = store.supervision_pending_of(con, c1['id'])
+_b = next((x for x in pend2['items'] if x['photo_id'] == sup[5]), None)
+chk('SP19 用途未分类但有建议 → 也在待办（usage 空串）',
+    _b is not None and _b['usage'] == '' and _b['ai_tag'] == 'container_seal',
+    _b)
+# 恢复 fixture 原状（后续用例还依赖 usage/tag）
+store.set_supervision_tag(con, [sup[4]], 'other')
+store.set_photo_usage(con, sup[5], '监装')
+store.set_supervision_tag(con, [sup[5]], 'truck_head')
+
 # 同编码多箱：给该编码再补一行、箱号不同 → 图注必须把两个箱都列出来
 _c0 = d['checks'][0]
 con.execute(

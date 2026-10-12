@@ -117,7 +117,17 @@ srv = subprocess.Popen(
     [PY, '-m', 'tools.productlib.server', '--port', str(PORT)],
     env={**os.environ, 'PL_HOME': DBHOME}, cwd=REPO,
     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-time.sleep(6)
+# 等服务就绪（冷启动要 import onnxruntime/cv2，固定睡 6 秒在慢机器上不够 ——
+# 实测过 connection refused 直接炸在造数据第一步）
+for _ in range(60):
+    try:
+        with urllib.request.urlopen('http://127.0.0.1:%d/api/ping' % PORT, timeout=2) as r:
+            json.loads(r.read()); break
+    except Exception:
+        time.sleep(0.5)
+else:
+    print('[FAIL] 隔离实例 8796 没起来')
+    sys.exit(1)
 
 # ── 造数据：建柜 → 导清单（④不被②挡）→ 传 5 张监装照并打标 ──
 code, c = post_json('/api/containers', {'container_no': 'SUPPICKS01',
@@ -220,6 +230,13 @@ async def main():
         await js("window.enterWizard(%r, 'picks')" % cid)
         await asyncio.sleep(3.5)
         await drain()
+
+        # ── 2026-10-11：④分了「预检/监装」两个选项卡 —— 切到监装再断言 ──
+        tab_ok = await js("""(()=>{const b=document.querySelector('#wPickTabs [data-wpt=sup]');
+            if(!b) return false; b.click(); return true;})()""")
+        await asyncio.sleep(1.5)
+        await drain()
+        chk('1b ④「监装照片」选项卡可切', tab_ok is True)
 
         # ── 监装照片区块渲染 ──
         has = await js("!!document.querySelector('#wSupBox')")

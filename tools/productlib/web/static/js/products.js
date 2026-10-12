@@ -681,13 +681,13 @@ export function openImportChecklistModal(cid){
     title: '导入货品清单',
     width: 520,
     bodyHtml:
-      '<p class="faint">将导入到<b>当前所选柜</b>（顶部「当前柜」选择器）。'+
+      '<p class="faint">将导入到<b>当前所选柜</b>（在「柜作业」右上角切换柜）。'+
       '柜是流程第一步，无柜不导。</p>'+
       '<label>Excel 文件 *</label>'+
       '<input type="file" name="file" accept=".xls,.xlsx">',
     okText: '导入',
     onOk: async (vals, el)=>{
-      if(!useCid) return '请先选择柜（顶部「当前柜」选择器）';
+      if(!useCid) return '请先选择柜（到「柜」页进一个柜作业，或在本页的柜选择器里选）';
       const f = el.querySelector('input[name=file]').files[0];
       if(!f) return '请选择 Excel 文件（.xls / .xlsx）';
       const fd = new FormData();

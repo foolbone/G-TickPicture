@@ -118,6 +118,18 @@ def api_container_supervision_photos(cid: str):
         c.close()
 
 
+@router.get('/api/containers/{cid}/supervision-pending')
+def api_container_supervision_pending(cid: str):
+    """③治理的「监装照片 · 细分确认」待办：没确认细分 / 用途未标但有建议。"""
+    c = con()
+    try:
+        return store.supervision_pending_of(c, cid)
+    except store.ContainerError as e:
+        _err(e)
+    finally:
+        c.close()
+
+
 @router.get('/api/containers/{cid}')
 def api_container_detail(cid: str):
     """柜详情聚合面板：元数据 + 批次 + 行数 + 照片统计 + 柜况候选图。

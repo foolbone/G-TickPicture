@@ -220,6 +220,9 @@ async def main():
         # ── 统计条渲染 ──
         has = await js("!!document.querySelector('.wpstat')")
         chk('4 🔴 统计条 .wpstat 渲染出来了', has is True)
+        # 老板 10-11：次要指标默认收进「其他指标」，展开后再断言全量数字
+        await js("(()=>{const b=document.querySelector('#wStatMoreBtn'); if(b) b.click(); return 1;})()")
+        await asyncio.sleep(0.5)
         txt = await js("(()=>{const e=document.querySelector('.wpstat'); return e? e.innerText:'';})()")
         cells = await js("[...document.querySelectorAll('.wpstat-c')].map(e=>e.innerText.replace(/\\s+/g,' ').trim())")
         chk('5 统计条有 8 个数字格（4 编码 + 4 照片维度）', len(cells or []) == 8, cells)
@@ -242,10 +245,8 @@ async def main():
         chk('13 「已采用」格存在且初始 0', adopt0 and adopt0.startswith('0'), adopt0)
 
         # ── 检索 → 采用一张 → 已采用格要跟着变 ──
-        await js("(()=>{const b=document.querySelector('#wLoadCodes'); if(b) b.click(); return 1;})()")
-        await asyncio.sleep(2.0)
-        await js("(()=>{const b=document.querySelector('#wLookup2'); if(b) b.click(); return 1;})()")
-        await asyncio.sleep(8.0)
+        # 2026-10-11：载入/检索已全自动（进④即跑），不再有 #wLoadCodes/#wLookup2 按钮
+        await asyncio.sleep(6.0)
         await drain()
         shots = await js("document.querySelectorAll('.wcai-shot').length")
         chk('14 检索出候选缩略图', (shots or 0) > 0, shots)

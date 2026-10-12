@@ -27,7 +27,7 @@ const META = {
   checklist: { n: '②', name: '导入清单',
     desc: '把货品清单（Excel）导入到本柜，并在这里查看 / 修改清单内容（品名·规格·Loading·核对）。' },
   photos:    { n: '③', name: '照片',
-    desc: '导入照片 → 跑治理 → 浏览照片，三件事在这一步里做完。柜号以顶部「当前柜」为准。' },
+    desc: '导入照片 → 跑治理 → 浏览照片，三件事在这一步里做完。柜号以「当前柜」为准（右上角选择器）。' },
   picks:     { n: '④', name: '选图',
     desc: '为报告挑用图：每件货的核对照（Quantity check），以及监装照片（柜况④每类一张、卡车⑦多选）。都不选也能出报告 —— 那时按编码/最新照片自动取。' },
   report:    { n: '⑤', name: '生成报告',
@@ -337,7 +337,7 @@ function stepCard(key){
   let actions = '', extra = '';
   if(key === 'container'){
     actions = '<button class="btn" id="wNew">＋ 新建柜</button>' +
-      '<button class="btn ghost sm" id="wSwitch">切换柜（用顶部选择器）</button>';
+      '<button class="btn ghost sm" id="wSwitch">切换柜（右上角选择器）</button>';
     extra = '<div id="wRecent" class="wrecent"></div>';
   } else if(key === 'checklist'){
     actions = '<button class="btn" id="wImpCl">选择 Excel 导入</button>' +
@@ -579,7 +579,19 @@ let _wTabs = tabsInit();      // ③ 五档分组选项卡的翻页/计数状态
 function detailPhotos(){
   const kindOpts = Object.keys(KIND_LABELS)
     .map(k=>'<option value="'+esc(k)+'">'+esc(KIND_LABELS[k])+'</option>').join('');
-  return '<div class="wdh">本柜照片<span class="faint" id="wShotsTotal"></span></div>' +
+  /* 监装照片 · 细分确认（老板 10-11）：治理里一直没有批量确认监装细分的
+     地方 —— 每张都要点开抽屉一个个改，结果④选图里没有像样的监装照可选。
+     这里给待办清单：AI 建议摆出来，人点一下才生效（schema.py 的铁律：
+     报告只认人工确认的 supervision_tag）。 */
+  return '<div class="wdh" style="margin-top:2px">监装照片 · 细分确认' +
+      '<span class="tag warn" id="wSupPendN" style="display:none">…</span>' +
+      '<span class="faint">AI 建议不自动生效 —— 确认完才会进报告④⑦</span>' +
+      '<span class="spacer"></span>' +
+      '<button class="btn ghost sm" id="wSupPendAll" disabled' +
+      ' title="把还挂着 AI 建议且没确认的监装照，批量采用建议值">全部采用建议</button>' +
+    '</div>' +
+    '<div id="wSupPend"><div class="faint">读取待确认…</div></div>' +
+    '<div class="wdh" style="margin-top:12px">本柜照片<span class="faint" id="wShotsTotal"></span></div>' +
     '<div class="wclbar">' +
       '<select id="wShState" title="按治理状态筛">' +
         '<option value="">全部治理状态</option><option value="pending">待治理</option>' +
@@ -628,6 +640,119 @@ async function loadWizardPhotos(cid, reset){
     }  });
 }
 
+/* ── ③ 监装照片 · 细分确认 ──
+   待办 = (用途=监装 且 细分没人工确认) 或 (用途未标 但 模型给了细分建议)。
+   tag→中文名由后端下发（pending.labels），前端不抄第二份。
+   动作全部走既有端点：标用途 PATCH /api/photos/{id}/usage；
+   确认细分 POST /api/photos/supervision-tag；采用建议 …/accept-ai。 */
+let _supPend = null;
+async function loadSupPending(cid){
+  if(!cid){ _supPend = null; renderSupPending(); return; }
+  try{ _supPend = await api('/api/containers/' + cid + '/supervision-pending'); }
+  catch(e){ _supPend = null; renderSupPending('读取待确认失败：' + e.message); return; }
+  renderSupPending();
+}
+function _suptagOptions(labels, cur){
+  return '<option value="">未标注</option>' +
+    Object.keys(labels).map(k=>'<option value="' + k + '"' +
+      (cur === k ? ' selected' : '') + '>' + esc(labels[k]) + '</option>').join('');
+}
+function renderSupPending(errText){
+  const box = $('#wSupPend'), nEl = $('#wSupPendN'), allBtn = $('#wSupPendAll');
+  if(!box) return;
+  if(errText){ box.innerHTML = '<span class="tag err">' + esc(errText) + '</span>'; return; }
+  const items = (_supPend && _supPend.items) || [];
+  const labels = (_supPend && _supPend.labels) || {};
+  if(nEl){
+    nEl.style.display = items.length ? '' : 'none';
+    nEl.textContent = items.length ? (items.length + ' 张待确认') : '';
+  }
+  if(allBtn){
+    const n = items.filter(x => x.usage === '监装' && x.ai_tag).length;
+    allBtn.disabled = !n;
+    allBtn.textContent = n ? ('全部采用建议（' + n + '）') : '全部采用建议';
+  }
+  if(!items.length){
+    box.innerHTML = '<div class="faint">没有待确认的监装照 —— 都确认过了，' +
+      '或本柜还没有监装照（照片详情里把用途切成「监装照片」就会出现在这里）。</div>';
+    return;
+  }
+  box.innerHTML = items.map(p=>{
+    const conf = (p.ai_conf != null) ? Math.round(p.ai_conf * 100) : 0;
+    const usageBit = p.usage === '监装'
+      ? '<span class="tag ok">监装</span>' + (p.tag ? '<span class="tag">' + esc(labels[p.tag] || p.tag) + '</span>' : '')
+      : '<span class="tag warn">用途未分类</span>' +
+        '<button class="btn ghost sm" data-supuse="' + p.photo_id + '"' +
+        ' title="先标用途，才能确认细分（细分只对监装照有意义）">标为监装</button>';
+    const aiBit = p.ai_tag
+      ? '<span class="tag acc" title="' + esc(p.ai_reason || '') + '">建议 ' +
+        esc(labels[p.ai_tag] || p.ai_tag) + ' · ' + conf + '%</span>'
+      : '<span class="faint">模型没给建议（可手动选）</span>';
+    return '<div class="wsuprow" data-wsup="' + p.photo_id + '">' +
+      '<img loading="lazy" src="/thumb/' + p.photo_id + '" data-supzoom="' + p.photo_id +
+        '" data-cap="监装细分确认" data-taken="' + esc(p.taken_at || '') + '">' +
+      '<div class="wsupinfo"><div class="row" style="gap:6px;flex-wrap:wrap">' + usageBit + aiBit + '</div>' +
+        '<div class="row" style="gap:6px;margin-top:4px">' +
+          '<select data-suptag="' + p.photo_id + '">' + _suptagOptions(labels, p.tag) + '</select>' +
+          '<button class="btn sm" data-supacc="' + p.photo_id + '"' +
+            ((p.usage === '监装' && p.ai_tag) ? '' : ' disabled') +
+            ' title="采用模型建议的那一格">采用建议</button>' +
+        '</div></div></div>';
+  }).join('');
+  // 标用途：PATCH usage=监装，成功后该行原地刷新状态（不整列表重拉）
+  box.querySelectorAll('[data-supuse]').forEach(b=>b.onclick = async ()=>{
+    b.disabled = true;
+    try{
+      await patch('/api/photos/' + b.dataset.supuse + '/usage', {usage:'监装'});
+      const it = items.find(x=>String(x.photo_id) === b.dataset.supuse);
+      if(it) it.usage = '监装';
+      renderSupPending();
+      toast('已标为监装照 —— 现在可以确认细分了', 'ok');
+    }catch(e){ b.disabled = false; toast('标用途失败：' + e.message, 'err'); }
+  });
+  // 下拉改细分：即选即存（后端只认 7 个枚举值，并置 sup_tag_confirmed=1）
+  box.querySelectorAll('[data-suptag]').forEach(sel=>sel.onchange = async ()=>{
+    const pid = sel.dataset.suptag;
+    try{
+      await post('/api/photos/supervision-tag', {photo_ids:[pid], tag: sel.value});
+      _supPend.items = items.filter(x=>String(x.photo_id) !== pid);
+      _supPend.total = _supPend.items.length;
+      renderSupPending();
+      toast('细分已确认', 'ok');
+    }catch(e){ toast('确认失败：' + e.message, 'err'); }
+  });
+  // 采用建议 = 等价于人工选了那个值（后端 accept-ai 校验枚举 + 置确认位）
+  box.querySelectorAll('[data-supacc]').forEach(b=>b.onclick = async ()=>{
+    const pid = b.dataset.supacc;
+    const it = items.find(x=>String(x.photo_id) === pid);
+    if(!it || !it.ai_tag) return;
+    b.disabled = true;
+    try{
+      await post('/api/photos/supervision-tag/accept-ai', {photo_ids:[pid]});
+      _supPend.items = items.filter(x=>String(x.photo_id) !== pid);
+      _supPend.total = _supPend.items.length;
+      renderSupPending();
+      toast('已采用建议：' + (labels[it.ai_tag] || it.ai_tag), 'ok');
+    }catch(e){ b.disabled = false; toast('采用失败：' + e.message, 'err'); }
+  });
+  // 看大图（复用查看器；角标在缩略图上，无 click 冲突）
+  box.querySelectorAll('[data-supzoom]').forEach(el=>el.onclick = ()=>{
+    openViewer('/img/' + el.dataset.supzoom, el.dataset.cap, el.dataset.taken);
+  });
+  // 批量采用建议：只动「监装 + 有建议」的，覆盖前确认
+  if(allBtn) allBtn.onclick = async ()=>{
+    const ids = items.filter(x => x.usage === '监装' && x.ai_tag).map(x=>x.photo_id);
+    if(!ids.length) return;
+    if(!window.confirm('把 ' + ids.length + ' 张监装照全部采用模型建议的细分？')) return;
+    allBtn.disabled = true;
+    try{
+      await post('/api/photos/supervision-tag/accept-ai', {photo_ids: ids});
+      toast('已批量采用 ' + ids.length + ' 张建议', 'ok');
+      loadSupPending(getCid());
+    }catch(e){ allBtn.disabled = false; toast('批量采用失败：' + e.message, 'err'); }
+  };
+}
+
 /* ── ④ 选图（原⑤的取材，独立成步）── */
 
 /* 柜级统计条：本柜**全量**，进④就有，不必先点检索。
@@ -648,25 +773,41 @@ function picksStatsHtml(){
   if(!s || !s.codes_total)
     return '<div class="wpstat"><div class="faint">这个柜还没有清单编码 —— 先到②导入清单。</div></div>';
   const cc = Object.keys(_wPicks).length;
+  /* 老板 10-11：统计条只常显关键指标（清单编码 / 命中 / 缺口 / 占比 / 已采用），
+     其余（产品库已有 / 本柜照片 / 已关联命中 / 标准图）默认收起，展开才显示 ——
+     一眼要看的是「缺口还剩多少」，不是全部数字。 */
   return '<div class="wpstat">' +
     '<div class="wpstat-row">' +
       _statCell(s.codes_total, '清单编码（种）') +
-      _statCell(s.in_lib, '产品库已有（种）') +
       _statCell(s.with_photo, '有照片·命中（种）', 'ok') +
       _statCell(s.missing, '缺口（种）', s.missing ? 'warn' : 'ok') +
       '<span class="wpstat-rate">命中占比 <b>' + s.hit_rate + '%</b></span>' +
+      '<span class="wpstat-c" id="wPickStatAdopt">' + _adoptCellHtml(cc) + '</span>' +
+      '<span class="spacer"></span>' +
+      '<button class="btn ghost sm" id="wStatMoreBtn" title="展开次要指标">其他指标 ▾</button>' +
     '</div>' +
     '<div class="wpstat-bar" title="命中 ' + s.with_photo + ' / 清单 ' + s.codes_total + '">' +
       '<i style="width:' + s.hit_rate + '%"></i></div>' +
-    '<div class="wpstat-row">' +
+    '<div class="wpstat-row" id="wStatMore" style="display:none">' +
+      _statCell(s.in_lib, '产品库已有（种）') +
       _statCell(s.photo_total, '本柜照片（张）') +
       _statCell(s.photo_linked, '其中已关联·命中（张）', 'ok') +
       _statCell(s.std_photos, '其中标准图（张）', 'std') +
-      '<span class="wpstat-c" id="wPickStatAdopt">' + _adoptCellHtml(cc) + '</span>' +
+      '<span class="faint">本柜全量口径；下面列表是本次检索的范围，两者可能不同。</span>' +
     '</div>' +
-    '<div class="faint">上面是<b>本柜全量</b>；下面列表是<b>本次检索</b>的编码范围，' +
-      '两者范围可能不同（比如只粘了几个编码）。</div>' +
   '</div>';
+}
+/* 统计条「其他指标」展开/收起 —— 重绘后状态由按钮文字恢复，不另存状态。 */
+function bindStatsToggle(){
+  const btn = $('#wStatMoreBtn'), box = $('#wStatMore');
+  if(!btn || !box) return;
+  const open = box.style.display !== 'none';
+  btn.textContent = open ? '其他指标 ▴' : '其他指标 ▾';
+  btn.onclick = ()=>{
+    const nowOpen = box.style.display !== 'none';
+    box.style.display = nowOpen ? 'none' : '';
+    btn.textContent = nowOpen ? '其他指标 ▾' : '其他指标 ▴';
+  };
 }
 function _adoptCellHtml(cc){
   const n = pickCount();
@@ -677,27 +818,71 @@ function _updPickStat(){
   const el = $('#wPickStatAdopt');
   if(el) el.innerHTML = _adoptCellHtml(Object.keys(_wPicks).length);
 }
+/* ④ 当前选项卡：'pre' 预检照片（编码核对照） | 'sup' 监装照片。
+   老板 10-11：两类照片混在一页里不清晰，分两个选项卡。
+   状态存 localStorage（按柜）—— 刷新后停在上次看的那个卡。 */
+let _wPickTab = 'pre';
+function _pickTabKey(){
+  try{ return localStorage.getItem('wizPickTab:' + getCid()) || 'pre'; }catch(e){ return 'pre'; }
+}
+function _setPickTab(t){
+  _wPickTab = t === 'sup' ? 'sup' : 'pre';
+  try{ localStorage.setItem('wizPickTab:' + getCid(), _wPickTab); }catch(e){}
+  renderPickTabs();
+}
 function detailPicks(){
+  _wPickTab = _pickTabKey();
   const blocked = _prog.steps.checklist.row_total === 0;
+  /* 编码池全自动：进④自动载清单编码并检索（bindStep 里做），不再给
+     「载入该柜清单编码 / 解析文本」两个手动按钮（老板 10-11 去掉）。 */
   return '<div class="wdh">给报告挑用图<span class="faint">一个编码可多张；不选则按编码自动取一张</span></div>' +
-    picksStatsHtml() +
-    '<div class="row"><textarea id="wCodes" rows="3" placeholder="粘贴货品编码，每行一个" ' +
-      (blocked ? 'disabled ' : '') + 'style="flex:1"></textarea></div>' +
-    '<div class="row" style="margin-top:6px">' +
-      '<button class="btn ghost sm" id="wLoadCodes"' + (blocked ? ' disabled' : '') + '>载入该柜清单编码</button>' +
-      '<button class="btn ghost sm" id="wParse"' + (blocked ? ' disabled' : '') + '>解析文本</button>' +
-      '<span class="spacer"></span><span class="faint" id="wPickTip"></span>' +
+    '<div class="seg" id="wPickTabs" style="margin-bottom:10px">' +
+      '<button data-wpt="pre">预检照片（编码核对）</button>' +
+      '<button data-wpt="sup">监装照片（柜况④/卡车⑦）</button>' +
     '</div>' +
-    /* 监装照片：老板 10-11 反馈「选图时没看到监装的照片」——④柜况/⑦卡车
-       以前全在报告里自动取，界面上根本看不见。现在给全量候选：柜况每类
-       点一张（第一张标「自动」= 不点也是它），卡车点选进⑦。 */
-    '<div class="wdh" style="margin-top:14px">监装照片' +
-      '<span class="faint">柜况④每类挑一张 · 卡车⑦点选进报告；不动 = 自动取</span>' +
-      '<span class="spacer"></span>' +
-      '<button class="btn ghost sm" id="wSupReset"' + (supTouched() ? '' : ' disabled') +
-      ' title="清掉人工指定，报告④⑦回到自动取图">恢复自动</button></div>' +
-    '<div id="wSupBox"><div class="faint">读取监装照片…</div></div>' +
-    '<div id="wCaiResult" class="wgen-result"></div>';
+    '<div id="wPickPre">' +
+      picksStatsHtml() +
+      '<div class="row" style="margin-top:8px">' +
+        '<span class="faint" id="wPickTip"></span>' +
+        (blocked ? '<span class="tag warn">先完成②导入清单，才能挑核对照</span>' : '') +
+      '</div>' +
+      '<div id="wCaiResult" class="wgen-result"></div>' +
+    '</div>' +
+    '<div id="wPickSup" style="display:none">' +
+      /* 监装照片：老板 10-11 反馈「选图时没看到监装的照片」——④柜况/⑦卡车
+         以前全在报告里自动取，界面上根本看不见。现在给全量候选：柜况每类
+         点一张（第一张标「自动」= 不点也是它），卡车点选进⑦。 */
+      '<div class="wdh" style="margin-top:4px">监装照片' +
+        '<span class="faint">柜况④每类挑一张 · 卡车⑦点选进报告；不动 = 自动取</span>' +
+        '<span class="spacer"></span>' +
+        '<button class="btn ghost sm" id="wSupReset"' + (supTouched() ? '' : ' disabled') +
+        ' title="清掉人工指定，报告④⑦回到自动取图">恢复自动</button></div>' +
+      '<div id="wSupBox"><div class="faint">读取监装照片…</div></div>' +
+    '</div>';
+}
+/* 选项卡切换：预检/监装两块 DOM 都常驻（切的是 display，不重渲染）——
+   采用标记、滚动位置都不丢。切到「监装」时顺手重拉一次候选（③里
+   可能刚确认过细分，候选分组会变）。 */
+function renderPickTabs(){
+  const seg = $('#wPickTabs');
+  if(!seg) return;
+  seg.querySelectorAll('[data-wpt]').forEach(b=>{
+    b.classList.toggle('on', b.dataset.wpt === _wPickTab);
+    b.style.background = b.dataset.wpt === _wPickTab ? 'var(--brand-soft)' : '';
+    b.style.color = b.dataset.wpt === _wPickTab ? 'var(--brand)' : '';
+    b.style.fontWeight = b.dataset.wpt === _wPickTab ? '600' : '';
+  });
+  const pre = $('#wPickPre'), sup = $('#wPickSup');
+  if(pre) pre.style.display = _wPickTab === 'pre' ? '' : 'none';
+  if(sup) sup.style.display = _wPickTab === 'sup' ? '' : 'none';
+  if(_wPickTab === 'sup' && getCid()) loadSupPhotos(getCid());
+}
+function bindPickTabs(){
+  const seg = $('#wPickTabs');
+  if(!seg) return;
+  seg.querySelectorAll('[data-wpt]').forEach(b=>{
+    b.onclick = ()=>_setPickTab(b.dataset.wpt);
+  });
 }
 /* ── ④ 的监装照片区块：候选来自后端分组（柜况4类+卡车3类，组内最新在前）──
    🔴 分组口径（哪些 tag 是柜况、哪些进⑦、tag 中文名）由后端下发，前端
@@ -736,8 +921,9 @@ function renderSup(errText){
   if(errText){ box.innerHTML = '<span class="tag err">' + esc(errText) + '</span>'; return; }
   if(!_supGroups){ box.innerHTML = '<div class="faint">读取监装照片…</div>'; return; }
   if(!_supGroups.total){
-    box.innerHTML = '<div class="faint">本柜还没有监装照片 —— 到③照片步骤导入（用途 = 监装）。' +
-      '有了之后：柜况④每类自动取最新一张，卡车⑦全部进报告。</div>';
+    box.innerHTML = '<div class="faint">本柜还没有已确认细分的监装照片。' +
+      '到<b>③照片</b>的「监装照片 · 细分确认」里给监装照打细分（或采用模型建议），' +
+      '确认完这里就能按柜况④/卡车⑦挑图。</div>';
     return;
   }
   box.innerHTML = _supGroups.groups.filter(g => g.items.length).map(g =>
@@ -784,15 +970,9 @@ async function wLoadCodes(cid, quiet){
     }
     const seen = new Set(); _wCodes = [];
     for(const r of rows){ if(r.code_norm && !seen.has(r.code_norm)){ seen.add(r.code_norm); _wCodes.push(r.code_norm); } }
-    const box = $('#wCodes'); if(box) box.value = _wCodes.join('\n');
     if(!quiet) toast('已载入 ' + _wCodes.length + ' 个编码', 'ok');
     return _wCodes.length;
   }catch(e){ if(!quiet) toast('载入失败：' + e.message, 'err'); return 0; }
-}
-function wParseCodes(){
-  const box = $('#wCodes');
-  _wCodes = (box ? box.value : '').split(/[\s,，、;；\t]+/).map(s=>s.trim()).filter(Boolean);
-  toast(_wCodes.length ? ('已录入 ' + _wCodes.length + ' 个编码') : '文本里没有编码');
 }
 /* ④选图的自动策略。可选清单由**后端下发**（/api/report/lookup 的 strategies），
    前端不再自己抄一份 —— 抄两份必然漂移。默认 balanced = 原行为。 */
@@ -807,7 +987,7 @@ function _strategyOptions(){
 }
 
 async function wLookup(cid, quiet){
-  if(!_wCodes.length) return toast('先点「载入该柜清单编码」或粘贴编码', 'err');
+  if(!_wCodes.length) return toast('还没有清单编码 —— 先到②导入清单', 'err');
   busy(true, '检索中…', _wCodes.length + ' 个编码');
   try{
     _lastRp = await post('/api/report/lookup', { codes:_wCodes, container_id:cid,
@@ -1021,6 +1201,7 @@ function bindStep(key){
     const tb = $('#wToBatches'); if(tb) tb.onclick = e=>{ e.preventDefault(); go('batches'); };
     loadBatches(); loadGovernInfo();          // 治理面板在这一步里，随用随刷
     loadWizardPhotos(cid, true);
+    loadSupPending(cid);                      // 监装细分确认待办（每进一次刷一次）
     // 筛选控件：改动即刷新（只改显示、不写库）
     ['wShState','wShKind','wShUsage'].forEach(id=>{
       const e = $('#'+id); if(e) e.onchange = ()=>loadWizardPhotos(cid, true);
@@ -1044,15 +1225,12 @@ function bindStep(key){
     if(mb) mb.onclick = ()=>loadWizardPhotos(cid, false);
   }
   if(key === 'picks'){
-    const lb = $('#wLoadCodes'); if(lb) lb.onclick = ()=>wLoadCodes(cid, false);
-    const pb = $('#wParse'); if(pb) pb.onclick = wParseCodes;
+    bindPickTabs(); renderPickTabs(); bindStatsToggle();
     const lk = $('#wLookup2'); if(lk) lk.onclick = ()=>{ _lpFor = ''; wLookup(cid); };
     loadPicks();
     loadSup();
     loadSupPhotos(cid);
     bindSupReset();
-    const box = $('#wCodes');
-    if(box && _wCodes.length) box.value = _wCodes.join('\n');
     // 自动：进④就载入本柜清单编码 → 直接检索出图。
     // 老板点进来是为了「看图挑图」，让他先点两次「载入」再点「检索」是白挡路。
     // 每个柜只自动跑一次（_lpFor），重复进页面不重刷。
@@ -1164,7 +1342,7 @@ window.addEventListener('wizard:goto', e=>{
 
 /* 「← 柜列表」：回柜列表换别的柜干。
    老板要「在柜里也能进其他柜的作业」—— 两条路：
-   ①这个返回键回列表（每行都能进）；②顶部「当前柜」下拉直接切柜。
+   ①这个返回键回列表（每行都能进）；②右上角「当前柜」下拉直接切柜。
    回来要刷新列表：刚在作业流里导了清单/照片，行数得是最新的。 */
 function backToContainers(){
   if(!confirmLeave()) return;

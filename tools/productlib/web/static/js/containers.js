@@ -97,9 +97,8 @@ async function loadContainers(q){
 // 反向 import 会成环（ESM 循环依赖 = 运行期 undefined，静态检查全绿看不出来）。
 $$('#cBody [data-c-wiz]').forEach(b=>b.onclick=()=>enterWizard(b.dataset.cWiz));
   $$('#cBody [data-c-report]').forEach(b=>b.onclick=()=>{
-    setCid(b.dataset.cReport);
-    localStorage.setItem('lrCid', b.dataset.cReport);   // 过渡：report 页仍读 lrCid，P3 清理
-    loadContainerOptions().then(()=>go('report'));
+    // 出报告 = 进柜作业⑤（2026-10-11：报告档案页已精简为纯档案，不再有生成入口）
+    enterWizard(b.dataset.cReport, 'report');
   });
 }
 
@@ -214,9 +213,8 @@ $('#ctMask').onclick = closeContainer;
 $('#ctReload').onclick = ()=>_ctCur && _loadDetail(_ctCur);
 $('#ctReport').onclick = ()=>{
   if(!_ctCur) return;
-  setCid(_ctCur);
-  localStorage.setItem('lrCid', _ctCur);   // 过渡：report 页仍读 lrCid，P3 清理
-  loadContainerOptions().then(()=>{ closeContainer(); go('report'); });
+  closeContainer();
+  enterWizard(_ctCur, 'report');   // 出报告 = 进柜作业⑤（报告页只留档案）
 };
 onEscape(()=>{ if($('#ctDrawer').classList.contains('on')){ closeContainer(); return true; } }, 15);
 

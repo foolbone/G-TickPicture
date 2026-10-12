@@ -757,6 +757,45 @@ def supervision_photos_of(con, cid):
     return {'groups': groups, 'total': len(rows)}
 
 
+def supervision_pending_of(con, cid):
+    """③治理的「监装照片 · 细分确认」待办清单（按柜）。
+
+    两类都要确认（老板 10-11：治理里没有地方快速确认监装细分 →
+    ④选图里没有像样的监装照片可选）：
+      A. 用途已是监装、但细分还没人工确认（没标 或 AI 建议没表态）
+      B. 用途还没分类、但模型已给出细分建议 —— AI 看出了监装特征，
+         只是 photo_usage 还没人拍板；确认细分前得先把用途标成监装
+         （set_supervision_tag 会拒绝非监装照打细分，枚举校验兜底）。
+
+    🔴 与 schema.py 的分工一致：supervision_tag 只认人工确认的值
+    （AI 建议永不静默生效），所以这里返回的是「待人工表态」的清单，
+    不是缺 tagged 的全部监装照 —— 已确认过的不回来烦人。
+    """
+    _container_row(con, cid)
+    rows = con.execute(
+        'SELECT p.id, p.taken_at, p.photo_usage, p.supervision_tag,'
+        '       p.sup_tag_ai, p.sup_tag_ai_conf, p.sup_tag_ai_reason,'
+        '       IFNULL(p.sup_tag_confirmed,0) AS confirmed'
+        ' FROM photos p JOIN batches b ON b.id=p.batch_id'
+        ' WHERE b.container_id=? AND p.is_dup=0 AND ('
+        "   (p.photo_usage='监装' AND IFNULL(p.sup_tag_confirmed,0)=0)"
+        "    OR (IFNULL(p.photo_usage,'')='' AND p.sup_tag_ai IN (%s)))"
+        ' ORDER BY p.taken_at DESC, p.id DESC'
+        % ','.join('?' * len(schema.SUPERVISION_TAGS)),
+        [cid] + list(schema.SUPERVISION_TAGS)).fetchall()
+    items = [{'photo_id': r['id'], 'taken_at': r['taken_at'],
+              'usage': r['photo_usage'] or '',
+              'tag': r['supervision_tag'] or '',
+              'ai_tag': (r['sup_tag_ai'] or '')
+                        if (r['sup_tag_ai'] or '') in schema.SUPERVISION_TAGS else '',
+              'ai_conf': r['sup_tag_ai_conf'],
+              'ai_reason': r['sup_tag_ai_reason'] or '',
+              } for r in rows]
+    # tag→中文名由后端下发，前端不抄第二份（抄两份必然漂移）。
+    return {'items': items, 'total': len(items),
+            'labels': dict(schema.SUPERVISION_TAGS)}
+
+
 def container_picks_stats(con, cid):
     """④选图的柜级统计：编码维度 + 照片维度，一次算完。
 

@@ -379,7 +379,7 @@ export function openImportPhotosModal(cid){
     title: '导入照片',
     width: 580,
     bodyHtml:
-      '<p class="faint">将导入到<b>当前所选柜</b>（顶部「当前柜」选择器）。'+
+      '<p class="faint">将导入到<b>当前所选柜</b>（在「柜作业」右上角切换柜）。'+
       '支持标准采集格式 <code>.../预检/{箱号}/照片.jpg</code>；'+
       '<b>柜号以这里选的柜为准</b>，目录名不影响归属，程序不会自动建柜。</p>'+
       '<label>目录（大批量用这个）</label>'+
@@ -391,7 +391,7 @@ export function openImportPhotosModal(cid){
       '<input type="file" id="phFiles" multiple accept="image/*">',
     okText: '导入',
     onOk: async (vals, el)=>{
-      if(!useCid) return '请先选择柜（顶部「当前柜」选择器）';
+      if(!useCid) return '请先选择柜（到「柜」页进一个柜作业，或在本页的柜选择器里选）';
       const folderEl = el.querySelector('#phFolder');
       const folder = (folderEl && folderEl.value ? folderEl.value.trim() : '');
       const files = el.querySelector('#phFiles').files;
@@ -456,12 +456,7 @@ async function loadContainerFilter(){
   if(cur && [].some.call(sel.options, o=>o.value === cur)) sel.value = cur;
 }
 $('#fContainer').onchange = ()=>loadCurrent(true);
-// 「只看当前柜」：把筛选切到锚点柜（筛选归筛选，锚点归锚点）
-$('#fContainerMe').onclick = ()=>{
-  const cid = getCid();
-  if(!cid) return toast('顶部还没选柜 —— 先在顶部「当前柜」里选一个', 'err');
-  $('#fContainer').value = cid; loadCurrent(true);
-};
+// 「只看当前柜」按钮已删（2026-10-11）：顶部全局选择器没了，按钮失去意义。
 
 // ⚠️ loadPhotoTabs / tabsInit / PHOTO_TABS 在定义处就 `export` 了，别再往这里列 ——
 //    列一次是 Duplicate export（node --check 直接报错，浏览器整模块挂掉）。
