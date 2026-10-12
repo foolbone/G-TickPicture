@@ -31,11 +31,16 @@ class NativeGalleryService {
   ///
   /// [bucket] 非空 = 只看某个相册（顶部下拉）。[limit]/[offset] 用于滚动加载，
   /// 避免一次把整部手机几千张全拉进内存。
+  ///
+  /// [day] 非空 = **只看这一天**（2026-10-12 v0.20.0 日期过滤）。当天边界
+  /// 按**本地时区**算好传下去（[DateTime] 构造即本地时区）—— 原生 SQLite
+  /// 直接归日是 UTC，国内会差 8 小时，边界必须在 Dart 算。
   Future<List<NativeGalleryPhoto>> queryImages({
     int limit = 120,
     int offset = 0,
     String? bucket,
     bool ascending = false,
+    DateTime? day,
   }) async {
     final res = await _channel.invokeListMethod<Object?>(
       'queryGalleryImages',
@@ -44,6 +49,12 @@ class NativeGalleryService {
         'offset': offset,
         if (bucket != null) 'bucket': bucket,
         'ascending': ascending,
+        if (day != null) ...{
+          'dayStartMs': DateTime(day.year, day.month, day.day)
+              .millisecondsSinceEpoch,
+          'dayEndMs': DateTime(day.year, day.month, day.day + 1)
+              .millisecondsSinceEpoch,
+        },
       },
     );
     return [
@@ -59,6 +70,41 @@ class NativeGalleryService {
           ),
     ];
   }
+
+  /// 有照片的日期（本地时区归日，倒序，上限 2000 天）。
+  ///
+  /// 日期选择器据此把没有照片的日子置灰 —— 从源头消除「选了没反应」
+  /// （旧定位语义下，目标日期没照片时画面纹丝不动且无提示）。
+  /// 失败返回空列表（调用方把谓词关掉：全部日期可选，选了没图就空态）。
+  Future<List<DateTime>> queryDays({String? bucket}) async {
+    try {
+      final tz = DateTime.now().timeZoneOffset.inMilliseconds;
+      final res = await _channel.invokeListMethod<Object?>(
+        'queryGalleryDays',
+        {'tzOffsetMs': tz, if (bucket != null) 'bucket': bucket},
+      );
+      return [
+        for (final row in res ?? const <Object?>[])
+          if (row is num) _dayFromIndex(row.toInt()),
+      ];
+    } on PlatformException {
+      return const [];
+    } catch (_) {
+      return const [];
+    }
+  }
+
+  /// 本地天序号：`(归一化毫秒 + 时区偏移) / 86400000` 取整。
+  /// 与原生 `queryGalleryDays` 的归日公式严格一致（v3 核对口径）。
+  static int dayIndexOf(DateTime day) =>
+      (DateTime(day.year, day.month, day.day).millisecondsSinceEpoch +
+              DateTime.now().timeZoneOffset.inMilliseconds) ~/
+      Duration.millisecondsPerDay;
+
+  static DateTime _dayFromIndex(int idx) => DateTime.fromMillisecondsSinceEpoch(
+        idx * Duration.millisecondsPerDay -
+            DateTime.now().timeZoneOffset.inMilliseconds,
+      );
 
   /// 相册分桶清单（顶部「只看某相册」下拉）。
   Future<List<NativeGalleryBucket>> queryBuckets() async {

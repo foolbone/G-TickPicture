@@ -167,6 +167,10 @@ class CameraCaptureService implements CaptureService {
   /// 当前曝光补偿（供 UI 显示）。
   double get exposure => _exposure;
 
+  /// 曝光补偿能力（UI 据此决定显示/隐藏手动 EV 滑块）。
+  double get minEv => _minEv;
+  double get maxEv => _maxEv;
+
   /// 对焦/测光点（预览坐标 0~1），供 UI 画小方块。null = 无。
   Offset? get focusPoint => _focusPoint;
 
@@ -382,11 +386,16 @@ class CameraCaptureService implements CaptureService {
 
     // 能力落日志（2026-10-09）：「看不到 0.6x」这类反馈只能靠这一行定位
     // —— 广角到底是"镜头不支持"还是"我们没给入口"，看 min 与后置颗数即可。
+    // v0.20.0 补 previewSize：与成片比例对比是「所见即所得」的定量验证
+    // （2026-10-12 真机反馈「成片比取景远」的排查基线）。
+    final previewSize = c.value.previewSize;
     Log.i(
       'Capture',
       'lens=${desc.name} zoom=[${_minZoom.toStringAsFixed(2)},'
           ' ${_maxZoom.toStringAsFixed(2)}] backLenses=${backLensIndices.length}'
-          ' cameras=${_cameras.length}',
+          ' cameras=${_cameras.length}'
+          ' preview=${previewSize?.width}x${previewSize?.height}'
+          ' aspect=${_aspect.name} ev=[$_minEv,$_maxEv]/$_evStep',
     );
 
     if (_disposed) {
@@ -528,6 +537,16 @@ class CameraCaptureService implements CaptureService {
       _capturing = false;
     }
 
+    // 快门音（2026-10-08 老板诉求；v0.20.0 时机修正）：**取帧成功就响**
+    // —— 此时照片已在内存（相机已写完临时文件），"响 = 真的拍上了"
+    // 的口径不变，只是不再等落库入库（那还有 100~300ms，原生相机都是
+    // 按下即响，晚响等于没响）。失败只记日志，绝不影响拍照。
+    unawaited(
+      const MethodChannel('gtick/gallery')
+          .invokeMethod<void>('playShutter')
+          .catchError((_) {}),
+    );
+
     final session = _sessionId ?? await startSession(projectId);
     final takenAt = DateTime.now();
     final seq = _nextSeq++;
@@ -590,15 +609,6 @@ class CameraCaptureService implements CaptureService {
     _emitCount();
     _lastShotController.add(photoId);
 
-    // 快门音（2026-10-08 老板诉求）：照片**确认落库**之后才响 ——
-    // 响 = 真的拍上了，这才是"提示成功"。原生用 MediaActionSound
-    // 的 SHUTTER_CLICK（系统相机同款）。失败只记日志，绝不影响拍照。
-    unawaited(
-      const MethodChannel('gtick/gallery')
-          .invokeMethod<void>('playShutter')
-          .catchError((_) {}),
-    );
-
     sw.stop();
     Log.d('Capture', 'shot ok in ${sw.elapsedMilliseconds}ms → ${w.filePath}');
 
@@ -660,6 +670,10 @@ class CameraCaptureService implements CaptureService {
         width: size.width,
         height: size.height,
       );
+      // 成片实际尺寸落日志（v0.20.0）：与 preview 尺寸对比 = 所见即所得
+      // 的定量验证；比例偏差 >8% 的机型要在真机矩阵里标注复核。
+      Log.d('Capture', 'capture size ${size.width}x${size.height}'
+          ' (${(size.width / size.height).toStringAsFixed(3)})');
       // 弱光判定 + 暗光自动曝光补偿（2026-10-10）：亮度是生成缩略图时
       // 原生/isolate 顺算的，这里零成本拿到。没量到（null）就当不知道。
       _onLumaMeasured(size.luma);
@@ -853,6 +867,9 @@ class CameraCaptureService implements CaptureService {
   /// 距离几乎不变 —— 追焦不但没必要，还会因为中途重新对焦把某几张拍糊
   /// （系统相机的"连拍"同样是锁焦的）。
   ///
+  /// **同时锁曝光**（2026-10-12 v0.20.0 新增）：`setExposureMode(locked)`
+  /// 在插件内部走 Camera2 的 `CONTROL_AE_LOCK`——不锁的话，连拍中途 AE
+  /// 重新收敛会让同一件货的不同角度明暗跳变（取证照片要的是一致）。
   /// 只在用户**点过对焦点**时才锁：没点过就别替他决定，让镜头连续
   /// 追焦更稳。锁失败（机型不支持）静默 —— 只是少一个优化，不是故障。
   Future<void> _lockFocusForBurst() async {
@@ -862,20 +879,24 @@ class CameraCaptureService implements CaptureService {
     try {
       await c.setFocusPoint(p);
       await c.setFocusMode(FocusMode.locked);
+      // AE 锁与对焦锁同步上（插件内部 = CONTROL_AE_LOCK，见 4.1 查证）
+      await c.setExposureMode(ExposureMode.locked);
       _burstFocusLocked = true;
-      Log.d('Capture', 'burst focus locked at ${p.dx.toStringAsFixed(2)},'
+      Log.d('Capture', 'burst focus+AE locked at ${p.dx.toStringAsFixed(2)},'
           '${p.dy.toStringAsFixed(2)}');
     } catch (e) {
       Log.d('Capture', 'burst focus lock unsupported: $e');
     }
   }
 
-  /// 连拍结束/中止后恢复自动对焦（锁着走出会导致后面换场景永远糊）。
+  /// 连拍结束/中止后恢复自动对焦 + 自动曝光（锁着走出会导致后面换场景
+  /// 永远糊、永远曝光错）。
   Future<void> _unlockFocusAfterBurst() async {
     if (!_burstFocusLocked) return;
     _burstFocusLocked = false;
     try {
       await _controller?.setFocusMode(FocusMode.auto);
+      await _controller?.setExposureMode(ExposureMode.auto);
     } catch (e) {
       Log.d('Capture', 'burst focus unlock failed: $e');
     }

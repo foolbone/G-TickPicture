@@ -54,6 +54,16 @@ class _GalleryPickerPageState extends ConsumerState<GalleryPickerPage> {
   var _crossAxisCount = 3;
   String? _bucket;
   List<NativeGalleryBucket> _buckets = const [];
+
+  // ── 日期过滤（2026-10-12 v0.20.0）────────────────────────
+  // 非空 = 只看这一天（真过滤，不是旧版的滚动定位）。旧版语义是
+  // 「定位到那天的位置」，目标日期没照片时画面纹丝不动且无提示 ——
+  // 老板真机反馈「永远只能看到 9月24」的直接根因。
+  DateTime? _day;
+
+  /// 有照片的日期清单（原生归日，本地时区）。空 = 原生查询失败 →
+  /// 选择器谓词关闭（全部可选）。
+  List<DateTime> _days = const [];
   final _scroll = ScrollController();
 
   /// 每页张数**按设备档次**（2026-09-29 性能排查）：低配机一次少建几十个
@@ -164,12 +174,16 @@ class _GalleryPickerPageState extends ConsumerState<GalleryPickerPage> {
       _partialAccess = st.partial;
 
       _buckets = await svc.queryBuckets();
+      // 日期清单（2026-10-12 v0.20.0）：日期选择器置灰无照片的日子。
+      // 失败静默返回空 → 谓词关闭（全部可选，选了没图就空态）。
+      _days = await svc.queryDays();
       // 换列表（切相册 / 重试）时旧位置已无意义 —— 不清掉的话退出时
       // 会把上一张照片的 id 存进新相册的记录里，下次进来按 id 找不到。
       _photos.clear();
       _topId = null;
       _topMs = null;
-      final first = await svc.queryImages(limit: _pageSize, bucket: _bucket);
+      final first = await svc.queryImages(
+          limit: _pageSize, bucket: _bucket, day: _day);
       _photos.addAll(first);
       _hasMore = first.length == _pageSize;
       _syncScrubberRange();
@@ -204,7 +218,10 @@ class _GalleryPickerPageState extends ConsumerState<GalleryPickerPage> {
     try {
       final svc = ref.read(nativeGalleryServiceProvider);
       final more = await svc.queryImages(
-          limit: _pageSize, offset: _photos.length, bucket: _bucket);
+          limit: _pageSize,
+          offset: _photos.length,
+          bucket: _bucket,
+          day: _day);
       _photos.addAll(more);
       _hasMore = more.length == _pageSize;
       _syncScrubberRange();
@@ -384,37 +401,58 @@ class _GalleryPickerPageState extends ConsumerState<GalleryPickerPage> {
   Future<void> _scrollToDate(int ms) =>
       _jumpToIndex(_indexOfDateNotLaterThan(ms));
 
-  /// 把日历选中的某天定位到网格：跳到「当天最新一张」的照片。
-  ///
-  /// ⚠️ 第四击教训：列表是**新→旧**排序，旧版找「第一张不早于 day」——
-  /// 最新的照片永远不早于任何过去的日期，于是永远命中第一张、永远跳回
-  /// 顶部，日期选择形同虚设。正确语义：跳到「时间不晚于当天末尾」的
-  /// 第一张（即当天最新一张或更旧），与滑杆的 [_scrollToDate] 同一条路。
-  /// 目标日期比已加载范围更老时，按时间翻页加载到该日期再跳。
-  Future<void> _locateToDate(DateTime day) async {
-    if (_photos.isEmpty) return;
-    // 当天末尾（次日 00:00 前 1ms）—— 当天的照片都「不晚于」它
-    final endMs =
-        DateTime(day.year, day.month, day.day + 1).millisecondsSinceEpoch - 1;
-    // 已加载范围里能定位 → 直接跳
-    if (_indexOfDateNotLaterThan(endMs, fallbackToEnd: false) >= 0) {
-      await _scrollToDate(endMs);
-      return;
+  // ── 日期过滤（2026-10-12 v0.20.0）────────────────────────
+
+  /// 选日期 = **过滤**到那天（系统相册语义，替代旧版的滚动定位 ——
+  /// 目标日期没照片时定位会原地不动且无提示，老板真机反馈的根因）。
+  Future<void> _setDayFilter(DateTime day) async {
+    setState(() {
+      _day = day;
+      _photos.clear();
+      _topId = null;
+      _topMs = null;
+      _hasMore = true;
+      _loading = true;
+    });
+    final svc = ref.read(nativeGalleryServiceProvider);
+    try {
+      final first = await svc.queryImages(
+          limit: _pageSize, bucket: _bucket, day: day);
+      _photos.addAll(first);
+      _hasMore = first.length == _pageSize;
+      _syncScrubberRange();
+    } catch (e) {
+      // 查询异常原样露出（纪律：不把 BUG 化妆成空态）
+      _error = e.toString();
+    } finally {
+      if (mounted) setState(() => _loading = false);
     }
-    // 目标比已加载范围更老：按时间翻页，直到出现该天或更旧的照片
-    var pages = 0;
-    while (pages < _restorePageCap && _hasMore && mounted) {
-      final reached = _photos.any((p) =>
-          p.dateTaken != null && p.dateTaken!.millisecondsSinceEpoch <= endMs);
-      if (reached) break;
-      final got = await _loadMorePage();
-      if (!got) break;
-      pages++;
-      if (mounted) setState(() {});
-      await _waitFrame();
-    }
-    if (!mounted) return;
-    await _scrollToDate(endMs);
+  }
+
+  /// 清除日期过滤，回全量列表（重走 _init；_restoreArmed 已 true，
+  /// 不会触发旧位置恢复 —— 用户主动清除，回到顶部是合理落点）。
+  Future<void> _clearDayFilter() async {
+    if (_day == null) return;
+    setState(() => _day = null);
+    await _init();
+  }
+
+  /// 日历选择：有照片的日期才可选（原生清单置灰无图日，从源头消除
+  /// 「选了没反应」）；清单查询失败时谓词关闭（全部可选，选空态兜底）。
+  Future<void> _pickAndFilterDay(int currentMs) async {
+    final now = DateTime.now();
+    final picked = await showDatePicker(
+      context: context,
+      initialDate: _day ??
+          DateTime.fromMillisecondsSinceEpoch(currentMs),
+      firstDate: DateTime(now.year - 5),
+      lastDate: now,
+      selectableDayPredicate: _days.isEmpty
+          ? null
+          : (d) => _days.any((x) =>
+              x.year == d.year && x.month == d.month && x.day == d.day),
+    );
+    if (picked != null) await _setDayFilter(picked);
   }
 
   /// 滚动时更新时间轴。**不 setState** —— 只推 [_scrubberTick]，让底部
@@ -818,13 +856,27 @@ class _GalleryPickerPageState extends ConsumerState<GalleryPickerPage> {
                             )
                           : _photos.isEmpty
                               ? Center(
-                                  child: Text(
-                                    _bucket != null
-                                        ? '「$_bucket」相册里没有照片，试试顶部切换「全部相册」'
-                                        : '相册里没有照片',
-                                    textAlign: TextAlign.center,
-                                    style: const TextStyle(
-                                        color: AppTheme.textMuted),
+                                  child: Column(
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: [
+                                      Text(
+                                        _day != null
+                                            ? '${_fmtDay.format(_day!)} 这一天没有照片'
+                                            : _bucket != null
+                                                ? '「$_bucket」相册里没有照片，试试顶部切换「全部相册」'
+                                                : '相册里没有照片',
+                                        textAlign: TextAlign.center,
+                                        style: const TextStyle(
+                                            color: AppTheme.textMuted),
+                                      ),
+                                      if (_day != null) ...[
+                                        const SizedBox(height: 12),
+                                        TextButton(
+                                          onPressed: _clearDayFilter,
+                                          child: const Text('查看全部日期'),
+                                        ),
+                                      ],
+                                    ],
                                   ),
                                 )
                               : GridView.builder(
@@ -878,11 +930,44 @@ class _GalleryPickerPageState extends ConsumerState<GalleryPickerPage> {
                   valueListenable: _scrubberTick,
                   builder: (_, ms, __) => Row(
                     children: [
-                      Text(
-                          _fmtDay.format(
-                              DateTime.fromMillisecondsSinceEpoch(ms)),
-                          style: const TextStyle(
-                              fontSize: 12, color: AppTheme.textMuted)),
+                      // 日期过滤 chip（2026-10-12 v0.20.0）：过滤中显示
+                      // 「当前日期 ✕」，点 ✕ 回全量 —— 过滤态必须一眼可见、
+                      // 一键可退，不然人忘了在过滤，以为相册就这几张。
+                      if (_day != null)
+                        InkWell(
+                          onTap: _clearDayFilter,
+                          borderRadius: BorderRadius.circular(12),
+                          child: Container(
+                            padding: const EdgeInsets.symmetric(
+                                horizontal: 8, vertical: 3),
+                            decoration: BoxDecoration(
+                              color: AppTheme.accent.withValues(alpha: 0.12),
+                              borderRadius: BorderRadius.circular(12),
+                            ),
+                            child: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Text(
+                                  _fmtDay.format(_day!),
+                                  style: const TextStyle(
+                                    fontSize: 12,
+                                    color: AppTheme.accent,
+                                    fontWeight: FontWeight.w700,
+                                  ),
+                                ),
+                                const SizedBox(width: 3),
+                                const Icon(Icons.close,
+                                    size: 13, color: AppTheme.accent),
+                              ],
+                            ),
+                          ),
+                        )
+                      else
+                        Text(
+                            _fmtDay.format(
+                                DateTime.fromMillisecondsSinceEpoch(ms)),
+                            style: const TextStyle(
+                                fontSize: 12, color: AppTheme.textMuted)),
                       Expanded(
                         child: Slider(
                           min: min.toDouble(),
@@ -894,18 +979,9 @@ class _GalleryPickerPageState extends ConsumerState<GalleryPickerPage> {
                       ),
                       IconButton(
                         icon: const Icon(Icons.search, size: 18),
-                        tooltip: '跳到指定日期',
-                        onPressed: () async {
-                          final now = DateTime.now();
-                          final picked = await showDatePicker(
-                            context: context,
-                            initialDate:
-                                DateTime.fromMillisecondsSinceEpoch(ms),
-                            firstDate: DateTime(now.year - 5),
-                            lastDate: now,
-                          );
-                          if (picked != null) _locateToDate(picked);
-                        },
+                        tooltip: _day == null ? '按日期筛选' : '换个日期',
+                        onPressed: () async =>
+                            await _pickAndFilterDay(ms),
                       ),
                     ],
                   ),

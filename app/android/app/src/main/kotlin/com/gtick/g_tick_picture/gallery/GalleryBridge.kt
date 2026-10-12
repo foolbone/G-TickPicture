@@ -292,12 +292,36 @@ class GalleryBridge(private val context: Context) : MethodChannel.MethodCallHand
                 val offset = (call.argument<Number>("offset")?.toInt() ?: 0).coerceAtLeast(0)
                 val bucket = call.argument<String>("bucket")?.takeIf { it.isNotEmpty() }
                 val ascending = call.argument<Boolean>("ascending") ?: false
+                // 当天边界（毫秒），Dart 按本地时区算好传入；两者同时给才生效
+                val dayStartMs = call.argument<Number>("dayStartMs")?.toLong()
+                val dayEndMs = call.argument<Number>("dayEndMs")?.toLong()
                 scope.launch {
                     try {
-                        val list = queryGalleryImages(limit, offset, bucket, ascending)
+                        val list = queryGalleryImages(
+                            limit, offset, bucket, ascending, dayStartMs, dayEndMs,
+                        )
                         postResult(result) { list }
                     } catch (t: Throwable) {
                         Log.e(TAG, "queryGalleryImages failed", t)
+                        postError(result, "QUERY_ERROR", t.message ?: t.javaClass.simpleName)
+                    }
+                }
+            }
+
+            // 有照片的日期清单（2026-10-12 v0.20.0「按日期看照片」）：
+            // 日期选择器据此把没有照片的日子置灰 —— 从源头消除
+            // 「选了没反应」（目标日期没照片时的旧定位行为就是原地不动）。
+            // 入参 tzOffsetMs = Dart 侧本地时区偏移；返回自 epoch 的本地
+            // 天序号（倒序，上限 2000 天 = firstDate 的 5 年窗口）。
+            "queryGalleryDays" -> {
+                val tzOffsetMs = call.argument<Number>("tzOffsetMs")?.toLong() ?: 0L
+                val bucket = call.argument<String>("bucket")?.takeIf { it.isNotEmpty() }
+                scope.launch {
+                    try {
+                        val days = queryGalleryDays(tzOffsetMs, bucket)
+                        postResult(result) { days }
+                    } catch (t: Throwable) {
+                        Log.e(TAG, "queryGalleryDays failed", t)
                         postError(result, "QUERY_ERROR", t.message ?: t.javaClass.simpleName)
                     }
                 }
@@ -797,6 +821,8 @@ class GalleryBridge(private val context: Context) : MethodChannel.MethodCallHand
         offset: Int,
         bucket: String?,
         ascending: Boolean,
+        dayStartMs: Long?,
+        dayEndMs: Long?,
     ): List<Map<String, Any?>> {
         val q = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
         val projection = mutableListOf(
@@ -816,16 +842,53 @@ class GalleryBridge(private val context: Context) : MethodChannel.MethodCallHand
 
         val sel: String?
         val selArgs: Array<String>?
-        if (q) {
-            sel = if (bucket != null) {
-                "${MediaStore.Images.Media.BUCKET_DISPLAY_NAME} = ? AND is_pending = 0"
-            } else {
-                "is_pending = 0"
-            }
-            selArgs = if (bucket != null) arrayOf(bucket) else null
+        // 日期过滤（2026-10-12 v0.20.0「按日期看照片」）：与排序**同一
+        // 归一化口径** `COALESCE(NULLIF(datetaken,0), date_added*1000)`。
+        // ⚠️ 两个单位/时区坑（方案 v3 核对抓出）：
+        //   ① date_added 单位是**秒**（datetaken 是毫秒）→ 兜底列必须
+        //      ×1000，否则无 EXIF 的图（截图/微信图）永远落不到任何一天；
+        //   ② 当天边界 [dayStartMs, dayEndMs) 由 **Dart 按本地时区算好**
+        //      传下来（DateTime(y,m,d) 即本地午夜），原生只做范围比较 ——
+        //      SQLite 直接按毫秒归日是 UTC，国内会差 8 小时。
+        val dayClause: String? = if (dayStartMs != null && dayEndMs != null) {
+            val norm = "(COALESCE(NULLIF(${MediaStore.Images.Media.DATE_TAKEN}, 0), " +
+                "${MediaStore.Images.Media.DATE_ADDED} * 1000))"
+            "$norm >= ? AND $norm < ?"
         } else {
-            sel = if (bucket != null) "data LIKE ?" else null
-            selArgs = if (bucket != null) arrayOf("%/$bucket/%") else null
+            null
+        }
+        if (q) {
+            sel = buildString {
+                if (bucket != null) {
+                    append("${MediaStore.Images.Media.BUCKET_DISPLAY_NAME} = ?")
+                    append(" AND ")
+                }
+                append("is_pending = 0")
+                if (dayClause != null) append(" AND ").append(dayClause)
+            }
+            selArgs = buildList {
+                if (bucket != null) add(bucket)
+                if (dayStartMs != null && dayEndMs != null) {
+                    add(dayStartMs.toString())
+                    add(dayEndMs.toString())
+                }
+            }.toTypedArray()
+        } else {
+            sel = buildString {
+                if (bucket != null) append("data LIKE ?")
+                if (dayClause != null) {
+                    if (bucket != null) append(" AND ")
+                    append(dayClause)
+                }
+            }.ifEmpty { null }
+            val legacyArgs = buildList {
+                if (bucket != null) add("%/$bucket/%")
+                if (dayStartMs != null && dayEndMs != null) {
+                    add(dayStartMs.toString())
+                    add(dayEndMs.toString())
+                }
+            }
+            selArgs = if (legacyArgs.isEmpty()) null else legacyArgs.toTypedArray()
         }
 
         val order = if (ascending) "ASC" else "DESC"
@@ -915,6 +978,53 @@ class GalleryBridge(private val context: Context) : MethodChannel.MethodCallHand
             }
         }
         return out
+    }
+
+    /**
+     * 有照片的日期清单（本地天序号，倒序）。
+     *
+     * **不用 SELECT DISTINCT**：ContentResolver 的 projection/sortOrder 会被
+     * 拼进媒体库 SQL，新 MediaProvider 会校验列名合法性（2026-10-08
+     * `_display_name` 同款事故面），表达式列随时可能被拒。改用内存归日
+     * 去重 —— 只查两列时间，几千行毫秒级，与 [queryGalleryBuckets] 的
+     * 内存计数同一哲学：宁可多拉一点，不做 ROM 兼容性赌博。
+     *
+     * 归日公式：`(归一化毫秒 + 本地时区偏移) / 86400000` 取整 —— 与 Dart
+     * 侧 `dayIndexOf(DateTime)` 严格一致（见 native_gallery_service.dart）。
+     */
+    private fun queryGalleryDays(tzOffsetMs: Long, bucket: String?): List<Long> {
+        val q = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
+        val taken = MediaStore.Images.Media.DATE_TAKEN
+        val added = MediaStore.Images.Media.DATE_ADDED
+        val sel: String?
+        val selArgs: Array<String>?
+        if (q) {
+            sel = if (bucket != null) {
+                "${MediaStore.Images.Media.BUCKET_DISPLAY_NAME} = ? AND is_pending = 0"
+            } else {
+                "is_pending = 0"
+            }
+            selArgs = if (bucket != null) arrayOf(bucket) else null
+        } else {
+            sel = if (bucket != null) "data LIKE ?" else null
+            selArgs = if (bucket != null) arrayOf("%/$bucket/%") else null
+        }
+        val projection = arrayOf(taken, added)
+        val days = sortedSetOf<Long>(compareByDescending { it })
+        context.contentResolver.query(
+            MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+            projection, sel, selArgs, null,
+        )?.use { c ->
+            val takenCol = c.getColumnIndexOrThrow(taken)
+            val addedCol = c.getColumnIndexOrThrow(added)
+            while (c.moveToNext()) {
+                val t = c.getLong(takenCol)
+                val ms = if (t > 0) t else c.getLong(addedCol) * 1000L
+                if (ms <= 0) continue
+                days.add((ms + tzOffsetMs) / 86_400_000L)
+            }
+        }
+        return days.take(2000)
     }
 
     /**

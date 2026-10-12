@@ -12,6 +12,7 @@ import '../../app/theme.dart';
 import '../../core/constants.dart';
 import '../../core/logger.dart';
 import '../../core/sensor_bridge.dart';
+import '../../core/volume_key.dart';
 import '../../domain/capture/camera_capture_service.dart';
 import '../../domain/capture/camera_preferences.dart';
 import '../../domain/capture/capture_service.dart';
@@ -134,6 +135,10 @@ class _CapturePageState extends ConsumerState<CapturePage>
   StreamSubscription<String>? _thumbSub;
   StreamSubscription<CaptureError>? _errorSub;
   StreamSubscription<CaptureHint>? _hintSub;
+  StreamSubscription<Object?>? _volumeKeySub;
+
+  /// 画幅容器（预览区）的定位锚 —— 点击对焦按容器内坐标算。
+  final GlobalKey _previewAreaKey = GlobalKey();
   var _sessionCount = 0;
   List<FilmFrame> _frames = const [];
 
@@ -160,6 +165,8 @@ class _CapturePageState extends ConsumerState<CapturePage>
     _thumbSub?.cancel();
     _errorSub?.cancel();
     _hintSub?.cancel();
+    // 音量键：cancel 触发原生 onCancel → 音量调节恢复
+    _volumeKeySub?.cancel();
     // 加速度计随页面离开立刻停（常开是实打实的耗电，R1b 续航指标）。
     unawaited(ShakeSensor.stop());
     WidgetsBinding.instance.removeObserver(this);
@@ -259,6 +266,15 @@ class _CapturePageState extends ConsumerState<CapturePage>
       // 返回 false = 本机没有加速度计，之后 jerk 恒 null，分级闭嘴。
       unawaited(ShakeSensor.start());
 
+      // 音量键快门（2026-10-12 v0.20.0，对标原生标配）：本页 listen 期间
+      // 原生拦截音量上下键转发为快门；dispose 取消订阅 → 原生自动恢复
+      // 音量调节。回看层打开时快门被物理挡住，音量键同样不响应。
+      _volumeKeySub = VolumeKeyShutter.events.listen((_) {
+        if (_phase == _Phase.ready && _reviewPath == null) {
+          unawaited(_onShutter());
+        }
+      });
+
       // 续接或新开批次
       await svc.startSession(widget.projectId);
       _sessionStartedAt = DateTime.now();
@@ -341,6 +357,14 @@ class _CapturePageState extends ConsumerState<CapturePage>
   Future<void> _onShutter() async {
     final svc = _svc;
     if (svc == null || _phase != _Phase.ready) return;
+    // 快门防抖（2026-10-12 v0.20.0）：上一张还在取帧时，这次点击**静默
+    // 忽略**（不是报错）。旧行为下插件抛 CameraException → 上报「这张没
+    // 拍上」，快速连点的现场表现就是提示刷屏 + 张数对不上；原生相机的
+    // 语义是"上一张还没好就不响应"，但保留一次轻震动表示收到了。
+    if (_camera?.isCapturing ?? false) {
+      HapticFeedback.selectionClick();
+      return;
+    }
     HapticFeedback.lightImpact();
     _readyShots++;
     // 黑闪与快门音都放在"按下"这一刻：它们是**按下的反馈**，
@@ -508,7 +532,11 @@ class _CapturePageState extends ConsumerState<CapturePage>
 
   Future<void> _onTapPreview(TapDownDetails d) async {
     final svc = _svc;
-    final box = context.findRenderObject() as RenderBox?;
+    // 坐标按**画幅容器**算（v0.20.0）：预览不再铺满全屏，容器内局部坐标
+    // / 容器尺寸 = 相机收到的归一化对焦点。旧实现按全屏算，预览被裁剪时
+    // 点击位置与相机对焦点是错位的。
+    final box =
+        _previewAreaKey.currentContext?.findRenderObject() as RenderBox?;
     if (svc == null || box == null) return;
     final size = box.size;
     final x = (d.localPosition.dx / size.width).clamp(0.0, 1.0);
@@ -568,27 +596,19 @@ class _CapturePageState extends ConsumerState<CapturePage>
     return Stack(
       fit: StackFit.expand,
       children: [
-        // 预览（点击对焦 + 双指变焦）。切画幅重建控制器期间先收黑，
-        // 避免 CameraPreview 拿着已 dispose 的控制器绘制。
+        // 预览（双指变焦在外层；点击对焦在画幅容器内，见 _buildPreview）。
+        // 切画幅重建控制器期间先收黑，避免 CameraPreview 拿着已 dispose
+        // 的控制器绘制。
         if (_switching)
           const ColoredBox(color: Colors.black)
         else
           GestureDetector(
             behavior: HitTestBehavior.opaque,
-            onTapDown: _phase == _Phase.ready ? _onTapPreview : null,
             onScaleStart: _phase == _Phase.ready ? _onScaleStart : null,
             onScaleUpdate: _phase == _Phase.ready ? _onScaleUpdate : null,
             onScaleEnd: _phase == _Phase.ready ? _onScaleEnd : null,
             child: _buildPreview(ctrl),
           ),
-
-        // 取景框
-        if (!_switching && (_phase == _Phase.ready || _phase == _Phase.camera))
-          FrameOverlay(visible: !_bursting, grid: _grid),
-
-        // 对焦指示
-        if (!_switching && _reticle != null)
-          FocusReticle(offset: _reticle!, locked: _reticleLocked),
 
         // 变焦档位 + 换镜头（右侧竖排）。
         //
@@ -727,15 +747,64 @@ class _CapturePageState extends ConsumerState<CapturePage>
     if (ctrl == null || !ctrl.value.isInitialized) {
       return const ColoredBox(color: Colors.black);
     }
-    return SizedBox.expand(
-      child: FittedBox(
-        fit: BoxFit.cover,
-        child: SizedBox(
-          width: ctrl.value.previewSize?.height ?? 1,
-          height: ctrl.value.previewSize?.width ?? 1,
-          child: CameraPreview(ctrl),
+
+    // ── 所见即所得（2026-10-12 v0.20.0，老板真机反馈「成片比取景远」）──
+    //
+    // 旧实现把预览流 FittedBox(cover) 无脑铺满 ~20:9 屏幕：4:3 的流被
+    // 横向裁掉约 2/3（取景只看到中间 1/3），而成片是 4:3 全幅不裁 ——
+    // 拍到的永远比看到的多，取景完全失真。
+    //
+    // 新结构（原生相机「比例选择」的标准做法）：
+    //   全屏黑底 → 画幅容器（AspectRatio = 成片比例）→ 流在容器内 cover。
+    // 插件层 Preview 与 ImageCapture 共用同一 ResolutionSelector
+    // （android_camera_camerax.dart:381-404，同源同 FOV），所以
+    // 容器裁剪与成片裁剪**同向同量**（4:3 两边不裁；16:9 两边各裁 25%）
+    // —— 容器里看到的 = 成片里拍到的，严格成立，且不受机型流比例影响。
+    // 黑边区留给 UI（顶栏/档位/快门），网格与对焦框按画幅区域画。
+    final ar =
+        _aspect == CameraAspectRatio.ratio16_9 ? 9.0 / 16.0 : 3.0 / 4.0;
+
+    return Stack(
+      fit: StackFit.expand,
+      children: [
+        const ColoredBox(color: Colors.black),
+        Center(
+          key: _previewAreaKey,
+          child: AspectRatio(
+            aspectRatio: ar,
+            child: ClipRect(
+              child: Stack(
+                fit: StackFit.expand,
+                children: [
+                  // 流在容器内 cover —— 容器比例=画幅比例，裁剪=成片裁剪
+                  FittedBox(
+                    fit: BoxFit.cover,
+                    child: SizedBox(
+                      width: ctrl.value.previewSize?.height ?? 1,
+                      height: ctrl.value.previewSize?.width ?? 1,
+                      child: CameraPreview(ctrl),
+                    ),
+                  ),
+                  // 取景框 / 网格：按画幅区域画（不再画到黑边上）
+                  if (_phase == _Phase.ready || _phase == _Phase.camera)
+                    FrameOverlay(visible: !_bursting, grid: _grid),
+                  // 对焦指示：坐标 = 容器内归一化 = 相机真实坐标
+                  if (_reticle != null)
+                    FocusReticle(offset: _reticle!, locked: _reticleLocked),
+                  // 点击对焦：局部坐标按容器算（旧实现按全屏算，预览被
+                  // 裁剪时点击位置与相机收到的对焦点是错位的）
+                  if (_phase == _Phase.ready)
+                    GestureDetector(
+                      behavior: HitTestBehavior.opaque,
+                      onTapDown: _onTapPreview,
+                      child: const SizedBox.expand(),
+                    ),
+                ],
+              ),
+            ),
+          ),
         ),
-      ),
+      ],
     );
   }
 
@@ -1032,6 +1101,10 @@ class _CapturePageState extends ConsumerState<CapturePage>
 
   Future<void> _openCameraSettings() async {
     if (_switching) return;
+    // EV 支持：min==max 说明机型不支持曝光补偿（_openController 探测），
+    // 面板里隐藏滑块而不是显示一个推不动的杆。
+    final cam = _camera;
+    final evSupported = cam != null && cam.maxEv > cam.minEv;
     await showModalBottomSheet<void>(
       context: context,
       backgroundColor: Colors.transparent,
@@ -1039,12 +1112,21 @@ class _CapturePageState extends ConsumerState<CapturePage>
         aspect: _aspect,
         grid: _grid,
         review: _reviewEnabled,
+        ev: evSupported ? cam.exposure : null,
         lens: _lensSummary(),
         onGridChanged: _setGrid,
         onReviewChanged: _setReview,
+        onEvChanged: _setExposure,
         onAspectSelected: _onAspectRatioSelected,
       ),
     );
+  }
+
+  Future<void> _setExposure(double value) async {
+    final cam = _camera;
+    if (cam == null) return;
+    await cam.setExposureCompensation(value);
+    if (mounted) setState(() {});
   }
 
   Future<void> _setGrid(bool value) async {
@@ -1498,14 +1580,79 @@ class _ZoomStepButton extends StatelessWidget {
 /// 闪光不在面板里 —— 它是拍摄中的高频动作，放顶栏一键循环。
 /// 选画幅后立即关面板，由页面全屏提示重建进度（控制器先关后开，
 /// 约几百毫秒）；网格线即时生效并落偏好。
+/// EV 滑块：自持本地状态 —— 拖动时流畅更新本地值，onChangeEnd 才落
+/// 服务（每次 onChanged 都走通道下发会刷屏）。sheet 是 StatelessWidget，
+/// 若滑块直接读父状态，拖动中父级不重建 → 滑块跳回原位。
+class _EvSlider extends StatefulWidget {
+  const _EvSlider({required this.initial, required this.onChanged});
+
+  final double initial;
+  final Future<void> Function(double) onChanged;
+
+  @override
+  State<_EvSlider> createState() => _EvSliderState();
+}
+
+class _EvSliderState extends State<_EvSlider> {
+  late double _value = widget.initial;
+
+  @override
+  Widget build(BuildContext context) {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Padding(
+          padding: const EdgeInsets.only(top: 8, bottom: 2),
+          child: Row(
+            children: [
+              const Icon(Icons.exposure, size: 16, color: Colors.white70),
+              const SizedBox(width: 8),
+              const Text(
+                '曝光补偿',
+                style: TextStyle(
+                  color: Colors.white,
+                  fontSize: 14.5,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+              const Spacer(),
+              Text(
+                '${_value > 0 ? '+' : ''}${_value.toStringAsFixed(1)} EV',
+                style: TextStyle(
+                  color: _value == 0
+                      ? Colors.white.withValues(alpha: 0.5)
+                      : AppTheme.accent,
+                  fontSize: 13,
+                  fontWeight: FontWeight.w700,
+                ),
+              ),
+            ],
+          ),
+        ),
+        Slider(
+          value: _value.clamp(-4.0, 4.0),
+          min: -4,
+          max: 4,
+          divisions: 16,
+          label: '${_value > 0 ? '+' : ''}${_value.toStringAsFixed(1)}',
+          onChanged: (v) => setState(() => _value = v),
+          onChangeEnd: (v) => widget.onChanged(v),
+        ),
+      ],
+    );
+  }
+}
+
 class _CameraSettingsSheet extends StatelessWidget {
   const _CameraSettingsSheet({
     required this.aspect,
     required this.grid,
     required this.review,
+    required this.ev,
     required this.lens,
     required this.onGridChanged,
     required this.onReviewChanged,
+    required this.onEvChanged,
     required this.onAspectSelected,
   });
 
@@ -1515,10 +1662,14 @@ class _CameraSettingsSheet extends StatelessWidget {
   /// 拍后回看开关（2026-10-10 v0.19.0）。
   final bool review;
 
+  /// 手动曝光补偿（EV）。null = 当前机型不支持（隐藏滑块）。
+  final double? ev;
+
   /// 本机镜头能力一句话（为什么有/没有 0.6x，下一步怎么办）。
   final String lens;
   final Future<void> Function(bool) onGridChanged;
   final Future<void> Function(bool) onReviewChanged;
+  final Future<void> Function(double) onEvChanged;
   final void Function(CameraAspectRatio) onAspectSelected;
 
   @override
@@ -1606,6 +1757,14 @@ class _CameraSettingsSheet extends StatelessWidget {
                   ),
                 ),
               ),
+              // 手动曝光补偿（2026-10-12 v0.20.0）：暗处压亮 / 反光包装
+              // 压暗。服务 API 早已存在（自动补偿叠加在其上）；机型不支持
+              // 时（_minEv==_maxEv）不显示滑块。
+              if (ev != null)
+                _EvSlider(
+                  initial: ev!,
+                  onChanged: onEvChanged,
+                ),
               const SizedBox(height: 4),
               Text(
                 lens,
@@ -1998,17 +2157,22 @@ class _ReviewOverlay extends StatelessWidget {
             Expanded(
               child: Padding(
                 padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-                child: Image.file(
-                  File(path),
-                  cacheWidth: 1440,
-                  fit: BoxFit.contain,
-                  // 原图文件异常（被清/占用）不该把采集页卡死 —— 给一句
-                  // 说明，人可以选"保留"继续干活，之后在整理页处理。
-                  errorBuilder: (_, __, ___) => const Center(
-                    child: Text(
-                      '照片文件读取失败\n仍会保留在相册整理中',
-                      textAlign: TextAlign.center,
-                      style: TextStyle(color: Colors.white54, fontSize: 13),
+                // 双指放大核对细节（2026-10-12 v0.20.0）：唛头小字拍清
+                // 没拍清，当场要能放大看 —— 这是取证刚需，原生相机都有。
+                child: InteractiveViewer(
+                  maxScale: 4,
+                  child: Center(
+                    child: Image.file(
+                      File(path),
+                      cacheWidth: 1440,
+                      fit: BoxFit.contain,
+                      // 原图文件异常（被清/占用）不该把采集页卡死 —— 给一句
+                      // 说明，人可以选"保留"继续干活，之后在整理页处理。
+                      errorBuilder: (_, __, ___) => const Text(
+                        '照片文件读取失败\n仍会保留在相册整理中',
+                        textAlign: TextAlign.center,
+                        style: TextStyle(color: Colors.white54, fontSize: 13),
+                      ),
                     ),
                   ),
                 ),

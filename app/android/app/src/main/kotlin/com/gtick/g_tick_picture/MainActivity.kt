@@ -1,11 +1,13 @@
 package com.gtick.g_tick_picture
 
+import android.view.KeyEvent
 import com.gtick.g_tick_picture.gallery.GalleryBridge
 import com.gtick.g_tick_picture.perf.PerfBridge
 import com.gtick.g_tick_picture.ppocr.PpOcrBridge
 import com.gtick.g_tick_picture.sensor.SensorBridge
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
+import io.flutter.plugin.common.EventChannel
 import io.flutter.plugin.common.MethodChannel
 
 /**
@@ -28,6 +30,13 @@ class MainActivity : FlutterActivity() {
     private var galleryBridge: GalleryBridge? = null
     private var perfBridge: PerfBridge? = null
     private var sensorBridge: SensorBridge? = null
+
+    // ── 音量键快门（2026-10-12 v0.20.0，对标原生相机标配）─────────
+    // Dart 侧采集页可见时 listen（volumeKeyActive=true）→ 音量上下键
+    // 被拦截为快门事件（KeyEvent.keyCode 原样发给 Dart）；cancel /
+    // 离开采集页 → 恢复系统音量调节。不 listen 时按键行为零改变。
+    private var volumeKeyActive = false
+    private var volumeKeySink: EventChannel.EventSink? = null
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
@@ -56,7 +65,38 @@ class MainActivity : FlutterActivity() {
         sensorBridge = sensor
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, SENSOR_CHANNEL)
             .setMethodCallHandler(sensor)
+
+        // 音量键快门事件流（采集页 listen 时才拦截，见 onKeyDown）。
+        EventChannel(flutterEngine.dartExecutor.binaryMessenger, KEYS_CHANNEL)
+            .setStreamHandler(object : EventChannel.StreamHandler {
+                override fun onListen(args: Any?, events: EventChannel.EventSink?) {
+                    volumeKeyActive = true
+                    volumeKeySink = events
+                }
+
+                override fun onCancel(args: Any?) {
+                    volumeKeyActive = false
+                    volumeKeySink = null
+                }
+            })
     }
+
+    override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
+        if (volumeKeyActive && isVolumeKey(keyCode)) {
+            volumeKeySink?.success(keyCode)
+            return true // 吃掉：不调音量
+        }
+        return super.onKeyDown(keyCode, event)
+    }
+
+    override fun onKeyUp(keyCode: Int, event: KeyEvent?): Boolean {
+        // 按下时已拦，抬起也要拦 —— 否则抬起那下系统还是会调音量
+        if (volumeKeyActive && isVolumeKey(keyCode)) return true
+        return super.onKeyUp(keyCode, event)
+    }
+
+    private fun isVolumeKey(keyCode: Int): Boolean =
+        keyCode == KeyEvent.KEYCODE_VOLUME_DOWN || keyCode == KeyEvent.KEYCODE_VOLUME_UP
 
     override fun cleanUpFlutterEngine(flutterEngine: FlutterEngine) {
         ocrBridge?.shutdown()
@@ -67,6 +107,8 @@ class MainActivity : FlutterActivity() {
         perfBridge = null
         sensorBridge?.shutdown()
         sensorBridge = null
+        volumeKeyActive = false
+        volumeKeySink = null
         super.cleanUpFlutterEngine(flutterEngine)
     }
 
@@ -75,5 +117,6 @@ class MainActivity : FlutterActivity() {
         const val GALLERY_CHANNEL = "gtick/gallery"
         const val PERF_CHANNEL = "gtick/perf"
         const val SENSOR_CHANNEL = "gtick/sensors"
+        const val KEYS_CHANNEL = "gtick/keys"
     }
 }
