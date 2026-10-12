@@ -842,53 +842,27 @@ class GalleryBridge(private val context: Context) : MethodChannel.MethodCallHand
 
         val sel: String?
         val selArgs: Array<String>?
-        // 日期过滤（2026-10-12 v0.20.0「按日期看照片」）：与排序**同一
-        // 归一化口径** `COALESCE(NULLIF(datetaken,0), date_added*1000)`。
-        // ⚠️ 两个单位/时区坑（方案 v3 核对抓出）：
-        //   ① date_added 单位是**秒**（datetaken 是毫秒）→ 兜底列必须
-        //      ×1000，否则无 EXIF 的图（截图/微信图）永远落不到任何一天；
-        //   ② 当天边界 [dayStartMs, dayEndMs) 由 **Dart 按本地时区算好**
-        //      传下来（DateTime(y,m,d) 即本地午夜），原生只做范围比较 ——
-        //      SQLite 直接按毫秒归日是 UTC，国内会差 8 小时。
-        val dayClause: String? = if (dayStartMs != null && dayEndMs != null) {
-            val norm = "(COALESCE(NULLIF(${MediaStore.Images.Media.DATE_TAKEN}, 0), " +
-                "${MediaStore.Images.Media.DATE_ADDED} * 1000))"
-            "$norm >= ? AND $norm < ?"
-        } else {
-            null
-        }
+        // 日期过滤（2026-10-12 v0.20.0 引入；2026-10-13 v0.21.1 重做）：
+        // **绝不出现在 selection 里**。v0.20.0 曾把
+        // `COALESCE(NULLIF(datetaken,0), date_added*1000) >= ? AND < ?` 拼进
+        // selection，真机（Turbo 4）查询成功返回却 0 行（老板反馈
+        // 「实际有照片却提示这一天没有照片」）—— 这台 ROM 的 MediaProvider
+        // 对 selection 表达式/参数绑定的行为不可信，此前已连环证明：
+        // sort 里的 LIMIT 被拒（09-29 Invalid token）、GROUP BY hack 被拒、
+        // 列名严查。与 [queryGalleryDays]/[queryGalleryBuckets] 同一哲学：
+        // **selection 只用裸列比较，过滤在内存做** —— 分页本就全量扫描，
+        // 复杂度不变。口径不变：date_added 是**秒**要 ×1000；当天边界
+        // [dayStartMs, dayEndMs) 由 Dart 按本地时区算好传下来。
         if (q) {
-            sel = buildString {
-                if (bucket != null) {
-                    append("${MediaStore.Images.Media.BUCKET_DISPLAY_NAME} = ?")
-                    append(" AND ")
-                }
-                append("is_pending = 0")
-                if (dayClause != null) append(" AND ").append(dayClause)
+            sel = if (bucket != null) {
+                "${MediaStore.Images.Media.BUCKET_DISPLAY_NAME} = ? AND is_pending = 0"
+            } else {
+                "is_pending = 0"
             }
-            selArgs = buildList {
-                if (bucket != null) add(bucket)
-                if (dayStartMs != null && dayEndMs != null) {
-                    add(dayStartMs.toString())
-                    add(dayEndMs.toString())
-                }
-            }.toTypedArray()
+            selArgs = if (bucket != null) arrayOf(bucket) else null
         } else {
-            sel = buildString {
-                if (bucket != null) append("data LIKE ?")
-                if (dayClause != null) {
-                    if (bucket != null) append(" AND ")
-                    append(dayClause)
-                }
-            }.ifEmpty { null }
-            val legacyArgs = buildList {
-                if (bucket != null) add("%/$bucket/%")
-                if (dayStartMs != null && dayEndMs != null) {
-                    add(dayStartMs.toString())
-                    add(dayEndMs.toString())
-                }
-            }
-            selArgs = if (legacyArgs.isEmpty()) null else legacyArgs.toTypedArray()
+            sel = if (bucket != null) "data LIKE ?" else null
+            selArgs = if (bucket != null) arrayOf("%/$bucket/%") else null
         }
 
         val order = if (ascending) "ASC" else "DESC"
@@ -910,6 +884,7 @@ class GalleryBridge(private val context: Context) : MethodChannel.MethodCallHand
             try {
                 return queryGalleryImagesOnce(
                     projection.toTypedArray(), sel, selArgs, sort, q, limit, offset,
+                    dayStartMs, dayEndMs,
                 )
             } catch (t: Throwable) {
                 Log.w(TAG, "gallery sort rejected, fallback next: $sort", t)
@@ -927,8 +902,15 @@ class GalleryBridge(private val context: Context) : MethodChannel.MethodCallHand
         q: Boolean,
         limit: Int,
         offset: Int,
+        dayStartMs: Long?,
+        dayEndMs: Long?,
     ): List<Map<String, Any?>> {
         val out = ArrayList<Map<String, Any?>>()
+        // 计数器放 use 闭包外 —— 排障日志在闭包之后也要读它们。
+        var skipped = 0
+        var scanned = 0
+        var firstTaken = -1L
+        var firstAdded = -1L
         context.contentResolver.query(
             MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
             projection, sel, selArgs, sort,
@@ -950,9 +932,22 @@ class GalleryBridge(private val context: Context) : MethodChannel.MethodCallHand
                 @Suppress("DEPRECATION")
                 c.getColumnIndexOrThrow(MediaStore.Images.Media.DATA)
             }
-            // cursor 端窗口分页：先跳过 offset 行，再收满 limit 行
-            var skipped = 0
+            // cursor 端窗口分页 + **内存日期过滤**：先按天筛（被筛掉的行不
+            // 占 offset 配额 —— offset 语义是「过滤后集合内的第 offset 行」，
+            // 与 Dart 侧按过滤结果分页的口径一致），再跳过 offset 行、
+            // 收满 limit 行即止。归一化：datetaken>0 优先，否则 date_added×1000。
             while (c.moveToNext()) {
+                val taken = c.getLong(takenCol)
+                val added = c.getLong(addedCol) * 1000L
+                if (scanned == 0) {
+                    firstTaken = taken
+                    firstAdded = added
+                }
+                scanned++
+                if (dayStartMs != null && dayEndMs != null) {
+                    val ms = if (taken > 0) taken else added
+                    if (ms < dayStartMs || ms >= dayEndMs) continue
+                }
                 if (skipped < offset) {
                     skipped++
                     continue
@@ -962,8 +957,6 @@ class GalleryBridge(private val context: Context) : MethodChannel.MethodCallHand
                 } else {
                     File(c.getString(dataCol)).parentFile?.name ?: ""
                 }
-                val taken = c.getLong(takenCol)
-                val added = c.getLong(addedCol) * 1000L
                 out.add(
                     mapOf(
                         "id" to c.getLong(idCol),
@@ -976,6 +969,16 @@ class GalleryBridge(private val context: Context) : MethodChannel.MethodCallHand
                 )
                 if (out.size >= limit) break
             }
+        }
+        // 排障锚点（2026-10-13）：日期过滤 0 行但扫描到数据时，把当天范围
+        // 与首个样本的**原始**时间列值打进日志 —— 单位/口径异常一眼定位，
+        // 不再靠猜（本次 v0.20.0 事故若有这行，logcat 一眼见分晓）。
+        if (dayStartMs != null && dayEndMs != null && scanned > 0 && out.isEmpty()) {
+            Log.w(
+                TAG,
+                "day filter empty: range=[$dayStartMs,$dayEndMs) scanned=$scanned " +
+                    "sample(taken=$firstTaken,added=$firstAdded)",
+            )
         }
         return out
     }

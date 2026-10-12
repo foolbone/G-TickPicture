@@ -7,6 +7,26 @@
 
 ---
 
+## [0.21.1] - 2026-10-13
+
+版本串 `0.21.1+28`。热修：相册导入「按日期过滤」在 REDMI Turbo 4 上
+显示「这一天没有照片」（实际有照片）。
+
+### 修复
+
+- **日期过滤改为内存实现，不再进 selection**：v0.20.0 把
+  `COALESCE(NULLIF(datetaken,0), date_added*1000)` 范围条件拼进
+  MediaStore selection，真机查询成功返回却 0 行 —— 该 ROM 的
+  MediaProvider 对 selection 表达式/参数绑定行为不可信（此前已连环证明：
+  sort 的 LIMIT 被拒、GROUP BY 被拒、列名严查）。现在 selection 只用
+  裸列比较（与日期清单/相册分桶同款已验证模式），按天筛选挪到
+  cursor 遍历内存做 —— 分页本就全量扫描，复杂度不变。
+- **新增排障锚点**：日期过滤 0 行但扫描到数据时，logcat 打出
+  `day filter empty: range=[..] scanned=N sample(taken=..,added=..)`，
+  时间口径异常（单位/为 0）一眼定位，不再靠猜。
+
+---
+
 ## [0.21.0] - 2026-10-12
 
 版本串 `0.21.0+27`。**fork 相机插件**（`third_party/camera_android_camerax`，
