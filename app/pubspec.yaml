@@ -1,7 +1,7 @@
 name: g_tick_picture
 description: 仓库预检监装现场取证工具 —— 批量采集 / 统一对应 / 打包交付
 publish_to: 'none'
-version: 0.20.0+26
+version: 0.21.0+27
 # ─────────────────────────────────────────────────────────────
 # 依赖按里程碑分级：M1 只启用「骨架 + 数据层 + 清单导入」所需，
 # 后续里程碑的包先注释掉。这样 M1 的 pub get 面最小、最易通过。
@@ -131,6 +131,5 @@ flutter_launcher_icons:
 # 上游 0.6.x 已事实冻结，基线不会漂移；改 fork 原生码后必须先过
 # gradlew :app:compileReleaseKotlin 再发版。
 dependency_overrides:
-  # v0.20.0 发版暂不启用（真机要做 ZSL 前后对比）；v0.21.0 恢复下面两行。
-  # camera_android_camerax:
-  #   path: ../third_party/camera_android_camerax
+  camera_android_camerax:
+    path: ../third_party/camera_android_camerax

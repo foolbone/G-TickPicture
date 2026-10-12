@@ -106,12 +106,11 @@ packages:
     source: hosted
     version: "0.11.2+1"
   camera_android_camerax:
-    dependency: transitive
+    dependency: "direct overridden"
     description:
-      name: camera_android_camerax
-      sha256: "58b8fe843a3c83fd1273c00cb35f5a8ae507f6cc9b2029bcf7e2abba499e28d8"
-      url: "https://pub.flutter-io.cn"
-    source: hosted
+      path: "../third_party/camera_android_camerax"
+      relative: true
+    source: path
     version: "0.6.19+1"
   camera_avfoundation:
     dependency: transitive
