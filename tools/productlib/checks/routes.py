@@ -99,6 +99,7 @@ ADDED = {
     ('GET', '/api/photos/linkstate'): 'photos.js / wizard.js（五档分组计数，选项卡徽章）',
     ('GET', '/api/photo-flags'): 'photos.js / wizard.js（卡片「待确认 / 新产品」角标，异步补）',
     ('POST', '/api/photos/regroup'): 'photos.js（按时序重算分组）',
+    ('POST', '/api/photos/invalid'): 'photos.js（批量标记/撤销无效照片，2026-10-12）',
     ('POST', '/api/photos/import-auto'): 'photos.js（自动识别格式导入）',
     ('POST', '/api/photos/import-standard'): 'photos.js（标准格式导入）',
     ('PATCH', '/api/photos/{pid}/usage'): 'photos.js（单张标用途）',

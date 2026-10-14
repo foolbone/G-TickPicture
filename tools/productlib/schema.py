@@ -354,7 +354,13 @@ CREATE TABLE IF NOT EXISTS photos (
     sup_tag_ai_reason TEXT,   -- 一句话依据，给人判断可不可信
     -- 人工是否已就这张照片的细分做过表态：1=确认过（哪怕是改成别的值），
     -- 0=还没表态。防止「重新治理」把人工已经确认过的标签冲掉。
-    sup_tag_confirmed INTEGER DEFAULT 0
+    sup_tag_confirmed INTEGER DEFAULT 0,
+    -- 无效照片（2026-10-12 老板需求）：拍糊/误拍/与作业无关的照片，人工批量标记。
+    -- 标记后默认从照片列表、待确认关联、监装选图等**工作队列**里排除
+    -- （「仅看无效」筛选可单独查看/撤销）。永不删文件 —— 取证原件只读。
+    is_invalid    INTEGER DEFAULT 0,
+    invalid_at    TEXT,
+    invalid_by    TEXT
 );
 
 CREATE INDEX IF NOT EXISTS idx_photos_state ON photos(govern_state);

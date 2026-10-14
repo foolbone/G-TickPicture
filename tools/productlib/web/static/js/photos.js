@@ -27,9 +27,12 @@ function shotCard(p, showLink, stdSet, prevTaken){
   const metaLine = fmtTaken(p.taken_at)
       + (gap? (' · '+gap) : '')
       + ' · '+p.size_mb+'MB'+(p.nlink?' · 关联 '+p.nlink:'')+tail;
-  return '<div class="shot" data-id="'+p.id+'">'+
+  // 无效照片（2026-10-12）：角标 + 卡片降透明 —— 一眼看出「这批不在工作队列里」
+  const invalid = !!p.is_invalid;
+  return '<div class="shot'+(invalid?' inval':'')+'" data-id="'+p.id+'">'+
     '<img loading="lazy" src="'+p.thumb+'" alt="">'+
     kindBadge(kind)+
+    (invalid? '<span class="badge invalb" title="已标记无效：默认不出现在列表/候选/选图等工作队列">无效</span>':'')+
     (stdSet && stdSet.has(p.id) ? '<span class="badge stdb" title="已用此图制作标准图，导出时优先">标</span>':'')+
     flagHtml+
     (codeLine || '')+
@@ -42,8 +45,61 @@ function bindShots(sel){
   const cards = $$(sel+' .shot');
   // 抽屉左右切换要依据「当前网格的顺序」—— 记下序列，切换时不重新请求整个列表
   setDrawerList(cards.map(c=>c.dataset.id));
+  if(_selMode){
+    // 批量选择模式（2026-10-12）：点卡片 = 勾选/取消，不进详情抽屉
+    cards.forEach(card=>{
+      card.classList.toggle('sel-on', _selSet.has(card.dataset.id));
+      card.onclick = ()=>{
+        const id = card.dataset.id;
+        if(_selSet.has(id)) _selSet.delete(id); else _selSet.add(id);
+        card.classList.toggle('sel-on', _selSet.has(id));
+        _updSelBar();
+      };
+    });
+    return;
+  }
   cards.forEach(card=>card.onclick=()=>openDrawer(card.dataset.id));
 }
+
+/* ── 批量选择 & 无效照片标记（2026-10-12 老板需求）──
+   选择模式只在本页生效：进入后点卡片即勾选，底部操作条做批量动作。
+   选中集合跨「加载更多」保留（_selSet 以 photo id 为准，与 DOM 无关）。 */
+let _selMode = false;
+const _selSet = new Set();
+function _updSelBar(){
+  const n = $('#selN');
+  if(n) n.textContent = _selSet.size;
+}
+function setSelMode(on){
+  _selMode = !!on;
+  $('#selBar').style.display = _selMode? 'flex':'none';
+  $('#selBtn').classList.toggle('on', _selMode);
+  $('#selBtn').textContent = _selMode? '退出选择' : '批量选择';
+  if(!_selMode){ _selSet.clear(); }
+  // 重绑卡片点击（选择模式/普通模式行为不同）；退出时重载去掉卡片勾选样式
+  bindShots('#shots');
+  if(!_selMode) loadCurrent(true);
+}
+$('#selBtn').onclick = ()=>setSelMode(!_selMode);
+$('#selExit').onclick = ()=>setSelMode(false);
+$('#selAll').onclick = ()=>{
+  $$('#shots .shot').forEach(c=>{ _selSet.add(c.dataset.id); c.classList.add('sel-on'); });
+  _updSelBar();
+};
+async function _applyInvalid(flag){
+  if(!_selSet.size) return toast('先勾选照片','err');
+  const ids = [..._selSet];
+  try{
+    const r = await post('/api/photos/invalid', {photo_ids: ids, invalid: flag, by: 'web'});
+    toast((flag? '已标记 ' : '已取消 ') + r.updated + ' 张无效照片', 'ok');
+    _selSet.clear(); _updSelBar();
+    loadCurrent(true);          // 列表/徽章重算（默认排除无效）
+    loadStats();
+    window.dispatchEvent(new Event('wizard:refresh'));
+  }catch(e){ toast('操作失败：'+e.message, 'err'); }
+}
+$('#selInvalid').onclick = ()=>_applyInvalid(true);
+$('#selValid').onclick = ()=>_applyInvalid(false);
 
 /* ── 「待确认 / 新产品」角标：渲染后异步补 ──────────────────────
    🔴 为什么单独一次请求而不是 /api/photos?mark=1：
@@ -124,16 +180,23 @@ $('#maskImg').addEventListener('wheel', e=>{
 
 let fOffset = 0;
 let _curView = 'full';   // compact / full / group
+/* 🔴 请求序列守卫：连续触发两次加载（如「标记无效」和切筛选各发一次）时，
+   两个响应都在飞 —— 后发的先到、先发的后到，旧响应会把新结果盖掉
+   （2026-10-14 实测：标记无效后列表卡在旧状态）。谁新谁赢，旧的丢弃。 */
+let _loadSeq = 0;
 
 async function loadShots(reset){
+  const seq = ++_loadSeq;
   if(reset) fOffset = 0;
   const qs = new URLSearchParams({
     state:$('#fState').value, kind:$('#fKind').value,
     batch:$('#fBatch').value, usage:$('#fUsage').value,
+    invalid:$('#fInvalid').value,
     unlinked:$('#fUnlinked').checked?1:0, q:$('#fQ').value.trim(),
     container_id:(($('#fContainer') && $('#fContainer').value) || ''),
     limit:60, offset:fOffset});
   const d = await api('/api/photos?'+qs);
+  if(seq !== _loadSeq) return;    // 已有更新的请求，这份旧响应丢弃
   $('#fTotal').textContent = '共 '+d.total+' 张';
   const box = $('#shots');
   box.innerHTML = reset? d.items.map(p=>shotCard(p)).join('')
@@ -177,14 +240,17 @@ function groupCard(g){
 }
 
 async function loadGroups(reset){
+  const seq = ++_loadSeq;
   if(reset) fOffset = 0;
   const qs = new URLSearchParams({
     state:$('#fState').value, kind:$('#fKind').value,
     batch:$('#fBatch').value, usage:$('#fUsage').value,
+    invalid:$('#fInvalid').value,
     unlinked:$('#fUnlinked').checked?1:0, q:$('#fQ').value.trim(),
     container_id:(($('#fContainer') && $('#fContainer').value) || ''),
     limit:30, offset:fOffset});
   const d = await api('/api/photos/groups?'+qs);
+  if(seq !== _loadSeq) return;    // 已有更新的请求，这份旧响应丢弃
   $('#fTotal').textContent = '共 '+d.total+' 组';
   const box = $('#shots');
   box.innerHTML = reset? d.items.map(groupCard).join('')
@@ -249,6 +315,10 @@ export async function loadPhotoTabs(o){
   const box = $(o.box);
   if(!box) return;
   const st = o.st;
+  // 同一状态对象内的请求序列守卫（原理同 _loadSeq，但五档选项卡被照片页与
+  // 向导③各持一份 st，必须按 st 分开计数，不能共用模块级变量）。
+  st._seq = (st._seq || 0) + 1;
+  const seq = st._seq;
   // 首次调用或 reset（换柜 / 改筛选）→ 清空重建；「加载更多」reset=false → 追加。
   // ⚠️ 这两条路必须分开：混了会把已取到的内容清掉（看着像「加载更多没用」）。
   if(o.reset || st._inited !== true){
@@ -268,8 +338,10 @@ export async function loadPhotoTabs(o){
   if(o.reset) box.innerHTML = '<span class="faint">读取中…</span>';
   let d;
   try{ d = await api('/api/photos?' + qs); }
-  catch(e){ box.innerHTML = '<span class="faint">读取失败：'+esc(e.message)+'</span>';
+  catch(e){ if(seq !== st._seq) return;
+    box.innerHTML = '<span class="faint">读取失败：'+esc(e.message)+'</span>';
             if(o.onCounts) o.onCounts(st.counts, st); return; }
+  if(seq !== st._seq) return;   // 已有更新的请求，这份旧响应丢弃
   const items = d.items || [];
   st.html += items.map(p=>shotCard(p)).join('');
   st.n += items.length;
@@ -304,6 +376,7 @@ function loadTabView(reset){
   const base = {
     state:$('#fState').value, kind:$('#fKind').value,
     batch:$('#fBatch').value, usage:$('#fUsage').value,
+    invalid:$('#fInvalid').value,
     q:$('#fQ').value.trim(),
     container_id:(($('#fContainer') && $('#fContainer').value) || '')};
   return loadPhotoTabs({
@@ -359,7 +432,13 @@ catch(e){ _curView='full'; }
   $$('#shotView button').forEach(b=>b.classList.toggle('on', b.dataset.v===_curView));
 })();
 $('#fState').onchange = $('#fKind').onchange = $('#fUsage').onchange = $('#fUnlinked').onchange
-                      = $('#fBatch').onchange = ()=>loadCurrent(true);
+                      = $('#fBatch').onchange = $('#fInvalid').onchange = ()=>loadCurrent(true);
+
+/* ② 关联确认后自动刷新（2026-10-13 老板反馈）：
+   抽屉里确认关联 / 解除关联后广播 photos:changed —— 这里重拉当前视图，
+   五档徽章与列表同源（photo_where_sql 一份 WHERE），数字自动一致。
+   ⚠️ 不能让 photos.js 反过来 import drawer.js（已是 drawer→photos 单向）。 */
+window.addEventListener('photos:changed', ()=>loadCurrent(true));
 
 async function loadKinds(){
   const d = await api('/api/fields');

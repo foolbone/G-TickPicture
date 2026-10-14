@@ -183,6 +183,19 @@ td.code{font-family:ui-monospace,Consolas,monospace;font-size:12px}
 .shot .badge{position:absolute;left:6px;top:6px;background:rgba(0,0,0,.6);
   color:#fff;font-size:10px;padding:1px 6px;border-radius:4px}
 .shot .badge.stdb{right:6px;left:auto;background:var(--brand);color:#fff}
+/* 无效照片（2026-10-12）：灰角标 + 整卡降透明 —— 一眼看出「不在工作队列里」 */
+.shot .badge.invalb{background:var(--muted);color:#fff;left:auto;right:6px}
+.shot.inval{opacity:.45}
+.shot.inval img{filter:grayscale(.7)}
+/* 批量选择模式：勾选态描边 + 左上角勾角 */
+.shot.sel-on{outline:2px solid var(--brand);outline-offset:-2px}
+.shot.sel-on::after{content:'✓';position:absolute;left:6px;top:6px;z-index:2;
+  width:20px;height:20px;border-radius:50%;background:var(--brand);color:#fff;
+  font-size:13px;line-height:20px;text-align:center}
+/* 批量选择操作条：吸底常驻，选择模式下不随页面滚走 */
+.selbar{position:sticky;bottom:0;z-index:30;display:flex;align-items:center;gap:10px;
+  margin-top:14px;padding:10px 14px;background:var(--panel);
+  border:1px solid var(--line);border-radius:var(--radius-sm);box-shadow:var(--shadow-lg)}
 .shot .acts{position:absolute;right:6px;top:6px;display:none}
 .shot:hover .acts{display:block}
 /* 悬停浮层：紧凑模式下鼠标移上去才出文件名/时间/大小 */
@@ -357,7 +370,7 @@ td.code{font-family:ui-monospace,Consolas,monospace;font-size:12px}
    从产品详情里点一张照片看它的详情，如果这里还是 55，照片抽屉会被产品抽屉
    整个盖住（10-04 老板报的第二个遮挡 bug）。
    同时必须**低于**大图查看器 #mask(70)：在照片详情里点图看大图，mask 要在上面。 */
-#drawer{position:fixed;top:0;right:0;height:100vh;width:min(600px,94vw);background:var(--panel);
+#drawer{position:fixed;top:0;right:0;height:100vh;width:min(1100px,96vw);background:var(--panel);
   border-left:1px solid var(--line);box-shadow:var(--shadow-lg);z-index:65;
   transform:translateX(100%);transition:transform .25s ease;display:flex;flex-direction:column}
 #drawer.on{transform:none}
@@ -368,9 +381,24 @@ td.code{font-family:ui-monospace,Consolas,monospace;font-size:12px}
 .kv{font-size:13px;margin:5px 0}
 .kv .k{color:var(--muted);display:inline-block;min-width:78px}
 
-/* ── 抽屉：主次分区 ──
-   原来所有信息是等权重的一条条 kv，扫一眼找不到重点。
-   现在：主区（大图 + 来源）→ 次区（标准图 / 关联，高频操作）→ 末区（识别细节）。 */
+/* ── 抽屉左右两栏（2026-10-13 老板：左边图片，右边信息+操作）──
+   左栏 sticky：右栏再长，图也钉在原地；高频操作放右栏最上面，
+   低频识别细节折叠进 <details class="dw-more">，基本不用滚动。 */
+.dw-cols{display:flex;gap:20px;align-items:flex-start}
+.dw-left{flex:1.15;min-width:0;position:sticky;top:0}
+.dw-right{flex:1;min-width:0}
+.dw-left .dw-imgwrap img{max-height:calc(100vh - 150px)}
+.dw-more{margin-top:14px;border-top:1px solid var(--line-2);padding-top:8px}
+.dw-more>summary{cursor:pointer;font-size:13px;color:var(--muted);user-select:none}
+.dw-more>summary:hover{color:var(--text)}
+.dw-more[open]>summary{margin-bottom:4px}
+/* 窄屏退化为单列（图在上，信息在下）—— 语义不变，只是排不下两栏 */
+@media (max-width:980px){
+  .dw-cols{flex-direction:column}
+  .dw-left{position:static;width:100%}
+  .dw-left .dw-imgwrap img{max-height:52vh}
+}
+
 .dw-main{margin-bottom:10px}
 .dw-imgwrap{position:relative;display:inline-block;width:100%}
 .dw-imgwrap img{width:100%;max-height:52vh;object-fit:contain;background:var(--line-2)}

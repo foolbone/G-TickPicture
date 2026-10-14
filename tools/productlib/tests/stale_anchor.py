@@ -82,15 +82,13 @@ d = _progress.api_container_progress(c1['id'])
 chk('B1 真实柜取得到进度', isinstance(d, dict) and 'steps' in d,
     list(d)[:6])
 chk('B2 柜号回显正确', d.get('container_no') == 'REAL0001', d.get('container_no'))
-chk('B3 后端 steps 的键是「柜/清单/照片/治理/报告」五项',
-    sorted(d['steps']) == ['checklist', 'container', 'govern', 'photos', 'report'],
+chk('B3 后端 steps 的键是「柜/清单/照片/选图/治理/报告」六项',
+    sorted(d['steps']) == ['checklist', 'container', 'govern', 'photos',
+                           'picks', 'report'],
     sorted(d['steps']))
-# ⚠️ `picks` **故意不在** steps 里：④选图是纯客户端步骤（用图存在 localStorage），
-#    后端无从得知，所以由 wizard.js 的 stepState('picks') 走 pickCount() 自己算。
-#    这条断言锁住「picks 不在 steps 里」是设计，不是漏了 —— 免得以后有人
-#    「顺手补上」一个后端 picks 字段，两边算法就分叉了。
-chk('B3b picks 不在 steps 里（④选图是纯客户端步骤，前端自己算）',
-    'picks' not in d['steps'], sorted(d['steps']))
+# 2026-10-11 v0.8.0：picks 升级为**后端**步骤（container_picks_stats，
+# 与 report_lookup 同源 —— 前端自己算必然和统计条漂移）。旧断言
+# 「picks 必须不在 steps 里」已随该版设计作废，改为锁「必须在」。
 chk('B3c photos 与 govern 分开返回（前端要合并成一步的完成态）',
     'photos' in d['steps'] and 'govern' in d['steps'])
 

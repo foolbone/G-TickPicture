@@ -190,6 +190,19 @@ def _migrate(con):
         con.execute('CREATE INDEX IF NOT EXISTS idx_photos_supai ON photos(sup_tag_ai)')
         con.commit()
 
+    # ── is_invalid：无效照片（2026-10-12 老板需求，批量标记）──
+    # 标记后默认从列表/待确认关联/监装选图等工作队列排除；「仅看无效」可查看撤销。
+    # 永不删文件（取证原件只读），只是工作队列口径收窄。
+    if 'is_invalid' not in pcols:
+        con.execute('ALTER TABLE photos ADD COLUMN is_invalid INTEGER DEFAULT 0')
+        con.commit()
+    if 'invalid_at' not in pcols:
+        con.execute('ALTER TABLE photos ADD COLUMN invalid_at TEXT')
+        con.commit()
+    if 'invalid_by' not in pcols:
+        con.execute('ALTER TABLE photos ADD COLUMN invalid_by TEXT')
+        con.commit()
+
     # ── import_seq：一次导入内的**顺序号**（2026-10-11）──
     # 为什么要有它：微信转来的图没有 EXIF，taken_at 是**接收时间**（实测 35%
     # 与他人同秒、与真实拍摄差 2.7 天），按时间排序 = 按运气排序。而文件名里
@@ -345,7 +358,7 @@ def needs_migration(db_path=None):
         for c in ('manual_skip', 'skip_at', 'skip_by', 'vision_meta',
                   'photo_usage', 'carton_no', 'supervision_tag', 'sup_tag_ai',
                   'sup_tag_ai_conf', 'sup_tag_ai_reason', 'sup_tag_confirmed',
-                  'import_seq'):
+                  'import_seq', 'is_invalid', 'invalid_at', 'invalid_by'):
             if c not in _cols('photos'):
                 return True
         for c in ('origin', 'orig_name'):
@@ -744,6 +757,7 @@ def supervision_photos_of(con, cid):
         'SELECT p.id, p.taken_at, IFNULL(p.supervision_tag,\'other\') AS tag'
         ' FROM photos p JOIN batches b ON b.id=p.batch_id'
         " WHERE b.container_id=? AND p.photo_usage='监装' AND p.is_dup=0"
+        ' AND IFNULL(p.is_invalid,0)=0'
         ' ORDER BY p.taken_at DESC, p.id DESC', (cid,)).fetchall()
     groups = []
     for tag in schema.CONTAINER_CONDITION_TAGS + schema.TRUCK_PICTURE_TAGS:
@@ -777,7 +791,7 @@ def supervision_pending_of(con, cid):
         '       p.sup_tag_ai, p.sup_tag_ai_conf, p.sup_tag_ai_reason,'
         '       IFNULL(p.sup_tag_confirmed,0) AS confirmed'
         ' FROM photos p JOIN batches b ON b.id=p.batch_id'
-        ' WHERE b.container_id=? AND p.is_dup=0 AND ('
+        ' WHERE b.container_id=? AND p.is_dup=0 AND IFNULL(p.is_invalid,0)=0 AND ('
         "   (p.photo_usage='监装' AND IFNULL(p.sup_tag_confirmed,0)=0)"
         "    OR (IFNULL(p.photo_usage,'')='' AND p.sup_tag_ai IN (%s)))"
         ' ORDER BY p.taken_at DESC, p.id DESC'
@@ -1790,8 +1804,11 @@ def _cand_filter_sql(alias=''):
     """
     kinds = list(schema.NO_LINK_KINDS) + ['scene']
     a = (alias + '.') if alias else ''
-    return ('%sis_dup=0 AND (%sphoto_kind IS NULL OR %sphoto_kind NOT IN (%s))'
-            % (a, a, a, ','.join("'%s'" % k for k in kinds)))
+    # 无效照片（2026-10-12）不进任何候选/待确认队列 —— 拍糊的图读出来的
+    # 编码本来就不该信，标记无效后连「待确认」都别再烦人。
+    return ('%sis_dup=0 AND IFNULL(%sis_invalid,0)=0 '
+            'AND (%sphoto_kind IS NULL OR %sphoto_kind NOT IN (%s))'
+            % (a, a, a, a, ','.join("'%s'" % k for k in kinds)))
 
 
 # ═══════════════════════════════════════════════════════════════════
@@ -2134,6 +2151,33 @@ def set_batch_usage(con, batch_id, usage, by='user'):
     return cur.rowcount
 
 
+def set_photos_invalid(con, photo_ids, invalid, by='user'):
+    """批量标记/撤销「无效照片」（2026-10-12 老板需求）。
+
+    无效 = 拍糊、误拍、与作业无关的照片。语义三条：
+      1. **只写标记，永不删文件** —— 原始照片是取证证据，is_invalid 只是
+         工作队列的口径收窄（列表/候选/选图默认排除它）。
+      2. 支持一次多张（网格多选批量操作），返回实际更新张数。
+      3. invalid_at/invalid_by 留痕（谁在什么时候标的），撤销时清空 ——
+         与 manual_skip 同一套留痕习惯。
+    """
+    ids = [p for p in (photo_ids or []) if p]
+    if not ids:
+        return 0
+    flag = 1 if invalid else 0
+    total = 0
+    for i in range(0, len(ids), 400):     # IN 参数分批（SQLite 变量上限）
+        chunk = ids[i:i + 400]
+        qs = ','.join('?' * len(chunk))
+        cur = con.execute(
+            'UPDATE photos SET is_invalid=?, invalid_at=?, invalid_by=?'
+            ' WHERE id IN (%s)' % qs,
+            [flag, now_iso() if flag else None, (by if flag else None)] + chunk)
+        total += cur.rowcount
+    con.commit()
+    return total
+
+
 def set_supervision_tag(con, photo_ids, tag, by='user'):
     """给监装照片打语义标签（报告区块④⑦用）。
 
@@ -2445,7 +2489,7 @@ def regroup_photos_by_time(con, batch_id=None, dry_run=False, gap_sec=None,
 
 
 def photo_groups(con, state='', kind='', batch='', unlinked=0, q='',
-                 usage='', limit=30, offset=0):
+                 usage='', limit=30, offset=0, invalid='hide'):
     """按 (batch_id, group_idx) 聚合照片，返回组列表。
 
     筛选条件匹配到的照片 → 找到它们所属的组 → 返回这些组的**全部**照片
@@ -2456,7 +2500,11 @@ def photo_groups(con, state='', kind='', batch='', unlinked=0, q='',
     "这组拍的是哪个产品"一眼可判，比逐张网格强。
     """
     # 1. 匹配筛选的照片（只取 id + 分组字段，轻量）
-    sql = 'SELECT id, batch_id, group_idx FROM photos p WHERE 1=1'
+    # invalid：'hide'（默认）排除无效照片 / 'only' 只看无效 / 'all' 含无效。
+    # 与网格列表同一口径（photo_where_sql 同名参数），两边不能各写一份。
+    sql = ('SELECT id, batch_id, group_idx FROM photos p WHERE 1=1'
+           + ('' if invalid == 'all'
+              else ' AND IFNULL(p.is_invalid,0)=%d' % (1 if invalid == 'only' else 0)))
     args = []
     if state:
         sql += ' AND p.govern_state=?'; args.append(state)
@@ -2915,9 +2963,11 @@ def _cand_stamp(con):
     列表角标还是旧数字，老板会以为没生效（这个坑与 links 行数同源）。
     """
     a = con.execute(
-        'SELECT COUNT(*), COALESCE(SUM(LENGTH(COALESCE(vision_codes,""))),0)'
-        ' FROM photos').fetchone()
-    return (a[0], a[1],
+        'SELECT COUNT(*), COALESCE(SUM(LENGTH(COALESCE(vision_codes,""))),0),'
+        ' COALESCE(SUM(IFNULL(is_invalid,0)),0) FROM photos').fetchone()
+    # is_invalid 也要进戳（2026-10-14）：标记/撤销无效照片不改行数、
+    # 不改 vision_codes，但候选集合会变 —— 不进戳就 60 秒内角标还是旧数字。
+    return (a[0], a[1], a[2],
             con.execute('SELECT COUNT(*) FROM links').fetchone()[0],
             con.execute('SELECT COUNT(*) FROM ocr_tokens').fetchone()[0],
             con.execute('SELECT COUNT(*) FROM products').fetchone()[0],
@@ -3204,12 +3254,17 @@ def newprod_photo_map(con, force=False):
 
 
 def photo_where_sql(state='', kind='', batch='', usage='', unlinked=0,
-                     linked=0, q='', container_id=''):
+                     linked=0, q='', container_id='', invalid='hide'):
     """照片筛选的 WHERE 片段 —— **列表与分组计数共用这一份**。
 
     🔴 为什么要抽出来（铁律 23 的具体形态）：选项卡徽章上的「共 N 张」和
     列表里实际渲染的条数如果各写一份 WHERE，加一个筛选条件就必然漂一位 ——
     而用户看到「未关联 128」下面只有 120 张，第一反应是数据丢了。
+
+    [invalid] 无效照片口径（2026-10-12）：
+      'hide'（默认）排除无效照片 —— 工作队列不该被拍糊/误拍的图污染；
+      'only'        只看无效（管理/撤销入口）；
+      'all'         含无效的全部（审计用）。
 
     返回 (join_frag, where_frag, args)，拼在 `FROM photos p` 之后。
     """
@@ -3225,6 +3280,10 @@ def photo_where_sql(state='', kind='', batch='', usage='', unlinked=0,
     if container_id:
         join = ' JOIN batches b ON b.id=p.batch_id'
         add('b.container_id=?', [container_id])
+    if invalid == 'hide':
+        add('IFNULL(p.is_invalid,0)=0')
+    elif invalid == 'only':
+        add('IFNULL(p.is_invalid,0)=1')
     if state:
         add('p.govern_state=?', [state])
     if kind:

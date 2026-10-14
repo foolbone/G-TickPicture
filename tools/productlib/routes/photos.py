@@ -169,7 +169,7 @@ def api_photos(state: str = '', kind: str = '', unlinked: int = 0,
                linked: int = 0,
                batch: str = '', q: str = '', usage: str = '',
                container_id: str = '', limit: int = 60, offset: int = 0,
-               flag: str = '', mark: int = 0):
+               flag: str = '', mark: int = 0, invalid: str = 'hide'):
     """[linked] 1 = 只要已关联的（10-07 老板：照片要能按「已关联/未关联」分组看）。
 
     ⚠️ 与 `unlinked` 是**两把独立的筛子**，不是同一个开关的两态 —— 前端分组视图
@@ -209,7 +209,8 @@ def api_photos(state: str = '', kind: str = '', unlinked: int = 0,
                 return {'total': 0, 'items': [], 'flag': flag}
         join, frag, args = store.photo_where_sql(
             state=state, kind=kind, batch=batch, usage=usage,
-            unlinked=unlinked, linked=linked, q=q, container_id=container_id)
+            unlinked=unlinked, linked=linked, q=q, container_id=container_id,
+            invalid=invalid)
         if flag in ('cand', 'newprod'):
             # id 集合可能上千，IN 参数分批（SQLite 变量上限 999）——
             # 用 OR 串起来而不是分批查询，避免「总数与列表条数不一致」。
@@ -294,7 +295,7 @@ def api_batches(kind: str = 'photos', container_id: str = ''):
 @router.get('/api/photos/groups')
 def api_photo_groups(state: str = '', kind: str = '', unlinked: int = 0,
                      batch: str = '', q: str = '', usage: str = '',
-                     limit: int = 30, offset: int = 0):
+                     limit: int = 30, offset: int = 0, invalid: str = 'hide'):
     """按 (batch_id, group_idx) 聚合的照片组视图。
 
     筛选条件匹配到的照片 → 返回其所属组的全部照片。
@@ -305,7 +306,7 @@ def api_photo_groups(state: str = '', kind: str = '', unlinked: int = 0,
     try:
         return store.photo_groups(c, state=state, kind=kind, batch=batch,
                                   unlinked=unlinked, q=q, usage=usage,
-                                  limit=limit, offset=offset)
+                                  limit=limit, offset=offset, invalid=invalid)
     finally:
         c.close()
 
@@ -330,6 +331,31 @@ def api_regroup(batch_id: str = '', dry_run: bool = False, gap_sec: int = 0,
             max_per_group=max_per_group or None)
     except Exception as e:  # noqa: BLE001
         raise HTTPException(500, '重算分组失败：%s' % e)
+    finally:
+        c.close()
+
+
+@router.post('/api/photos/invalid')
+def api_set_photos_invalid(payload: dict):
+    """批量标记/撤销「无效照片」（2026-10-12 老板需求）。
+
+    body: {photo_ids: [...], invalid: true|false, by: 'web'}
+
+    无效 = 拍糊/误拍/与作业无关。标记后默认从照片列表、待确认关联、
+    监装选图等工作队列排除（「仅看无效」筛选可查看与撤销）。
+    只写标记，永不删文件 —— 原始照片是取证证据。
+    """
+    ids = payload.get('photo_ids') or []
+    if not ids:
+        raise HTTPException(400, 'photo_ids 不能为空')
+    if len(ids) > 500:
+        raise HTTPException(400, '一次最多 500 张（先分批）')
+    c = con()
+    try:
+        n = store.set_photos_invalid(c, ids, bool(payload.get('invalid')),
+                                     by=payload.get('by', 'web'))
+        return {'ok': True, 'updated': n,
+                'invalid': bool(payload.get('invalid'))}
     finally:
         c.close()
 
