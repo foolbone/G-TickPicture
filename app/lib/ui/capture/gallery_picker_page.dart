@@ -174,9 +174,15 @@ class _GalleryPickerPageState extends ConsumerState<GalleryPickerPage> {
       _partialAccess = st.partial;
 
       _buckets = await svc.queryBuckets();
-      // 日期清单（2026-10-12 v0.20.0）：日期选择器置灰无照片的日子。
-      // 失败静默返回空 → 谓词关闭（全部可选，选了没图就空态）。
-      _days = await svc.queryDays();
+      // 日期清单（2026-10-12 v0.20.0；2026-10-13 v0.21.2 修正口径）：
+      // 日期选择器置灰无照片的日子。失败静默返回空 → 谓词关闭
+      // （全部可选，选了没图就空态）。
+      // ⚠️ **必须带上当前相册**：v0.21.1 的清单按「全部相册」算、照片列表
+      // 按「当前相册」查 —— 两个数据集不一致，于是日历说某天有照片、
+      // 选进去却是空态（老板真机「实际有照片却提示没有」的真实根因）。
+      // 相册是会被记住的（gallery.last_bucket），换台手机表现就不同。
+      final days = await svc.queryDays(bucket: _bucket);
+      _days = days;
       // 换列表（切相册 / 重试）时旧位置已无意义 —— 不清掉的话退出时
       // 会把上一张照片的 id 存进新相册的记录里，下次进来按 id 找不到。
       _photos.clear();
@@ -434,6 +440,18 @@ class _GalleryPickerPageState extends ConsumerState<GalleryPickerPage> {
   Future<void> _clearDayFilter() async {
     if (_day == null) return;
     setState(() => _day = null);
+    await _init();
+  }
+
+  /// 清除相册过滤（2026-10-13 v0.21.2）：空态里「这一天在当前相册没照片」
+  /// 的一键退路 —— 换到全部相册再看同一天。日期过滤保留。
+  Future<void> _clearBucketFilter() async {
+    if (_bucket == null) return;
+    setState(() {
+      _bucket = null;
+      _photos.clear();
+      _hasMore = true;
+    });
     await _init();
   }
 
@@ -860,8 +878,14 @@ class _GalleryPickerPageState extends ConsumerState<GalleryPickerPage> {
                                     mainAxisSize: MainAxisSize.min,
                                     children: [
                                       Text(
+                                        // 2026-10-13 v0.21.2：日期 + 相册双层
+                                        // 过滤时必须说清是**哪个相册的哪一天**
+                                        // —— 只写「这一天没有照片」会让人以为
+                                        // 手机里真没有，其实是当前相册没有。
                                         _day != null
-                                            ? '${_fmtDay.format(_day!)} 这一天没有照片'
+                                            ? (_bucket != null
+                                                ? '「$_bucket」相册在 ${_fmtDay.format(_day!)} 这一天没有照片'
+                                                : '${_fmtDay.format(_day!)} 这一天没有照片')
                                             : _bucket != null
                                                 ? '「$_bucket」相册里没有照片，试试顶部切换「全部相册」'
                                                 : '相册里没有照片',
@@ -875,6 +899,11 @@ class _GalleryPickerPageState extends ConsumerState<GalleryPickerPage> {
                                           onPressed: _clearDayFilter,
                                           child: const Text('查看全部日期'),
                                         ),
+                                        if (_bucket != null)
+                                          TextButton(
+                                            onPressed: _clearBucketFilter,
+                                            child: const Text('查看全部相册'),
+                                          ),
                                       ],
                                     ],
                                   ),

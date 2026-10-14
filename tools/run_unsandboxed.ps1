@@ -120,33 +120,26 @@ Write-Host '  [run_unsandboxed] task registered (inline action, battery-exempt),
 Start-ScheduledTask -TaskName $taskName
 
 # --- wait ----------------------------------------------------------------
-# Primary signal: OutFile size stable AND the task itself is no longer
-# Running. (2026-09-23 fix: a quiet command - e.g. `flutter analyze` with
-# clean code, whose stdout sits in a 4KB block buffer - keeps the file
-# unchanged for 30s+ while still working. Unregistering a RUNNING task
-# kills it, which silently aborted builds before.)
+# Primary signal: the task appends 'EXIT=<code>' as its very last line
+# (see $inner above) - poll the OutFile for it. Deterministic.
+# DO NOT resurrect the size-stability + Get-ScheduledTask state heuristic:
+# `flutter test` has multi-minute quiet stretches (the export stress test
+# writes nothing for ~224s), and in this environment the task state reads
+# back as non-'Running', so the runner broke early, read a partial file,
+# and the release gate failed a run that had actually passed
+# (2026-10-14, v0.21.2 release aborted on a green test suite).
 # Secondary signal: .done marker (cheap; historically unreliable).
 $sw = [Diagnostics.Stopwatch]::StartNew()
 $completed = $false
-$lastSize  = -1
-$stable    = 0
 while ($sw.Elapsed.TotalSeconds -lt $TimeoutSec) {
-  Start-Sleep -Seconds 10
-  if (Test-Path $marker) { $completed = $true; break }
-  $size = 0
-  if (Test-Path $OutFile) { $size = (Get-Item $OutFile).Length }
-  if ($size -gt 0 -and $size -eq $lastSize) {
-    $stable++
-    $state = 'Unknown'
+  Start-Sleep -Seconds 5
+  if (Test-Path $OutFile) {
     try {
-      $t = Get-ScheduledTask -TaskName $taskName -ErrorAction Stop
-      $state = [string]$t.State
+      $tailLines = @(Get-Content $OutFile -Tail 5 -ErrorAction SilentlyContinue)
+      if ($tailLines | Where-Object { $_ -like 'EXIT=*' }) { $completed = $true; break }
     } catch {}
-    if ($stable -ge 6 -and $state -ne 'Running') { $completed = $true; break }
-  } else {
-    $stable = 0
   }
-  $lastSize = $size
+  if (Test-Path $marker) { $completed = $true; break }
 }
 $sw.Stop()
 
