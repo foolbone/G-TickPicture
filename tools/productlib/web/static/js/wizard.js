@@ -8,7 +8,7 @@
 // 写动作落点：建柜 /products 导入 / 照片导入 三处模态与资产页共用同一份实现；
 // 治理面板是**从照片库整块搬进来的**（#govPanel，batches.js 同一份 handler，不是复制）。
 import { $, $$, api, post, patch, esc, toast, busy, go, onTab,
-         getCid, setCid, onCidChange, KIND_LABELS,
+         getCid, setCid, onCidChange, KIND_LABELS, kindName,
          showWizView, inWizView } from './core.js';
 // ④选图的「看大图」复用照片页那个查看器（同一份实现，别各写一套）。
 // ⚠️ 不会成环：没有任何模块 import wizard.js，drawer.js 也已被 photos.js 等多个模块引用。
@@ -623,6 +623,8 @@ function detailPhotos(){
         '<label class="faint"><input type="checkbox" id="wShUnlinked"> 只看未关联</label>' +
         '<button class="btn sm" id="wShSearch">查询</button>' +
         '<button class="btn ghost sm" id="wShReset">重置</button>' +
+        '<button class="btn ghost sm" id="wShCarton"' +
+          ' title="按箱号聚合展示照片（再点一次恢复五档列表）">按箱号分组</button>' +
       '</div>' +
       // 五档分组选项卡（10-07 第二轮）：全部 / 已关联 / 未关联 / 待确认关联 / 新产品确认。
       // 常驻、不藏在复选框后面 —— 这两档是**要去干活**的入口（确认关联 / 确认新产品），
@@ -648,18 +650,9 @@ function detailPhotos(){
 async function loadWizardPhotos(cid, reset){
   const box = $('#wizShots');
   if(!box) return;
-  const val = id => { const e = $('#'+id); return e ? (e.value || '') : ''; };
-  const base = {
-    container_id: cid,
-    state: val('wShState'), kind: val('wShKind'), usage: val('wShUsage'),
-    q: val('wShQ').trim(),
-    // 「只看未关联」此前漏带（存量遗漏）——顺手补上，列表与徽章同一口径
-    unlinked: ($('#wShUnlinked') && $('#wShUnlinked').checked) ? 1 : 0,
-    // 树里选了「待确认细分」→ 按监装待办集合筛（pending=1，与③待办同一个函数）
-    pending: _wTree.pending ? 1 : 0};
   await loadPhotoTabs({
     bar: '#wShTabs', box: '#wizShots', more: '#wShMore',
-    st: _wTabs, baseQs: base, reset: reset,
+    st: _wTabs, baseQs: _wBaseQs(cid), reset: reset,
     onCounts: (c, st)=>{
       const tot = $('#wShotsTotal');
       if(tot) tot.textContent = (c ? ('共 ' + c.all + ' 张') : '');
@@ -702,6 +695,86 @@ function refreshWizardTree(){
 function _showSupBar(on){
   const bar = $('#wSupBar');
   if(bar) bar.style.display = on ? 'inline-flex' : 'none';
+}
+
+/* ── ③ 按箱号分组展示（2026-10-14 老板需求）──
+   箱号是采集时的物理归属（预检/{箱号}/照片.jpg），按它聚合 = 按「这箱货」
+   看证据。交互复用照片库分组视图的卡片（.gcard：点组头展开、组内点照片
+   进抽屉），开关与五档选项卡互斥显示。
+   🔴 与五档共用一套筛选 baseQs（树/工具栏怎么筛，箱号分组就怎么算），
+      pending（树上待确认细分）也照常生效。 */
+let _wCarton = {on: false, off: 0, n: 0, total: 0, html: ''};
+function _wBaseQs(cid){
+  const val = id => { const e = $('#'+id); return e ? (e.value || '') : ''; };
+  return {
+    container_id: cid,
+    state: val('wShState'), kind: val('wShKind'), usage: val('wShUsage'),
+    q: val('wShQ').trim(),
+    unlinked: ($('#wShUnlinked') && $('#wShUnlinked').checked) ? 1 : 0,
+    invalid: 'hide',
+    pending: _wTree.pending ? 1 : 0};
+}
+/* 统一的③列表重载入口：箱号模式翻组，五档模式翻页（两者状态独立）。 */
+function _wReload(cid, reset){
+  if(_wCarton.on) return loadCartonGroups(cid, reset);
+  return loadWizardPhotos(cid, reset);
+}
+async function loadCartonGroups(cid, reset){
+  const box = $('#wizShots');
+  if(!box || !cid) return;
+  if(reset){
+    _wCarton.off = 0; _wCarton.n = 0; _wCarton.total = 0; _wCarton.html = '';
+    box.innerHTML = '<span class="faint">读取中…</span>';
+  }
+  const qs = new URLSearchParams(Object.assign({}, _wBaseQs(cid),
+    {limit: 30, offset: _wCarton.off}));
+  let d;
+  try{ d = await api('/api/photos/carton-groups?' + qs); }
+  catch(e){ box.innerHTML = '<span class="faint">箱号分组读取失败：' + esc(e.message) + '</span>'; return; }
+  const items = d.items || [];
+  _wCarton.html += items.map(cartonCardHtml).join('');
+  _wCarton.n += items.length;
+  _wCarton.off += items.length;
+  _wCarton.total = d.total || 0;
+  box.innerHTML = _wCarton.html ||
+    '<span class="faint">没有符合条件的照片</span>';
+  // 组头点击展开/收起；组内照片点击走抽屉（阻止冒泡，同照片库分组视图）
+  $$('#wizShots .gcard').forEach(card=>{
+    card.onclick = e=>{
+      if(e.target.closest('.shot')) return;
+      card.classList.toggle('open');
+      if(card.classList.contains('open')) bindShots('#wizShots');
+    };
+  });
+  bindShots('#wizShots');
+  const mb = $('#wShMore');
+  if(mb) mb.style.display = (_wCarton.n < _wCarton.total) ? '' : 'none';
+  const shown = $('#wShotsShown');
+  if(shown) shown.textContent = _wCarton.total
+    ? ('共 ' + _wCarton.total + ' 个箱号 · 已显示 ' + _wCarton.n + ' 组') : '';
+}
+function cartonCardHtml(g){
+  const kindsHtml = Object.entries(g.kinds||{}).map(([k,n])=>
+    '<span class="chip k-'+k+'">'+kindName(k)+(n>1?'×'+n:'')+'</span>').join('');
+  const codesHtml = (g.codes||[]).slice(0,4).map(c=>
+    '<span class="code">'+esc(c)+'</span>').join('')
+    + ((g.codes||[]).length>4?'<span class="faint">+'+(g.codes.length-4)+'</span>':'');
+  const linkedHtml = (g.linked_codes||[]).slice(0,3).map(c=>
+    '<span class="linked">已关联 '+esc(c)+'</span>').join('');
+  const name = g.carton_no || '未标注箱号';
+  return '<div class="gcard" data-carton="'+esc(name)+'">'+
+    '<div class="ghead">'+
+      '<img class="gcover" loading="lazy" src="'+g.cover_thumb+'" alt="">'+
+      '<div class="ginfo">'+
+        '<div class="gtitle"><span class="gcount">'+g.count+' 张</span>'+
+          '<span class="gtime">'+esc(name)+'</span></div>'+
+        '<div class="gsum">'+kindsHtml+codesHtml+linkedHtml+'</div>'+
+      '</div>'+
+      '<span class="garrow">›</span>'+
+    '</div>'+
+    '<div class="gbody"><div class="gshots">'+
+      (g.photos||[]).map(p=>shotCard(p)).join('')+'</div></div>'+
+  '</div>';
 }
 
 /* ── ③ 监装照片 · 细分确认 ──
@@ -1274,18 +1347,19 @@ function bindStep(key){
     selReset();                               // 别把照片库那边的勾选带进来
     selSetIds(W_SEL_IDS);
     _wTree = {usage:'', kind:'', pending:false};
+    _wCarton = {on:false, off:0, n:0, total:0, html:''};   // 箱号分组开关复位
+    const cb = $('#wShCarton'); if(cb) cb.classList.remove('on');
     loadWizardPhotos(cid, true);
     loadSupPending(cid);                      // 监装细分确认待办（喂树上的计数）
     refreshWizardTree();
-    // 筛选控件：改动即刷新（只改显示、不写库）
-    ['wShState'].forEach(id=>{
-      const e = $('#'+id); if(e) e.onchange = ()=>{ loadWizardPhotos(cid, true); refreshWizardTree(); };
-    });
+    // 筛选控件：改动即刷新（只改显示、不写库）。箱号模式开着 → 刷组。
+    const e0 = $('#wShState');
+    if(e0) e0.onchange = ()=>{ _wReload(cid, true); refreshWizardTree(); };
     const ql = $('#wShQ');
-    if(ql) ql.addEventListener('keydown', e=>{ if(e.key === 'Enter'){ loadWizardPhotos(cid, true); refreshWizardTree(); } });
+    if(ql) ql.addEventListener('keydown', e=>{ if(e.key === 'Enter'){ _wReload(cid, true); refreshWizardTree(); } });
     const ul = $('#wShUnlinked');
-    if(ul) ul.onchange = ()=>{ loadWizardPhotos(cid, true); refreshWizardTree(); };
-    const sb = $('#wShSearch'); if(sb) sb.onclick = ()=>{ loadWizardPhotos(cid, true); refreshWizardTree(); };
+    if(ul) ul.onchange = ()=>{ _wReload(cid, true); refreshWizardTree(); };
+    const sb = $('#wShSearch'); if(sb) sb.onclick = ()=>{ _wReload(cid, true); refreshWizardTree(); };
     const rs = $('#wShReset');
     if(rs) rs.onclick = ()=>{
       ['wShState','wShKind','wShUsage'].forEach(id=>{ const e = $('#'+id); if(e) e.value = ''; });
@@ -1295,8 +1369,21 @@ function bindStep(key){
       _wTree = {usage:'', kind:'', pending:false};   // 树的选中一起清
       $('#wizShots').classList.remove('pending');
       _showSupBar(false);
-      loadWizardPhotos(cid, true);
+      _wReload(cid, true);
       refreshWizardTree();
+    };
+    // 按箱号分组开关：与五档选项卡互斥显示；组内点照片照常进抽屉
+    const cb2 = $('#wShCarton');
+    if(cb2) cb2.onclick = ()=>{
+      _wCarton.on = !_wCarton.on;
+      cb2.classList.toggle('on', _wCarton.on);
+      const tabs = $('#wShTabs'); if(tabs) tabs.style.display = _wCarton.on ? 'none' : '';
+      const grid = $('#wizShots');
+      if(grid){
+        grid.classList.toggle('grid', !_wCarton.on);
+        grid.classList.toggle('glist', _wCarton.on);
+      }
+      _wReload(cid, true);
     };
     // 批量选择（标记无效）：成功后的刷新走 photos:changed 监听（下面那个），
     // 这里只负责把操作条接到③的 id 上。
@@ -1307,9 +1394,9 @@ function bindStep(key){
       window.dispatchEvent(new Event('photos:changed'));
     });
     const mb = $('#wShMore');
-    // 「加载更多」：翻的是**当前分组档**，不是当前筛选 —— 必须带 reset=false，
-    // 否则会把已取到的追加内容清掉（铁律：追加与重建是两条路，别混）。
-    if(mb) mb.onclick = ()=>loadWizardPhotos(cid, false);
+    // 「加载更多」：翻的是**当前分组档/箱号组**，不是当前筛选 —— 必须带
+    // reset=false，否则会把已取到的追加内容清掉（铁律：追加与重建是两条路）。
+    if(mb) mb.onclick = ()=>_wReload(cid, false);
   }
   if(key === 'picks'){
     bindPickTabs(); renderPickTabs(); bindStatsToggle();
@@ -1419,13 +1506,25 @@ window.addEventListener('wizard:refresh', ()=>loadProgress(true));
 window.addEventListener('photos:changed', async ()=>{
   if(!inWizView() || !getCid() || !$('#wizShots') || !$('#wShTabs')) return;
   const y = window.scrollY;
-  const keepOff = _wTabs.off;
-  await loadWizardPhotos(getCid(), true);
-  let guard = 0;
-  while(_wTabs.off < keepOff && _wTabs.n < _wTabs.total && guard++ < 50){
-    const n0 = _wTabs.n;
-    await loadWizardPhotos(getCid(), false);
-    if(_wTabs.n === n0) break;          // 服务端没有更多了，停（防死循环）
+  if(_wCarton.on){
+    // 箱号分组模式：重拉组列表，并把之前翻过的组补回来
+    const keepCartonOff = _wCarton.off;
+    await loadCartonGroups(getCid(), true);
+    let guard = 0;
+    while(_wCarton.off < keepCartonOff && _wCarton.n < _wCarton.total && guard++ < 50){
+      const n0 = _wCarton.n;
+      await loadCartonGroups(getCid(), false);
+      if(_wCarton.n === n0) break;
+    }
+  }else{
+    const keepOff = _wTabs.off;
+    await loadWizardPhotos(getCid(), true);
+    let guard = 0;
+    while(_wTabs.off < keepOff && _wTabs.n < _wTabs.total && guard++ < 50){
+      const n0 = _wTabs.n;
+      await loadWizardPhotos(getCid(), false);
+      if(_wTabs.n === n0) break;          // 服务端没有更多了，停（防死循环）
+    }
   }
   window.scrollTo(0, y);
   // 待办计数/卡片装饰、树计数一起跟新（标记无效会让待办集合变小）

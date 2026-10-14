@@ -98,6 +98,7 @@ ADDED = {
     ('GET', '/api/photos/groups'): 'photos.js（分组聚类视图）',
     ('GET', '/api/photos/linkstate'): 'photos.js / wizard.js（五档分组计数，选项卡徽章）',
     ('GET', '/api/photos/facets'): 'phototree.js（左侧树形筛选的用途/分类计数，2026-10-14）',
+    ('GET', '/api/photos/carton-groups'): 'wizard.js（③按箱号分组展示，2026-10-14）',
     ('GET', '/api/photo-flags'): 'photos.js / wizard.js（卡片「待确认 / 新产品」角标，异步补）',
     ('POST', '/api/photos/regroup'): 'photos.js（按时序重算分组）',
     ('POST', '/api/photos/invalid'): 'photos.js（批量标记/撤销无效照片，2026-10-12）',

@@ -350,6 +350,33 @@ def api_photo_facets(state: str = '', kind: str = '', batch: str = '',
         c.close()
 
 
+@router.get('/api/photos/carton-groups')
+def api_photos_carton_groups(container_id: str = '', state: str = '',
+                             kind: str = '', usage: str = '', q: str = '',
+                             unlinked: int = 0, invalid: str = 'hide',
+                             pending: int = 0, limit: int = 30, offset: int = 0):
+    """按箱号（carton_no）聚合的照片组（2026-10-14 老板需求：③按箱号分组看）。
+
+    筛选口径与 /api/photos 完全一致（photo_where_sql 同源）；pending=1 时
+    只聚合「监装细分待确认」集合 —— 树上选了待确认，箱号分组也只出待办。
+    🔴 字面量端点，必须排在 /api/photos/{pid} 之前（路由顺序陷阱）。
+    """
+    c = con()
+    try:
+        extra = None
+        if pending:
+            if not container_id:
+                return {'total': 0, 'items': []}
+            extra = [r['photo_id'] for r in
+                     store.supervision_pending_of(c, container_id)['items']]
+        return store.photos_by_carton(
+            c, container_id=container_id, state=state, kind=kind, usage=usage,
+            q=q, unlinked=unlinked, invalid=invalid, extra_ids=extra,
+            limit=limit, offset=offset)
+    finally:
+        c.close()
+
+
 @router.get('/api/batches')
 def api_batches(kind: str = 'photos', container_id: str = ''):
     """批次列表 + 每批次的照片/治理/关联进度。预检批次页的数据源。"""

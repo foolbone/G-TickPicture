@@ -144,10 +144,14 @@ for pid in pids[3:5]:
 time.sleep(1)
 # 治理标完：③的完成条件 = 有照片 && 治理完成 —— 不置 done 的话
 # chk14（确认关联不跳④）触发不了跳步条件，测了个寂寞。
+# 顺带把箱号铺上（采集格式 预检/{箱号}/照片.jpg 的产物）：
+#   监装 3 张 → CTN-A；预检 2 张 → CTN-B；其余 3 张不标（「未标注箱号」组）
 import sqlite3  # noqa: E402
 _db = os.path.join(DBHOME, 'productlib.db')
 con = sqlite3.connect(_db)
 con.execute("UPDATE photos SET govern_state='done'")
+con.execute("UPDATE photos SET carton_no='CTN-A' WHERE photo_usage='监装'")
+con.execute("UPDATE photos SET carton_no='CTN-B' WHERE photo_usage='预检'")
 con.commit(); con.close()
 
 edge = subprocess.Popen(
@@ -299,8 +303,24 @@ async def main():
         chk('8 树上「待确认细分」计数 = 3', str(pend_n) == '3', pend_n)
 
         # 点「待确认细分」→ 网格出待办照片，卡片带操作行
+        # 🔍 探针：抓点击后 /api/photos 请求的 query（pending 有没有带上）
+        reqs = []
+        async def pump_url(dur):
+            end = time.time() + dur
+            while time.time() < end:
+                try:
+                    m = json.loads(await asyncio.wait_for(ws.recv(), 0.3))
+                except asyncio.TimeoutError:
+                    continue
+                if m.get('method') == 'Network.requestWillBeSent':
+                    u = m['params']['request']['url']
+                    if '/api/photos?' in u:
+                        reqs.append(u.split('/api/photos?')[1])
+        await cmd('Network.enable')
         await js("""(()=>{const b=document.querySelector(
             '#wPhTree .ptree-i[data-pending]'); if(b) b.click();})()""")
+        await pump_url(3.0)
+        print('     [探针] /api/photos 请求:', reqs[:4], flush=True)
         await asyncio.sleep(3.0)
         await drain()
         n_pend = await js("document.querySelectorAll('#wizShots .shot').length")
@@ -380,6 +400,56 @@ async def main():
         # 关抽屉，收尾
         await js("document.querySelector('#dwClose').click()")
         await asyncio.sleep(0.5)
+
+        # ══ 按箱号分组展示（2026-10-14 老板需求）══
+        # 先取消树上的待办筛选（chk9 选中的），回全柜 8 张才有 3/2/3 的全集
+        await js("""(()=>{const b=document.querySelector(
+            '#wPhTree .ptree-i[data-pending].on'); if(b) b.click();})()""")
+        await asyncio.sleep(2.5)
+        await drain()
+        await js("document.querySelector('#wShCarton').click()")
+        await asyncio.sleep(3.0)
+        await drain()
+        tabs_hidden = await js("document.querySelector('#wShTabs').style.display === 'none'")
+        n_groups = await js("document.querySelectorAll('#wizShots .gcard').length")
+        names = await js("""(()=>[...document.querySelectorAll('#wizShots .gcard')]
+            .map(c=>c.dataset.carton))()""")
+        chk('15 箱号分组：五档隐藏、3 组（CTN-A/CTN-B/未标注，空箱号最后）',
+            tabs_hidden is True and n_groups == 3
+            and (names or []) == ['CTN-A', 'CTN-B', '未标注箱号'],
+            'tabs=%s names=%s' % (tabs_hidden, names))
+        counts = await js("""(()=>[...document.querySelectorAll('#wizShots .gcard')]
+            .map(c=>c.querySelector('.gcount').textContent))()""")
+        # ⚠️ chk11 标记过 1 张监装照无效 → 默认口径排除 → CTN-A 剩 2
+        chk('15b 组张数（2/2/3，无效已排除）',
+            (counts or []) == ['2 张', '2 张', '3 张'], counts)
+        # 展开第一组
+        await js("document.querySelector('#wizShots .gcard .ghead').click()")
+        await asyncio.sleep(0.8)
+        opened = await js("document.querySelector('#wizShots .gcard').classList.contains('open')")
+        in_shots = await js("""document.querySelector('#wizShots .gcard')
+            .querySelectorAll('.shot').length""")
+        chk('16 点组头展开：组内 2 张照片（无效已排除）',
+            opened is True and in_shots == 2,
+            'open=%s shots=%s' % (opened, in_shots))
+        # 组内点照片 → 抽屉
+        await js("document.querySelector('#wizShots .gcard.open .shot').click()")
+        await asyncio.sleep(2.0)
+        drawer_on = await js("document.querySelector('#drawer').classList.contains('on')")
+        await js("document.querySelector('#dwClose').click()")
+        chk('16b 组内照片点击进抽屉', drawer_on is True)
+        # 收起 + 关闭箱号模式 → 恢复五档
+        await js("document.querySelector('#wizShots .gcard .ghead').click()")
+        await asyncio.sleep(0.4)
+        await js("document.querySelector('#wShCarton').click()")
+        await asyncio.sleep(2.5)
+        await drain()
+        tabs_back = await js("document.querySelector('#wShTabs').style.display !== 'none'")
+        grid_back = await js("document.querySelector('#wizShots').classList.contains('grid')")
+        btn_off = await js("!document.querySelector('#wShCarton').classList.contains('on')")
+        chk('17 关闭箱号模式：恢复五档列表', tabs_back is True and grid_back is True
+            and btn_off is True,
+            'tabs=%s grid=%s btn=%s' % (tabs_back, grid_back, btn_off))
 
         bad = [e for e in excs if 'favicon' not in json.dumps(e, ensure_ascii=False)]
         chk('13 全程无 JS 异常', not bad,

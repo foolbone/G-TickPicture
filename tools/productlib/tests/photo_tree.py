@@ -38,16 +38,16 @@ con.execute("INSERT INTO batches(id,name,kind,container_id,created_at)"
 
 
 def mk(pid, usage=None, kind='label', invalid=0, suptag=None, ai_tag=None,
-       confirmed=0):
+       confirmed=0, carton=None):
     con.execute(
         'INSERT INTO photos(id,file,path,batch_id,taken_at,time_src,bytes,md5,'
         'width,height,is_dup,group_idx,govern_state,photo_kind,vision_codes,'
         'photo_usage,supervision_tag,is_invalid,sup_tag_ai,sup_tag_confirmed,'
-        'created_at) '
+        'carton_no,created_at) '
         "VALUES(?,'/x/'||?, '/x/'||?,'b1','2026-10-14T10:00:00','exif',100,?,"
-        "800,600,0,0,'done',?,?,?,?,?,?,?,'2026-10-14T10:00:00')",
+        "800,600,0,0,'done',?,?,?,?,?,?,?,?,'2026-10-14T10:00:00')",
         (pid, pid, pid, 'm' + pid, kind, '[]', usage, suptag, invalid, ai_tag,
-         confirmed))
+         confirmed, carton))
 
 
 # 用途：监装 3 / 预检 2 / 未分类 1；分类：label 4 / scene 1 / carton 1；另 1 张无效监装
@@ -113,6 +113,35 @@ fc3 = store.photo_flag_counts(con, container_id='c1', pending=1)
 chk('12 pending=1 徽章 all = 待办数 2', fc3['all'] == 2, fc3['all'])
 fc4 = RP.api_photo_linkstate(container_id='c1', usage='监装')
 chk('13 linkstate 端点透传筛选', fc4['all'] == 3, fc4['all'])
+
+# ── 5 按箱号分组（2026-10-14 老板需求：③按箱号分组看）──
+con.execute("UPDATE photos SET carton_no='CTN-A' WHERE id IN ('t_sup1','t_sup2')")
+con.execute("UPDATE photos SET carton_no='CTN-B' WHERE id='t_pre1'")
+con.commit()
+cg = store.photos_by_carton(con, container_id='c1')
+chk('14 箱号聚合：3 组（CTN-A/CTN-B/未标注），空箱号排最后',
+    cg['total'] == 3 and [x['carton_no'] for x in cg['items']] == ['CTN-A', 'CTN-B', None],
+    [(x['carton_no'], x['count']) for x in cg['items']])
+ga = cg['items'][0]
+chk('15 组摘要：张数/分类/关联', ga['count'] == 2 and ga['kinds'] == {'label': 2}
+    and ga['linked_codes'] == [], 'count=%s kinds=%s' % (ga['count'], ga['kinds']))
+chk('16 组内照片带完整渲染字段', all(
+    p['thumb'] and p['file'] and 'nlink' in p and 'is_invalid' in p
+    for p in ga['photos']), list(ga['photos'][0].keys())[:6])
+cg2 = store.photos_by_carton(con, container_id='c1', usage='预检')
+# 预检 2 张：t_pre1=CTN-B，t_pre2 未标箱号 → 「未标注」组（口径正确）
+chk('17 交叉：按用途筛后 CTN-B(1) + 未标注(1)',
+    cg2['total'] == 2 and [x['carton_no'] for x in cg2['items']] == ['CTN-B', None]
+    and [x['count'] for x in cg2['items']] == [1, 1],
+    [(x['carton_no'], x['count']) for x in cg2['items']])
+pend_ids = [r['photo_id'] for r in
+            store.supervision_pending_of(con, 'c1')['items']]
+cg3 = store.photos_by_carton(con, container_id='c1', extra_ids=pend_ids)
+chk('18 pending 交叉：待办集合的箱号分组',
+    cg3['total'] == 2 and cg3['items'][0]['carton_no'] == 'CTN-A',
+    [(x['carton_no'], x['count']) for x in cg3['items']])
+rp = RP.api_photos_carton_groups(container_id='c1', limit=30)
+chk('19 carton-groups 端点可用', rp['total'] == 3, rp['total'])
 
 print()
 print('PASS' if not FAILS else 'FAIL %d 项: %s' % (len(FAILS), FAILS))

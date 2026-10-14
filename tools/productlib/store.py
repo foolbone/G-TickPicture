@@ -2619,6 +2619,102 @@ def photo_groups(con, state='', kind='', batch='', unlinked=0, q='',
     return {'total': total, 'items': items}
 
 
+def photos_by_carton(con, container_id='', state='', kind='', usage='', q='',
+                     unlinked=0, invalid='hide', extra_ids=None,
+                     limit=30, offset=0):
+    """按箱号（carton_no）聚合的照片组（2026-10-14 老板需求：③按箱号分组看）。
+
+    与 photo_groups 同一套骨架：photo_where_sql 匹配筛选 → 内存聚合 →
+    组摘要 + 组内全部照片。差异只在分组键：carton_no 而不是连拍组。
+    🔴 口径同源：筛选参数与 /api/photos 完全一致（含 invalid 三态、
+    unlinked、q），树上/工具栏怎么筛，箱号分组就怎么算。
+
+    [extra_ids] pending 等由 Python 算出来的 id 集合（route 层算好传入，
+      与 api_photos 的 pending 模式同构），非空时只保留这些照片。
+
+    组排序：箱号名升序（找箱子按名字找），空箱号组排最后、叫「未标注箱号」。
+    组内照片按拍摄时间排序（taken_at, id 决胜项——无 EXIF 兜底时间并列时
+    没有决胜项会顺序不稳定，2026-10-14 踩过分页漏行的坑）。
+    """
+    join, where, args = photo_where_sql(
+        state=state, kind=kind, usage=usage, q=q, unlinked=unlinked,
+        container_id=container_id, invalid=invalid)
+    sql = 'SELECT p.* FROM photos p' + join + where
+    if extra_ids:
+        parts, ea = [], []
+        for i in range(0, len(extra_ids), 400):
+            chunk = extra_ids[i:i + 400]
+            parts.append('p.id IN (%s)' % ','.join('?' * len(chunk)))
+            ea.extend(chunk)
+        sql += (' WHERE ' if not where.strip() else ' AND ') + '(%s)' % ' OR '.join(parts)
+        args = list(args) + ea
+    sql += ' ORDER BY p.taken_at, p.id'
+    rows = con.execute(sql, args).fetchall()
+    if not rows:
+        return {'total': 0, 'items': []}
+
+    # 组内照片的关联编码（一次查，避免 N+1）
+    pids = [r['id'] for r in rows]
+    ph = ','.join('?' * len(pids))
+    link_map = {}
+    for l in con.execute('SELECT photo_id, code_norm FROM links '
+                         'WHERE photo_id IN (%s)' % ph, pids):
+        link_map.setdefault(l['photo_id'], []).append(l['code_norm'])
+
+    def _ckey(r):
+        # 空箱号各自进同一个「未标注」组；排序键 (1, '') 让它稳居最后
+        v = (r['carton_no'] or '').strip()
+        return ('__none__', '') if not v else (v, v)
+
+    groups = {}
+    for r in rows:
+        groups.setdefault(_ckey(r), []).append(r)
+    order = sorted(groups.keys(), key=lambda k: (k[0] == '__none__', k[0]))
+    total = len(order)
+    page = order[offset:offset + limit]
+
+    items = []
+    for key in page:
+        phs = sorted(groups[key], key=lambda r: (r['taken_at'] or '', r['id']))
+        cover = phs[0]
+        kinds = {}
+        codes_set = set()
+        linked_set = set()
+        for p in phs:
+            k = p['photo_kind'] or 'unknown'
+            kinds[k] = kinds.get(k, 0) + 1
+            try:
+                cs = json.loads(p['vision_codes']) if p['vision_codes'] else []
+                if isinstance(cs, list):
+                    codes_set.update(cs)
+            except Exception:
+                pass
+            for cn in link_map.get(p['id'], []):
+                linked_set.add(cn)
+        items.append({
+            'carton_no': key[0] if key[0] != '__none__' else None,
+            'count': len(phs),
+            'cover_id': cover['id'],
+            'cover_thumb': '/thumb/%s' % cover['id'],
+            'kinds': kinds,
+            'codes': sorted(codes_set),
+            'linked_codes': sorted(linked_set),
+            'taken_from': phs[0]['taken_at'],
+            'taken_to': phs[-1]['taken_at'],
+            'photos': [{
+                'id': p['id'], 'thumb': '/thumb/%s' % p['id'],
+                'full': '/img/%s' % p['id'], 'file': p['file'],
+                'photo_kind': p['photo_kind'], 'govern_state': p['govern_state'],
+                'vision_codes': p['vision_codes'], 'vision_desc': p['vision_desc'],
+                'taken_at': p['taken_at'],
+                'size_mb': round((p['bytes'] or 0) / 1048576, 2),
+                'nlink': len(link_map.get(p['id'], [])),
+                'is_dup': p['is_dup'], 'is_invalid': p['is_invalid'],
+            } for p in phs],
+        })
+    return {'total': total, 'items': items}
+
+
 # ═══════════════════════════════════════════════════════════════════
 # 发现新产品（图片库识别 → 人工确认 → 写入产品库）
 #
