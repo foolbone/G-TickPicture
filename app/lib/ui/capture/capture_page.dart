@@ -80,6 +80,12 @@ class _CapturePageState extends ConsumerState<CapturePage>
   /// 系统相机启动中（快门忙态）：launch 到 onResult 之间忽略再次点击。
   var _systemLaunching = false;
 
+  /// 本次进入页面已自动拉起过系统相机（2026-10-14 v0.22.1：点拍照 =
+  /// 直接进系统相机，不再要求先看发射台再按一次快门）。只自动一次 ——
+  /// 拍完回来若再自动拉起，想退出的用户会被"返回→又弹相机"困住；
+  /// 回来后继续拍是快门一下的事，可控性优先。
+  var _systemAutoLaunched = false;
+
   var _phase = _Phase.init;
   String? _blocker; // 唯一允许的两种打断：存储不足 / 写盘失败
   var _bursting = false;
@@ -302,6 +308,14 @@ class _CapturePageState extends ConsumerState<CapturePage>
         });
         // 方案 D7：进程在系统相机前台被系统杀掉 → 回来补收拍好的那张
         unawaited(_recoverSystemShot());
+
+        // 进入即拍（2026-10-14 v0.22.1，老板反馈"要进入两次"）：点「拍照」
+        // 直接进系统相机 —— 发射台不再是必经的一步，只在拍完回来后作为
+        // "再拍一张"的操作台出现。只自动一次，防止"返回→又弹相机"困住人。
+        if (!_systemAutoLaunched) {
+          _systemAutoLaunched = true;
+          unawaited(_onSystemShutter(svc));
+        }
       }
 
       // 首帧之后把最近几张读出来（胶片条），**不阻塞首屏**
@@ -395,7 +409,11 @@ class _CapturePageState extends ConsumerState<CapturePage>
   Future<void> _switchCaptureMode(CameraCaptureMode mode) async {
     if (mode == _captureMode || _systemLaunching) return;
     await ref.read(cameraPreferencesProvider).setCaptureMode(mode);
-    setState(() => _captureMode = mode);
+    setState(() {
+      _captureMode = mode;
+      // 切回系统相机 = 重新"进入即拍"（与首次进页同语义）。
+      if (mode == CameraCaptureMode.system) _systemAutoLaunched = false;
+    });
     await _releaseService();
     await _boot();
   }
@@ -507,8 +525,11 @@ class _CapturePageState extends ConsumerState<CapturePage>
       if (!mounted) return;
       switch (outcome) {
         case SystemShotOutcome.shot:
+          // 直接入库，不弹「保留/重拍」回看（2026-10-14 v0.22.1，老板
+          // 反馈"确认两次"）：取景画面用户刚在系统相机里亲眼看过，
+          // 拍糊了重拍一张就行 —— 删图入口在整理页，采集期不拦截。
+          // 回看仍是内置路径的开关（那里取景与成片可能不一致，值得看）。
           if (widget.intoGroupId != null) _groupShots.add(id);
-          await _maybeShowReview(id);
         case SystemShotOutcome.cancelled:
           // 用户反悔 —— 静默收场（不建批次、不计错、不打扰）
           break;
@@ -908,8 +929,9 @@ class _CapturePageState extends ConsumerState<CapturePage>
               ),
               SizedBox(height: 10),
               Text(
-                '点下方快门打开系统相机；取景、对焦、变焦、夜景、'
-                '音量键快门都能用。拍完自动回到这里，照片直接进当前批次。',
+                '照片已入库当前批次。继续拍就再按一下快门 —— '
+                '系统相机会再次打开，取景、对焦、变焦、夜景都能用；'
+                '拍完回到这里，不用确认。',
                 textAlign: TextAlign.center,
                 style: TextStyle(
                   color: Color(0x99FFFFFF),
@@ -1963,8 +1985,8 @@ class _CameraSettingsSheet extends StatelessWidget {
                   ),
                 ),
                 subtitle: Text(
-                  '每拍一张显示刚拍的照片，当场决定保留或重拍；'
-                  '追求速度可关闭（连拍不受影响）',
+                  '仅内置相机路径生效；系统相机拍完直接入库不打断'
+                  '（画面刚在系统相机里看过）',
                   style: TextStyle(
                     color: Colors.white.withValues(alpha: 0.55),
                     fontSize: 12,
