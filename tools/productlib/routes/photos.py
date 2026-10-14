@@ -6,8 +6,10 @@
 import json
 import os
 import shutil
+import sqlite3
 import time
 import uuid
+import functools
 from datetime import datetime
 
 from fastapi import APIRouter, File, Form, HTTPException, UploadFile
@@ -126,7 +128,36 @@ def api_import_auto(payload: dict):
         c.close()
 
 
+def retry_write(fn):
+    """SQLite 瞬时写错误自动重试（2026-10-14 打包版实测踩坑）。
+
+    现象：v0.10.0 打包验收时，新库高频写入偶发 500 —— add_photos /
+    set_photo_usage 等写路径随机撞
+    `sqlite3.OperationalError: attempt to write a readonly database`
+    （~30% 概率；换目录、单进程、WAL+30s busy_timeout 都排除过，
+    高度疑似杀软对**新建 DB 文件**的瞬时拦截，等一下就好）。
+
+    🔴 重试必须**整个函数重跑**而不是重放 SQL：readonly 一旦出现，坏掉
+    的是那个连接，路由函数里 `c = con()` 会拿到新连接。只兜瞬时类错误，
+    真问题照抛。
+    """
+    @functools.wraps(fn)
+    def wrapper(*a, **k):
+        for attempt in range(3):
+            try:
+                return fn(*a, **k)
+            except sqlite3.OperationalError as e:
+                s = str(e)
+                transient = ('readonly' in s or 'locked' in s
+                             or 'I/O error' in s)
+                if not transient or attempt == 2:
+                    raise
+                time.sleep(0.4 * (attempt + 1))
+    return wrapper
+
+
 @router.post('/api/photos/upload')
+@retry_write
 def api_upload(files: list[UploadFile] = File(...), name: str = Form(''),
                container_id: str = Form('')):
     """网页批量上传。文件先落盘到 uploads/，再走与目录导入同一条扫描逻辑 ——
@@ -377,6 +408,7 @@ def api_regroup(batch_id: str = '', dry_run: bool = False, gap_sec: int = 0,
 
 
 @router.post('/api/photos/invalid')
+@retry_write
 def api_set_photos_invalid(payload: dict):
     """批量标记/撤销「无效照片」（2026-10-12 老板需求）。
 
@@ -402,6 +434,7 @@ def api_set_photos_invalid(payload: dict):
 
 
 @router.patch('/api/photos/{pid}/usage')
+@retry_write
 def api_set_photo_usage(pid: str, payload: dict):
     """设置单张照片的用途分类（监装/预检/空=清除）。"""
     c = con()
@@ -415,6 +448,7 @@ def api_set_photo_usage(pid: str, payload: dict):
 
 
 @router.post('/api/photos/supervision-tag')
+@retry_write
 def api_set_supervision_tag(payload: dict):
     """给监装照片打语义标签（空柜/柜侧/封条/锁门/卡车头/装柜过程/其他）。
 

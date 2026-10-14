@@ -1,8 +1,8 @@
 # -*- coding: utf-8 -*-
-"""打包版实测（pl-v0.9.0 发版铁律：源码全绿 != 打包版能跑）。
+"""打包版实测（pl-v0.10.0 发版铁律：源码全绿 != 打包版能跑）。
 
 隔离 PL_HOME + 端口 8795 起 exe，验证：
-  · /api/ping version=0.9.0 mode=frozen
+  · /api/ping version=0.10.0 mode=frozen
   · 新端点 supervision-pending（本轮④功能，404 即旧代码）
   · 导 xlsx 清单 + 出报告 → docx pgSz=11909x16834（A4）
 """
@@ -16,9 +16,9 @@ import tempfile
 import time
 import urllib.request
 
-EXE = r'D:\G-TickPicture\dist\20261012_221624\集刻产品库\集刻产品库.exe'
+EXE = r'D:\G-TickPicture\dist\20261014_182254\集刻产品库\集刻产品库.exe'
 PORT = 8795
-DBHOME = os.path.join(tempfile.gettempdir(), 'pl_pkg90_db')
+DBHOME = os.environ.get('PL_PKG_DB') or os.path.join(tempfile.gettempdir(), 'pl_pkgA_db')
 REPO = r'D:\G-TickPicture'
 XLSX = os.path.join(REPO, '9.13 5x40HQ', 'MIEU2012616.xlsx')
 
@@ -35,9 +35,11 @@ def chk(name, cond, info=''):
 shutil.rmtree(DBHOME, ignore_errors=True)
 os.makedirs(DBHOME, exist_ok=True)
 
+# 🔴 偶发 500 排查：exe 的 stderr 落文件（Internal Server Error 没有堆栈就是抓瞎）
+_errlog = open(os.path.join(tempfile.gettempdir(), 'pl_pkgA_exe_err.log'), 'wb')
 srv = subprocess.Popen([EXE, '--port', str(PORT)],
                        env={**os.environ, 'PL_HOME': DBHOME},
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                       stdout=_errlog, stderr=subprocess.STDOUT)
 
 BASE = 'http://127.0.0.1:%d' % PORT
 
@@ -68,7 +70,7 @@ def post_json(path, obj, timeout=600):
 
 
 def post_file(path, fields, files, timeout=900):
-    b = '----plpkg90' + str(int(time.time()))
+    b = '----plpkgA' + str(int(time.time()))
     buf = b''
     for k, v in fields.items():
         buf += ('--%s\r\nContent-Disposition: form-data; name="%s"\r\n\r\n%s\r\n'
@@ -97,13 +99,13 @@ def post_file(path, fields, files, timeout=900):
 try:
     ping = http_json('/api/ping')
     chk('1 打包版起来了 /api/ping', ping is not None, ping)
-    chk('2 version=0.9.0', (ping or {}).get('version') == '0.9.0',
+    chk('2 version=0.10.0', (ping or {}).get('version') == '0.10.0',
         (ping or {}).get('version'))
     chk('3 mode=frozen（PyInstaller 模式）', (ping or {}).get('mode') == 'frozen',
         (ping or {}).get('mode'))
 
     code, c = post_json('/api/containers',
-                        {'container_no': 'PKG9001', 'seal_no': 'S9',
+                        {'container_no': 'PKGA001', 'seal_no': 'S9',
                          'inspector': 'pkg'})
     cid = (c or {}).get('id')
     chk('4 建柜', bool(cid), cid)
@@ -115,7 +117,7 @@ try:
 
     # 上传 2 张监装照并打细分（其中 1 张已确认 → 待办只剩另 1 类）
     from PIL import Image
-    tmpd = os.path.join(tempfile.gettempdir(), 'pl_pkg90_photos')
+    tmpd = os.path.join(tempfile.gettempdir(), 'pl_pkgA_photos')
     os.makedirs(tmpd, exist_ok=True)
     files = []
     for i in range(2):
@@ -124,7 +126,7 @@ try:
         files.append(('files', p, os.path.basename(p)))
     code, r = post_file('/api/photos/upload', {'container_id': cid}, files)
     chk('6 上传 2 张照片', code == 200 and (r or {}).get('added', 0) == 2,
-        (r or {}).get('added'))
+        '%s %s' % (code, json.dumps(r, ensure_ascii=False)[:300]))
     ph = http_json('/api/photos?container_id=%s&limit=20' % cid) or {}
     items = ph.get('items') or []
     for it, tg in zip(items, ['empty_container', 'truck_head']):
@@ -132,22 +134,25 @@ try:
             BASE + '/api/photos/%s/usage' % it['id'],
             data=json.dumps({'usage': '监装', 'by': 'pkg'}).encode('utf8'),
             headers={'Content-Type': 'application/json'}, method='PATCH')
-        urllib.request.urlopen(req, timeout=30).read()
+        try:
+            urllib.request.urlopen(req, timeout=30).read()
+        except urllib.error.HTTPError as e:
+            chk('6b usage PATCH 失败详情', False,
+                '%s %s' % (e.code, e.read().decode('utf8', 'replace')[:300]))
+            raise
         post_json('/api/photos/supervision-tag',
                   {'photo_ids': [it['id']], 'tag': tg, 'by': 'pkg'}, timeout=30)
 
-    # 本轮新端点：supervision-pending
-    code, pend = post_json('/api/containers/%s/supervision-pending' % cid, {})
-    # 上面是 POST；端点实际是 GET，改用 GET 再试一次
-    try:
-        req = urllib.request.Request(
-            BASE + '/api/containers/%s/supervision-pending' % cid)
-        pend = json.loads(urllib.request.urlopen(req, timeout=30).read())
-        code = 200
-    except urllib.error.HTTPError as e:
-        code, pend = e.code, {}
-    chk('7 新端点 supervision-pending 在打包版里存在（非404）', code == 200,
-        code if code != 200 else pend.get('total'))
+    # 本轮新端点：facets（左侧树形筛选，2026-10-14），404 即旧代码
+    f = http_json('/api/photos/facets?container_id=%s' % cid) or {}
+    chk('7 新端点 photos/facets 在打包版里存在（非404）',
+        'usage' in f and 'kind' in f, f)
+    # linkstate 收窄参数（树选监装后徽章跟着收窄）
+    # ⚠️ 查询串里的中文必须 quote：urllib 不自动编码 query，原样发送直接炸
+    from urllib.parse import quote
+    ls = http_json('/api/photos/linkstate?container_id=%s&usage=%s'
+                   % (cid, quote('监装'))) or {}
+    chk('7b linkstate 接收筛选参数', 'all' in ls and ls.get('all', 0) >= 1, ls)
 
     # 出报告验 A4 纸型
     code, rr = post_json('/api/report/loading-docx', {'container_id': cid})
@@ -164,6 +169,15 @@ try:
             (m.group(0) if m else 'no pgSz'))
 finally:
     srv.terminate()
+    try:
+        _errlog.flush(); _errlog.close()
+    except Exception:
+        pass
+    import shutil as _sh
+    tail = open(os.path.join(tempfile.gettempdir(), 'pl_pkgA_exe_err.log'),
+                encoding='utf8', errors='replace').read()[-3000:]
+    print('---- exe log tail ----')
+    print(tail)
 
 print()
 print('PASS' if not fails else 'FAIL %d 项' % len(fails))
