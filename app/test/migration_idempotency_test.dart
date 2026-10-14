@@ -56,13 +56,13 @@ void main() {
   /// drift 的 `beforeOpen` 是在**第一次 customStatement / 查询**时触发的
   /// （engines.dart `_runMigrations` 末尾 `await user.beforeOpen(...)`）。
   /// 也就是说 —— 只要你用**默认** `NativeDatabase` 打开一个 v3 库然后
-  /// 随便读一行，迁移就已经跑完了、版本号也已经写成 4 了。
+  /// 随便读一行，迁移就已经跑完了、版本号也已经写成 5 了。
   ///
   /// 于是：
   ///   · 种子想造"半迁移库"，结果自己先触发了迁移 → 手工再 ADD COLUMN
   ///     就撞 `duplicate column name`（我第一版的红就是这个）；
   ///   · 想断言"迁移前 user_version == 3"，结果断言函数自己就是那次迁移
-  ///     的触发者 → 断言拿到的是 4。
+  ///     的触发者 → 断言拿到的是 5。
   ///
   /// `enableMigrations: false` 让 versionDelegate 变成 `NoVersionDelegate`，
   /// drift 直接假设"已是最新"，一条 DDL 都不跑。种子与探查必须全走这里。
@@ -74,7 +74,7 @@ void main() {
   AppDatabase migratingDb() =>
       AppDatabase.forTesting(NativeDatabase(dbFile()));
 
-  /// 跑一次迁移（等价于用户打开 App）。返回后版本号应已是 4。
+  /// 跑一次迁移（等价于用户打开 App）。返回后版本号应已是 5。
   Future<void> openAndMigrate() async {
     final db = migratingDb();
     // 真读一行数据：只 assert 不抛异常太弱，建表失败也算"不抛"。
@@ -119,10 +119,10 @@ void main() {
   /// 写反了，列压根没被删掉，探针跑出来 8 条红但理由是错的
   /// （学到：探针红了还要看**红的理由对不对**）。
   Future<void> seedV3() async {
-    // 先用会迁移的连接建出当前（v4）结构，这样拿到的是 drift 真实
+    // 先用会迁移的连接建出当前（v5）结构，这样拿到的是 drift 真实
     // 生成的 DDL，不手抄一遍 SQL。
     await openAndMigrate();
-    expect(await userVersion(), 4, reason: '前置：确认建出了 v4 结构');
+    expect(await userVersion(), 5, reason: '前置：确认建出了 v5 结构');
 
     // 再用裸连接手工"退回"到 v3。
     final db = rawDb();
@@ -156,13 +156,13 @@ void main() {
       await openAndMigrate();
     });
 
-    test('迁移后 version 被补齐到 4（否则下次还会重跑）', () async {
+    test('迁移后 version 被补齐到 5（否则下次还会重跑）', () async {
       await seedHalfMigrated();
       expect(await userVersion(), 3, reason: '前置：确认种子造的是 3');
 
       await openAndMigrate();
 
-      expect(await userVersion(), 4,
+      expect(await userVersion(), 5,
           reason: '版本不补齐 = 下次启动重跑迁移 = 卡死循环');
     });
 
@@ -194,7 +194,7 @@ void main() {
         await openAndMigrate();
       }
 
-      expect(await userVersion(), 4);
+      expect(await userVersion(), 5);
       final cols = await columnsOf('photos');
       expect(cols.where((c) => c == 'content_hash'), hasLength(1));
     });
@@ -209,7 +209,7 @@ void main() {
 
       expect(await columnsOf('photos'), contains('content_hash'));
       expect(await indexesOfPhotos(), contains('photos_content_hash'));
-      expect(await userVersion(), 4);
+      expect(await userVersion(), 5);
     });
 
     test('全新库（onCreate 路径）不受影响', () async {
@@ -217,10 +217,10 @@ void main() {
 
       expect(await columnsOf('photos'), contains('content_hash'));
       expect(await indexesOfPhotos(), contains('photos_content_hash'));
-      expect(await userVersion(), 4);
+      expect(await userVersion(), 5);
     });
 
-    test('v1 老库连跳到 v4 也正常（多级 if 的组合路径）', () async {
+    test('v1 老库连跳到 v5 也正常（多级 if 的组合路径）', () async {
       // user_version=1 + 手工砍掉 v2/v3/v4 的列，模拟最老的库。
       // ⚠️ 同样先删索引再删列（见 seedV3 的注释）。
       await openAndMigrate();
@@ -248,7 +248,7 @@ void main() {
       expect(photos, containsAll(['content_hash', 'category']));
       final groups = await columnsOf('photo_groups');
       expect(groups, containsAll(['category', 'carton']));
-      expect(await userVersion(), 4);
+      expect(await userVersion(), 5);
     });
   });
 

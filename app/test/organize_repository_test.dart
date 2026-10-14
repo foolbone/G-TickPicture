@@ -903,5 +903,41 @@ void main() {
       expect(gs.single.photoCount, 3);
       expect(await countInGroup(db, gs.single.id), 3);
     });
+
+    test('存量坏数据自愈（v5 迁移）：行是预检、组是监装的两栖照片被摘组归位', () async {
+      // 现场时序：v0.22.2 之前在旧版上执行「全部改回预检」——
+      // 只改照片行不摘组。这里手工构造那个坏状态（等价于用户升级前
+      // 的库），然后跑 v5 修复，断言照片回到预检墙。
+      await cameraSession(2, gapSec: 5);
+      await organize.regroupPending(projectId);
+      final g = (await groups()).single;
+      await organize.setGroupCategory(g.id, PhotoCategory.supervision);
+      // 模拟旧 bug：只改行、不摘组（当时的 setPhotosCategory 行为）
+      await (db.update(db.photos)..where((p) => p.category
+              .equals(PhotoCategory.supervision.code)))
+          .write(const PhotosCompanion(category: Value('precheck')));
+
+      // 修复前的坏状态：照片行是预检，但还挂在监装组里 ——
+      // 待入组信号为 0（这正是 regroup 捡不回它们的原因）
+      expect(await organize.watchPendingPhotoCount(projectId).first, 0);
+
+      // v5 迁移同款修复
+      await rescueMisfiledPrecheckPhotos(db);
+
+      // 🔬 同 tick 内「customStatement 写 → watch 流新订阅」的首值可能还是
+      // 旧快照（drift 查询排队时序），给事件循环一拍再断言。真机路径
+      // （启动迁移 → 用户进照片页才订阅）不存在这个窗口。
+      await Future<void>.delayed(const Duration(milliseconds: 100));
+
+      // 摘组后待入组信号 > 0，regroup 重新聚成预检组
+      expect(await organize.watchPendingPhotoCount(projectId).first, 2);
+      await organize.regroupPending(projectId);
+      final gs = await groups();
+      expect(gs, hasLength(1));
+      expect(gs.single.category, PhotoCategory.precheck.code);
+      expect(gs.single.photoCount, 2);
+      // 监装墙空了（两栖照片不再两边都看不见）
+      expect(await organize.watchSupervisionPhotos(projectId).first, isEmpty);
+    });
   });
 }

@@ -5,6 +5,34 @@ import 'tables.dart';
 
 part 'database.g.dart';
 
+/// v5 数据修复（2026-10-14 真机 bug「改回预检的照片消失」）：
+/// 把挂在**监装组**里的**预检照片**摘组，并清掉摘空的监装组。
+///
+/// 坏状态来源：v0.22.2 之前的 `setPhotosCategory` 只改照片行的
+/// category、不动 group_id —— 整组标过监装的照片被改回预检后，
+/// 留下「行是 precheck、组是 supervision」的两栖态：
+/// 预检墙按组查看不到、监装墙按行查不显示、待入组信号
+/// （group_id IS NULL）又不数它 —— 照片两墙同时消失且永不回来。
+///
+/// 幂等：修复后再跑一遍影响 0 行，migration 重入安全。
+/// migration 与回归测试共用这一份 SQL —— 修复逻辑不许有两份。
+Future<void> rescueMisfiledPrecheckPhotos(DatabaseConnectionUser db) async {
+  // ① 摘组：预检照片从监装组里拿出来（group_id = NULL → 待入组信号
+  //    > 0 → regroup 自动把它们重新聚成预检组）。
+  await db.customStatement(
+    'UPDATE photos SET group_id = NULL '
+    "WHERE category = 'precheck' AND group_id IS NOT NULL AND group_id IN "
+    "(SELECT id FROM photo_groups WHERE category = 'supervision')",
+  );
+  // ② 清掉摘空的监装组（不进任何流，空着只是脏数据）。
+  //    只清「无归属的监装组」—— 有 itemId 的组绝不碰（防御）。
+  await db.customStatement(
+    "DELETE FROM photo_groups WHERE category = 'supervision' "
+    'AND item_id IS NULL AND id NOT IN '
+    '(SELECT group_id FROM photos WHERE group_id IS NOT NULL)',
+  );
+}
+
 /// 应用数据库。
 ///
 /// 只在 `lib/data/` 下被 import —— 由 tools/check_architecture.ps1 强制。
@@ -31,7 +59,7 @@ class AppDatabase extends _$AppDatabase {
   AppDatabase.forTesting(super.e);
 
   @override
-  int get schemaVersion => 4;
+  int get schemaVersion => 5;
 
   /// 表 `table` 是否已有 `column` 列。
   ///
@@ -120,6 +148,13 @@ class AppDatabase extends _$AppDatabase {
                 ),
               );
             }
+          }
+          // v4 → v5（2026-10-14「全部改回预检后照片消失」存量自愈）：
+          // v0.22.2 之前改档只改照片行不摘组，留下「行是预检、组是
+          // 监装」的两栖坏数据。摘组 → 待入组信号恢复 → regroup 自动
+          // 重新聚成预检组；摘空的监装组一并清掉。纯数据修复，幂等。
+          if (from < 5) {
+            await rescueMisfiledPrecheckPhotos(this);
           }
         },
         beforeOpen: (details) async {
