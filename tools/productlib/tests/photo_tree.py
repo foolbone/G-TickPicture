@@ -141,7 +141,22 @@ chk('18 pending 交叉：待办集合的箱号分组',
     cg3['total'] == 2 and cg3['items'][0]['carton_no'] == 'CTN-A',
     [(x['carton_no'], x['count']) for x in cg3['items']])
 rp = RP.api_photos_carton_groups(container_id='c1', limit=30)
+
+def photo_where_q():
+    j, w, a = store.photo_where_sql(container_id='c1', q='t_pre1')
+    return j, w, a
+
 chk('19 carton-groups 端点可用', rp['total'] == 3, rp['total'])
+
+# ── 6 搜索（q）不再语法错（2026-10-14 老板实测：搜索任何词都 500）──
+# _q_filter 返回 ' AND (...)'，photo_where_sql 的 q 分支此前只剥 WHERE/1=1
+# 前缀 → add() 拼出 'WHERE AND (...)' → near "AND"
+j3, w3, a3 = photo_where_q()
+chk('20 photo_where_sql 带 q 不缺 WHERE', w3.strip().upper().startswith('WHERE'),
+    w3[:60])
+rq = RP.api_photos(container_id='c1', q='t_pre1')
+chk('21 搜索命中文件名（不再 500）', rq['total'] == 1,
+    'total=%s' % rq['total'])
 
 print()
 print('PASS' if not FAILS else 'FAIL %d 项: %s' % (len(FAILS), FAILS))

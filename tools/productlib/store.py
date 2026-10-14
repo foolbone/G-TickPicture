@@ -3404,8 +3404,12 @@ def photo_where_sql(state='', kind='', batch='', usage='', unlinked=0,
         s2 = f2.strip()
         if s2.upper().startswith('WHERE'):
             s2 = s2[5:].strip()
-        if s2.startswith('1=1'):
-            s2 = s2[3:].lstrip(' AND ').strip()
+        # 🔴 _q_filter 返回的是 ' AND (...)'（为 photo_groups 的 WHERE 1=1
+        #    拼接设计的形状）—— 必须把 AND 也剥掉再交给 add()，否则
+        #    add 拼出 'WHERE AND (...)' → near "AND" 语法错（2026-10-14
+        #    老板实测：照片库搜索任何关键词都 500）。
+        if s2.upper().startswith('AND'):
+            s2 = s2[3:].strip()
         if s2:
             add(s2, a2)
     return join, frag, args
