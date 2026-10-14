@@ -300,14 +300,16 @@
       </div>
     </div>
 
+    <!-- 左右两栏：左树右图（2026-10-14）。树和照片网格必须在同一个 flex
+         容器里 —— 上一版把网格留在了容器外，树孤零零缩在面板顶上。 -->
+    <div class="prow">
+      <!-- 左侧树形筛选（2026-10-14 老板需求）：先用途后分类，带当前范围计数。
+           点树 = 改下面两个下拉的值（筛选状态的真源仍是它们，各视图都读），
+           所以下拉保留在 DOM 里但隐藏 —— 不另养一份筛选逻辑。 -->
+      <div class="ptree" id="phTree"></div>
+      <div class="pmain">
     <div class="panel">
       <div class="phead"><h3>照片浏览<span class="sub">左侧按用途 / 分类筛选，计数与列表同源</span></h3></div>
-      <div class="prow">
-        <!-- 左侧树形筛选（2026-10-14 老板需求）：先用途后分类，带当前范围计数。
-             点树 = 改下面两个下拉的值（筛选状态的真源仍是它们，各视图都读），
-             所以下拉保留在 DOM 里但隐藏 —— 不另养一份筛选逻辑。 -->
-        <div class="ptree" id="phTree"></div>
-        <div class="pmain">
       <div class="toolbar">
         <!-- 按柜筛选：这是**筛选**，不是全局柜锚点（锚点在柜作业/报告①里设） -->
         <select id="fContainer" style="width:170px" title="按柜筛选照片（筛选归筛选，当前柜归锚点）">
@@ -358,8 +360,6 @@
            紧凑/详情/分组三个视图是排版差异，不需要分组档。
            徽章数字取自后端 COUNT，与列表条数同一份 WHERE。 -->
       <div class="ptabs" id="shotTabs" style="display:none"></div>
-        </div>
-      </div>
     </div>
 
     <div class="grid" id="shots"></div>
@@ -381,6 +381,8 @@
       <button class="btn sm ghost" id="selExit">退出选择</button>
       <span class="faint" id="selTip"></span>
     </div>
+      </div><!-- /pmain -->
+    </div><!-- /prow -->
   </section>
 
   <!-- ════ 新产品确认 ════ -->
