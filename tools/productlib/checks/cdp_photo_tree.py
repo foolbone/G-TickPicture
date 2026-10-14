@@ -250,6 +250,29 @@ async def main():
         n_all = await js("document.querySelectorAll('#shots .shot').length")
         chk('5 再点一次取消 → 回到 8 张', n_all == 8, n_all)
 
+        # 5b. 树筛选后**右边统计也要跟着收窄**（2026-10-14 老板实测反馈）：
+        #     切到「关联」视图（统计走 linkstate），点「监装」，
+        #     「共 N 张」与五档徽章都必须是 3，不能还挂着全柜 8。
+        await js("""(()=>{const b=[...document.querySelectorAll('#shotView button')]
+            .find(x=>x.dataset.v==='link'); if(b) b.click();})()""")
+        await asyncio.sleep(2.5)
+        await drain()
+        await js("""(()=>{const b=[...document.querySelectorAll(
+            '#phTree .ptree-i')].find(x=>x.querySelector('.ptree-l')
+              .textContent==='监装'); if(b) b.click();})()""")
+        await asyncio.sleep(3.0)
+        await drain()
+        ftot = await js("(document.querySelector('#fTotal')||{}).textContent||''")
+        tab_all = await js("""(()=>{const b=document.querySelector(
+            '#shotTabs [data-ptab=""] .n'); return b?b.textContent:'?';})()""")
+        chk('5b 树筛选后「共 N 张」收窄（共 3 张）', ftot == '共 3 张', ftot)
+        chk('5c 五档徽章「全部」同步收窄（3）', str(tab_all) == '3', tab_all)
+        # 取消树筛选，恢复原状再进③
+        await js("""(()=>{const b=[...document.querySelectorAll(
+            '#phTree .ptree-i')].find(x=>x.querySelector('.ptree-l')
+              .textContent==='监装'); if(b) b.click();})()""")
+        await asyncio.sleep(2.5)
+
         # ════ ② 柜作业③：树 + 待办合并 + 批量无效 ════
         await js("window.enterWizard(%r, 'photos')" % cid)
         await asyncio.sleep(4.0)

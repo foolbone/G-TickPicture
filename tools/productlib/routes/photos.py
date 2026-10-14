@@ -277,16 +277,25 @@ def api_photo_flags(ids: str = ''):
 
 
 @router.get('/api/photos/linkstate')
-def api_photo_linkstate(container_id: str = '', batch: str = ''):
+def api_photo_linkstate(container_id: str = '', batch: str = '',
+                        state: str = '', kind: str = '', usage: str = '',
+                        q: str = '', unlinked: int = 0, invalid: str = 'hide',
+                        pending: int = 0):
     """五档分组计数（全部 / 已关联 / 未关联 / 待确认关联 / 新产品确认）。
 
     选项卡徽章的数据源 —— 与 /api/photos 列表**共用 `_photo_where_sql`**，
     徽章数字与列表条数不会漂（各写一份 WHERE 必然漂一位）。
+    ⚠️ 2026-10-14 起接收**完整筛选上下文**（state/kind/usage/q/unlinked/
+    invalid/pending）：左侧树选了用途/分类后，徽章与「共 N 张」必须跟着
+    收窄 —— 否则「树选了监装 3 张、统计还写全柜 1072」= 数字撒谎
+    （老板实测反馈）。
     """
     c = con()
     try:
         return store.photo_flag_counts(c, container_id=container_id,
-                                       batch_id=batch)
+                                       batch_id=batch, state=state, kind=kind,
+                                       usage=usage, q=q, unlinked=unlinked,
+                                       invalid=invalid, pending=pending)
     finally:
         c.close()
 

@@ -58,6 +58,7 @@ mk('t_pre1', usage='预检', kind='label')
 mk('t_pre2', usage='预检', kind='scene')
 mk('t_none', usage=None, kind='label')
 mk('t_bad', usage='监装', kind='label', invalid=1)                   # 无效
+con.commit()   # 后面 RP.api_* 用独立连接读库，必须先落盘
 
 # ── 1 facets 与列表同源 ──
 f = store.photo_facet_counts(con, container_id='c1')
@@ -92,14 +93,26 @@ chk('7 待办集合 = 监装未确认', pids == {'t_sup2', 't_sup3'}, sorted(pid
 # /api/photos?pending=1 的口径：同一个集合、按柜收窄
 import tools.productlib.routes.photos as RP  # noqa: E402
 
-# 直接调视图函数（把 RP.con 指向测试库）
-RP.con = lambda: con
+# ⚠️ 不能直接回测试用的 con：视图函数 finally 里会 close()，把测试连接关掉。
+#    每次开新连接（同库）。
+_dbpath = os.path.join(tmp, 't.db')
+RP.con = lambda: store.connect(_dbpath)
 r = RP.api_photos(container_id='c1', pending=1, limit=60)
 got = {x['id'] for x in r['items']}
 chk('8 pending=1 只回待办集合', got == pids and r['total'] == len(pids),
     '%s/%s' % (sorted(got), r['total']))
 r2 = RP.api_photos(pending=1)
 chk('9 没给柜号 → 空（不撒谎成全库）', r2['total'] == 0 and r2['items'] == [])
+
+# ── 4 五档徽章同源收窄（2026-10-14 老板反馈：树选了监装统计没更新）──
+fc = store.photo_flag_counts(con, container_id='c1', usage='监装')
+chk('10 徽章 all 随用途收窄（监装=3）', fc['all'] == 3, fc['all'])
+fc2 = store.photo_flag_counts(con, container_id='c1', kind='label')
+chk('11 徽章 all 随分类收窄（label=4）', fc2['all'] == 4, fc2['all'])
+fc3 = store.photo_flag_counts(con, container_id='c1', pending=1)
+chk('12 pending=1 徽章 all = 待办数 2', fc3['all'] == 2, fc3['all'])
+fc4 = RP.api_photo_linkstate(container_id='c1', usage='监装')
+chk('13 linkstate 端点透传筛选', fc4['all'] == 3, fc4['all'])
 
 print()
 print('PASS' if not FAILS else 'FAIL %d 项: %s' % (len(FAILS), FAILS))

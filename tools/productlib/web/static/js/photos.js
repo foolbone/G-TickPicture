@@ -309,9 +309,14 @@ export async function loadPhotoTabs(o){
   }
   // ① 徽章：先拿计数（失败时显示「—」而不是 0 —— 0 会被读成「一张都没有」）
   try{
+    // ⚠️ 把**当前筛选上下文整体**带给 linkstate（2026-10-14）：树选了
+    //    用途/分类后徽章与「共 N 张」必须跟着收窄，只传柜/批就是数字撒谎。
+    const bq = o.baseQs || {};
     const q = new URLSearchParams({
-      container_id: o.baseQs.container_id || '',
-      batch: o.baseQs.batch || ''});
+      container_id: bq.container_id || '', batch: bq.batch || '',
+      state: bq.state || '', kind: bq.kind || '', usage: bq.usage || '',
+      q: bq.q || '', unlinked: bq.unlinked || 0,
+      invalid: bq.invalid || 'hide', pending: bq.pending || 0});
     st.counts = await api('/api/photos/linkstate?' + q);
   }catch(e){ st.counts = null; }
   renderTabBar(o);
@@ -361,6 +366,7 @@ function _tabBaseQs(){
     state:$('#fState').value, kind:$('#fKind').value,
     batch:$('#fBatch').value, usage:$('#fUsage').value,
     invalid:$('#fInvalid').value,
+    unlinked:$('#fUnlinked').checked?1:0,
     q:$('#fQ').value.trim(),
     container_id:(($('#fContainer') && $('#fContainer').value) || '')};
 }

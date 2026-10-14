@@ -3315,18 +3315,26 @@ def photo_where_sql(state='', kind='', batch='', usage='', unlinked=0,
     return join, frag, args
 
 
-def photo_flag_counts(con, container_id='', batch_id=''):
+def photo_flag_counts(con, container_id='', batch_id='', state='', kind='',
+                      usage='', q='', unlinked=0, invalid='hide', pending=0):
     """五档分组计数（全部 / 已关联 / 未关联 / 待确认关联 / 新产品确认）。
 
     [container_id/batch_id] 给了就只数该范围（向导③按柜、照片页按筛选）。
+    [state/kind/usage/q/unlinked/invalid] 完整筛选上下文（2026-10-14）：
+      左侧树选了用途/分类后，徽章与「共 N 张」必须跟着收窄 —— 与列表
+      **同一个 photo_where_sql**，不给这几个参数统计就永远显示全范围。
 
     ⚠️ 「未关联」沿用既有口径（`NOT IN links AND is_dup=0`），所以
     「待确认 + 新产品」之和 ≤ 未关联 —— 差值是重复照片与场景照。
     计数与 /api/photos 的筛选**同一个 WHERE 拼装函数**（photo_where_sql），
     否则徽章数字与列表条数会漂。
+    [pending] 1 = 整个计数按「监装细分待确认」集合收窄（③待办视图的
+      「共 N 张」应该是待办数，不是全柜数）。
     """
-    join, where, args = photo_where_sql(batch=batch_id,
-                                        container_id=container_id)
+    join, where, args = photo_where_sql(state=state, kind=kind, batch=batch_id,
+                                        usage=usage, q=q, unlinked=unlinked,
+                                        container_id=container_id,
+                                        invalid=invalid)
     # ⚠️ join 必须拼进来：container_id 筛在 b.container_id 上，
     #    漏了 join 就是「no such column: b.container_id」。
     base = 'FROM photos p' + join + where
@@ -3337,6 +3345,33 @@ def photo_flag_counts(con, container_id='', batch_id=''):
             else extra
         return con.execute('SELECT COUNT(*) ' + base + tail,
                            list(args) + list(ea)).fetchone()[0]
+
+    pend_ids = None
+    if pending:
+        if not container_id:
+            return {'all': 0, 'linked': 0, 'unlinked': 0,
+                    'cand': 0, 'newprod': 0, 'cand_ids': [], 'newprod_ids': []}
+        # 与③待办同一集合（supervision_pending_of 已含 invalid=0 口径）
+        pend_ids = [r['photo_id']
+                    for r in supervision_pending_of(con, container_id)['items']]
+        if not pend_ids:
+            return {'all': 0, 'linked': 0, 'unlinked': 0,
+                    'cand': 0, 'newprod': 0, 'cand_ids': [], 'newprod_ids': []}
+        parts, ea = [], []
+        for i in range(0, len(pend_ids), 400):
+            chunk = pend_ids[i:i + 400]
+            parts.append('p.id IN (%s)' % ','.join('?' * len(chunk)))
+            ea.extend(chunk)
+        pextra = ' AND (%s)' % ' OR '.join(parts)
+        all_n = one(pextra, ea)
+        linked = one(pextra + ' AND p.id IN (SELECT photo_id FROM links)', ea)
+        unlinked = one(pextra + ' AND p.id NOT IN (SELECT photo_id FROM links)'
+                       ' AND p.is_dup=0', ea)
+        cand_ids = sorted(set(pend_ids) & set(cand_photo_ids(con)))
+        np_ids = sorted(set(pend_ids) & set(newprod_photo_map(con)))
+        return {'all': all_n, 'linked': linked, 'unlinked': unlinked,
+                'cand': len(cand_ids), 'newprod': len(np_ids),
+                'cand_ids': cand_ids, 'newprod_ids': np_ids}
 
     all_n = one('')
     linked = one(' AND p.id IN (SELECT photo_id FROM links)')

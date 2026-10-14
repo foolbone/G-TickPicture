@@ -653,6 +653,8 @@ async function loadWizardPhotos(cid, reset){
     container_id: cid,
     state: val('wShState'), kind: val('wShKind'), usage: val('wShUsage'),
     q: val('wShQ').trim(),
+    // 「只看未关联」此前漏带（存量遗漏）——顺手补上，列表与徽章同一口径
+    unlinked: ($('#wShUnlinked') && $('#wShUnlinked').checked) ? 1 : 0,
     // 树里选了「待确认细分」→ 按监装待办集合筛（pending=1，与③待办同一个函数）
     pending: _wTree.pending ? 1 : 0};
   await loadPhotoTabs({
