@@ -115,6 +115,20 @@ abstract interface class CaptureService {
   /// 返回新照片的 id；相机未就绪或拍摄失败时返回空串。
   Future<String> capture(String projectId);
 
+  /// 把**系统相机**拍好的照片文件收进当前采集批次（2026-10-14 v0.22.0
+  /// 「拍照委托系统相机」的快门落点）。
+  ///
+  /// 拍照发生在系统相机里（全尺寸原图落在 App 临时文件），本方法负责
+  /// 剩下的**全部存量管线**，与 [capture] 的区别只是「字节从哪来」：
+  /// 续接当前 camera 批次 → EXIF 拍摄时刻 → 原文件**同根 rename 原子
+  /// 移动**进项目目录（零拷贝，比写字节更省）→ 入库 → 相册镜像 →
+  /// 缩略图/指纹派生，一环不少。
+  ///
+  /// [filePath] 临时文件绝对路径。文件缺失/为空 = 这张没拍上（个别 ROM
+  /// 不尊重 EXTRA_OUTPUT）——上报 shot 错误、**不结束批次**（用户在连续
+  /// 拍节奏里，不能因一张失败就收摊），返回空串。
+  Future<String> captureFromFile(String projectId, String filePath);
+
   /// 连拍：每 [intervalMs] 一张，共 [count] 张。
   ///
   /// 用 Stream 而不是 Future<List> 的理由：UI 要能一张一张地

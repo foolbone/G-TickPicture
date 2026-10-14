@@ -1,6 +1,8 @@
 package com.gtick.g_tick_picture
 
+import android.content.Intent
 import android.view.KeyEvent
+import com.gtick.g_tick_picture.camera.SystemCameraBridge
 import com.gtick.g_tick_picture.gallery.GalleryBridge
 import com.gtick.g_tick_picture.perf.PerfBridge
 import com.gtick.g_tick_picture.ppocr.PpOcrBridge
@@ -30,6 +32,11 @@ class MainActivity : FlutterActivity() {
     private var galleryBridge: GalleryBridge? = null
     private var perfBridge: PerfBridge? = null
     private var sensorBridge: SensorBridge? = null
+
+    // ── 系统相机拍照（2026-10-14 v0.22.0「拍照委托系统相机」）─────────
+    // Dart 给临时文件路径 → 本桥拉起 ACTION_IMAGE_CAPTURE → 挂起
+    // MethodChannel.Result → onActivityResult 回来再完成。
+    private var systemCameraBridge: SystemCameraBridge? = null
 
     // ── 音量键快门（2026-10-12 v0.20.0，对标原生相机标配）─────────
     // Dart 侧采集页可见时 listen（volumeKeyActive=true）→ 音量上下键
@@ -79,6 +86,30 @@ class MainActivity : FlutterActivity() {
                     volumeKeySink = null
                 }
             })
+
+        // 系统相机拍照（v0.22.0）：launch(path) 拉起相机，结果经
+        // onActivityResult 回到桥里，由它完成挂起的 MethodChannel 调用。
+        val sysCam = SystemCameraBridge(this)
+        systemCameraBridge = sysCam
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, SYSTEM_CAMERA_CHANNEL)
+            .setMethodCallHandler { call, result ->
+                if (call.method == "launch") {
+                    val path = call.argument<String>("path")
+                    if (path.isNullOrEmpty()) {
+                        result.error("BAD_ARGS", "path is required", null)
+                    } else {
+                        sysCam.launch(path, result)
+                    }
+                } else {
+                    result.notImplemented()
+                }
+            }
+    }
+
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        // 先给系统相机桥过一遍（它只认自己的 requestCode，其余原样放行）。
+        systemCameraBridge?.onActivityResult(requestCode, resultCode, data)
+        super.onActivityResult(requestCode, resultCode, data)
     }
 
     override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
@@ -107,6 +138,7 @@ class MainActivity : FlutterActivity() {
         perfBridge = null
         sensorBridge?.shutdown()
         sensorBridge = null
+        systemCameraBridge = null
         volumeKeyActive = false
         volumeKeySink = null
         super.cleanUpFlutterEngine(flutterEngine)
@@ -118,5 +150,6 @@ class MainActivity : FlutterActivity() {
         const val PERF_CHANNEL = "gtick/perf"
         const val SENSOR_CHANNEL = "gtick/sensors"
         const val KEYS_CHANNEL = "gtick/keys"
+        const val SYSTEM_CAMERA_CHANNEL = "gtick/system_camera"
     }
 }

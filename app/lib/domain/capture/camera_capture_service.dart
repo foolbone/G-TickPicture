@@ -1318,6 +1318,108 @@ class CameraCaptureService implements CaptureService {
     return ids;
   }
 
+  // ─────────────────────────────────────────────────────────
+  // 系统相机拍照（2026-10-14 v0.22.0）
+  // ─────────────────────────────────────────────────────────
+
+  /// 系统相机路径的快门：把系统相机写好的临时文件收进当前批次。
+  ///
+  /// 与 [_persist]（内置相机路径）是同一条管子的两个源头：那里字节来自
+  /// `takePicture()`，这里字节来自系统相机落的文件。续接批次、EXIF 时刻、
+  /// 原子移动、入库、镜像、缩略图、指纹——**一环不少，全部复用现有机制**。
+  @override
+  Future<String> captureFromFile(String projectId, String filePath) async {
+    if (_disposed) return '';
+
+    // ① 文件校验：个别 ROM 返回 RESULT_OK 却不写 EXTRA_OUTPUT 的文件。
+    // 没文件 = 这张没拍上 —— 上报 shot 错误，**不结束批次**：用户正在
+    // 连续拍的节奏里，一张失败就收摊等于把现场半途丢下。
+    FileStat stat;
+    try {
+      stat = await File(filePath).stat();
+    } catch (_) {
+      _reportError(CaptureErrorKind.shot, 'system camera shot missing: $filePath');
+      return '';
+    }
+    if (stat.type == FileSystemEntityType.notFound || stat.size <= 0) {
+      _reportError(CaptureErrorKind.shot, 'system camera shot empty: $filePath');
+      return '';
+    }
+
+    final sw = Stopwatch()..start();
+
+    // ② 批次：与 capture() 完全同口径 —— 当前 open camera 批次，没有就开。
+    // startSession 内部命中 findOpenSession / findResumableSession，
+    // 5 分钟窗口内回到采集页拍的照片仍属同一批（DB 语义零改动）。
+    final session = _sessionId ?? await startSession(projectId);
+
+    // ③ 拍摄时刻：EXIF（系统相机写的真快门时刻）→ 文件修改时间。
+    // 不用 DateTime.now()：往返有几秒，now() 会把「回来的时刻」当成
+    // 「快门时刻」，批量交付时排序失真（与 importFromGallery 同款优先级，
+    // 只是没有调用方覆盖值 —— EXIF 就是最可靠的源）。
+    final takenAt = await PhotoExif.takenAt(filePath) ?? stat.modified;
+
+    final seq = _nextSeq++;
+    final ext = _ext(filePath);
+    final dst = await ProjectPaths.importedFile(
+      projectId: projectId,
+      sessionId: session,
+      takenAt: takenAt,
+      seq: seq,
+      ext: ext,
+    );
+
+    // ④ 落点：临时目录与项目目录**同根**（都在 getExternalFilesDir 下），
+    // rename 是同一卷原子移动，零字节拷贝；跨卷等异常回退 copy
+    // （与 importFromGallery 同款，含文件大小校验）。
+    var bytes = 0;
+    try {
+      final moved = await File(filePath).rename(dst);
+      bytes = await moved.length();
+    } catch (_) {
+      await File(filePath).copy(dst);
+      bytes = await File(dst).length();
+    }
+    if (bytes <= 0) {
+      _reportError(CaptureErrorKind.write, 'system shot not landed: $filePath');
+      return '';
+    }
+
+    // ⑤ 入库（item_id 为空，state = unassigned）—— 写失败按 §5.2
+    // 「保存失败」处理：照片已经在项目目录里，但库没记上，必须明说。
+    List<String> ids;
+    try {
+      ids = await _repo.insertPhotos(projectId, [
+        NewPhoto(
+          sessionId: session,
+          filePath: dst,
+          seq: seq,
+          takenAt: takenAt,
+          bytes: bytes,
+        ),
+      ]);
+    } catch (e) {
+      Log.e('Capture', 'system shot insert failed: $filePath', e);
+      _reportError(CaptureErrorKind.write, '$e');
+      return '';
+    }
+    final photoId = ids.first;
+
+    _sessionCount++;
+    _emitCount();
+    _lastShotController.add(photoId);
+
+    // ⑥ 派生三连：缩略图 / 相册镜像 / 指纹 —— 与 _persist 完全同款，
+    // 全部不 await（失败各自由 backfill* 补救，绝不拖住下一张快门）。
+    unawaited(_enrich(projectId, photoId, dst));
+    unawaited(_toGallery(projectId, dst, takenAt));
+    unawaited(_hashOne(photoId, dst));
+
+    sw.stop();
+    Log.i('Capture', 'system shot ingested in ${sw.elapsedMilliseconds}ms → $dst');
+    return photoId;
+  }
+
   static String _ext(String path) {
     final dot = path.lastIndexOf('.');
     if (dot <= 0 || dot == path.length - 1) return 'jpg';

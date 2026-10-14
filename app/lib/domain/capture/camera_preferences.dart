@@ -25,6 +25,34 @@ extension CameraAspectRatioX on CameraAspectRatio {
       };
 }
 
+/// 拍照方式（2026-10-14 v0.22.0「拍照委托系统相机」）。
+///
+/// - [system]：`ACTION_IMAGE_CAPTURE` 委托系统相机 —— 取景、对焦、变焦、
+///   HDR/夜景、音量键快门全部白拿（正是自研相机追不动的那些），
+///   拍完原图经 FileProvider 落临时文件，再走存量管线入库。
+/// - [builtin]：App 内全屏相机（原有实现，含画幅/闪光/EV/连拍）。
+///
+/// 为什么保留 [builtin]：委托有 ROM 风险（极少数 ROM 不尊重 EXTRA_OUTPUT
+/// 或没有相机 App），现场工具不能有「相机打不开」的单点。默认 [system]。
+enum CameraCaptureMode {
+  system,
+  builtin;
+
+  String get label => switch (this) {
+        CameraCaptureMode.system => '系统相机',
+        CameraCaptureMode.builtin => '内置相机',
+      };
+
+  String get note => switch (this) {
+        CameraCaptureMode.system =>
+          '用手机自带的相机拍：画质、夜景、抓拍、音量键快门全都有；'
+              '拍完自动回到集刻，照片直接进当前批次',
+        CameraCaptureMode.builtin =>
+          'App 内取景器：支持画幅/闪光/曝光调节与连拍；'
+              '取景所见即成片，不受系统相机设置影响',
+      };
+}
+
 /// 相机偏好（画幅 / 闪光 / 网格线）。
 ///
 /// ── 为什么用 SharedPreferences 而不是 AppSettings 表 ──────────
@@ -49,6 +77,22 @@ class CameraPreferences {
   static const _kFlash = 'camera.flash_mode';
   static const _kGrid = 'camera.grid_lines';
   static const _kReview = 'camera.review_after_shot';
+  static const _kMode = 'camera.capture_mode';
+
+  /// 拍照方式（v0.22.0）。**默认系统相机**。
+  ///
+  /// 老版本升级上来没有这个键 → 回落 [CameraCaptureMode.system]
+  /// （新语义是默认值，不是「保持旧行为」—— 旧行为只有一条：内置）。
+  Future<CameraCaptureMode> captureMode() async {
+    final v = (await _prefs).getString(_kMode);
+    return v == CameraCaptureMode.builtin.name
+        ? CameraCaptureMode.builtin
+        : CameraCaptureMode.system;
+  }
+
+  Future<void> setCaptureMode(CameraCaptureMode value) async {
+    await (await _prefs).setString(_kMode, value.name);
+  }
 
   /// 画幅。默认 4:3（画质优先 —— 老板 09-26 诉求的直接落点）。
   Future<CameraAspectRatio> aspectRatio() async {

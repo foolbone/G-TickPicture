@@ -21,6 +21,7 @@ import '../domain/capture/capture_service.dart';
 import '../domain/capture/gallery_meta_service.dart';
 import '../domain/capture/gallery_service.dart';
 import '../domain/capture/native_gallery_service.dart';
+import '../domain/capture/system_camera_service.dart';
 import '../domain/export/delivery_plan_builder.dart';
 import '../domain/export/export_service.dart';
 import '../domain/export/export_service_impl.dart';
@@ -109,6 +110,11 @@ final nativeGalleryServiceProvider = Provider<NativeGalleryService>(
 /// CameraCaptureService 读/写画幅与闪光，同一实例保证读写一致。
 final cameraPreferencesProvider = Provider<CameraPreferences>(
   (ref) => CameraPreferences(),
+);
+
+/// 系统相机拍照通道（2026-10-14 v0.22.0）。纯无状态薄封装，单例即可。
+final systemCameraServiceProvider = Provider<SystemCameraService>(
+  (ref) => const SystemCameraService(),
 );
 
 /// 相机采集服务。

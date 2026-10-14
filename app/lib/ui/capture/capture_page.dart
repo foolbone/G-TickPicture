@@ -19,6 +19,7 @@ import '../../domain/capture/capture_service.dart';
 import '../../domain/capture/gallery_service.dart';
 import '../../domain/model/enums.dart';
 import '../../domain/model/project_summary.dart';
+import 'system_camera_actions.dart';
 import 'widgets/film_strip.dart';
 import 'widgets/frame_overlay.dart';
 import 'widgets/shutter_button.dart';
@@ -72,6 +73,12 @@ class _CapturePageState extends ConsumerState<CapturePage>
     with WidgetsBindingObserver {
   CaptureService? _svc;
   CameraCaptureService? _camera;
+
+  /// 拍照方式（2026-10-14 v0.22.0）。默认系统相机；内置相机是设置回退。
+  var _captureMode = CameraCaptureMode.system;
+
+  /// 系统相机启动中（快门忙态）：launch 到 onResult 之间忽略再次点击。
+  var _systemLaunching = false;
 
   var _phase = _Phase.init;
   String? _blocker; // 唯一允许的两种打断：存储不足 / 写盘失败
@@ -201,16 +208,27 @@ class _CapturePageState extends ConsumerState<CapturePage>
   // ─────────────────────────────────────────────────────────
 
   Future<void> _boot() async {
+    // 拍照方式（2026-10-14 v0.22.0）：默认系统相机，内置是设置回退。
+    var mode = CameraCaptureMode.system;
+    try {
+      mode = await ref.read(cameraPreferencesProvider).captureMode();
+    } catch (_) {}
+    if (!mounted) return;
+    setState(() => _captureMode = mode);
+
     setState(() => _phase = _Phase.permission);
 
     // 权限：只在真正需要时才申请（§8.3）。
-    // CAMERA 是必需项；没有它这一页无法工作。
-    final cam = await Permission.camera.request();
-    if (!cam.isGranted) {
-      setState(() {
-        _phase = _Phase.denied;
-      });
-      return;
+    // 系统相机路径**不需要** CAMERA —— 相机是系统相机 App 的事，我们只
+    // 提供一个它可写的临时文件 URI（白拿的收益：采集少一个运行时权限）。
+    if (mode == CameraCaptureMode.builtin) {
+      final cam = await Permission.camera.request();
+      if (!cam.isGranted) {
+        setState(() {
+          _phase = _Phase.denied;
+        });
+        return;
+      }
     }
 
     // 存储预检（§8.2）—— 采集前算，不是写失败才说。
@@ -238,66 +256,54 @@ class _CapturePageState extends ConsumerState<CapturePage>
         gallery: ref.read(galleryServiceProvider),
         prefs: ref.read(cameraPreferencesProvider),
       );
-      await svc.initialize();
-      if (!mounted) {
-        await svc.dispose();
-        return;
+      // 内置路径才开控制器；系统相机路径取景是系统相机的事，服务只为
+      // ingest 与批次而存在（不 initialize 也能 startSession / captureFromFile）。
+      if (mode == CameraCaptureMode.builtin) {
+        await svc.initialize();
+        if (!mounted) {
+          await svc.dispose();
+          return;
+        }
       }
       _camera = svc;
       _svc = svc;
+      _wireService(svc);
 
-      _countSub = svc.photoCountStream.listen((n) {
-        if (mounted) setState(() => _sessionCount = n);
-      });
-      _shotSub = svc.lastShotStream.listen((_) => unawaited(_refreshFrames()));
-      // 缩略图生成完成也刷一次（2026-10-08）：快门信号到达时 thumbPath 还是
-      // NULL，胶片条会一直停在灰块 —— 真机反馈「拍照后缩略图不马上显示」。
-      _thumbSub =
-          svc.thumbReadyStream.listen((_) => unawaited(_refreshFrames()));
-      // 失败上报（写盘/单张/连拍丢张）—— 静默失败在采集现场等于"照片
-      // 凭空少了"。分派见 [_onCaptureError]。
-      _errorSub = svc.errorStream.listen(_onCaptureError);
-      // 状况提示（弱光等）—— 拍上了但环境值得知道。与错误同用 HUD 展示。
-      _hintSub = svc.hintStream.listen((h) {
-        if (mounted) _showHudFor(h.hint, const Duration(seconds: 3));
-      });
-
-      // 手抖检测：页面可见期间采样（离开/切后台停，见 dispose/生命周期）。
-      // 返回 false = 本机没有加速度计，之后 jerk 恒 null，分级闭嘴。
-      unawaited(ShakeSensor.start());
-
-      // 音量键快门（2026-10-12 v0.20.0，对标原生标配）：本页 listen 期间
-      // 原生拦截音量上下键转发为快门；dispose 取消订阅 → 原生自动恢复
-      // 音量调节。回看层打开时快门被物理挡住，音量键同样不响应。
-      _volumeKeySub = VolumeKeyShutter.events.listen((_) {
-        if (_phase == _Phase.ready && _reviewPath == null) {
-          unawaited(_onShutter());
-        }
-      });
-
-      // 续接或新开批次
+      // 续接或新开批次（两条路径同口径：5 分钟窗内回到采集页 = 同一批）
       await svc.startSession(widget.projectId);
       _sessionStartedAt = DateTime.now();
 
-      // 相机控制面初始状态：网格来自偏好，其余从服务同步
-      // （initialize 时服务已把画幅/闪光从偏好里读出来并应用）。
-      var grid = false;
-      try {
-        grid = await ref.read(cameraPreferencesProvider).gridLines();
-      } catch (_) {}
       var review = true;
       try {
         review = await ref.read(cameraPreferencesProvider).reviewAfterShot();
       } catch (_) {}
-      if (!mounted) return;
-      setState(() {
-        _grid = grid;
-        _reviewEnabled = review;
-        _flash = svc.flashMode;
-        _aspect = svc.aspectRatio;
-        _syncCameraState(svc);
-        _phase = _Phase.ready;
-      });
+
+      if (mode == CameraCaptureMode.builtin) {
+        // 相机控制面初始状态：网格来自偏好，其余从服务同步
+        // （initialize 时服务已把画幅/闪光从偏好里读出来并应用）。
+        var grid = false;
+        try {
+          grid = await ref.read(cameraPreferencesProvider).gridLines();
+        } catch (_) {}
+        if (!mounted) return;
+        setState(() {
+          _grid = grid;
+          _reviewEnabled = review;
+          _flash = svc.flashMode;
+          _aspect = svc.aspectRatio;
+          _syncCameraState(svc);
+          _phase = _Phase.ready;
+        });
+      } else {
+        if (!mounted) return;
+        setState(() {
+          _reviewEnabled = review;
+          _phase = _Phase.ready;
+        });
+        // 方案 D7：进程在系统相机前台被系统杀掉 → 回来补收拍好的那张
+        unawaited(_recoverSystemShot());
+      }
+
       // 首帧之后把最近几张读出来（胶片条），**不阻塞首屏**
       unawaited(_refreshFrames());
     } on CameraException catch (e) {
@@ -316,6 +322,82 @@ class _CapturePageState extends ConsumerState<CapturePage>
         _blocker = 'camera';
       });
     }
+  }
+
+  /// 流的统一接线（2026-10-14 v0.22.0 起两条拍照路径共用）。
+  void _wireService(CameraCaptureService svc) {
+    _countSub = svc.photoCountStream.listen((n) {
+      if (mounted) setState(() => _sessionCount = n);
+    });
+    _shotSub = svc.lastShotStream.listen((_) => unawaited(_refreshFrames()));
+    // 缩略图生成完成也刷一次（2026-10-08）：快门信号到达时 thumbPath 还是
+    // NULL，胶片条会一直停在灰块 —— 真机反馈「拍照后缩略图不马上显示」。
+    _thumbSub = svc.thumbReadyStream.listen((_) => unawaited(_refreshFrames()));
+    // 失败上报（写盘/单张/连拍丢张）—— 静默失败在采集现场等于"照片
+    // 凭空少了"。分派见 [_onCaptureError]。
+    _errorSub = svc.errorStream.listen(_onCaptureError);
+    // 状况提示（弱光等）—— 拍上了但环境值得知道。与错误同用 HUD 展示。
+    _hintSub = svc.hintStream.listen((h) {
+      if (mounted) _showHudFor(h.hint, const Duration(seconds: 3));
+    });
+
+    // 手抖检测：页面可见期间采样（离开/切后台停，见 dispose/生命周期）。
+    // 返回 false = 本机没有加速度计，之后 jerk 恒 null，分级闭嘴。
+    unawaited(ShakeSensor.start());
+
+    // 音量键快门（2026-10-12 v0.20.0，对标原生标配）：本页 listen 期间
+    // 原生拦截音量上下键转发为快门；dispose 取消订阅 → 原生自动恢复
+    // 音量调节。系统相机路径下它=「打开系统相机」（相机到前台后音量键
+    // 归系统相机管，那是更 native 的快门）。回看层打开时不响应。
+    _volumeKeySub = VolumeKeyShutter.events.listen((_) {
+      if (_phase == _Phase.ready && _reviewPath == null) {
+        unawaited(_onShutter());
+      }
+    });
+  }
+
+  /// 收摊当前服务（切换拍照方式 / 页面退出共用）。
+  Future<void> _releaseService() async {
+    _countSub?.cancel();
+    _countSub = null;
+    _shotSub?.cancel();
+    _shotSub = null;
+    _thumbSub?.cancel();
+    _thumbSub = null;
+    _errorSub?.cancel();
+    _errorSub = null;
+    _hintSub?.cancel();
+    _hintSub = null;
+    _volumeKeySub?.cancel();
+    _volumeKeySub = null;
+    final cam = _camera;
+    _camera = null;
+    _svc = null;
+    if (cam != null) await cam.dispose();
+  }
+
+  /// 方案 D7：补收进程被杀前拍好的那张系统相机照片。
+  Future<void> _recoverSystemShot() async {
+    final svc = _svc;
+    if (svc == null || !SystemCameraLaunch.hasPending) return;
+    final id = await recoverPendingSystemShot(
+      projectId: widget.projectId,
+      svc: svc,
+    );
+    if (id.isNotEmpty && mounted) {
+      _showHudFor('已收下刚才拍好的照片', const Duration(seconds: 3));
+      await _maybeShowReview(id);
+    }
+  }
+
+  /// 切换拍照方式（设置面板）：换路径 = 换引擎，收摊当前服务重走 _boot。
+  /// 批次不断 —— startSession 会续接同一个 open 批次（5 分钟窗）。
+  Future<void> _switchCaptureMode(CameraCaptureMode mode) async {
+    if (mode == _captureMode || _systemLaunching) return;
+    await ref.read(cameraPreferencesProvider).setCaptureMode(mode);
+    setState(() => _captureMode = mode);
+    await _releaseService();
+    await _boot();
   }
 
   Future<void> _resume() async {
@@ -357,6 +439,12 @@ class _CapturePageState extends ConsumerState<CapturePage>
   Future<void> _onShutter() async {
     final svc = _svc;
     if (svc == null || _phase != _Phase.ready) return;
+    // 系统相机路径（2026-10-14 v0.22.0）：快门 = 拉起系统相机，
+    // 拍完回来 ingest。取景/对焦/变焦/音量键全部委托。
+    if (_captureMode == CameraCaptureMode.system) {
+      await _onSystemShutter(svc);
+      return;
+    }
     // 快门防抖（2026-10-12 v0.20.0）：上一张还在取帧时，这次点击**静默
     // 忽略**（不是报错）。旧行为下插件抛 CameraException → 上报「这张没
     // 拍上」，快速连点的现场表现就是提示刷屏 + 张数对不上；原生相机的
@@ -392,6 +480,46 @@ class _CapturePageState extends ConsumerState<CapturePage>
           _blocker = 'write';
         });
       }
+    }
+  }
+
+  /// 系统相机快门（2026-10-14 v0.22.0）。
+  ///
+  /// 与内置路径的差别只在「字节从哪来」：取景与成像都在系统相机里完成，
+  /// 回来走 [CaptureService.captureFromFile] —— 续接批次、EXIF 时刻、
+  /// 原子移动、入库、镜像、缩略图一环不少（存量管线全继承）。
+  Future<void> _onSystemShutter(CaptureService svc) async {
+    // 忙态防抖：系统相机往返有几秒，这期间的再次点击静默忽略
+    // （原生语义：上一张还没回来就不响应），给一次轻震动表示收到。
+    if (_systemLaunching) {
+      HapticFeedback.selectionClick();
+      return;
+    }
+    HapticFeedback.lightImpact();
+    setState(() => _systemLaunching = true);
+    _showHudFor('正在打开系统相机…', const Duration(seconds: 8));
+    try {
+      final (outcome, id) = await runSystemCameraShot(
+        ref: ref,
+        projectId: widget.projectId,
+        svc: svc,
+      );
+      if (!mounted) return;
+      switch (outcome) {
+        case SystemShotOutcome.shot:
+          if (widget.intoGroupId != null) _groupShots.add(id);
+          await _maybeShowReview(id);
+        case SystemShotOutcome.cancelled:
+          // 用户反悔 —— 静默收场（不建批次、不计错、不打扰）
+          break;
+        case SystemShotOutcome.noImage:
+          _showHudFor('系统相机没有返回原图 · 可重试，或设置里改用内置相机',
+              const Duration(seconds: 5));
+        case SystemShotOutcome.failed:
+          _showHudFor('拍照没成功 · 请再按一次快门', const Duration(seconds: 3));
+      }
+    } finally {
+      if (mounted) setState(() => _systemLaunching = false);
     }
   }
 
@@ -592,14 +720,21 @@ class _CapturePageState extends ConsumerState<CapturePage>
   // ── 相机界面：三样元素 ────────────────────────────────────
   Widget _buildCamera() {
     final ctrl = _camera?.controller;
+    // 系统相机路径（2026-10-14 v0.22.0）：取景委托系统相机，本页没有
+    // App 内取景器，相机控制面（变焦/画幅/闪光/EV）全部不出现。
+    final systemMode = _captureMode == CameraCaptureMode.system;
 
     return Stack(
       fit: StackFit.expand,
       children: [
+        // 系统相机路径：这块区域是「发射台说明」—— 取景是系统相机的事，
+        // 这里只讲清「点快门会发生什么、拍完照片去哪」。
+        if (systemMode)
+          _buildLaunchpad()
         // 预览（双指变焦在外层；点击对焦在画幅容器内，见 _buildPreview）。
         // 切画幅重建控制器期间先收黑，避免 CameraPreview 拿着已 dispose
         // 的控制器绘制。
-        if (_switching)
+        else if (_switching)
           const ColoredBox(color: Colors.black)
         else
           GestureDetector(
@@ -610,12 +745,13 @@ class _CapturePageState extends ConsumerState<CapturePage>
             child: _buildPreview(ctrl),
           ),
 
-        // 变焦档位 + 换镜头（右侧竖排）。
+        // 变焦档位 + 换镜头（右侧竖排）—— 仅内置路径。
         //
         // 显示条件（2026-10-09 放宽）：原来只认"能放大"（max>1.05），
         // 于是"只能缩小"的广角机型（min<1、max≈1）整条档位都不出现 ——
         // 真机反馈「看不到 0.6x」的一种可能。现在能放大**或**能缩小都出。
-        if (!_switching &&
+        if (!systemMode &&
+            !_switching &&
             _phase == _Phase.ready &&
             (_zoomSteps.length > 1 || _backLensCount > 1))
           Positioned(
@@ -740,6 +876,51 @@ class _CapturePageState extends ConsumerState<CapturePage>
             onRetake: _onReviewRetake,
           ),
       ],
+    );
+  }
+
+  /// 发射台（2026-10-14 v0.22.0 系统相机路径的中屏）。
+  ///
+  /// 取景与成像都在系统相机里，这块地方不摆取景器，只负责说清三件事：
+  /// 快门会打开什么、拍完照片去哪、现在这批拍了多少。胶片条在底栏，
+  /// 拍后回看走 [_ReviewOverlay] —— 存量 UI 一件不浪费。
+  Widget _buildLaunchpad() {
+    return const ColoredBox(
+      color: Colors.black,
+      child: SafeArea(
+        child: Padding(
+          // 上让顶栏、下让底栏（它们在 Stack 里浮在这层之上）
+          padding: EdgeInsets.fromLTRB(28, 110, 28, 230),
+          child: Column(
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: [
+              Icon(Icons.photo_camera_outlined,
+                  size: 42, color: Color(0x66FFFFFF)),
+              SizedBox(height: 14),
+              Text(
+                '拍照由系统相机完成',
+                textAlign: TextAlign.center,
+                style: TextStyle(
+                  color: Colors.white,
+                  fontSize: 17,
+                  fontWeight: FontWeight.w700,
+                ),
+              ),
+              SizedBox(height: 10),
+              Text(
+                '点下方快门打开系统相机；取景、对焦、变焦、夜景、'
+                '音量键快门都能用。拍完自动回到这里，照片直接进当前批次。',
+                textAlign: TextAlign.center,
+                style: TextStyle(
+                  color: Color(0x99FFFFFF),
+                  fontSize: 13,
+                  height: 1.55,
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
     );
   }
 
@@ -879,16 +1060,21 @@ class _CapturePageState extends ConsumerState<CapturePage>
           // 闪光 + 相机设置（09-26 老板诉求「变焦/画幅/提高照片质量」）。
           // 克制：只有两颗小钮，面板里也只放「画幅/网格线」两个真正
           // 影响拍摄的选项 —— 识别/归属相关入口仍然禁止出现在采集期（§5.2）。
-          _GlassIconButton(
-            icon: switch (_flash) {
-              FlashMode.off => Icons.flash_off,
-              FlashMode.auto => Icons.flash_auto,
-              _ => Icons.flash_on,
-            },
-            onTap: _phase == _Phase.ready ? _cycleFlash : null,
-            compact: true,
-          ),
-          const SizedBox(width: 8),
+          //
+          // 闪光仅内置路径（v0.22.0）：系统相机的闪光是它自己的事，
+          // 且它有更完整的 HDR/夜景，不需要我们在这里给一个半吊子开关。
+          if (_captureMode == CameraCaptureMode.builtin) ...[
+            _GlassIconButton(
+              icon: switch (_flash) {
+                FlashMode.off => Icons.flash_off,
+                FlashMode.auto => Icons.flash_auto,
+                _ => Icons.flash_on,
+              },
+              onTap: _phase == _Phase.ready ? _cycleFlash : null,
+              compact: true,
+            ),
+            const SizedBox(width: 8),
+          ],
           _GlassIconButton(
             icon: Icons.tune,
             onTap: _phase == _Phase.ready ? _openCameraSettings : null,
@@ -931,37 +1117,53 @@ class _CapturePageState extends ConsumerState<CapturePage>
               // 也会让人在现场犹豫"现在该拍还是该导"。
               const Spacer(),
               ShutterButton(
-                enabled: ready,
-                busy: _bursting,
+                enabled: ready && !_systemLaunching,
+                busy: _bursting || _systemLaunching,
                 onTap: _onShutter,
                 // 半按对焦：手指落下就开始对焦，抬手时焦距已合上 → 快门更快
                 // 顺手查一次抖动：按下这刻手在抖，拍出来就是糊的。
-                onPressDown: () {
-                  unawaited(_svc?.prepareFocus());
-                  unawaited(_checkShake());
-                },
-                onLongPressStart: _onBurstStart,
-                onLongPressEnd: _onBurstEnd,
-                onSwitchCamera: () => unawaited(_onSwitchCamera()),
+                // 仅内置路径（v0.22.0）：系统相机路径下取景不在 App 里，
+                // 预对焦/手抖都无从谈起（系统相机自己会追焦）——
+                // 三个回调签名非空，系统路径传 no-op。
+                onPressDown: _captureMode == CameraCaptureMode.system
+                    ? () {}
+                    : () {
+                        unawaited(_svc?.prepareFocus());
+                        unawaited(_checkShake());
+                      },
+                // 连拍（长按）仅内置路径：系统相机往返有几秒，
+                // 400ms×N 的 App 内连拍在该路径下物理不存在，
+                // 替代是「拍完一张再拍一张」的循环（发射台快门）。
+                onLongPressStart: _captureMode == CameraCaptureMode.system
+                    ? () {}
+                    : _onBurstStart,
+                onLongPressEnd: _captureMode == CameraCaptureMode.system
+                    ? () {}
+                    : _onBurstEnd,
+                onSwitchCamera: _captureMode == CameraCaptureMode.system
+                    ? () {}
+                    : () => unawaited(_onSwitchCamera()),
               ),
               const Spacer(),
               // 曝光补偿：左右两个小钮。不做滑杆 —— 滑杆要看着调。
-              Column(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  _GlassIconButton(
-                    icon: Icons.exposure_plus_1,
-                    onTap: ready ? () => _nudgeExposure(0.5) : null,
-                    compact: true,
-                  ),
-                  const SizedBox(height: 8),
-                  _GlassIconButton(
-                    icon: Icons.exposure_minus_1,
-                    onTap: ready ? () => _nudgeExposure(-0.5) : null,
-                    compact: true,
-                  ),
-                ],
-              ),
+              // 仅内置路径（v0.22.0）：系统相机的曝光/HDR 是它自己的事。
+              if (_captureMode == CameraCaptureMode.builtin)
+                Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    _GlassIconButton(
+                      icon: Icons.exposure_plus_1,
+                      onTap: ready ? () => _nudgeExposure(0.5) : null,
+                      compact: true,
+                    ),
+                    const SizedBox(height: 8),
+                    _GlassIconButton(
+                      icon: Icons.exposure_minus_1,
+                      onTap: ready ? () => _nudgeExposure(-0.5) : null,
+                      compact: true,
+                    ),
+                  ],
+                ),
             ],
           ),
           const SizedBox(height: 12),
@@ -1114,10 +1316,17 @@ class _CapturePageState extends ConsumerState<CapturePage>
         review: _reviewEnabled,
         ev: evSupported ? cam.exposure : null,
         lens: _lensSummary(),
+        mode: _captureMode,
         onGridChanged: _setGrid,
         onReviewChanged: _setReview,
         onEvChanged: _setExposure,
         onAspectSelected: _onAspectRatioSelected,
+        // 切换拍照方式 = 换引擎：先收面板，再由 _switchCaptureMode
+        // 收摊旧服务、按新路径重走 _boot（批次不断，5 分钟窗续接）。
+        onModeSelected: (m) {
+          Navigator.of(context).pop();
+          unawaited(_switchCaptureMode(m));
+        },
       ),
     );
   }
@@ -1275,7 +1484,11 @@ class _CapturePageState extends ConsumerState<CapturePage>
   // ── 准备中（不带任何"识别"字样）──────────────────────────
   Widget _buildPreparingOverlay() {
     final text = switch (_phase) {
-      _Phase.permission => '正在申请相机权限…',
+      // 系统相机路径（v0.22.0）不申请相机权限 —— intent 委托，
+      // 这一态只持续到偏好读完（几毫秒），文案也说实际发生的事。
+      _Phase.permission => _captureMode == CameraCaptureMode.system
+          ? '正在准备…'
+          : '正在申请相机权限…',
       _Phase.preflight => '正在检查存储空间…',
       _Phase.camera => '正在启动相机…',
       _ => '',
@@ -1650,10 +1863,12 @@ class _CameraSettingsSheet extends StatelessWidget {
     required this.review,
     required this.ev,
     required this.lens,
+    required this.mode,
     required this.onGridChanged,
     required this.onReviewChanged,
     required this.onEvChanged,
     required this.onAspectSelected,
+    required this.onModeSelected,
   });
 
   final CameraAspectRatio aspect;
@@ -1667,13 +1882,20 @@ class _CameraSettingsSheet extends StatelessWidget {
 
   /// 本机镜头能力一句话（为什么有/没有 0.6x，下一步怎么办）。
   final String lens;
+
+  /// 拍照方式（2026-10-14 v0.22.0）。两条路径共用本面板。
+  final CameraCaptureMode mode;
   final Future<void> Function(bool) onGridChanged;
   final Future<void> Function(bool) onReviewChanged;
   final Future<void> Function(double) onEvChanged;
   final void Function(CameraAspectRatio) onAspectSelected;
 
+  /// 切换拍照方式：调用方负责收摊旧引擎并按新路径重走 _boot。
+  final void Function(CameraCaptureMode) onModeSelected;
+
   @override
   Widget build(BuildContext context) {
+    final builtin = mode == CameraCaptureMode.builtin;
     return SafeArea(
       child: Padding(
         padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
@@ -1698,42 +1920,34 @@ class _CameraSettingsSheet extends StatelessWidget {
               ),
               const SizedBox(height: 4),
               Text(
-                '画幅影响照片的像素与比例，记住选择，下次拍摄仍生效。',
+                builtin
+                    ? '画幅影响照片的像素与比例，记住选择，下次拍摄仍生效。'
+                    : '拍照由系统相机完成 —— 画质、夜景、抓拍、音量键'
+                        '快门用的都是系统相机的能力，拍完自动回到集刻入库。',
                 style: TextStyle(
                   color: Colors.white.withValues(alpha: 0.55),
                   fontSize: 12,
                 ),
               ),
               const SizedBox(height: 12),
-              for (final r in CameraAspectRatio.values)
-                _AspectOption(
-                  ratio: r,
-                  selected: r == aspect,
-                  onTap: () => onAspectSelected(r),
+              // 拍照方式（2026-10-14 v0.22.0）：放最前面 —— 它决定下面
+              // 哪些行还有意义。切换立即生效（收摊旧引擎重走启动）。
+              for (final m in CameraCaptureMode.values)
+                _CaptureModeOption(
+                  mode: m,
+                  selected: m == mode,
+                  onTap: () => onModeSelected(m),
                 ),
+              if (builtin) ...[
+                const Divider(color: Colors.white12, height: 22),
+                for (final r in CameraAspectRatio.values)
+                  _AspectOption(
+                    ratio: r,
+                    selected: r == aspect,
+                    onTap: () => onAspectSelected(r),
+                  ),
+              ],
               const Divider(color: Colors.white12, height: 22),
-              SwitchListTile(
-                contentPadding: EdgeInsets.zero,
-                dense: true,
-                value: grid,
-                onChanged: (v) => onGridChanged(v),
-                activeColor: AppTheme.accent,
-                title: const Text(
-                  '九宫格构图线',
-                  style: TextStyle(
-                    color: Colors.white,
-                    fontSize: 14.5,
-                    fontWeight: FontWeight.w600,
-                  ),
-                ),
-                subtitle: Text(
-                  '辅助对准水平与三分位，仅取景显示，不进照片',
-                  style: TextStyle(
-                    color: Colors.white.withValues(alpha: 0.55),
-                    fontSize: 12,
-                  ),
-                ),
-              ),
               SwitchListTile(
                 contentPadding: EdgeInsets.zero,
                 dense: true,
@@ -1757,34 +1971,118 @@ class _CameraSettingsSheet extends StatelessWidget {
                   ),
                 ),
               ),
-              // 手动曝光补偿（2026-10-12 v0.20.0）：暗处压亮 / 反光包装
-              // 压暗。服务 API 早已存在（自动补偿叠加在其上）；机型不支持
-              // 时（_minEv==_maxEv）不显示滑块。
-              if (ev != null)
-                _EvSlider(
-                  initial: ev!,
-                  onChanged: onEvChanged,
+              // 以下都是内置路径专属：系统相机路径下取景不在 App 里，
+              // 网格/EV/镜头能力都归系统相机管。
+              if (builtin) ...[
+                SwitchListTile(
+                  contentPadding: EdgeInsets.zero,
+                  dense: true,
+                  value: grid,
+                  onChanged: (v) => onGridChanged(v),
+                  activeColor: AppTheme.accent,
+                  title: const Text(
+                    '九宫格构图线',
+                    style: TextStyle(
+                      color: Colors.white,
+                      fontSize: 14.5,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                  subtitle: Text(
+                    '辅助对准水平与三分位，仅取景显示，不进照片',
+                    style: TextStyle(
+                      color: Colors.white.withValues(alpha: 0.55),
+                      fontSize: 12,
+                    ),
+                  ),
                 ),
-              const SizedBox(height: 4),
-              Text(
-                lens,
-                style: TextStyle(
-                  color: Colors.white.withValues(alpha: 0.55),
-                  fontSize: 12,
+                // 手动曝光补偿（2026-10-12 v0.20.0）：暗处压亮 / 反光包装
+                // 压暗。服务 API 早已存在（自动补偿叠加在其上）；机型不支持
+                // 时（_minEv==_maxEv）不显示滑块。
+                if (ev != null)
+                  _EvSlider(
+                    initial: ev!,
+                    onChanged: onEvChanged,
+                  ),
+                const SizedBox(height: 4),
+                Text(
+                  lens,
+                  style: TextStyle(
+                    color: Colors.white.withValues(alpha: 0.55),
+                    fontSize: 12,
+                  ),
                 ),
-              ),
-              const SizedBox(height: 6),
-              const Text(
-                '对焦：镜头连续自动追焦；手指按下快门的瞬间就开始对焦，'
-                '抬手即拍（现场快拍不用等）。想指定焦点就点一下取景框 —— '
-                '黄框是对焦中，转白框就是对上了。',
-                style: TextStyle(
-                  color: Colors.white54,
-                  fontSize: 12,
+                const SizedBox(height: 6),
+                const Text(
+                  '对焦：镜头连续自动追焦；手指按下快门的瞬间就开始对焦，'
+                  '抬手即拍（现场快拍不用等）。想指定焦点就点一下取景框 —— '
+                  '黄框是对焦中，转白框就是对上了。',
+                  style: TextStyle(
+                    color: Colors.white54,
+                    fontSize: 12,
+                  ),
                 ),
-              ),
+              ],
             ],
           ),
+        ),
+      ),
+    );
+  }
+}
+
+/// 拍照方式选项行（2026-10-14 v0.22.0）。
+class _CaptureModeOption extends StatelessWidget {
+  const _CaptureModeOption({
+    required this.mode,
+    required this.selected,
+    required this.onTap,
+  });
+
+  final CameraCaptureMode mode;
+  final bool selected;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    return InkWell(
+      borderRadius: BorderRadius.circular(12),
+      onTap: onTap,
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 8),
+        child: Row(
+          children: [
+            Icon(
+              selected ? Icons.radio_button_checked : Icons.radio_button_unchecked,
+              size: 18,
+              color: selected ? AppTheme.accent : const Color(0x66FFFFFF),
+            ),
+            const SizedBox(width: 10),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    mode.label,
+                    style: const TextStyle(
+                      color: Colors.white,
+                      fontSize: 14.5,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                  const SizedBox(height: 2),
+                  Text(
+                    mode.note,
+                    style: TextStyle(
+                      color: Colors.white.withValues(alpha: 0.55),
+                      fontSize: 12,
+                      height: 1.4,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ],
         ),
       ),
     );
