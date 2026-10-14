@@ -429,8 +429,10 @@ async function openDrawer(pid){
       _drawerCache.clear();
       openDrawer(pid); loadStats();
       // ② 关联后自动刷新背后的列表（2026-10-13 老板反馈：确认后结果不刷新）
+      // ⚠️ 别发 wizard:refresh —— 它带 advance 语义，③已完成时会把老板直接
+      //    推进④（2026-10-14 实测：确认关联后被甩到选图界面）。③的网格/
+      //    徽章/待办刷新由 photos:changed 覆盖，进度摘要由它的监听器轻量更新。
       window.dispatchEvent(new Event('photos:changed'));
-      window.dispatchEvent(new Event('wizard:refresh'));
     }catch(e){ toast('关联失败：'+e.message,'err'); }
   };
   const metaBtn = $('#dwMetaApply');
@@ -454,8 +456,8 @@ async function openDrawer(pid){
     try{ await del('/api/links',{code:u.dataset.un, photo_id:pid}); toast('已解除','ok');
       _drawerCache.delete(pid);          // 关联关系变了，缓存详情作废，重开必须重取
       openDrawer(pid); loadStats();
+      // ⚠️ 同上：不发 wizard:refresh（advance 会把③推到④）
       window.dispatchEvent(new Event('photos:changed'));
-      window.dispatchEvent(new Event('wizard:refresh'));
     }
     catch(e){ toast('解除失败：'+e.message,'err'); }
   });
@@ -500,8 +502,8 @@ async function doDrawerLink(pid, code){
     _drawerCache.delete(pid);          // 关联关系变了，缓存详情作废，重开必须重取
     openDrawer(pid); loadStats();
     // ② 关联后自动刷新背后的列表（五档徽章与列表同源，数字自动一致）
+    // ⚠️ 同上：不发 wizard:refresh（advance 会把③推到④）
     window.dispatchEvent(new Event('photos:changed'));
-    window.dispatchEvent(new Event('wizard:refresh'));
   }catch(e){ toast('关联失败：'+e.message,'err'); }
 }
 async function loadDwStdList(code, pid){

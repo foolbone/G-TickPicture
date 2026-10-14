@@ -81,7 +81,10 @@ function _afterInvalid(){
   loadCurrent(true);          // 列表/徽章重算（默认排除无效）
   loadStats();
   refreshPhotoTree();         // 树上的用途/分类计数跟着变
-  window.dispatchEvent(new Event('wizard:refresh'));
+  // ⚠️ 别发 wizard:refresh —— 它带 advance 语义（当前步完成就跳下一步），
+  //    会在后台悄悄把③推到④。③可见时 photos:changed 的监听器会刷网格/
+  //    待办/进度摘要；不可见时切回柜页的 loadProgress(false) 自愈。
+  window.dispatchEvent(new Event('photos:changed'));
 }
 
 /* ── 「待确认 / 新产品」角标：渲染后异步补 ──────────────────────

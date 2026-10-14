@@ -1430,6 +1430,10 @@ window.addEventListener('photos:changed', async ()=>{
   window.scrollTo(0, y);
   // 待办计数/卡片装饰、树计数一起跟新（标记无效会让待办集合变小）
   loadSupPending(getCid());
+  // 进度摘要数字（步骤条上的「N 张 · 治理 x/y」）跟着刷 —— 只重绘步骤条
+  // DOM，不碰 body、不跳步。drawer 关联后不再发 wizard:refresh（它带
+  // advance 语义会把③推到④），摘要的时效就靠这里补。
+  renderBar();
 });
 // 进入柜作业（柜列表每行 / 建柜后的快速进入条 / 照片库「去③」都走这条）。
 // ⚠️ step 允许为空：**没给就落到第一个未完成的步骤** —— 老板点进来要的是

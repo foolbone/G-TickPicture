@@ -115,6 +115,9 @@ code, c = _req('POST', '/api/containers',
                {'container_no': 'TREE01', 'seal_no': 'S1', 'inspector': 'cdp'})
 cid = (c or {}).get('id')
 chk('0 建柜', bool(cid), cid)
+# 产品（③确认建议关联要用；见 chk14 段）
+code, _ = _req('POST', '/api/products', {'code': 'TREE-A1', 'name': '树测试品'})
+chk('0 建产品', code in (200, 201), code)
 
 from PIL import Image  # noqa: E402
 tmpd = os.path.join(tempfile.gettempdir(), 'pl_tree_photos')
@@ -139,6 +142,13 @@ for pid in pids[3:5]:
     _req('PATCH', '/api/photos/%s/usage' % pid, {'usage': '预检'})
 # 等用途写完再进 UI（后端是同步写，这里只是防御性重读）
 time.sleep(1)
+# 治理标完：③的完成条件 = 有照片 && 治理完成 —— 不置 done 的话
+# chk14（确认关联不跳④）触发不了跳步条件，测了个寂寞。
+import sqlite3  # noqa: E402
+_db = os.path.join(DBHOME, 'productlib.db')
+con = sqlite3.connect(_db)
+con.execute("UPDATE photos SET govern_state='done'")
+con.commit(); con.close()
 
 edge = subprocess.Popen(
     [EDGE, '--headless=new', '--disable-gpu', '--no-sandbox',
@@ -337,6 +347,39 @@ async def main():
         chk('12 确认细分后：退出待办、树上计数 2→1',
             n_pend3 == 1 and str(pend_n3) == '1',
             'n=%s pend=%s' % (n_pend3, pend_n3))
+
+        # ══ ③里确认建议关联：照片页不许被甩到④（2026-10-14 老板实测）══
+        # 上一版 drawer 关联后发 wizard:refresh → loadProgress(advance) 见
+        # ③已完成就把 _active 推到④。前提已备：治理已置 done、③必然 done。
+        await js("document.querySelector('#wSelExit').click()")   # 退出选择模式
+        await asyncio.sleep(0.6)
+        cur0 = await js("""(()=>{const c=document.querySelector('#wizBar .wstep.cur');
+            return c ? c.dataset.step : '?';})()""")
+        chk('12b 前提：当前停在③照片步', cur0 == 'photos', cur0)
+        await js("document.querySelector('#wizShots .shot').click()")
+        await asyncio.sleep(2.5)
+        await drain()
+        opened = await js("document.querySelector('#drawer').classList.contains('on')")
+        chk('12c 抽屉已打开', opened is True, opened)
+        await js("""(()=>{const i=document.querySelector('#dwCode');
+            if(!i) return; i.value='TREE-A1';
+            document.querySelector('#dwLink').click();})()""")
+        await asyncio.sleep(3.0)
+        await drain()
+        cur1 = await js("""(()=>{const c=document.querySelector('#wizBar .wstep.cur');
+            return c ? c.dataset.step : '?';})()""")
+        grid_ok = await js("!!document.querySelector('#wizShots')")
+        linked_head = await js("""(()=>{const h=[...document.querySelectorAll(
+            '#dwBody .dsec h4')].find(x=>x.textContent.includes('已关联产品'));
+            return h ? h.textContent : '';})()""")
+        chk('14 确认关联后仍停在③照片步（没被甩到④）',
+            cur1 == 'photos' and grid_ok is True,
+            'cur=%s grid=%s' % (cur1, grid_ok))
+        chk('14b 抽屉刷新：已关联产品（1）',
+            linked_head == '已关联产品（1）', linked_head)
+        # 关抽屉，收尾
+        await js("document.querySelector('#dwClose').click()")
+        await asyncio.sleep(0.5)
 
         bad = [e for e in excs if 'favicon' not in json.dumps(e, ensure_ascii=False)]
         chk('13 全程无 JS 异常', not bad,
