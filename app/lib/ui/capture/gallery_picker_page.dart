@@ -753,8 +753,15 @@ class _GalleryPickerPageState extends ConsumerState<GalleryPickerPage> {
             tooltip: '连选模式',
           ),
           PopupMenuButton<String?>(
-            icon: const Icon(Icons.photo_album_outlined),
-            tooltip: '只看某相册',
+            // 激活态换实心图标 + 主题色（2026-10-14 v0.21.3）：相册过滤
+            // **会被记住**（gallery.last_bucket），光靠轮廓图标用户根本
+            // 看不出自己还在过滤 —— 真机事故「系统相册有照片，app 里却
+            // 没有」就是用户忘了在只看某个相册。
+            icon: Icon(
+              _bucket != null ? Icons.photo_album : Icons.photo_album_outlined,
+              color: _bucket != null ? AppTheme.accent : null,
+            ),
+            tooltip: _bucket != null ? '只看「$_bucket」相册' : '只看某相册',
             onSelected: (b) {
               setState(() {
                 _bucket = b;
@@ -764,14 +771,27 @@ class _GalleryPickerPageState extends ConsumerState<GalleryPickerPage> {
               _init();
             },
             itemBuilder: (_) => [
-              const PopupMenuItem<String?>(
+              PopupMenuItem<String?>(
                 value: null,
-                child: Text('全部相册'),
+                child: Row(
+                  children: [
+                    const Expanded(child: Text('全部相册')),
+                    if (_bucket == null)
+                      const Icon(Icons.check, size: 16, color: AppTheme.accent),
+                  ],
+                ),
               ),
               for (final b in _buckets)
                 PopupMenuItem<String?>(
                   value: b.name,
-                  child: Text('${b.name}（${b.count}）'),
+                  child: Row(
+                    children: [
+                      Expanded(child: Text('${b.name}（${b.count}）')),
+                      if (_bucket == b.name)
+                        const Icon(Icons.check,
+                            size: 16, color: AppTheme.accent),
+                    ],
+                  ),
                 ),
             ],
           ),
@@ -850,6 +870,36 @@ class _GalleryPickerPageState extends ConsumerState<GalleryPickerPage> {
                     TextButton(
                       onPressed: openAppSettings,
                       child: Text('去改授权', style: TextStyle(fontSize: 12)),
+                    ),
+                  ],
+                ),
+              ),
+            // 相册过滤横幅（2026-10-14 v0.21.3）：与日期 chip 同款原则
+            // ——「过滤态必须一眼可见、一键可退，不然人忘了在过滤」。
+            // 相册选择会被记住，而顶部只有一个看不出状态的图标；
+            // 用户忘了在只看某相册，看到别的相册的日子缺照片，就报
+            // 「系统相册有照片，app 里却没有」。横幅常驻说明白 + 一键回全部。
+            if (_bucket != null && !_noPermission && _error == null)
+              Container(
+                width: double.infinity,
+                color: AppTheme.accent.withValues(alpha: 0.10),
+                padding: const EdgeInsets.fromLTRB(12, 6, 4, 6),
+                child: Row(
+                  children: [
+                    const Icon(Icons.photo_album,
+                        size: 15, color: AppTheme.accent),
+                    const SizedBox(width: 6),
+                    Expanded(
+                      child: Text(
+                        '当前只看「$_bucket」相册 —— 其他相册的照片不在这里',
+                        style:
+                            const TextStyle(fontSize: 12, color: AppTheme.navy),
+                      ),
+                    ),
+                    TextButton(
+                      onPressed: _clearBucketFilter,
+                      child: const Text('看全部',
+                          style: TextStyle(fontSize: 12)),
                     ),
                   ],
                 ),

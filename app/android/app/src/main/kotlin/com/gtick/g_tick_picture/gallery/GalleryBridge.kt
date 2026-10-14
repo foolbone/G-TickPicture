@@ -1027,6 +1027,10 @@ class GalleryBridge(private val context: Context) : MethodChannel.MethodCallHand
                 days.add((ms + tzOffsetMs) / 86_400_000L)
             }
         }
+        // 排障锚点（2026-10-14 v0.21.3）：日期清单与照片列表必须同口径
+        // （同一个 bucket）。这行让 logcat 一眼确认清单当时按哪个相册算、
+        // 算出多少天 —— 「日历说这天有/没有照片」的争议不再靠猜。
+        Log.i(TAG, "gallery days: bucket=$bucket days=${days.size}")
         return days.take(2000)
     }
 
