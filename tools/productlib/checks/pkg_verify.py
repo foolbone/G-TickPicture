@@ -2,7 +2,7 @@
 """打包版实测（pl-v0.10.0 发版铁律：源码全绿 != 打包版能跑）。
 
 隔离 PL_HOME + 端口 8795 起 exe，验证：
-  · /api/ping version=0.10.0 mode=frozen
+  · /api/ping version=0.11.0 mode=frozen
   · 新端点 supervision-pending（本轮④功能，404 即旧代码）
   · 导 xlsx 清单 + 出报告 → docx pgSz=11909x16834（A4）
 """
@@ -16,7 +16,7 @@ import tempfile
 import time
 import urllib.request
 
-EXE = r'D:\G-TickPicture\dist\20261014_182254\集刻产品库\集刻产品库.exe'
+EXE = r'D:\G-TickPicture\dist\20261014_193149\集刻产品库\集刻产品库.exe'
 PORT = 8795
 DBHOME = os.environ.get('PL_PKG_DB') or os.path.join(tempfile.gettempdir(), 'pl_pkgA_db')
 REPO = r'D:\G-TickPicture'
@@ -99,7 +99,7 @@ def post_file(path, fields, files, timeout=900):
 try:
     ping = http_json('/api/ping')
     chk('1 打包版起来了 /api/ping', ping is not None, ping)
-    chk('2 version=0.10.0', (ping or {}).get('version') == '0.10.0',
+    chk('2 version=0.11.0', (ping or {}).get('version') == '0.11.0',
         (ping or {}).get('version'))
     chk('3 mode=frozen（PyInstaller 模式）', (ping or {}).get('mode') == 'frozen',
         (ping or {}).get('mode'))
@@ -147,6 +147,9 @@ try:
     f = http_json('/api/photos/facets?container_id=%s' % cid) or {}
     chk('7 新端点 photos/facets 在打包版里存在（非404）',
         'usage' in f and 'kind' in f, f)
+    cg = http_json('/api/photos/carton-groups?container_id=%s' % cid) or {}
+    chk('7c 新端点 photos/carton-groups（按箱号分组）',
+        'total' in cg and 'items' in cg, cg)
     # linkstate 收窄参数（树选监装后徽章跟着收窄）
     # ⚠️ 查询串里的中文必须 quote：urllib 不自动编码 query，原样发送直接炸
     from urllib.parse import quote
