@@ -734,19 +734,43 @@ class OrganizeRepository {
     });
   }
 
-  /// 把一批**没入组**的照片直接标成监装（游离照片的兜底入口）。
+  /// 把一批照片改部类（v0.22.3 修复：**改回预检时同步摘组**）。
   ///
-  /// 主路径是整组切换（[setGroupCategory]）；这一条给"拍完没聚成组"
-  /// 的零星照片用 —— 不让它们卡在预检的待办里永远清不掉。
+  /// 为什么必须摘组 —— 两条墙的查询口径不同：
+  ///  · 预检墙（[watchOpenGroups]）查的是**组**（只看 precheck 组）；
+  ///  · 监装墙（[watchSupervisionPhotos]）查的是**照片行**（category）。
+  /// 只改照片行不改挂组 → 改回预检的照片还挂在监装组里：
+  /// 监装墙不显示（行改了）、预检墙也看不到（组不对）、
+  /// 待入组信号只数 `group_id IS NULL` 又不数它 —— regroup 永远
+  /// 不会把它捡回来，照片在两个墙里同时消失（2026-10-14 真机 bug）。
+  /// 摘组后 group_id = NULL → 待入组信号 > 0 → regroup 自动重新
+  /// 聚成预检组，回到「重新参与编码对应与箱号分组」的承诺语义。
+  ///
+  /// 对本来的游离照片（group_id 本来就是 NULL）置 NULL 无影响 ——
+  /// 「拍完没聚成组的零星照片」这个兜底场景不受影响。
   Future<int> setPhotosCategory(
     List<String> photoIds,
     PhotoCategory category,
   ) async {
     if (photoIds.isEmpty) return 0;
-    await (_db.update(_db.photos)..where((t) => t.id.isIn(photoIds))).write(
-      PhotosCompanion(category: Value(category.code)),
-    );
-    return photoIds.length;
+    return _db.transaction(() async {
+      await (_db.update(_db.photos)..where((t) => t.id.isIn(photoIds))).write(
+        PhotosCompanion(
+          category: Value(category.code),
+          // Value(null) = 清空列（铁律：不是跳过）—— 摘出所在组。
+          groupId: const Value(null),
+        ),
+      );
+      // 摘空的监装组一并清掉（监装组不进任何流，空组只是脏数据）。
+      // 只清「无归属的监装组」—— 归属组按架构不该是监装，万一有，
+      // 绝不能因为清理把它删了（防回归的保守条件）。
+      await _db.customStatement(
+        "DELETE FROM photo_groups WHERE category = 'supervision' "
+        'AND item_id IS NULL AND id NOT IN '
+        '(SELECT group_id FROM photos WHERE group_id IS NOT NULL)',
+      );
+      return photoIds.length;
+    });
   }
 
   /// 设置一组照片的箱号（**用户指定**，不查清单）。

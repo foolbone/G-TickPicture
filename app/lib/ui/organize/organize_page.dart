@@ -11,6 +11,7 @@ import '../../domain/model/enums.dart';
 import '../../domain/model/open_group.dart';
 import '../../domain/model/project_summary.dart';
 import '../capture/import_actions.dart';
+import '../capture/system_camera_actions.dart';
 import '../widgets/stage_progress.dart';
 import 'duplicate_sheet.dart';
 import 'photo_viewer_page.dart';
@@ -294,25 +295,56 @@ class _OrganizePageState extends ConsumerState<OrganizePage> {
   /// 两条路殊途同归：照片先照常入库（source=album 批次 / 相机批次），
   /// 由 [OrganizeRepository.attachPhotosToGroup] 挂进目标组 ——
   /// 挂组是移动语义，即便自动分组抢先收走了照片也能搬回来。
-  /// 打开全屏相机拍照入库（2026-10-01：采集 Tab 下线后的入口）。
+  /// 打开相机拍照入库（2026-10-01：采集 Tab 下线后的入口）。
   ///
-  /// 相机**保留为独立全屏路由**而不是内嵌在本页：取景必须占满整屏 ——
-  /// 内嵌只剩半屏，且相机的生命周期（初始化 / 释放 / 前后台切换）会和
-  /// 列表的流刷新互相牵扯，风险明显更高。
+  /// v0.22.2（老板反馈"经由内置相机到系统相机，整个路径是错误的"）：
+  /// **系统相机模式下不再路由进 App 内相机页** —— 点这里直接拉起系统
+  /// 相机，拍完 ingest 完人在照片页，一次交互 = 一次拍照入库。
+  /// 全屏采集页只剩内置相机模式（设置回退）在用。
   ///
   /// 组内补拍走另一条链路（[_addPhotosToGroup]，路由带 `?group=`），
-  /// 那条不变；这里是"往项目里加照片"的通用入口。
+  /// 那条同样分流；这里是"往项目里加照片"的通用入口。
   Future<void> _openCamera() async {
     final projectId = widget.projectId;
-    await context.push(
-      '${AppRoutes.project}/$projectId/${AppRoutes.capture}',
+    final (outcome, _) = await openSystemCameraDirect(
+      ref: ref,
+      projectId: projectId,
     );
+    if (outcome == null) {
+      // 内置相机模式 → 全屏采集页（相机生命周期重，保持独立路由）。
+      if (!mounted) return;
+      await context.push(
+        '${AppRoutes.project}/$projectId/${AppRoutes.capture}',
+      );
+    } else if (outcome != SystemShotOutcome.cancelled && mounted) {
+      _showShotOutcome(outcome);
+    }
     if (!mounted) return;
     // 拍完回来：照片入库时分好组，流推送本身会更新；这里再 invalidate
     // 一次，是为了让"回来就能看见"这件事有确定反馈，而不是等下一次推送。
     ref.invalidate(openGroupsProvider(projectId));
     ref.invalidate(supervisionPhotosProvider(projectId));
     ref.invalidate(projectSummaryProvider(projectId));
+  }
+
+  /// 系统直拍的结局提示（照片页无 HUD，用 SnackBar；cancelled 静默不提示
+  /// —— 用户反悔不是错误）。文案说清"拍了没有、没拍上怎么办"。
+  void _showShotOutcome(SystemShotOutcome outcome) {
+    final msg = switch (outcome) {
+      SystemShotOutcome.shot => '已拍照入库',
+      SystemShotOutcome.noImage =>
+        '系统相机没有返回原图，这张没收下 · 可再拍一次，'
+            '或在相机设置里改用内置相机',
+      _ => '拍照没成功 · 请再试一次',
+    };
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(msg),
+        duration: outcome == SystemShotOutcome.shot
+            ? const Duration(milliseconds: 900)
+            : const Duration(seconds: 4),
+      ),
+    );
   }
 
   Future<void> _addPhotosToGroup(OpenGroup g) async {
@@ -376,12 +408,26 @@ class _OrganizePageState extends ConsumerState<OrganizePage> {
       return;
     }
 
-    // 相机补拍：路由带 ?group=<id>&gseq=<seq>；退出时带回本会话照片 id
+    // 相机补拍（v0.22.2 分流）：系统相机模式直拍（不进 App 内相机页，
+    // 拍完单张回来挂组）；内置相机模式照旧走全屏采集页带回整批。
     final messenger = ScaffoldMessenger.of(context);
-    final shots = await context.push<List<String>>(
-      '${AppRoutes.project}/$projectId/${AppRoutes.capture}'
-      '?group=${Uri.encodeComponent(g.groupId)}&gseq=${g.seq}',
+    List<String>? shots;
+    final (outcome, shotId) = await openSystemCameraDirect(
+      ref: ref,
+      projectId: projectId,
     );
+    if (outcome == null) {
+      if (!mounted) return;
+      shots = await context.push<List<String>>(
+        '${AppRoutes.project}/$projectId/${AppRoutes.capture}'
+        '?group=${Uri.encodeComponent(g.groupId)}&gseq=${g.seq}',
+      );
+    } else {
+      if (outcome != SystemShotOutcome.cancelled && mounted) {
+        _showShotOutcome(outcome);
+      }
+      if (outcome == SystemShotOutcome.shot) shots = [shotId];
+    }
     if (shots == null || shots.isEmpty || !mounted) return;
 
     try {

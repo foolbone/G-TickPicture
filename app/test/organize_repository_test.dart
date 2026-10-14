@@ -860,5 +860,48 @@ void main() {
       expect(await organize.regroupPending(projectId), 0);
       expect(await groups(), hasLength(1));
     });
+
+    test('全部改回预检：照片摘组重新参与分组，不在两墙间消失（2026-10-14 真机 bug）', () async {
+      // 现场时序：拍 3 张 → 聚成预检组 → 整组标监装（组+照片行一起翻）
+      // → 监装墙看到 3 张 → 点「全部改回预检」。
+      await cameraSession(3, gapSec: 10);
+      await organize.regroupPending(projectId);
+      final g = (await groups()).single;
+      await organize.setGroupCategory(g.id, PhotoCategory.supervision);
+
+      // 改回预检（bug 修复前：只改照片行，照片还挂在监装组 ——
+      // 预检墙按组查看不到、监装墙按行查也不显示、待入组信号不数它）
+      final all = await photos();
+      await organize.setPhotosCategory(
+        all.map((p) => p.id).toList(),
+        PhotoCategory.precheck,
+      );
+
+      // ① 照片行：category 回预检、group_id 摘空
+      final rows = await photos();
+      for (final p in rows) {
+        expect(p.category, PhotoCategory.precheck.code);
+        expect(p.groupId, isNull, reason: '必须摘出监装组，否则 regroup 捡不回');
+      }
+      // ② 监装墙：空了（watchSupervisionPhotos 按行查）
+      expect(
+        await organize.watchSupervisionPhotos(projectId).first,
+        isEmpty,
+      );
+      // ③ 摘空的监装组被清理，不再留脏组
+      expect(
+        await (db.select(db.photoGroups)
+              ..where((x) => x.id.equals(g.id)))
+            .get(),
+        isEmpty,
+      );
+      // ④ 重新参与分组：回到预检待办流，聚回一组
+      await organize.regroupPending(projectId);
+      final gs = await groups();
+      expect(gs, hasLength(1));
+      expect(gs.single.category, PhotoCategory.precheck.code);
+      expect(gs.single.photoCount, 3);
+      expect(await countInGroup(db, gs.single.id), 3);
+    });
   });
 }

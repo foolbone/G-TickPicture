@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart' show MethodChannel;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 // 注意：`g_tick_picture` 排在 `go_router` 之前 —— '_'(0x5F) < 'o'，
@@ -13,13 +14,15 @@ import 'package:g_tick_picture/domain/model/open_group.dart';
 import 'package:g_tick_picture/domain/model/project_summary.dart';
 import 'package:g_tick_picture/ui/project/project_console_page.dart';
 import 'package:go_router/go_router.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 /// 工作台导航结构（2026-10-01 重构）。
 ///
 /// 这次改动的全部意义就是**底部少两条、拍照不用切页** —— 这正是那种
 /// "改完肉眼一扫好像对了，但漏一个入口就没人发现"的改动，所以钉住：
 ///   ① 底部只剩「照片 / 交付」两个 Tab，概览与采集必须消失；
-///   ② 「照片」页里直接有拍照入口，点了真的进全屏相机路由；
+///   ② 「照片」页里直接有拍照入口：系统相机模式（默认）直拍不进
+///      App 内相机页（v0.22.2），内置相机模式才进全屏相机路由；
 ///   ③ 切到「交付」后照片页的内容不再占屏（IndexedStack 索引正确）。
 void main() {
   final summary = ProjectSummary(
@@ -109,12 +112,31 @@ void main() {
     expect(bar.destinations.length, 2);
   });
 
-  testWidgets('拍照入口在照片页里，点了直接进全屏相机', (tester) async {
+  testWidgets('拍照入口（系统相机默认）：直拍，不进 App 内相机页', (tester) async {
+    // 系统相机通道回 false = 用户取消 —— 最轻的直拍结局：静默、不路由。
+    // 若实现退化成"先 push 相机页"，pushed 里就会出现 capture。
+    tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+      const MethodChannel('gtick/system_camera'),
+      (call) async => <String, Object?>{'ok': false},
+    );
     await tester.pumpWidget(buildApp());
     await tester.pumpAndSettle();
 
     expect(find.text('拍照入库'), findsOneWidget);
     expect(find.text('相册导入'), findsOneWidget);
+
+    await tester.tap(find.text('拍照入库'));
+    await tester.pumpAndSettle();
+
+    expect(pushed, isNot(contains('capture')));
+  });
+
+  testWidgets('拍照入口（内置相机回退）：照旧进全屏相机页', (tester) async {
+    SharedPreferences.setMockInitialValues(
+      {'camera.capture_mode': 'builtin'},
+    );
+    await tester.pumpWidget(buildApp());
+    await tester.pumpAndSettle();
 
     await tester.tap(find.text('拍照入库'));
     await tester.pumpAndSettle();
