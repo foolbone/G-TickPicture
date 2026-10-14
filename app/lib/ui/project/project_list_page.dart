@@ -200,12 +200,21 @@ class _ProjectListPageState extends ConsumerState<ProjectListPage> {
               label: const Text('移到回收站'),
               style: TextButton.styleFrom(foregroundColor: AppTheme.red),
             )
-          else
+          else ...[
+            // 按编码搜历史照片（2026-10-15 v0.24.0，全局跨项目）。
+            // 放主页是因为"找照片"这件事的起点总是"我记不清在哪个项目
+            // 拍的了" —— 让人先猜项目再进去翻，等于让人自己找。
+            IconButton(
+              tooltip: '按编码搜照片',
+              onPressed: () => context.push(AppRoutes.search),
+              icon: const Icon(Icons.qr_code_2_outlined),
+            ),
             IconButton(
               tooltip: '刷新',
               onPressed: () => ref.invalidate(projectListProvider),
               icon: const Icon(Icons.refresh),
             ),
+          ],
         ],
       ),
       floatingActionButton: selecting

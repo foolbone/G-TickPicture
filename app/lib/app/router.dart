@@ -5,6 +5,7 @@ import '../ui/capture/capture_page.dart';
 import '../ui/checklist/checklist_import_page.dart';
 import '../ui/project/project_console_page.dart';
 import '../ui/project/project_list_page.dart';
+import '../ui/search/photo_search_page.dart';
 
 /// 路由表。
 ///
@@ -29,6 +30,10 @@ class AppRoutes {
   static const String project = '/project';
   static const String import = 'import';
   static const String capture = 'capture';
+
+  /// 按编码搜历史照片（2026-10-15 v0.24.0）。
+  /// `?project=<id>` 可选 —— 有则只搜该项目，无则跨项目搜。
+  static const String search = '/search';
 }
 
 final GoRouter appRouter = GoRouter(
@@ -38,6 +43,15 @@ final GoRouter appRouter = GoRouter(
       path: AppRoutes.projects,
       name: 'projects',
       builder: (context, state) => const ProjectListPage(),
+    ),
+    // 字面量端点必须排在 `/project/:id` 之前（2026-10-14 纪律）：
+    // 否则 `:id` 会把 `search` 当成项目 id 吃掉。
+    GoRoute(
+      path: AppRoutes.search,
+      name: 'search',
+      builder: (context, state) => PhotoSearchPage(
+        projectId: state.uri.queryParameters['project'],
+      ),
     ),
     GoRoute(
       path: '${AppRoutes.project}/:id',

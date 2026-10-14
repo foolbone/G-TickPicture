@@ -15,6 +15,7 @@ import '../data/repo/capture_repository.dart';
 import '../data/repo/item_repository.dart';
 import '../data/repo/organize_repository.dart';
 import '../data/repo/project_repository.dart';
+import '../data/repo/search_repository.dart';
 import '../domain/assign/assign_service.dart';
 import '../domain/capture/camera_capture_service.dart';
 import '../domain/capture/camera_preferences.dart';
@@ -33,12 +34,14 @@ import '../domain/model/delivery_readiness.dart';
 import '../domain/model/duplicate_photos.dart';
 import '../domain/model/item_with_shot.dart';
 import '../domain/model/open_group.dart';
+import '../domain/model/photo_search_hit.dart';
 import '../domain/model/photo_thumb.dart';
 import '../domain/model/project_summary.dart';
 import '../domain/ocr/mlkit_text_extractor.dart';
 import '../domain/ocr/ocr_engine.dart';
 import '../domain/ocr/ocr_engine_factory.dart';
 import '../domain/photo/photo_deletion_service.dart';
+import '../domain/search/recent_searches.dart';
 import '../domain/suggest/suggest_pipeline.dart';
 
 // ═══════════════════════════════════════════════════════════════
@@ -81,6 +84,45 @@ final organizeRepositoryProvider = Provider<OrganizeRepository>(
 final integrityChecksProvider = Provider<IntegrityChecks>(
   (ref) => IntegrityChecks(ref.watch(appDatabaseProvider)),
 );
+
+/// 照片检索仓库（2026-10-15 v0.24.0「按编码搜历史照片」）。
+///
+/// **只读**：它没有任何写路径，归属写入口仍然只有 AssignService。
+final photoSearchRepositoryProvider = Provider<PhotoSearchRepository>(
+  (ref) => PhotoSearchRepository(ref.watch(appDatabaseProvider)),
+);
+
+/// 最近搜过的编码（本地 10 条）。
+final recentSearchesProvider = Provider<RecentSearches>(
+  (ref) => RecentSearches(),
+);
+
+/// 一次检索的参数。
+///
+/// 用 record 而不是新 class：record 自带值相等，正好可以直接当
+/// `.family` 的键（去抖后的每次输入变化自动重新查）。
+typedef PhotoSearchArgs = ({
+  String query,
+  String? projectId,
+  bool confirmedOnly,
+});
+
+/// 按编码检索照片。
+///
+/// `autoDispose` —— 人搜完就走，结果不必常驻内存；下次进来重新查一次
+/// 也就几百毫秒，而常驻会让「刚拍完的照片」搜不到（数据变了）。
+final photoSearchProvider = FutureProvider.autoDispose
+    .family<List<PhotoSearchHit>, PhotoSearchArgs>((ref, args) async {
+  final q = args.query.trim();
+  // 空串与 1 个字都不查（1 位会命中半个库）—— 由纯函数的常量守着底线，
+  // 这里再挡一层空串，省掉一次无意义的全表 join。
+  if (q.isEmpty) return const <PhotoSearchHit>[];
+  return ref.watch(photoSearchRepositoryProvider).search(
+        query: q,
+        projectId: args.projectId,
+        confirmedOnly: args.confirmedOnly,
+      );
+});
 
 /// 「照片存入手机相册」服务（P4 · 老板诉求）。
 ///

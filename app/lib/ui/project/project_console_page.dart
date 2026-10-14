@@ -232,6 +232,11 @@ class _ProjectConsolePageState extends ConsumerState<ProjectConsolePage> {
                     _mergeIntoOtherProject(summary);
                   } else if (v == 'about') {
                     openAboutSheet(context);
+                  } else if (v == 'search') {
+                    context.push(
+                      '${AppRoutes.search}?project='
+                      '${Uri.encodeComponent(widget.projectId)}',
+                    );
                   }
                 },
                 itemBuilder: (_) => [
@@ -258,6 +263,19 @@ class _ProjectConsolePageState extends ConsumerState<ProjectConsolePage> {
                         Icon(Icons.merge, size: 18),
                         SizedBox(width: 8),
                         Text('合并到其他项目'),
+                      ],
+                    ),
+                  ),
+                  // 「搜索本项目照片」（2026-10-15 v0.24.0）：按编码找
+                  // 历史照片，限定在本项目 —— 从项目里进去的人要的是
+                  // "这个项目里那批 XX 在哪"，不该被别的项目的照片干扰。
+                  const PopupMenuItem(
+                    value: 'search',
+                    child: Row(
+                      children: [
+                        Icon(Icons.qr_code_2_outlined, size: 18),
+                        SizedBox(width: 8),
+                        Text('按编码搜照片'),
                       ],
                     ),
                   ),
