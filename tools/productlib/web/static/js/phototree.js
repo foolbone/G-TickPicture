@@ -1,0 +1,112 @@
+// phototree.js —— 照片页左侧「用途 → 分类」树形筛选（2026-10-14 老板需求）
+//
+// 需求原话：「照片页（包括柜作业里，和照片库），需要将用途和分类在左侧以
+// 类似树形，先用途后分类的方式，让用户能够快速知道有哪些分类，并进行筛选」。
+//
+// 设计（为什么是树 + 计数，而不是又一行下拉）：
+//   ① 下拉里看不到「有哪些」—— 树把用途/分类的全集和**当前范围下各有多少张**
+//      直接摆出来，「监装 37」一眼可见，还能看出分布；
+//   ② 高频筛选从工具栏那一长串里提到左侧常驻，不用每次点开下拉找；
+//   ③ 计数与列表**同源**（/api/photos/facets 与 /api/photos 共用
+//      photo_where_sql），树上点进去的条数不会对不上。
+//
+// 交叉筛选：选了「监装」后，分类计数只算监装照的（点进去不会是 0）；
+// 选了某个分类后，用途计数只算该分类的。再点一次已选项 = 取消。
+//
+// 柜作业③还多一段「监装待确认」（细分待办合并进来，不单独占块）——
+// showPending=true 时渲染，选中即按待办集合筛选（pending=1）。
+import { $, $$, api, esc, KIND_LABELS } from './core.js';
+
+/** 用途的展示名（与 fUsage 下拉一致：空值算「未分类」）。 */
+function usageLabel(u){
+  if(!u || u === '_unset') return '未分类';
+  return u;
+}
+function kindLabel(k){
+  return KIND_LABELS[k] || k || '未识别';
+}
+
+/** 树的一节。sections: [{key, title, items:[{v, label, n}], value}] */
+function sectionHtml(sec){
+  if(!sec.items.length){
+    return '<div class="ptree-sec"><div class="ptree-t">'+esc(sec.title)+'</div>'+
+      '<div class="faint" style="font-size:12px">（没有）</div></div>';
+  }
+  const rows = sec.items.map(it=>{
+    const on = it.v === sec.value;
+    return '<button class="ptree-i'+(on?' on':'')+'" data-v="'+esc(it.v)+'"'+
+      ' title="'+esc(it.label)+'（'+it.n+' 张）'+(on?' —— 再点一次取消':'')+'">'+
+      '<span class="ptree-l">'+esc(it.label)+'</span>'+
+      '<span class="ptree-n'+(it.n?'':' zero')+'">'+it.n+'</span></button>';
+  }).join('');
+  return '<div class="ptree-sec"><div class="ptree-t">'+esc(sec.title)+'</div>'+rows+'</div>';
+}
+
+/** 拉计数并重绘。ctx 里带上**当前另一维**的选中值做交叉筛选。
+ *  [o] {bar:容器选择器, ctx:()=>当前筛选上下文, value:{usage,kind,pending},
+ *       onChange:(v)=>{}, showPending:bool, pendingN:number} */
+export async function loadPhotoTree(o){
+  const bar = $(o.bar);
+  if(!bar) return;
+  let d = {usage: {}, kind: {}};
+  try{
+    const ctx = o.ctx ? o.ctx() : {};
+    d = await api('/api/photos/facets?' + new URLSearchParams({
+      container_id: ctx.container_id || '',
+      batch: ctx.batch || '', state: ctx.state || '',
+      q: ctx.q || '', unlinked: ctx.unlinked ? 1 : 0,
+      invalid: ctx.invalid || 'hide',
+      // 交叉筛选：数用途时带上已选分类，数分类时带上已选用途
+      kind: o.value.kind || '', usage: o.value.usage || ''}));
+  }catch(e){
+    bar.innerHTML = '<div class="faint">计数读取失败</div>';
+    return;
+  }
+  const val = o.value;
+  const usageItems = Object.entries(d.usage || {})
+    .map(([v, n])=>({v: v, label: usageLabel(v), n: n}))
+    .sort((a, b)=>b.n - a.n || a.label.localeCompare(b.label, 'zh'));
+  const kindItems = Object.entries(d.kind || {})
+    .map(([v, n])=>({v: v, label: kindLabel(v), n: n}))
+    .sort((a, b)=>b.n - a.n || a.label.localeCompare(b.label, 'zh'));
+  let html = sectionHtml({key: 'usage', title: '按用途', items: usageItems,
+                          value: val.pending ? '' : (val.usage || '')});
+  html += sectionHtml({key: 'kind', title: '按分类', items: kindItems,
+                       value: val.pending ? '' : (val.kind || '')});
+  if(o.showPending){
+    const pn = (o.pendingN == null) ? null : o.pendingN;
+    html += '<div class="ptree-sec"><div class="ptree-t">监装待确认</div>'+
+      '<button class="ptree-i'+(val.pending?' on':'')+'" data-pending="1"'+
+      ' title="细分还没人工确认的监装照（AI 建议不自动生效）'+
+      (val.pending?' —— 再点一次取消':'')+'">'+
+      '<span class="ptree-l">待确认细分</span>'+
+      '<span class="ptree-n'+(pn?'':' zero')+'">'+
+      (pn == null ? '…' : pn)+'</span></button></div>';
+  }
+  bar.innerHTML = html;
+  // 绑定：点已选项=取消，点别的=切换；pending 与 用途/分类互斥
+  $$('.ptree-i', bar).forEach(b=>{
+    b.onclick = ()=>{
+      if(b.dataset.pending){
+        o.onChange({usage: '', kind: '', pending: !val.pending});
+        return;
+      }
+      const sec = b.closest('.ptree-sec');
+      const isUsage = sec.querySelector('.ptree-t').textContent === '按用途';
+      const v = b.dataset.v;
+      if(isUsage){
+        o.onChange({usage: val.usage === v ? '' : v, kind: val.kind,
+                    pending: false});
+      }else{
+        o.onChange({usage: val.usage, kind: val.kind === v ? '' : v,
+                    pending: false});
+      }
+    };
+  });
+}
+
+/** 树是否可见地挂在某处（给调用方判断要不要刷新计数用）。 */
+export function treeVisible(barSel){
+  const el = $(barSel);
+  return !!el && el.offsetParent !== null;
+}

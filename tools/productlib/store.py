@@ -2567,8 +2567,10 @@ def photo_groups(con, state='', kind='', batch='', unlinked=0, q='',
             groups[key] = []
             order.append(key)
         groups[key].append(r)
-    # 按组内首张拍摄时间排序
-    order.sort(key=lambda k: groups[k][0]['taken_at'] or '')
+    # 按组内首张拍摄时间排序；🔴 决胜项必须是组键本身（每页唯一）——
+    # 无 EXIF 的照片兜底时间大量并列，只按 taken_at 排的话并列组之间的
+    # 相对顺序不保证稳定，翻页时会整组漏掉（2026-10-14 实测踩坑）。
+    order.sort(key=lambda k: (groups[k][0]['taken_at'] or '', str(key)))
 
     total = len(order)
     page = order[offset:offset + limit]
@@ -3376,6 +3378,36 @@ def photo_flag_counts(con, container_id='', batch_id=''):
     return {'all': all_n, 'linked': linked, 'unlinked': unlinked,
             'cand': cand_n, 'newprod': np_n,
             'cand_ids': cand_ids, 'newprod_ids': np_ids}
+
+
+def photo_facet_counts(con, state='', kind='', batch='', q='', usage='',
+                       container_id='', unlinked=0, invalid='hide'):
+    """用途 / 分类（photo_kind）的分布计数 —— 左侧树形筛选的数据源。
+
+    🔴 与 /api/photos 列表**共用 photo_where_sql**（铁律 23）：树上的数字
+    和点进去看到的条数必须同源，否则「监装 37」点开是 36 张，用户第一反应
+    是数据丢了。
+
+    交叉筛选（facet 的标准行为）：传了 kind 时，用途计数反映该分类范围
+    （监装照都有哪些分类）；传了 usage 时，分类计数反映该用途范围。
+    两个维度各自过滤对方，树才不会列出一堆点进去是 0 的项。
+
+    用途侧把 NULL 归到 '_unset'（未分类）—— 与前端下拉的值一致。
+    """
+    join, where, args = photo_where_sql(
+        state=state, kind=kind, batch=batch, q=q, usage=usage,
+        unlinked=unlinked, container_id=container_id, invalid=invalid)
+    base = 'FROM photos p' + join + where
+
+    def group_by(col):
+        # 🔴 GROUP BY 用**表达式本身**而不是 SELECT 别名：SQLite 允许别名，
+        #    但混用别名与表达式在不同版本行为不一，直接写表达式最稳。
+        sql = ('SELECT IFNULL(%s, \'_unset\') AS k, COUNT(*) AS n ' % col
+               + base + ' GROUP BY IFNULL(%s, \'_unset\')' % col)
+        return {r['k']: r['n'] for r in con.execute(sql, list(args))}
+
+    return {'usage': group_by('p.photo_usage'),
+            'kind': group_by('p.photo_kind')}
 
 
 def cand_photo_ids(con):

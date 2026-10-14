@@ -15,6 +15,8 @@ import './home.js';       // 概览
 import './containers.js'; // 柜：柜列表 + 内嵌柜作业（建柜 → 清单/照片 → 报告）
 import './batches.js';    // 预检照片入库：治理 + 批次
 import './photos.js';     // 预检照片入库：照片浏览（挂在 batches 页内）
+import './phototree.js';  // 照片页左侧「用途→分类」树形筛选（2026-10-14）
+import './selbatch.js';   // 批量选择模式（照片库 / 柜作业③共用，2026-10-14）
 import './products.js';   // 产品库
 import './drawer.js';     // 照片抽屉
 import './standard.js';   // 标准图编辑器

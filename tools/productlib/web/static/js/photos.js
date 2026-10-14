@@ -4,6 +4,9 @@ import { openModal } from './modal.js';
 import { attachDirPicker } from './dirpicker.js';
 import { openDrawer, setDrawerList } from './drawer.js';
 import { loadStats } from './home.js';
+import { loadPhotoTree } from './phototree.js';
+import { selOn, selHas, selToggle, selSetMode, selBindBar,
+         selSetIds, selReset } from './selbatch.js';
 // 不导入 batches.js —— 批次刷新由 batches.js 自行注册 onTab('batches') 完成
 
 /* ── 照片 ── */
@@ -45,61 +48,41 @@ function bindShots(sel){
   const cards = $$(sel+' .shot');
   // 抽屉左右切换要依据「当前网格的顺序」—— 记下序列，切换时不重新请求整个列表
   setDrawerList(cards.map(c=>c.dataset.id));
-  if(_selMode){
-    // 批量选择模式（2026-10-12）：点卡片 = 勾选/取消，不进详情抽屉
-    cards.forEach(card=>{
-      card.classList.toggle('sel-on', _selSet.has(card.dataset.id));
+  cards.forEach(card=>{
+    if(selOn()){
+      // 批量选择模式（2026-10-12）：点卡片 = 勾选/取消，不进详情抽屉
+      card.classList.toggle('sel-on', selHas(card.dataset.id));
       card.onclick = ()=>{
-        const id = card.dataset.id;
-        if(_selSet.has(id)) _selSet.delete(id); else _selSet.add(id);
-        card.classList.toggle('sel-on', _selSet.has(id));
-        _updSelBar();
+        selToggle(card.dataset.id);       // 内部会更新当前生效的操作条计数
+        card.classList.toggle('sel-on', selHas(card.dataset.id));
       };
-    });
-    return;
-  }
-  cards.forEach(card=>card.onclick=()=>openDrawer(card.dataset.id));
+      return;
+    }
+    card.onclick = ()=>openDrawer(card.dataset.id);
+  });
 }
 
 /* ── 批量选择 & 无效照片标记（2026-10-12 老板需求）──
    选择模式只在本页生效：进入后点卡片即勾选，底部操作条做批量动作。
-   选中集合跨「加载更多」保留（_selSet 以 photo id 为准，与 DOM 无关）。 */
-let _selMode = false;
-const _selSet = new Set();
-function _updSelBar(){
-  const n = $('#selN');
-  if(n) n.textContent = _selSet.size;
-}
-function setSelMode(on){
-  _selMode = !!on;
-  $('#selBar').style.display = _selMode? 'flex':'none';
-  $('#selBtn').classList.toggle('on', _selMode);
-  $('#selBtn').textContent = _selMode? '退出选择' : '批量选择';
-  if(!_selMode){ _selSet.clear(); }
-  // 重绑卡片点击（选择模式/普通模式行为不同）；退出时重载去掉卡片勾选样式
-  bindShots('#shots');
-  if(!_selMode) loadCurrent(true);
-}
-$('#selBtn').onclick = ()=>setSelMode(!_selMode);
-$('#selExit').onclick = ()=>setSelMode(false);
-$('#selAll').onclick = ()=>{
-  $$('#shots .shot').forEach(c=>{ _selSet.add(c.dataset.id); c.classList.add('sel-on'); });
-  _updSelBar();
+   选中集合跨「加载更多」保留（以 photo id 为准，与 DOM 无关）。
+   实现抽到 selbatch.js（柜作业③复用同一份，2026-10-14）。 */
+const SEL_IDS = {btn:'#selBtn', bar:'#selBar', n:'#selN', invalid:'#selInvalid',
+                 valid:'#selValid', all:'#selAll', exit:'#selExit', tip:'#selTip',
+                 boxSel:'#shots', onMode: ()=>bindShots('#shots')};
+selSetIds(SEL_IDS);
+function selEnter(){ selSetMode(true, SEL_IDS, _afterInvalid); }
+// ⚠️ 进本页选择模式时先把「当前生效的操作条」切回照片库这份 ——
+// selbatch 的勾选状态是跨页单例，不切的话在③勾完回照片页会去更新③的计数器。
+$('#selBtn').onclick = ()=>{
+  selSetIds(SEL_IDS);
+  selSetMode(!selOn(), SEL_IDS, _afterInvalid);
 };
-async function _applyInvalid(flag){
-  if(!_selSet.size) return toast('先勾选照片','err');
-  const ids = [..._selSet];
-  try{
-    const r = await post('/api/photos/invalid', {photo_ids: ids, invalid: flag, by: 'web'});
-    toast((flag? '已标记 ' : '已取消 ') + r.updated + ' 张无效照片', 'ok');
-    _selSet.clear(); _updSelBar();
-    loadCurrent(true);          // 列表/徽章重算（默认排除无效）
-    loadStats();
-    window.dispatchEvent(new Event('wizard:refresh'));
-  }catch(e){ toast('操作失败：'+e.message, 'err'); }
+function _afterInvalid(){
+  loadCurrent(true);          // 列表/徽章重算（默认排除无效）
+  loadStats();
+  refreshPhotoTree();         // 树上的用途/分类计数跟着变
+  window.dispatchEvent(new Event('wizard:refresh'));
 }
-$('#selInvalid').onclick = ()=>_applyInvalid(true);
-$('#selValid').onclick = ()=>_applyInvalid(false);
 
 /* ── 「待确认 / 新产品」角标：渲染后异步补 ──────────────────────
    🔴 为什么单独一次请求而不是 /api/photos?mark=1：
@@ -372,16 +355,19 @@ function renderTabBar(o){
 }
 
 let _tabs = tabsInit();
-function loadTabView(reset){
-  const base = {
+/* 五档视图的公共筛选参数（换柜/改筛选/刷新都从这取，别各写一份）。 */
+function _tabBaseQs(){
+  return {
     state:$('#fState').value, kind:$('#fKind').value,
     batch:$('#fBatch').value, usage:$('#fUsage').value,
     invalid:$('#fInvalid').value,
     q:$('#fQ').value.trim(),
     container_id:(($('#fContainer') && $('#fContainer').value) || '')};
+}
+function loadTabView(reset){
   return loadPhotoTabs({
     bar: '#shotTabs', box: '#shots', more: '#moreBtn',
-    st: _tabs, baseQs: base, reset: reset,
+    st: _tabs, baseQs: _tabBaseQs(), reset: reset,
     onCounts: (c)=>{
       const t = $('#fTotal');
       if(t && c) t.textContent = '共 '+c.all+' 张';
@@ -390,11 +376,15 @@ function loadTabView(reset){
     }});
 }
 
-/* 统一加载入口：按当前视图分发 */
+/* 统一加载入口：按当前视图分发。
+   🔴 必须 return 各视图的 Promise：调用方 `await loadCurrent(true)` 要等
+   加载真正完成（如 photos:changed 监听器要在渲染完再补翻页、还原滚动）。
+   fire-and-forget 会让 await 下一个微任务就返回 —— refill 循环读到清零
+   中的 st，条件不成立直接跳过，用户看到列表缩回首屏（2026-10-14 实测）。 */
 function loadCurrent(reset){
-  if(_curView==='link') loadTabView(reset);
-  else if(_curView==='group') loadGroups(reset);
-  else loadShots(reset);
+  if(_curView==='link') return loadTabView(reset);
+  else if(_curView==='group') return loadGroups(reset);
+  else return loadShots(reset);
 }
 
 $('#fSearch').onclick = ()=>loadCurrent(true);
@@ -431,14 +421,72 @@ catch(e){ _curView='full'; }
   _applyViewClass(_curView);
   $$('#shotView button').forEach(b=>b.classList.toggle('on', b.dataset.v===_curView));
 })();
+/* ── 左侧树形筛选：先用途后分类（2026-10-14 老板需求）──
+   树是「看见全集 + 快速点」的入口，筛选状态的真源仍是工具栏下拉
+   （loadShots/loadGroups/loadTabView 都读它们）—— 不另养一份筛选逻辑，
+   点点树 = 改下拉的值 + 重载。计数走 /api/photos/facets，与列表同源。 */
+const _treeVal = {usage:'', kind:'', pending:false};
+function _treeCtx(){
+  return {
+    container_id: ($('#fContainer') && $('#fContainer').value) || '',
+    batch: $('#fBatch').value, state: $('#fState').value,
+    q: $('#fQ').value.trim(), unlinked: $('#fUnlinked').checked ? 1 : 0,
+    invalid: $('#fInvalid').value};
+}
+function refreshPhotoTree(){
+  return loadPhotoTree({
+    bar:'#phTree', ctx:_treeCtx, value:_treeVal, showPending:false,
+    onChange:(v)=>{
+      _treeVal.usage = v.usage; _treeVal.kind = v.kind; _treeVal.pending = v.pending;
+      $('#fUsage').value = v.usage;
+      $('#fKind').value = v.kind;
+      loadCurrent(true);
+      refreshPhotoTree();     // 交叉筛选：另一维的计数跟着收窄
+    }});
+}
+
 $('#fState').onchange = $('#fKind').onchange = $('#fUsage').onchange = $('#fUnlinked').onchange
-                      = $('#fBatch').onchange = $('#fInvalid').onchange = ()=>loadCurrent(true);
+                      = $('#fBatch').onchange = $('#fInvalid').onchange = ()=>{
+  loadCurrent(true); refreshPhotoTree();
+};
 
 /* ② 关联确认后自动刷新（2026-10-13 老板反馈）：
    抽屉里确认关联 / 解除关联后广播 photos:changed —— 这里重拉当前视图，
    五档徽章与列表同源（photo_where_sql 一份 WHERE），数字自动一致。
-   ⚠️ 不能让 photos.js 反过来 import drawer.js（已是 drawer→photos 单向）。 */
-window.addEventListener('photos:changed', ()=>loadCurrent(true));
+   ⚠️ 不能让 photos.js 反过来 import drawer.js（已是 drawer→photos 单向）。
+
+   2026-10-14 老板追加：刷新必须**保持用户当前位置** ——
+   ① 不弹回顶部：整体重渲染后 scrollY 归零，先记后还；
+   ② 不缩回第一页：reset 会把 offset 清 0，「加载更多」翻过的页数要补回来
+      （待确认档关联掉一张后总数会变，补到原来的页数或没有更多为止）。
+   ⚠️ 只在照片库页可见时才刷：在柜作业③里关联时那边自己会刷，这里再拉一轮
+      全库列表纯属浪费（还可能跟③的请求抢 GIL）。 */
+window.addEventListener('photos:changed', async ()=>{
+  const pg = $('#tab-batches');
+  if(pg && !pg.classList.contains('on')) return;
+  const y = window.scrollY;
+  const keepOff = fOffset, keepTabOff = _tabs.off;
+  await loadCurrent(true);
+  if(_curView === 'link'){
+    let guard = 0;
+    while(_tabs.off < keepTabOff && _tabs.n < _tabs.total && guard++ < 50){
+      const n0 = _tabs.n;
+      await loadPhotoTabs({bar:'#shotTabs', box:'#shots', more:'#moreBtn',
+        st:_tabs, baseQs:_tabBaseQs(), reset:false});
+      if(_tabs.n === n0) break;          // 服务端没有更多了，停（防死循环）
+    }
+  } else if(_curView === 'group'){
+    let guard = 0;
+    while(fOffset < keepOff && guard++ < 50){
+      const n0 = $$('#shots .gcard').length;
+      fOffset += 30;
+      await loadGroups(false);
+      if($$('#shots .gcard').length === n0) break;
+    }
+  }
+  window.scrollTo(0, y);
+  refreshPhotoTree();      // 标记无效/关联会动用途分类计数，树跟着刷新
+});
 
 async function loadKinds(){
   const d = await api('/api/fields');
@@ -545,5 +593,6 @@ export { busy, setShotView, shotCard, fOffset, loadShots, loadGroups, loadCurren
 onTab('batches', loadKinds);
 onTab('batches', loadContainerFilter);
 onTab('batches', ()=>loadCurrent(true));
+onTab('batches', refreshPhotoTree);   // 左侧树（用途/分类计数）随页面加载
 // 注意：loadBatches 的 onTab 注册在 batches.js 自己身上（此处若再注册会重复拉取，
 // 且会形成 batches <-> photos 的循环依赖）

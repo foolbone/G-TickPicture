@@ -301,7 +301,13 @@
     </div>
 
     <div class="panel">
-      <div class="phead"><h3>照片浏览<span class="sub">按柜 / 批次 / 状态 / 分类筛选</span></h3></div>
+      <div class="phead"><h3>照片浏览<span class="sub">左侧按用途 / 分类筛选，计数与列表同源</span></h3></div>
+      <div class="prow">
+        <!-- 左侧树形筛选（2026-10-14 老板需求）：先用途后分类，带当前范围计数。
+             点树 = 改下面两个下拉的值（筛选状态的真源仍是它们，各视图都读），
+             所以下拉保留在 DOM 里但隐藏 —— 不另养一份筛选逻辑。 -->
+        <div class="ptree" id="phTree"></div>
+        <div class="pmain">
       <div class="toolbar">
         <!-- 按柜筛选：这是**筛选**，不是全局柜锚点（锚点在柜作业/报告①里设） -->
         <select id="fContainer" style="width:170px" title="按柜筛选照片（筛选归筛选，当前柜归锚点）">
@@ -317,8 +323,10 @@
           <option value="skipped">已跳过（场景照）</option>
           <option value="failed">失败</option>
         </select>
-        <select id="fKind"><option value="">全部分类</option></select>
-        <select id="fUsage">
+        <!-- 分类/用途改到左侧树形筛选（2026-10-14）；这两个下拉保留为状态真源，
+             视觉上隐藏，避免同一件事两套入口 -->
+        <select id="fKind" style="display:none"><option value="">全部分类</option></select>
+        <select id="fUsage" style="display:none">
           <option value="">全部用途</option>
           <option value="监装">监装照片</option>
           <option value="预检">预检照片</option>
@@ -350,13 +358,15 @@
            紧凑/详情/分组三个视图是排版差异，不需要分组档。
            徽章数字取自后端 COUNT，与列表条数同一份 WHERE。 -->
       <div class="ptabs" id="shotTabs" style="display:none"></div>
+        </div>
+      </div>
     </div>
 
     <div class="grid" id="shots"></div>
     <div class="empty" id="shotsEmpty" style="display:none">
       <div class="ec">🖼️</div>
       <div class="et">没有符合条件的照片</div>
-      <div class="es">放宽筛选（批次 / 类型 / 状态 / 关键词）再试</div>
+      <div class="es">在左侧树里换个用途 / 分类，或放宽上面的筛选再试</div>
       <div class="eb"><button class="btn sm ghost" data-go="batches">去导入照片</button></div>
     </div>
     <div class="row" style="margin-top:14px">

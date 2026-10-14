@@ -584,6 +584,38 @@ td.code{font-family:ui-monospace,Consolas,monospace;font-size:12px}
 .lsec-unlinked .ldot{background:var(--warn)}
 .lsec .grid > .faint{padding:10px 0}
 
+/* ── 照片页左右两栏 + 左侧树形筛选（2026-10-14 老板需求）──
+   树：先用途后分类，常驻左侧，带当前范围计数（与列表同源）。
+   窄屏（<1100px）退化为单列：树横在照片上方，不丢功能。 */
+.prow{display:flex;gap:14px;align-items:flex-start}
+.prow>.pmain{flex:1;min-width:0}
+.ptree{width:200px;flex:none;position:sticky;top:8px;
+  border:1px solid var(--line);border-radius:8px;padding:8px 6px;
+  background:var(--panel);max-height:calc(100vh - 20px);overflow:auto}
+.ptree-sec+.ptree-sec{margin-top:10px;border-top:1px solid var(--line-2);
+  padding-top:8px}
+.ptree-t{font-size:12px;font-weight:600;color:var(--muted);
+  padding:2px 8px 6px}
+.ptree-i{display:flex;align-items:center;gap:6px;width:100%;text-align:left;
+  border:0;background:none;cursor:pointer;font-size:13px;color:var(--text);
+  padding:6px 8px;border-radius:6px;line-height:1.3}
+.ptree-i:hover{background:var(--line-2)}
+.ptree-i.on{background:var(--brand-soft);color:var(--brand-ink);font-weight:600}
+.ptree-l{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;
+  white-space:nowrap}
+.ptree-n{font-size:11px;background:var(--line-2);color:var(--muted);
+  border-radius:9px;padding:1px 7px;font-weight:600;flex:none}
+.ptree-i.on .ptree-n{background:var(--brand);color:#fff}
+.ptree-n.zero{background:transparent;color:var(--faint);
+  border:1px dashed var(--line)}
+@media (max-width:1100px){
+  .prow{flex-direction:column}
+  .ptree{width:100%;position:static;max-height:none}
+  .ptree-sec{display:inline-block;vertical-align:top;width:210px;
+    margin-right:10px}
+  .ptree-sec+.ptree-sec{border-top:0;padding-top:0;margin-top:0}
+}
+
 /* ── 五档分组选项卡（10-07 第二轮：全部/已关联/未关联/待确认关联/新产品确认）──
    用选项卡而不是上下分段：五个集合**互相重叠**（待确认、新产品都是「未关联」
    的子集），分段必须两两互斥做不到；而分段还会把照片区竖向撑开。 */
@@ -895,14 +927,19 @@ td.code{font-family:ui-monospace,Consolas,monospace;font-size:12px}
   padding:3px 10px;font-size:12px;cursor:pointer;color:var(--text)}
 .wclpager button:disabled{opacity:.45;cursor:not-allowed}
 .wclnote{font-size:11px;color:var(--faint);margin-top:6px}
-/* ── ③ 监装照片 · 细分确认（2026-10-11）── */
-.wsuprow{display:flex;gap:10px;align-items:flex-start;padding:8px 0;
-  border-bottom:1px dashed var(--line)}
-.wsuprow:last-child{border-bottom:0}
-.wsuprow img{width:96px;height:72px;object-fit:cover;border-radius:6px;
-  border:1px solid var(--line);cursor:zoom-in;flex:0 0 auto}
-.wsupinfo{flex:1;min-width:0}
-.wsupinfo select{max-width:220px}
+/* ── ③ 监装待确认（2026-10-14 合并进左侧树 + 网格卡片）──
+   旧版是一行一张图的独立清单（.wsuprow，已删）；现在是待办集合筛进本步
+   网格后，在**卡片上**补的一行操作：细分下拉 / 采用建议 / 标为监装。
+   网格也顺势放宽（一行多张但每张容得下一个下拉）。 */
+.wshots.pending .grid{grid-template-columns:repeat(auto-fill,minmax(215px,1fr))}
+.wshots.pending .shot img{height:110px}
+.supact{margin-top:6px;display:flex;flex-direction:column;gap:4px;
+  border-top:1px dashed var(--line);padding-top:6px}
+.supact .row{display:flex;gap:4px;align-items:center;flex-wrap:wrap}
+.supact select{width:100%;font-size:12px;padding:2px 4px;border-radius:4px;
+  border:1px solid var(--line);background:var(--panel);color:var(--text)}
+.supact .btn{font-size:11px;padding:2px 8px;flex:none}
+.supact .tag{font-size:10px;padding:1px 5px}
 
 /* ════ v6：③ 向导内的照片网格 ════ */
 .wshots .grid{grid-template-columns:repeat(auto-fill,minmax(96px,1fr));gap:8px}

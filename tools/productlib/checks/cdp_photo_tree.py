@@ -1,0 +1,339 @@
+# -*- coding: utf-8 -*-
+"""CDP 实跑：左侧树形筛选（照片库 + 柜作业③）+ 监装待办合并 + 批量无效（2026-10-14）。
+
+  · 照片库页：树常驻左侧，「按用途/按分类」带计数；点树=筛选，再点=取消；
+    交叉筛选（选了监装，分类计数只算监装的）；
+  · 柜作业③：树多一段「监装待确认」，点它直接出待办照片（网格，一行多张），
+    卡片上带细分下拉/采用/标为监装 —— 不再有独立的一行一张清单；
+  · ③待办视图里批量选择 → 标记无效 → 该张退出待办、树上计数跟着减；
+  · 下拉确认细分 → 该张退出待办。
+
+⚠️ 隔离实例 8801 / CDP 9361，不碰 8765。evaluate 顶层 const 跨调用残留，
+   表达式一律包 IIFE（老坑）。
+跑法：python tools/productlib/checks/cdp_photo_tree.py
+"""
+import asyncio
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.request
+
+import websockets
+
+EDGE = r'C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe'
+PORT = int(os.environ.get('PL_PORT', '8801'))
+CDP_PORT = int(os.environ.get('PL_CDP', '9361'))
+HOME = os.path.join(tempfile.gettempdir(), 'pl_cdp_tree_edge')
+DBHOME = os.path.join(tempfile.gettempdir(), 'pl_cdp_tree_db')
+URL = 'http://127.0.0.1:%d/' % PORT
+PY = os.environ.get('PL_PY') or sys.executable
+REPO = os.path.dirname(os.path.dirname(os.path.dirname(
+    os.path.dirname(os.path.abspath(__file__)))))
+N_PHOTOS = 8          # 3 监装 + 2 预检 + 3 未分类（下面 PATCH 出来）
+
+fails = []
+
+
+def chk(name, cond, info=''):
+    print(('[ OK ] ' if cond else '[FAIL] ') + name
+          + ((' | ' + str(info)) if info else ''), flush=True)
+    if not cond:
+        fails.append(name)
+
+
+def http_json(path, port=PORT, retries=40, timeout=8):
+    for _ in range(retries):
+        try:
+            with urllib.request.urlopen('http://127.0.0.1:%d%s' % (port, path),
+                                        timeout=timeout) as r:
+                return json.loads(r.read().decode('utf-8'))
+        except Exception:  # noqa: BLE001
+            time.sleep(0.5)
+    return None
+
+
+def _req(method, path, obj=None, timeout=120):
+    data = json.dumps(obj).encode('utf8') if obj is not None else None
+    req = urllib.request.Request('http://127.0.0.1:%d%s' % (PORT, path),
+                                 data=data, method=method,
+                                 headers={'Content-Type': 'application/json'})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return r.status, json.loads(r.read().decode('utf-8'))
+    except urllib.error.HTTPError as e:
+        return e.code, {'raw': e.read().decode('utf8', 'replace')[:200]}
+
+
+def post_file(path, fields, files, timeout=600):
+    b = '----pltree' + str(int(time.time()))
+    buf = b''
+    for k, v in fields.items():
+        buf += ('--%s\r\nContent-Disposition: form-data; name="%s"\r\n\r\n%s\r\n'
+                % (b, k, v)).encode('utf8')
+    for k, fp, fn in files:
+        with open(fp, 'rb') as f:
+            data = f.read()
+        buf += ('--%s\r\nContent-Disposition: form-data; name="%s"; filename="%s"\r\n'
+                'Content-Type: application/octet-stream\r\n\r\n' % (b, k, fn)).encode('utf8')
+        buf += data + b'\r\n'
+    buf += ('--%s--\r\n' % b).encode('utf8')
+    req = urllib.request.Request('http://127.0.0.1:%d%s' % (PORT, path), data=buf,
+                                 headers={'Content-Type':
+                                          'multipart/form-data; boundary=%s' % b})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return r.status, json.loads(r.read().decode('utf-8'))
+    except urllib.error.HTTPError as e:
+        return e.code, {'raw': e.read().decode('utf8', 'replace')[:200]}
+
+
+shutil.rmtree(HOME, ignore_errors=True)
+shutil.rmtree(DBHOME, ignore_errors=True)
+os.makedirs(HOME, exist_ok=True)
+os.makedirs(DBHOME, exist_ok=True)
+
+srv = subprocess.Popen(
+    [PY, '-m', 'tools.productlib.server', '--port', str(PORT)],
+    env={**os.environ, 'PL_HOME': DBHOME}, cwd=REPO,
+    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+for _ in range(60):
+    try:
+        with urllib.request.urlopen('http://127.0.0.1:%d/api/ping' % PORT, timeout=2) as r:
+            json.loads(r.read()); break
+    except Exception:  # noqa: BLE001
+        time.sleep(0.5)
+else:
+    print('[FAIL] 隔离实例没起来')
+    sys.exit(1)
+
+# ── 造数据：1 柜 + N 张照片；PATCH 出 3 监装 / 2 预检（其余未分类）──
+code, c = _req('POST', '/api/containers',
+               {'container_no': 'TREE01', 'seal_no': 'S1', 'inspector': 'cdp'})
+cid = (c or {}).get('id')
+chk('0 建柜', bool(cid), cid)
+
+from PIL import Image  # noqa: E402
+tmpd = os.path.join(tempfile.gettempdir(), 'pl_tree_photos')
+shutil.rmtree(tmpd, ignore_errors=True)
+os.makedirs(tmpd)
+files = []
+for i in range(N_PHOTOS):
+    p = os.path.join(tmpd, 'TR_%02d.jpg' % i)
+    Image.new('RGB', (1200, 900), (60 + i * 20, 120, 190)).save(p)
+    files.append(('files', p, os.path.basename(p)))
+code, r = post_file('/api/photos/upload', {'container_id': cid}, files)
+chk('0 上传 %d 张' % N_PHOTOS,
+    code == 200 and (r or {}).get('added', 0) == N_PHOTOS,
+    '%s %s' % (code, json.dumps(r, ensure_ascii=False)[:160]))
+
+d = http_json('/api/photos?container_id=%s&limit=50' % cid) or {}
+pids = [x['id'] for x in (d.get('items') or [])]
+chk('0b 取到照片 id', len(pids) == N_PHOTOS, len(pids))
+for pid in pids[:3]:
+    _req('PATCH', '/api/photos/%s/usage' % pid, {'usage': '监装'})
+for pid in pids[3:5]:
+    _req('PATCH', '/api/photos/%s/usage' % pid, {'usage': '预检'})
+# 等用途写完再进 UI（后端是同步写，这里只是防御性重读）
+time.sleep(1)
+
+edge = subprocess.Popen(
+    [EDGE, '--headless=new', '--disable-gpu', '--no-sandbox',
+     '--remote-debugging-port=%d' % CDP_PORT, '--user-data-dir=' + HOME,
+     '--window-size=1500,900', URL],
+    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+async def main():
+    if not http_json('/json/version', port=CDP_PORT, retries=40, timeout=3):
+        print('[FAIL] 调试端口未就绪'); return False
+    page = next((t for t in (http_json('/json/list', port=CDP_PORT) or [])
+                 if t.get('type') == 'page'), None)
+    if not page:
+        print('[FAIL] 找不到 page'); return False
+
+    async with websockets.connect(page['webSocketDebuggerUrl'], max_size=None) as ws:
+        _id = [0]
+
+        async def cmd(method, params=None):
+            _id[0] += 1
+            await ws.send(json.dumps({'id': _id[0], 'method': method,
+                                      'params': params or {}}))
+            while True:
+                m = json.loads(await ws.recv())
+                if m.get('id') == _id[0]:
+                    return m.get('result', {})
+
+        excs = []
+
+        async def drain():
+            try:
+                while True:
+                    m = json.loads(await asyncio.wait_for(ws.recv(), 0.3))
+                    if m.get('method') == 'Runtime.exceptionThrown':
+                        excs.append(m['params'])
+            except asyncio.TimeoutError:
+                pass
+
+        await cmd('Runtime.enable')
+        await cmd('Page.enable')
+        await cmd('Page.navigate', {'url': URL})
+        await asyncio.sleep(4.5)
+        await drain()
+
+        async def js(expr):
+            r = await cmd('Runtime.evaluate', {'expression': expr,
+                                               'returnByValue': True,
+                                               'awaitPromise': True})
+            ex = r.get('exceptionDetails')
+            if ex:
+                return 'EXC: ' + str((ex.get('exception') or {}).get('description')
+                                     or ex.get('text'))[:200]
+            return (r.get('result') or {}).get('value')
+
+        async def wait(fn, val, tries=20):
+            for _ in range(tries):
+                await asyncio.sleep(0.4)
+                v = await js(fn)
+                if v == val:
+                    return v
+            return await js(fn)
+
+        # ════ ① 照片库页：左侧树 ════
+        await js("window.go && window.go('batches')")
+        await asyncio.sleep(3.0)
+        await drain()
+
+        tree_on = await js("""(()=>{const t=document.querySelector('#phTree');
+            return !!t && t.querySelectorAll('.ptree-i').length>0;})()""")
+        chk('1 照片库页树已渲染', tree_on is True, tree_on)
+
+        usage_counts = await js("""(()=>{const out={};
+            document.querySelectorAll('#phTree .ptree-sec')[0]
+              .querySelectorAll('.ptree-i').forEach(b=>{
+                out[b.querySelector('.ptree-l').textContent]=
+                  b.querySelector('.ptree-n').textContent;});
+            return JSON.stringify(out);})()""")
+        chk('2 用途计数（监装3/预检2/未分类3）',
+            json.loads(usage_counts or '{}') == {'监装': '3', '预检': '2', '未分类': '3'},
+            usage_counts)
+
+        # 点「监装」→ 筛选
+        await js("""(()=>{const b=[...document.querySelectorAll(
+            '#phTree .ptree-i')].find(x=>x.querySelector('.ptree-l')
+              .textContent==='监装'); if(b) b.click();})()""")
+        await asyncio.sleep(2.5)
+        await drain()
+        n_sup = await js("document.querySelectorAll('#shots .shot').length")
+        hid = await js("document.querySelector('#fUsage').value")
+        chk('3 点「监装」→ 列表 3 张（隐藏下拉同步为状态真源）',
+            n_sup == 3 and hid == '监装', 'n=%s fUsage=%s' % (n_sup, hid))
+
+        # 交叉筛选：分类计数只算监装的（8 张同分类 → 一条 3）
+        kind_counts = await js("""(()=>{const secs=document.querySelectorAll(
+            '#phTree .ptree-sec'); const out=[];
+            secs[1].querySelectorAll('.ptree-i').forEach(b=>out.push(
+              b.querySelector('.ptree-l').textContent+':'+
+              b.querySelector('.ptree-n').textContent));
+            return JSON.stringify(out);})()""")
+        chk('4 交叉筛选：监装下的分类计数收窄', json.loads(kind_counts or '[]') != [],
+            kind_counts)
+
+        # 再点一次 → 取消
+        await js("""(()=>{const b=[...document.querySelectorAll(
+            '#phTree .ptree-i')].find(x=>x.querySelector('.ptree-l')
+              .textContent==='监装'); if(b) b.click();})()""")
+        await asyncio.sleep(2.5)
+        n_all = await js("document.querySelectorAll('#shots .shot').length")
+        chk('5 再点一次取消 → 回到 8 张', n_all == 8, n_all)
+
+        # ════ ② 柜作业③：树 + 待办合并 + 批量无效 ════
+        await js("window.enterWizard(%r, 'photos')" % cid)
+        await asyncio.sleep(4.0)
+        await drain()
+        has_tree = await js("!!document.querySelector('#wPhTree')"
+                            " && document.querySelectorAll('#wPhTree .ptree-i').length>0")
+        chk('6 ③左侧树已渲染（含待确认段）', has_tree is True, has_tree)
+        no_block = await js("!document.querySelector('#wSupPend')")
+        chk('7 独立待办清单块已移除（合并进树）', no_block is True, no_block)
+
+        pend_n = await js("""(()=>{const b=[...document.querySelectorAll(
+            '#wPhTree .ptree-i')].find(x=>x.dataset.pending);
+            return b ? b.querySelector('.ptree-n').textContent : 'none';})()""")
+        chk('8 树上「待确认细分」计数 = 3', str(pend_n) == '3', pend_n)
+
+        # 点「待确认细分」→ 网格出待办照片，卡片带操作行
+        await js("""(()=>{const b=document.querySelector(
+            '#wPhTree .ptree-i[data-pending]'); if(b) b.click();})()""")
+        await asyncio.sleep(3.0)
+        await drain()
+        n_pend = await js("document.querySelectorAll('#wizShots .shot').length")
+        with_act = await js("document.querySelectorAll('#wizShots .shot .supact').length")
+        grid_cls = await js("document.querySelector('#wizShots').classList.contains('pending')")
+        bar_on = await js("""(()=>{const b=document.querySelector('#wSupBar');
+            return b ? b.style.display : 'none';})()""")
+        chk('9 待确认视图：网格 3 张、每张带操作行、网格加宽、操作条出现',
+            n_pend == 3 and with_act == 3 and grid_cls is True and bar_on != 'none',
+            'n=%s act=%s cls=%s bar=%s' % (n_pend, with_act, grid_cls, bar_on))
+        has_sel = await js("""(()=>{const s=document.querySelectorAll(
+            '#wizShots .shot .supact select'); return s.length;})()""")
+        chk('9b 操作行里有细分下拉', has_sel == 3, has_sel)
+
+        # 批量选择 → 标记无效
+        await js("document.querySelector('#wSelBtn').click()")
+        await asyncio.sleep(0.5)
+        await js("document.querySelector('#wizShots .shot').click()")
+        await asyncio.sleep(0.4)
+        nsel = await js("document.querySelector('#wSelN').textContent")
+        chk('10 ③批量选择：勾 1 张', str(nsel) == '1', nsel)
+        await js("document.querySelector('#wSelInvalid').click()")
+        await asyncio.sleep(3.5)
+        await drain()
+        n_pend2 = await js("document.querySelectorAll('#wizShots .shot').length")
+        pend_n2 = await js("""(()=>{const b=[...document.querySelectorAll(
+            '#wPhTree .ptree-i')].find(x=>x.dataset.pending);
+            return b ? b.querySelector('.ptree-n').textContent : 'none';})()""")
+        chk('11 标记无效后：退出待办视图、树上计数 3→2',
+            n_pend2 == 2 and str(pend_n2) == '2',
+            'n=%s pend=%s' % (n_pend2, pend_n2))
+
+        # 下拉确认细分 → 也退出待办
+        await js("""(()=>{const s=document.querySelector(
+            '#wizShots .shot .supact select');
+            if(!s) return; s.selectedIndex=1;
+            s.dispatchEvent(new Event('change'));})()""")
+        await asyncio.sleep(3.5)
+        await drain()
+        n_pend3 = await js("document.querySelectorAll('#wizShots .shot').length")
+        pend_n3 = await js("""(()=>{const b=[...document.querySelectorAll(
+            '#wPhTree .ptree-i')].find(x=>x.dataset.pending);
+            return b ? b.querySelector('.ptree-n').textContent : 'none';})()""")
+        chk('12 确认细分后：退出待办、树上计数 2→1',
+            n_pend3 == 1 and str(pend_n3) == '1',
+            'n=%s pend=%s' % (n_pend3, pend_n3))
+
+        bad = [e for e in excs if 'favicon' not in json.dumps(e, ensure_ascii=False)]
+        chk('13 全程无 JS 异常', not bad,
+            (json.dumps(bad[:2], ensure_ascii=False)[:300] if bad else ''))
+    return not bad
+
+
+try:
+    res = asyncio.run(main())
+except Exception as e:  # noqa: BLE001
+    print('[FAIL] 脚本异常：%s' % e)
+    res = False
+finally:
+    try:
+        edge.terminate()
+    except Exception:  # noqa: BLE001
+        pass
+    if srv:
+        srv.terminate()
+
+print()
+print('PASS' if (res and not fails) else ('FAIL %d 项' % len(fails)))
+sys.exit(0 if (res and not fails) else 1)

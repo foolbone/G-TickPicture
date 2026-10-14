@@ -18,6 +18,8 @@ import { loadContainerOptions, openContainerModal, loadContainers } from './cont
 import { openImportChecklistModal } from './products.js';
 import { openImportPhotosModal, shotCard, bindShots,
          loadPhotoTabs, tabsInit } from './photos.js';
+import { loadPhotoTree } from './phototree.js';
+import { selReset, selSetMode, selBindBar, selSetIds } from './selbatch.js';
 import { loadBatches, loadGovernInfo } from './batches.js';
 
 const STEPS = ['container', 'checklist', 'photos', 'picks', 'report'];
@@ -572,49 +574,75 @@ async function saveChecklist(){
 
 /* ── ③ 照片浏览：按治理状态 / 分类 / 编码等筛，且能一路加载完 ──
    原来只给「最近 24 张」且**不能筛** —— 1000 多张的柜等于只看了个开头，
-   治理到哪、某张照片什么分类、某个编码有没有图，全都查不到。 */
+   治理到哪、某张照片什么分类、某个编码有没有图，全都查不到。
+
+   2026-10-14 老板需求两条，都落在这一步：
+   ① 左侧树形筛选（先用途后分类，带计数）—— 照片库同款实现（phototree.js）；
+   ② 监装细分待办**合并进树里**（「监装待确认 → 待确认细分」入口），不再
+      单独占一块、不再一行一张图；选中后本步网格直接出待办照片，卡片上
+      带细分下拉 / 采用建议 / 标为监装，网格一排多张。同一屏还给批量
+      标记无效（与照片库共用 selbatch.js）。 */
 const SH_PAGE = 60;
 let _shOffset = 0, _shTotal = 0;
 let _wTabs = tabsInit();      // ③ 五档分组选项卡的翻页/计数状态
+let _wTree = {usage:'', kind:'', pending:false};   // ③ 左侧树选中态
+const W_SEL_IDS = {btn:'#wSelBtn', bar:'#wSelBar', n:'#wSelN',
+                   invalid:'#wSelInvalid', valid:'#wSelValid', all:'#wSelAll',
+                   exit:'#wSelExit', boxSel:'#wizShots',
+                   onMode: ()=>bindShots('#wizShots')};
 function detailPhotos(){
   const kindOpts = Object.keys(KIND_LABELS)
     .map(k=>'<option value="'+esc(k)+'">'+esc(KIND_LABELS[k])+'</option>').join('');
-  /* 监装照片 · 细分确认（老板 10-11）：治理里一直没有批量确认监装细分的
-     地方 —— 每张都要点开抽屉一个个改，结果④选图里没有像样的监装照可选。
-     这里给待办清单：AI 建议摆出来，人点一下才生效（schema.py 的铁律：
-     报告只认人工确认的 supervision_tag）。 */
-  return '<div class="wdh" style="margin-top:2px">监装照片 · 细分确认' +
-      '<span class="tag warn" id="wSupPendN" style="display:none">…</span>' +
-      '<span class="faint">AI 建议不自动生效 —— 确认完才会进报告④⑦</span>' +
+  return '<div class="wdh" style="margin-top:2px">本柜照片' +
+      '<span class="faint" id="wShotsTotal"></span>' +
       '<span class="spacer"></span>' +
-      '<button class="btn ghost sm" id="wSupPendAll" disabled' +
-      ' title="把还挂着 AI 建议且没确认的监装照，批量采用建议值">全部采用建议</button>' +
+      // 待确认视图才出现的一行操作（合并进树后的落脚点，不单独占块）：
+      // 批量采用建议 + 批量选择（标记无效）。
+      '<span id="wSupBar" style="display:none;gap:6px;align-items:center">' +
+        '<button class="btn ghost sm" id="wSupPendAll" disabled' +
+          ' title="把还挂着 AI 建议且没确认的监装照，批量采用建议值">全部采用建议</button>' +
+        '<button class="btn ghost sm" id="wSelBtn"' +
+          ' title="批量选择：勾选后可批量标记无效照片">批量选择</button>' +
+      '</span>' +
     '</div>' +
-    '<div id="wSupPend"><div class="faint">读取待确认…</div></div>' +
-    '<div class="wdh" style="margin-top:12px">本柜照片<span class="faint" id="wShotsTotal"></span></div>' +
-    '<div class="wclbar">' +
-      '<select id="wShState" title="按治理状态筛">' +
-        '<option value="">全部治理状态</option><option value="pending">待治理</option>' +
-        '<option value="done">已治理</option><option value="skipped">已跳过</option>' +
-        '<option value="failed">失败</option></select>' +
-      '<select id="wShKind" title="按照片分类筛"><option value="">全部分类</option>' + kindOpts + '</select>' +
-      '<select id="wShUsage" title="按用途筛（监装照片单独进报告区块）">' +
-        '<option value="">全部用途</option><option value="预检">预检</option>' +
-        '<option value="监装">监装</option><option value="_unset">未分类</option></select>' +
-      '<input type="text" id="wShQ" placeholder="搜编码 / 文件名 / 描述" style="min-width:200px" ' +
-        'title="同时搜：文件名、大模型描述、大模型读出的编码、已关联的产品编码">' +
-      '<label class="faint"><input type="checkbox" id="wShUnlinked"> 只看未关联</label>' +
-      '<button class="btn sm" id="wShSearch">查询</button>' +
-      '<button class="btn ghost sm" id="wShReset">重置</button>' +
-    '</div>' +
-    // 五档分组选项卡（10-07 第二轮）：全部 / 已关联 / 未关联 / 待确认关联 / 新产品确认。
-    // 常驻、不藏在复选框后面 —— 这两档是**要去干活**的入口（确认关联 / 确认新产品），
-    // 藏起来等于没有。徽章数字是后端 COUNT，与下面列表条数同一份 WHERE。
-    '<div class="ptabs" id="wShTabs"></div>' +
-    '<div class="wshots"><div class="grid" id="wizShots"></div></div>' +
-    '<div class="row" style="margin-top:8px">' +
-      '<button class="btn ghost sm" id="wShMore" style="display:none">加载更多</button>' +
-      '<span class="faint" id="wShotsShown"></span>' +
+    '<div class="prow">' +
+      '<div class="ptree" id="wPhTree"></div>' +
+      '<div class="pmain">' +
+      '<div class="wclbar">' +
+        '<select id="wShState" title="按治理状态筛">' +
+          '<option value="">全部治理状态</option><option value="pending">待治理</option>' +
+          '<option value="done">已治理</option><option value="skipped">已跳过</option>' +
+          '<option value="failed">失败</option></select>' +
+        // 分类/用途改到左侧树（2026-10-14）；下拉保留为筛选状态真源，隐藏
+        '<select id="wShKind" style="display:none"><option value="">全部分类</option>' + kindOpts + '</select>' +
+        '<select id="wShUsage" style="display:none">' +
+          '<option value="">全部用途</option><option value="预检">预检</option>' +
+          '<option value="监装">监装</option><option value="_unset">未分类</option></select>' +
+        '<input type="text" id="wShQ" placeholder="搜编码 / 文件名 / 描述" style="min-width:200px" ' +
+          'title="同时搜：文件名、大模型描述、大模型读出的编码、已关联的产品编码">' +
+        '<label class="faint"><input type="checkbox" id="wShUnlinked"> 只看未关联</label>' +
+        '<button class="btn sm" id="wShSearch">查询</button>' +
+        '<button class="btn ghost sm" id="wShReset">重置</button>' +
+      '</div>' +
+      // 五档分组选项卡（10-07 第二轮）：全部 / 已关联 / 未关联 / 待确认关联 / 新产品确认。
+      // 常驻、不藏在复选框后面 —— 这两档是**要去干活**的入口（确认关联 / 确认新产品），
+      // 藏起来等于没有。徽章数字是后端 COUNT，与下面列表条数同一份 WHERE。
+      '<div class="ptabs" id="wShTabs"></div>' +
+      '<div class="wshots"><div class="grid" id="wizShots"></div></div>' +
+      '<div class="row" style="margin-top:8px">' +
+        '<button class="btn ghost sm" id="wShMore" style="display:none">加载更多</button>' +
+        '<span class="faint" id="wShotsShown"></span>' +
+      '</div>' +
+      // 批量选择操作条（与照片库同一份实现 selbatch.js）
+      '<div class="selbar" id="wSelBar" style="display:none">' +
+        '<span class="faint">已选 <b id="wSelN">0</b> 张</span>' +
+        '<button class="btn sm" id="wSelInvalid">标记无效</button>' +
+        '<button class="btn sm ghost" id="wSelValid">取消无效</button>' +
+        '<button class="btn sm ghost" id="wSelAll">全选本页</button>' +
+        '<button class="btn sm ghost" id="wSelExit">退出选择</button>' +
+        '<span class="faint">无效照片默认退出各工作队列，可随时撤销</span>' +
+      '</div>' +
+      '</div>' +
     '</div>';
 }
 async function loadWizardPhotos(cid, reset){
@@ -624,7 +652,9 @@ async function loadWizardPhotos(cid, reset){
   const base = {
     container_id: cid,
     state: val('wShState'), kind: val('wShKind'), usage: val('wShUsage'),
-    q: val('wShQ').trim()};
+    q: val('wShQ').trim(),
+    // 树里选了「待确认细分」→ 按监装待办集合筛（pending=1，与③待办同一个函数）
+    pending: _wTree.pending ? 1 : 0};
   await loadPhotoTabs({
     bar: '#wShTabs', box: '#wizShots', more: '#wShMore',
     st: _wTabs, baseQs: base, reset: reset,
@@ -637,7 +667,39 @@ async function loadWizardPhotos(cid, reset){
       if(shown) shown.textContent = (c && st.total)
         ? ('当前档「' + (st.tab || '全部') + '」已显示 ' + st.n + ' / ' + st.total + ' 张')
         : '';
+      // 待确认视图：卡片渲染完再补细分操作（下拉/采用建议/标为监装）
+      if(_wTree.pending) _decoratePendingCards();
     }  });
+}
+
+/* ── ③ 左侧树（用途 → 分类 + 监装待确认，2026-10-14）── */
+function _wTreeCtx(){
+  const val = id => { const e = $('#'+id); return e ? (e.value || '') : ''; };
+  return {
+    container_id: getCid() || '',
+    batch: '', state: val('wShState'), q: val('wShQ').trim(),
+    unlinked: ($('#wShUnlinked') && $('#wShUnlinked').checked) ? 1 : 0,
+    invalid: 'hide'};
+}
+function refreshWizardTree(){
+  return loadPhotoTree({
+    bar:'#wPhTree', ctx:_wTreeCtx, value:_wTree, showPending:true,
+    pendingN: (_supPend && _supPend.items) ? _supPend.items.length : null,
+    onChange:(v)=>{
+      _wTree.usage = v.usage; _wTree.kind = v.kind; _wTree.pending = v.pending;
+      $('#wShUsage').value = v.usage;      // 下拉 = 筛选状态真源（保持隐藏）
+      $('#wShKind').value = v.kind;
+      const grid = $('#wizShots');
+      if(grid) grid.classList.toggle('pending', !!v.pending);
+      _showSupBar(v.pending);
+      loadWizardPhotos(getCid(), true);
+      refreshWizardTree();                 // 交叉筛选：另一维计数跟着收窄
+    }});
+}
+/** 待确认视图才有的一行操作（批量采用建议 + 批量选择）。 */
+function _showSupBar(on){
+  const bar = $('#wSupBar');
+  if(bar) bar.style.display = on ? 'inline-flex' : 'none';
 }
 
 /* ── ③ 监装照片 · 细分确认 ──
@@ -647,110 +709,116 @@ async function loadWizardPhotos(cid, reset){
    确认细分 POST /api/photos/supervision-tag；采用建议 …/accept-ai。 */
 let _supPend = null;
 async function loadSupPending(cid){
-  if(!cid){ _supPend = null; renderSupPending(); return; }
+  if(!cid){ _supPend = null; _refreshSupUI(); return; }
   try{ _supPend = await api('/api/containers/' + cid + '/supervision-pending'); }
-  catch(e){ _supPend = null; renderSupPending('读取待确认失败：' + e.message); return; }
-  renderSupPending();
+  catch(e){ _supPend = null; _refreshSupUI('读取待确认失败：' + e.message); return; }
+  _refreshSupUI();
 }
 function _suptagOptions(labels, cur){
   return '<option value="">未标注</option>' +
     Object.keys(labels).map(k=>'<option value="' + k + '"' +
       (cur === k ? ' selected' : '') + '>' + esc(labels[k]) + '</option>').join('');
 }
-function renderSupPending(errText){
-  const box = $('#wSupPend'), nEl = $('#wSupPendN'), allBtn = $('#wSupPendAll');
-  if(!box) return;
-  if(errText){ box.innerHTML = '<span class="tag err">' + esc(errText) + '</span>'; return; }
+/* 待办界面刷新（2026-10-14 起没有独立区块了，合并进左侧树 + 网格卡片）：
+   ① 树上「待确认细分」的计数；
+   ② 待确认视图里给网格卡片补操作行；
+   ③ 顶部「全部采用建议」按钮状态。 */
+function _refreshSupUI(errText){
   const items = (_supPend && _supPend.items) || [];
-  const labels = (_supPend && _supPend.labels) || {};
-  if(nEl){
-    nEl.style.display = items.length ? '' : 'none';
-    nEl.textContent = items.length ? (items.length + ' 张待确认') : '';
-  }
+  _showSupBar(_wTree.pending);
+  const allBtn = $('#wSupPendAll');
   if(allBtn){
     const n = items.filter(x => x.usage === '监装' && x.ai_tag).length;
     allBtn.disabled = !n;
     allBtn.textContent = n ? ('全部采用建议（' + n + '）') : '全部采用建议';
+    // 批量采用建议：只动「监装 + 有建议」的，覆盖前确认
+    allBtn.onclick = async ()=>{
+      const ids = items.filter(x => x.usage === '监装' && x.ai_tag).map(x=>x.photo_id);
+      if(!ids.length) return;
+      if(!window.confirm('把 ' + ids.length + ' 张监装照全部采用模型建议的细分？')) return;
+      allBtn.disabled = true;
+      try{
+        await post('/api/photos/supervision-tag/accept-ai', {photo_ids: ids});
+        toast('已批量采用 ' + ids.length + ' 张建议', 'ok');
+        _supReload();
+      }catch(e){ allBtn.disabled = false; toast('批量采用失败：' + e.message, 'err'); }
+    };
   }
-  if(!items.length){
-    box.innerHTML = '<div class="faint">没有待确认的监装照 —— 都确认过了，' +
-      '或本柜还没有监装照（照片详情里把用途切成「监装照片」就会出现在这里）。</div>';
-    return;
-  }
-  box.innerHTML = items.map(p=>{
-    const conf = (p.ai_conf != null) ? Math.round(p.ai_conf * 100) : 0;
-    const usageBit = p.usage === '监装'
-      ? '<span class="tag ok">监装</span>' + (p.tag ? '<span class="tag">' + esc(labels[p.tag] || p.tag) + '</span>' : '')
-      : '<span class="tag warn">用途未分类</span>' +
-        '<button class="btn ghost sm" data-supuse="' + p.photo_id + '"' +
+  refreshWizardTree();
+  if(_wTree.pending) _decoratePendingCards();
+  if(errText) toast(errText, 'err');
+}
+
+/** 待确认视图：给网格里的待办卡片补一行操作（细分下拉 / 采用建议 / 标为监装）。
+    待办数据来自 _supPend（与后端 supervision_pending_of 同一个集合），
+    前端不重算第二份。 */
+function _decoratePendingCards(){
+  const items = (_supPend && _supPend.items) || [];
+  const labels = (_supPend && _supPend.labels) || {};
+  const grid = $('#wizShots');
+  if(!grid) return;
+  $$('#wizShots .shot').forEach(card=>{
+    if(card.querySelector('.supact')) return;          // 已补过，别重复叠加
+    const it = items.find(x=>String(x.photo_id) === card.dataset.id);
+    if(!it) return;
+    const conf = (it.ai_conf != null) ? Math.round(it.ai_conf * 100) : 0;
+    const aiBit = it.ai_tag
+      ? '<span class="tag acc" title="' + esc(it.ai_reason || '') + '">建议 ' +
+        esc(labels[it.ai_tag] || it.ai_tag) + ' · ' + conf + '%</span>'
+      : '<span class="faint">无建议</span>';
+    const useBit = it.usage === '监装' ? ''
+      : '<button class="btn ghost sm" data-supuse="' + it.photo_id + '"' +
         ' title="先标用途，才能确认细分（细分只对监装照有意义）">标为监装</button>';
-    const aiBit = p.ai_tag
-      ? '<span class="tag acc" title="' + esc(p.ai_reason || '') + '">建议 ' +
-        esc(labels[p.ai_tag] || p.ai_tag) + ' · ' + conf + '%</span>'
-      : '<span class="faint">模型没给建议（可手动选）</span>';
-    return '<div class="wsuprow" data-wsup="' + p.photo_id + '">' +
-      '<img loading="lazy" src="/thumb/' + p.photo_id + '" data-supzoom="' + p.photo_id +
-        '" data-cap="监装细分确认" data-taken="' + esc(p.taken_at || '') + '">' +
-      '<div class="wsupinfo"><div class="row" style="gap:6px;flex-wrap:wrap">' + usageBit + aiBit + '</div>' +
-        '<div class="row" style="gap:6px;margin-top:4px">' +
-          '<select data-suptag="' + p.photo_id + '">' + _suptagOptions(labels, p.tag) + '</select>' +
-          '<button class="btn sm" data-supacc="' + p.photo_id + '"' +
-            ((p.usage === '监装' && p.ai_tag) ? '' : ' disabled') +
-            ' title="采用模型建议的那一格">采用建议</button>' +
-        '</div></div></div>';
-  }).join('');
-  // 标用途：PATCH usage=监装，成功后该行原地刷新状态（不整列表重拉）
-  box.querySelectorAll('[data-supuse]').forEach(b=>b.onclick = async ()=>{
+    const row = document.createElement('div');
+    row.className = 'supact';
+    row.innerHTML =
+      '<div class="row" style="gap:4px;flex-wrap:wrap">' + aiBit + useBit + '</div>' +
+      '<div class="row" style="gap:4px;margin-top:2px">' +
+        '<select data-suptag="' + it.photo_id + '" style="flex:1;min-width:0">' +
+          _suptagOptions(labels, it.tag) + '</select>' +
+        '<button class="btn sm" data-supacc="' + it.photo_id + '"' +
+          ((it.usage === '监装' && it.ai_tag) ? '' : ' disabled') +
+          ' title="采用模型建议的那一格">采用</button>' +
+      '</div>';
+    card.appendChild(row);
+  });
+  _bindSupAct(grid);
+}
+function _bindSupAct(root){
+  root.querySelectorAll('[data-supuse]').forEach(b=>b.onclick = async ()=>{
     b.disabled = true;
     try{
       await patch('/api/photos/' + b.dataset.supuse + '/usage', {usage:'监装'});
-      const it = items.find(x=>String(x.photo_id) === b.dataset.supuse);
-      if(it) it.usage = '监装';
-      renderSupPending();
       toast('已标为监装照 —— 现在可以确认细分了', 'ok');
+      _supReload();          // 重拉待办 + 待办视图的网格重筛
     }catch(e){ b.disabled = false; toast('标用途失败：' + e.message, 'err'); }
   });
-  // 下拉改细分：即选即存（后端只认 7 个枚举值，并置 sup_tag_confirmed=1）
-  box.querySelectorAll('[data-suptag]').forEach(sel=>sel.onchange = async ()=>{
-    const pid = sel.dataset.suptag;
+  root.querySelectorAll('[data-suptag]').forEach(sel=>sel.onchange = async ()=>{
     try{
-      await post('/api/photos/supervision-tag', {photo_ids:[pid], tag: sel.value});
-      _supPend.items = items.filter(x=>String(x.photo_id) !== pid);
-      _supPend.total = _supPend.items.length;
-      renderSupPending();
+      await post('/api/photos/supervision-tag',
+        {photo_ids:[sel.dataset.suptag], tag: sel.value});
       toast('细分已确认', 'ok');
+      _supReload();
     }catch(e){ toast('确认失败：' + e.message, 'err'); }
   });
-  // 采用建议 = 等价于人工选了那个值（后端 accept-ai 校验枚举 + 置确认位）
-  box.querySelectorAll('[data-supacc]').forEach(b=>b.onclick = async ()=>{
-    const pid = b.dataset.supacc;
-    const it = items.find(x=>String(x.photo_id) === pid);
-    if(!it || !it.ai_tag) return;
+  root.querySelectorAll('[data-supacc]').forEach(b=>b.onclick = async ()=>{
+    const it = ((_supPend && _supPend.items) || [])
+      .find(x=>String(x.photo_id) === b.dataset.supacc);
+    const lab = (it && it.ai_tag && _supPend.labels) ? _supPend.labels[it.ai_tag] : '';
     b.disabled = true;
     try{
-      await post('/api/photos/supervision-tag/accept-ai', {photo_ids:[pid]});
-      _supPend.items = items.filter(x=>String(x.photo_id) !== pid);
-      _supPend.total = _supPend.items.length;
-      renderSupPending();
-      toast('已采用建议：' + (labels[it.ai_tag] || it.ai_tag), 'ok');
+      await post('/api/photos/supervision-tag/accept-ai',
+        {photo_ids:[b.dataset.supacc]});
+      toast('已采用建议：' + (lab || (it && it.ai_tag) || ''), 'ok');
+      _supReload();
     }catch(e){ b.disabled = false; toast('采用失败：' + e.message, 'err'); }
   });
-  // 看大图（复用查看器；角标在缩略图上，无 click 冲突）
-  box.querySelectorAll('[data-supzoom]').forEach(el=>el.onclick = ()=>{
-    openViewer('/img/' + el.dataset.supzoom, el.dataset.cap, el.dataset.taken);
-  });
-  // 批量采用建议：只动「监装 + 有建议」的，覆盖前确认
-  if(allBtn) allBtn.onclick = async ()=>{
-    const ids = items.filter(x => x.usage === '监装' && x.ai_tag).map(x=>x.photo_id);
-    if(!ids.length) return;
-    if(!window.confirm('把 ' + ids.length + ' 张监装照全部采用模型建议的细分？')) return;
-    allBtn.disabled = true;
-    try{
-      await post('/api/photos/supervision-tag/accept-ai', {photo_ids: ids});
-      toast('已批量采用 ' + ids.length + ' 张建议', 'ok');
-      loadSupPending(getCid());
-    }catch(e){ allBtn.disabled = false; toast('批量采用失败：' + e.message, 'err'); }
-  };
+}
+/** 待办动作后统一刷新：先重拉待办数据（计数/卡片装饰），再重筛网格 ——
+    只刷数据不重筛的话，确认过的那张还挂在待办视图里（2026-10-14 修）。 */
+async function _supReload(){
+  await loadSupPending(getCid());
+  if(_wTree.pending) loadWizardPhotos(getCid(), true);
 }
 
 /* ── ④ 选图（原⑤的取材，独立成步）── */
@@ -1200,25 +1268,42 @@ function bindStep(key){
     const b = $('#wImpPh'); if(b) b.onclick = ()=>openImportPhotosModal(cid);
     const tb = $('#wToBatches'); if(tb) tb.onclick = e=>{ e.preventDefault(); go('batches'); };
     loadBatches(); loadGovernInfo();          // 治理面板在这一步里，随用随刷
+    // 左侧树（用途/分类/监装待确认）+ 批量选择操作条（与照片库同款实现）
+    selReset();                               // 别把照片库那边的勾选带进来
+    selSetIds(W_SEL_IDS);
+    _wTree = {usage:'', kind:'', pending:false};
     loadWizardPhotos(cid, true);
-    loadSupPending(cid);                      // 监装细分确认待办（每进一次刷一次）
+    loadSupPending(cid);                      // 监装细分确认待办（喂树上的计数）
+    refreshWizardTree();
     // 筛选控件：改动即刷新（只改显示、不写库）
-    ['wShState','wShKind','wShUsage'].forEach(id=>{
-      const e = $('#'+id); if(e) e.onchange = ()=>loadWizardPhotos(cid, true);
+    ['wShState'].forEach(id=>{
+      const e = $('#'+id); if(e) e.onchange = ()=>{ loadWizardPhotos(cid, true); refreshWizardTree(); };
     });
     const ql = $('#wShQ');
-    if(ql) ql.addEventListener('keydown', e=>{ if(e.key === 'Enter') loadWizardPhotos(cid, true); });
+    if(ql) ql.addEventListener('keydown', e=>{ if(e.key === 'Enter'){ loadWizardPhotos(cid, true); refreshWizardTree(); } });
     const ul = $('#wShUnlinked');
-    if(ul) ul.onchange = ()=>loadWizardPhotos(cid, true);
-    const sb = $('#wShSearch'); if(sb) sb.onclick = ()=>loadWizardPhotos(cid, true);
+    if(ul) ul.onchange = ()=>{ loadWizardPhotos(cid, true); refreshWizardTree(); };
+    const sb = $('#wShSearch'); if(sb) sb.onclick = ()=>{ loadWizardPhotos(cid, true); refreshWizardTree(); };
     const rs = $('#wShReset');
     if(rs) rs.onclick = ()=>{
       ['wShState','wShKind','wShUsage'].forEach(id=>{ const e = $('#'+id); if(e) e.value = ''; });
       if(ql) ql.value = '';
       if(ul) ul.checked = false;
       _wTabs = tabsInit();          // 重置也把分组档拨回「全部」
+      _wTree = {usage:'', kind:'', pending:false};   // 树的选中一起清
+      $('#wizShots').classList.remove('pending');
+      _showSupBar(false);
       loadWizardPhotos(cid, true);
+      refreshWizardTree();
     };
+    // 批量选择（标记无效）：成功后的刷新走 photos:changed 监听（下面那个），
+    // 这里只负责把操作条接到③的 id 上。
+    $('#wSelBtn').onclick = ()=>selSetMode(true, W_SEL_IDS, ()=>{
+      window.dispatchEvent(new Event('photos:changed'));
+    });
+    selBindBar(W_SEL_IDS, ()=>{
+      window.dispatchEvent(new Event('photos:changed'));
+    });
     const mb = $('#wShMore');
     // 「加载更多」：翻的是**当前分组档**，不是当前筛选 —— 必须带 reset=false，
     // 否则会把已取到的追加内容清掉（铁律：追加与重建是两条路，别混）。
@@ -1324,6 +1409,26 @@ onTab('containers', ()=>{
 });
 // 资产页的导入/生成动作完成后广播刷新（避免与 wizard 互相 import 成环）
 window.addEventListener('wizard:refresh', ()=>loadProgress(true));
+/* ②' 抽屉里关联/解除 → photos:changed（2026-10-14 老板：刷新要保持当前位置）：
+   向导③的照片网格与五档徽章也要跟着更新 —— 否则关联完待确认档徽章还是旧数字。
+   与 photos.js 的 listener 各管各的视图（那边刷照片库页，这边刷③），
+   同样两条：不弹回顶部（scrollY 先记后还）、不缩回第一页（补回翻过的页数）。
+   ⚠️ 只在作业视图里跑：照片库页面的抽屉操作不该触发③重拉（省一轮全柜请求）。 */
+window.addEventListener('photos:changed', async ()=>{
+  if(!inWizView() || !getCid() || !$('#wizShots') || !$('#wShTabs')) return;
+  const y = window.scrollY;
+  const keepOff = _wTabs.off;
+  await loadWizardPhotos(getCid(), true);
+  let guard = 0;
+  while(_wTabs.off < keepOff && _wTabs.n < _wTabs.total && guard++ < 50){
+    const n0 = _wTabs.n;
+    await loadWizardPhotos(getCid(), false);
+    if(_wTabs.n === n0) break;          // 服务端没有更多了，停（防死循环）
+  }
+  window.scrollTo(0, y);
+  // 待办计数/卡片装饰、树计数一起跟新（标记无效会让待办集合变小）
+  loadSupPending(getCid());
+});
 // 进入柜作业（柜列表每行 / 建柜后的快速进入条 / 照片库「去③」都走这条）。
 // ⚠️ step 允许为空：**没给就落到第一个未完成的步骤** —— 老板点进来要的是
 //    「下一步该干什么」，不是每次都从头看一遍①。

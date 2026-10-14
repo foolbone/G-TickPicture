@@ -64,7 +64,16 @@ function _dwImgProgressive(p){
   pre.src = view;
 }
 
+/* 抽屉重绘时保持滚动位置：关联/解除后 openDrawer 会整体重换 #dwBody，
+   .db（overflow:auto）的 scrollTop 随之归零 —— 用户正看着「文件信息」呢，
+   一下被弹回图顶（2026-10-14 老板反馈：刷新要保持当前位置）。
+   只在「同一抽屉重开」时记录；新开一张照片仍然从顶部开始看。 */
+let _dwKeepScroll = -1;
 async function openDrawer(pid){
+  const db = $('#drawer .db');
+  // 抽屉开着 = 重绘刷新（记下位置）；没开 = 新开一张（从头看）。
+  // ⚠️ 必须无条件赋值：留着上次的旧值，会在下一次新开时误恢复到那个位置。
+  _dwKeepScroll = (db && $('#drawer').classList.contains('on')) ? db.scrollTop : -1;
   let p = _drawerCache.get(pid);
   if(!p){
     try{ p = await api('/api/photos/'+pid); }
@@ -415,6 +424,9 @@ async function openDrawer(pid){
     try{
       const r = await post('/api/links',{photo_ids:codes, code:code, by:'web', evidence:'同组连拍批量关联'});
       toast('已关联 '+r.linked+' 张照片到 '+code,'ok');
+      // 批量动了好几张（可能含当前这张）的关联关系 —— 整包详情缓存作废，
+      // 否则 openDrawer 复用旧数据，「已关联产品」不更新（2026-10-14 修）。
+      _drawerCache.clear();
       openDrawer(pid); loadStats();
       // ② 关联后自动刷新背后的列表（2026-10-13 老板反馈：确认后结果不刷新）
       window.dispatchEvent(new Event('photos:changed'));
@@ -439,7 +451,9 @@ async function openDrawer(pid){
     }catch(e){ toast('填充失败：'+e.message,'err'); }
   };
   $$('#dwBody .un').forEach(u=>u.onclick=async()=>{
-    try{ await del('/api/links',{code:u.dataset.un, photo_id:pid}); toast('已解除','ok'); openDrawer(pid); loadStats();
+    try{ await del('/api/links',{code:u.dataset.un, photo_id:pid}); toast('已解除','ok');
+      _drawerCache.delete(pid);          // 关联关系变了，缓存详情作废，重开必须重取
+      openDrawer(pid); loadStats();
       window.dispatchEvent(new Event('photos:changed'));
       window.dispatchEvent(new Event('wizard:refresh'));
     }
@@ -452,9 +466,11 @@ async function openDrawer(pid){
   if(codeInput) codeInput.onkeydown = e=>{ if(e.key==='Enter') doDrawerLink(pid); };
   const stdBtn = $('#dwStd');
   if(stdBtn) stdBtn.onclick = ()=>openStdEditor(pid, kind, links.length?links[0].code_norm:'');
-  if(stdAllowed && firstProd) loadDwStdList(firstProd, pid);
+  // 标准图列表：等它落定再还原滚动 —— 早一步还原会被当时的内容高度钳住
+  // （列表是异步来的，之后内容长高，scrollTop 不会自己长回去）。
+  if(stdAllowed && firstProd) await loadDwStdList(firstProd, pid);
 
-  if(!$('#dwCands')) return;   // 已关联照片：建议关联区块整体不渲染，也别去请求候选
+  if($('#dwCands')){    // 已关联照片：建议关联区块整体不渲染，也别去请求候选
   try{
     const cs = await api('/api/photos/'+pid+'/candidates');
     const box = $('#dwCands');
@@ -470,13 +486,19 @@ async function openDrawer(pid){
     }).join('') + '<div class="faint" style="margin-top:6px">点编码即关联；模糊候选请先核对再点。</div>';
     $$('#dwCands .chip').forEach(ch=>ch.onclick=()=>doDrawerLink(pid, ch.dataset.c));
   }catch(e){ $('#dwCands').innerHTML='<div class="faint">候选读取失败</div>'; }
+  }
+  // 滚动还原放在**最后**：标准图列表 / 候选都是异步插入的，早还原会被当时的
+  // 内容高度钳住（内容后来长高，scrollTop 不会自己长回去）。
+  if(_dwKeepScroll >= 0 && db){ db.scrollTop = _dwKeepScroll; _dwKeepScroll = -1; }
 }
 async function doDrawerLink(pid, code){
   code = (code||'').trim() || $('#dwCode').value.trim();
   if(!code) return;
   try{
     await post('/api/links',{photo_id:pid, code:code, by:'web'});
-    toast('已关联 '+code,'ok'); $('#dwCode').value=''; openDrawer(pid); loadStats();
+    toast('已关联 '+code,'ok'); $('#dwCode').value='';
+    _drawerCache.delete(pid);          // 关联关系变了，缓存详情作废，重开必须重取
+    openDrawer(pid); loadStats();
     // ② 关联后自动刷新背后的列表（五档徽章与列表同源，数字自动一致）
     window.dispatchEvent(new Event('photos:changed'));
     window.dispatchEvent(new Event('wizard:refresh'));

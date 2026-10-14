@@ -169,7 +169,8 @@ def api_photos(state: str = '', kind: str = '', unlinked: int = 0,
                linked: int = 0,
                batch: str = '', q: str = '', usage: str = '',
                container_id: str = '', limit: int = 60, offset: int = 0,
-               flag: str = '', mark: int = 0, invalid: str = 'hide'):
+               flag: str = '', mark: int = 0, invalid: str = 'hide',
+               pending: int = 0):
     """[linked] 1 = 只要已关联的（10-07 老板：照片要能按「已关联/未关联」分组看）。
 
     ⚠️ 与 `unlinked` 是**两把独立的筛子**，不是同一个开关的两态 —— 前端分组视图
@@ -187,6 +188,10 @@ def api_photos(state: str = '', kind: str = '', unlinked: int = 0,
             linked/unlinked 参数（保留参数是为了不破坏老调用方）。
     [mark]  1 = 每张带上 in_cand / in_newprod 角标（列表页要画「待确认」
             「新产品」小标签时用；默认关，因为要多算一次映射）。
+    [pending] 1 = 只要「监装细分待确认」集合（2026-10-14：③的待办从独立
+            列表合并进左侧树形筛选，走的就是这个参数）。与③的待办清单
+            **同一个函数**（supervision_pending_of），按 container_id
+            收窄；没给柜号就没有范围，返回空（不撒谎成全库的数）。
     """
     c = con()
     try:
@@ -199,7 +204,15 @@ def api_photos(state: str = '', kind: str = '', unlinked: int = 0,
             linked = 1
         elif flag == 'unlinked':
             unlinked = 1
-        if flag == 'cand':
+        if pending:
+            if not container_id:
+                return {'total': 0, 'items': [], 'pending': 1}
+            # 🔴 supervision_pending_of 返回 {items, total, labels}，取 .items
+            extra_ids = [r['photo_id'] for r in
+                         store.supervision_pending_of(c, container_id)['items']]
+            if not extra_ids:
+                return {'total': 0, 'items': [], 'pending': 1}
+        elif flag == 'cand':
             extra_ids = sorted(store.cand_photo_ids(c))
             if not extra_ids:
                 return {'total': 0, 'items': [], 'flag': flag}
@@ -211,7 +224,7 @@ def api_photos(state: str = '', kind: str = '', unlinked: int = 0,
             state=state, kind=kind, batch=batch, usage=usage,
             unlinked=unlinked, linked=linked, q=q, container_id=container_id,
             invalid=invalid)
-        if flag in ('cand', 'newprod'):
+        if extra_ids:
             # id 集合可能上千，IN 参数分批（SQLite 变量上限 999）——
             # 用 OR 串起来而不是分批查询，避免「总数与列表条数不一致」。
             parts = []
@@ -226,7 +239,7 @@ def api_photos(state: str = '', kind: str = '', unlinked: int = 0,
         total = c.execute(
             'SELECT COUNT(*) FROM (%s)' % sql.replace('SELECT p.*,', 'SELECT p.id,', 1),
             list(args)).fetchone()[0]
-        sql += ' ORDER BY p.taken_at LIMIT ? OFFSET ?'
+        sql += ' ORDER BY p.taken_at, p.id LIMIT ? OFFSET ?'
         args2 = list(args) + [limit, offset]
         rows = c.execute(sql, args2).fetchall()
         items = [_photo_out(c, r) for r in rows]
@@ -274,6 +287,25 @@ def api_photo_linkstate(container_id: str = '', batch: str = ''):
     try:
         return store.photo_flag_counts(c, container_id=container_id,
                                        batch_id=batch)
+    finally:
+        c.close()
+
+
+@router.get('/api/photos/facets')
+def api_photo_facets(state: str = '', kind: str = '', batch: str = '',
+                     q: str = '', usage: str = '', container_id: str = '',
+                     unlinked: int = 0, invalid: str = 'hide'):
+    """用途 / 分类分布计数（左侧树形筛选，2026-10-14 老板需求）。
+
+    与 /api/photos 列表共用 photo_where_sql —— 树上的数字和点进去的条数
+    同源，不会漂。交叉筛选：传 kind 时用途计数反映该分类，反之亦然。
+    """
+    c = con()
+    try:
+        return store.photo_facet_counts(c, state=state, kind=kind, batch=batch,
+                                        q=q, usage=usage,
+                                        container_id=container_id,
+                                        unlinked=unlinked, invalid=invalid)
     finally:
         c.close()
 
