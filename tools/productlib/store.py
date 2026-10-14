@@ -2151,6 +2151,34 @@ def set_batch_usage(con, batch_id, usage, by='user'):
     return cur.rowcount
 
 
+def set_photo_kinds(con, photo_ids, kind, by='user'):
+    """人工改照片分类（photo_kind）—— 2026-10-15 老板需求。
+
+    模型识别不是百分百准（清单/产品/场景/包装/标识卡会判错），必须给人工
+    一个兜底入口。语义三条：
+      1. 分类只认 schema.PHOTO_KINDS 的枚举值，传空/未识别值落到 unknown；
+      2. 人工选定后把 kind_conf 置 NULL —— 那是**模型的置信度**，人拍的板
+         不再挂模型的分数（UI 上也不用再显示「模型判定 xx%」）；
+      3. 原始文件与 vision_* 原始输出一律不动（识别结果留痕，可复现）。
+    """
+    kind = (kind or '').strip()
+    if kind and kind not in schema.PHOTO_KINDS:
+        raise ValueError('分类只能是：%s' % ' / '.join(schema.PHOTO_KINDS))
+    kind = kind or 'unknown'
+    ids = [str(i) for i in (photo_ids or []) if i]
+    if not ids:
+        return 0
+    n = 0
+    for i in range(0, len(ids), 400):
+        chunk = ids[i:i + 400]
+        cur = con.execute(
+            'UPDATE photos SET photo_kind=?, kind_conf=NULL WHERE id IN (%s)'
+            % ','.join('?' * len(chunk)), [kind] + chunk)
+        n += cur.rowcount
+    con.commit()
+    return n
+
+
 def set_photos_invalid(con, photo_ids, invalid, by='user'):
     """批量标记/撤销「无效照片」（2026-10-12 老板需求）。
 

@@ -531,7 +531,9 @@ td.code{font-family:ui-monospace,Consolas,monospace;font-size:12px}
 .mask-bar .btn{background:rgba(255,255,255,.12);color:#fff;border:1px solid rgba(255,255,255,.2)}
 .mask-bar .btn:hover{background:rgba(255,255,255,.22)}
 .mask-bar .faint{color:#ccc;font-size:11px;margin-left:4px}
-#maskImg{transition:transform .12s ease;cursor:grab;user-select:none}
+/* 2026-10-15：放大后可拖动查看细节。touch-action:none 关掉浏览器默认手势
+   （否则触屏上拖动会被当成页面滚动，拖不动图） */
+#maskImg{transition:transform .12s ease;cursor:grab;user-select:none;touch-action:none}
 #maskImg.dragging{cursor:grabbing;transition:none}
 
 /* ── 标准产品库右栏：独立滚动，内容不再被 max-height 裁掉 ── */

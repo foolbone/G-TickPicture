@@ -13,6 +13,7 @@ const _set = new Set();
 
 export function selOn(){ return _on; }
 export function selIds(){ return [..._set]; }
+export function selSize(){ return _set.size; }
 export function selHas(id){ return _set.has(id); }
 export function selToggle(id){
   if(_set.has(id)) _set.delete(id); else _set.add(id);

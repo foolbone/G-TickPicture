@@ -6,7 +6,7 @@ import { openDrawer, setDrawerList } from './drawer.js';
 import { loadStats } from './home.js';
 import { loadPhotoTree } from './phototree.js';
 import { selOn, selHas, selToggle, selSetMode, selBindBar,
-         selSetIds, selReset } from './selbatch.js';
+         selSetIds, selReset, selIds, selSize, selClear } from './selbatch.js';
 // 不导入 batches.js —— 批次刷新由 batches.js 自行注册 onTab('batches') 完成
 
 /* ── 照片 ── */
@@ -70,6 +70,10 @@ const SEL_IDS = {btn:'#selBtn', bar:'#selBar', n:'#selN', invalid:'#selInvalid',
                  valid:'#selValid', all:'#selAll', exit:'#selExit', tip:'#selTip',
                  boxSel:'#shots', onMode: ()=>bindShots('#shots')};
 selSetIds(SEL_IDS);
+// 批量改判的分类选项：与抽屉下拉同一份 KIND_LABELS（core.js 一处定义）
+$('#selKind').innerHTML = '<option value="">改判分类…</option>' +
+  Object.keys(KIND_LABELS).map(k=>'<option value="'+esc(k)+'">'+
+    esc(KIND_LABELS[k])+'</option>').join('');
 function selEnter(){ selSetMode(true, SEL_IDS, _afterInvalid); }
 // ⚠️ 进本页选择模式时先把「当前生效的操作条」切回照片库这份 ——
 // selbatch 的勾选状态是跨页单例，不切的话在③勾完回照片页会去更新③的计数器。
@@ -86,6 +90,20 @@ function _afterInvalid(){
   //    待办/进度摘要；不可见时切回柜页的 loadProgress(false) 自愈。
   window.dispatchEvent(new Event('photos:changed'));
 }
+// 批量改判分类（2026-10-15）：勾一批 → 选分类 → 应用。与「标记无效」共用
+// 同一个勾选集合（selbatch）；改完只刷新列表，不退出选择模式。
+$('#selKindDo').onclick = async ()=>{
+  const k = $('#selKind').value;
+  if(!k) return toast('先选要改成哪个分类', 'err');
+  if(!selSize()) return toast('先勾选照片', 'err');
+  try{
+    const r = await post('/api/photos/kind', {photo_ids: selIds(), kind: k});
+    toast('已把 ' + r.updated + ' 张改判为「' + kindName(k) + '」', 'ok');
+    $('#selKind').value = '';
+    selClear(); selUpdBar(SEL_IDS);
+    _afterInvalid();          // 列表/徽章/树计数统一刷新
+  }catch(e){ toast('改判失败：' + e.message, 'err'); }
+};
 
 /* ── 「待确认 / 新产品」角标：渲染后异步补 ──────────────────────
    🔴 为什么单独一次请求而不是 /api/photos?mark=1：
@@ -137,24 +155,54 @@ export async function applyFlagBadges(sel){
 $('#mask .close').onclick = ()=>{ $('#mask').classList.remove('on'); resetViewer(); };
 $('#mask').onclick = e=>{ if(e.target.id==='mask'){ $('#mask').classList.remove('on'); resetViewer(); } };
 
-/* ── 照片查看器：旋转 / 缩放 ── */
-let _vAngle = 0, _vScale = 1;
+/* ── 照片查看器：旋转 / 缩放 / 平移 ──
+   平移（2026-10-15 老板需求）：放大后要能拖着看各个位置的细节 ——
+   只看缩放不给平移，等于放大只能看见中间一块。
+   🔴 transform 顺序必须是 translate → rotate → scale：translate 写在最前面
+   位移量才是**屏幕像素**（拖拽几像素就走几像素）；写在 scale 之后会被
+   缩放倍数放大，拖一下就飞出屏幕。 */
+let _vAngle = 0, _vScale = 1, _vTx = 0, _vTy = 0;
 const _V_SCALES = [0.5, 0.75, 1, 1.25, 1.5, 2, 3, 4];
 function _applyViewer(){
   const img = $('#maskImg');
-  if(img) img.style.transform = 'rotate('+_vAngle+'deg) scale('+_vScale+')';
+  if(img) img.style.transform =
+    'translate('+_vTx+'px,'+_vTy+'px) rotate('+_vAngle+'deg) scale('+_vScale+')';
   const info = $('#maskInfo');
-  if(info) info.textContent = _vAngle+'° · '+Math.round(_vScale*100)+'%';
+  if(info) info.textContent = _vAngle+'° · '+Math.round(_vScale*100)+'%'
+    + (_vScale>1 ? ' · 拖动查看细节' : '');
 }
-function resetViewer(){ _vAngle=0; _vScale=1; _applyViewer(); }
+function resetViewer(){ _vAngle=0; _vScale=1; _vTx=0; _vTy=0; _applyViewer(); }
+/* 位移钳制：不让图被拖出屏幕（留一点边，免得拖到看不见图）。
+   旋转 90/270° 时宽高互换 —— 按角度取有效宽高。 */
+function _vClamp(){
+  const img = $('#maskImg');
+  if(!img) return;
+  // ⚠️ offsetWidth 在图片尚未完成布局时会是 0 —— 那时钳制会把两个方向都
+  //    钳成 0，表现为「放大了却拖不动」（2026-10-15 CDP 实测抓到）。
+  //    回退：用当前渲染矩形反推未缩放尺寸（rect 含 transform，除以 scale）。
+  const r = img.getBoundingClientRect();
+  const w = img.offsetWidth || (r.width ? r.width / _vScale : 0);
+  const h = img.offsetHeight || (r.height ? r.height / _vScale : 0);
+  const swap = (_vAngle % 180) !== 0;
+  const ew = (swap ? h : w) * _vScale, eh = (swap ? w : h) * _vScale;
+  // 兜底：尺寸算不出来时（图还没完成布局）按窗口比例给个宽裕的量 ——
+  //    宁可多拖一点（拖偏了点「重置」就行），也不能出现「放大了却拖不动」。
+  const mx = Math.max(Math.round(window.innerWidth * 0.4),
+                      Math.round((ew - window.innerWidth) / 2 + 60));
+  const my = Math.max(Math.round(window.innerHeight * 0.4),
+                      Math.round((eh - window.innerHeight) / 2 + 60));
+  if(_vTx > mx) _vTx = mx; if(_vTx < -mx) _vTx = -mx;
+  if(_vTy > my) _vTy = my; if(_vTy < -my) _vTy = -my;
+}
 function _vStepScale(dir){
   let i = _V_SCALES.indexOf(_vScale);
   if(i<0) i = _V_SCALES.indexOf(1);
   i = Math.max(0, Math.min(_V_SCALES.length-1, i+dir));
-  _vScale = _V_SCALES[i]; _applyViewer();
+  _vScale = _V_SCALES[i];
+  _vClamp(); _applyViewer();
 }
-$('#maskRotL').onclick  = ()=>{ _vAngle=(_vAngle-90+360)%360; _applyViewer(); };
-$('#maskRotR').onclick  = ()=>{ _vAngle=(_vAngle+90)%360; _applyViewer(); };
+$('#maskRotL').onclick  = ()=>{ _vAngle=(_vAngle-90+360)%360; _vClamp(); _applyViewer(); };
+$('#maskRotR').onclick  = ()=>{ _vAngle=(_vAngle+90)%360; _vClamp(); _applyViewer(); };
 $('#maskZoomIn').onclick= ()=>_vStepScale(1);
 $('#maskZoomOut').onclick=()=>_vStepScale(-1);
 $('#maskReset').onclick = resetViewer;
@@ -163,6 +211,48 @@ $('#maskImg').addEventListener('wheel', e=>{
   e.preventDefault();
   _vStepScale(e.deltaY<0 ? 1 : -1);
 }, {passive:false});
+
+/* 拖动平移：只处理鼠标左键/触摸单指；松手后光标恢复 grab。
+   用 pointer 事件 —— 一套代码覆盖鼠标 + 触屏，且支持指针捕获（拖出图外
+   也不断）。touch-action:none 在 CSS 里关掉浏览器的默认手势。 */
+(()=>{
+  const img = $('#maskImg');
+  if(!img) return;
+  let dragging = false, sx = 0, sy = 0, ox = 0, oy = 0;
+  img.addEventListener('pointerdown', e=>{
+    if(!$('#mask').classList.contains('on')) return;
+    if(e.pointerType === 'mouse' && e.button !== 0) return;
+    dragging = true; sx = e.clientX; sy = e.clientY; ox = _vTx; oy = _vTy;
+    img.classList.add('dragging');
+    try{ img.setPointerCapture(e.pointerId); }catch(_){}
+    e.preventDefault();
+  });
+  img.addEventListener('pointermove', e=>{
+    if(!dragging) return;
+    _vTx = ox + (e.clientX - sx);
+    _vTy = oy + (e.clientY - sy);
+    _vClamp(); _applyViewer();
+  });
+  const end = e=>{
+    if(!dragging) return;
+    dragging = false;
+    img.classList.remove('dragging');
+    try{ img.releasePointerCapture(e.pointerId); }catch(_){}
+  };
+  img.addEventListener('pointerup', end);
+  img.addEventListener('pointercancel', end);
+  // 方向键微调（看细节时比拖更稳）
+  document.addEventListener('keydown', e=>{
+    if(!$('#mask').classList.contains('on')) return;
+    const step = e.shiftKey ? 120 : 40;
+    if(e.key === 'ArrowLeft'){ _vTx += step; }
+    else if(e.key === 'ArrowRight'){ _vTx -= step; }
+    else if(e.key === 'ArrowUp'){ _vTy += step; }
+    else if(e.key === 'ArrowDown'){ _vTy -= step; }
+    else return;
+    e.preventDefault(); _vClamp(); _applyViewer();
+  });
+})();
 
 let fOffset = 0;
 let _curView = 'full';   // compact / full / group

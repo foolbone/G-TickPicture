@@ -144,6 +144,16 @@ async function openDrawer(pid){
                  : (kind==='scene' ? '场景照（车辆/车牌等 · 无标签）' : kind);
 
   let right = '';
+  // ⓪ 照片分类（清单/产品/场景…）：模型识别不一定准，人工可改（2026-10-15 老板需求）。
+  //   放在最上面 —— 它是这张照片「是什么」的第一属性，用途/关联都跟着它走。
+  const kindOpts = Object.keys(KIND_LABELS).map(k=>
+    '<option value="'+esc(k)+'"'+(kind===k?' selected':'')+'>'+esc(KIND_LABELS[k])+'</option>').join('');
+  const confTxt = conf ? ('模型判定 '+kindName(kind)+' '+Math.round(conf*100)+'%（可改）')
+                       : '人工已确认（或模型未判定）';
+  right += '<div class="kv"><span class="k">分类</span>'+
+           '<select id="dwKind" style="padding:2px 6px;font-size:13px"'+
+           ' title="模型识别不一定准 —— 这里可以改判">'+kindOpts+'</select>'+
+           ' <span class="faint" id="dwKindMsg">'+esc(confTxt)+'</span></div>';
   // ① 用途分类：高频操作放最上面（2026-10-13）
   const usage = p.photo_usage || '';
   right += '<div class="kv"><span class="k">用途</span>'+
@@ -344,6 +354,21 @@ async function openDrawer(pid){
   // 大图「先模糊后清晰」：缩略图（~20KB，几乎必定已缓存）先顶上，
   // 预览图到位再换。慢盘/大图上这一下是「立刻有画面」和「白等几秒」的区别。
   _dwImgProgressive(p);
+
+  // 照片分类：切换即保存（2026-10-15：模型判错时人工改判）
+  const kindSel = $('#dwKind');
+  if(kindSel) kindSel.onchange = async ()=>{
+    const msg = $('#dwKindMsg');
+    try{
+      await post('/api/photos/kind', {photo_ids:[pid], kind: kindSel.value});
+      p.photo_kind = kindSel.value || 'unknown';
+      p.kind_conf = null;               // 人工拍板，不再挂模型的置信度
+      _drawerCache.set(pid, p);
+      if(msg){ msg.textContent = '已保存'; setTimeout(()=>{ if(msg) msg.textContent=''; }, 1500); }
+      // 列表/树的分类计数与角标跟着变（分类是筛选维度之一）
+      window.dispatchEvent(new Event('photos:changed'));
+    }catch(e){ if(msg) msg.textContent = '保存失败：'+e.message; }
+  };
 
   // 用途分类：切换即保存
   const usageSel = $('#dwUsage');

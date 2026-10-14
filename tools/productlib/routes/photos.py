@@ -434,6 +434,30 @@ def api_regroup(batch_id: str = '', dry_run: bool = False, gap_sec: int = 0,
         c.close()
 
 
+@router.post('/api/photos/kind')
+@retry_write
+def api_set_photo_kind(payload: dict):
+    """人工改照片分类（2026-10-15 老板需求：模型识别不一定准，要能手改）。
+
+    body: {photo_ids: [...], kind: 'label'|'packing_list'|'product'|
+           'packaging'|'scene'|'unknown'}
+
+    单张也走这里（photo_ids=[id]）—— 抽屉里的分类下拉与照片库的批量
+    下拉共用同一个入口，改一处生效。
+    人工选完之后 kind_conf 清空（那是模型的置信度，人拍的板不挂模型分数）。
+    """
+    ids = payload.get('photo_ids') or []
+    if not ids:
+        raise HTTPException(400, 'photo_ids 不能为空')
+    kind = (payload.get('kind') or '').strip()
+    try:
+        n = store.set_photo_kinds(con(), ids, kind,
+                                  by=payload.get('by') or 'web')
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    return {'ok': True, 'updated': n, 'kind': kind or 'unknown'}
+
+
 @router.post('/api/photos/invalid')
 @retry_write
 def api_set_photos_invalid(payload: dict):
