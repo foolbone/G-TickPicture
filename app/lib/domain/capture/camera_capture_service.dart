@@ -71,6 +71,24 @@ class CameraCaptureService implements CaptureService {
   final AsyncLimiter _thumbLimiter =
       AsyncLimiter(DeviceTier.current.thumbConcurrency);
 
+  /// 在途派生任务（缩略图 / 相册镜像 / 指纹）。
+  ///
+  /// 派生是 fire-and-forget（**必须**是：绝不拖住下一张快门），但**必须
+  /// 登记**：系统相机直拍路径（v0.22.2）用的是一次性服务 —— ingest 完
+  /// 立刻 `dispose`，派生被中途丢掉，症状就是「最新照片缩略图显示不出来」
+  /// （2026-10-14 真机）。[dispose] 会 await 这里全部收尾，与
+  /// `[_sink.drain]` 同一套语义：**释放前把在途的活干完**。
+  final Set<Future<void>> _derived = <Future<void>>{};
+
+  /// 跑一个派生任务并登记（失败只记日志：各自由 backfill* 补救）。
+  void _derive(Future<void> Function() task) {
+    final f = task();
+    _derived.add(f);
+    unawaited(f
+        .catchError((Object e) => Log.w('Capture', 'derived task failed: $e'))
+        .whenComplete(() => _derived.remove(f)));
+  }
+
   CameraController? _controller;
   CameraDescription? _description;
   List<CameraDescription> _cameras = const [];
@@ -613,16 +631,16 @@ class CameraCaptureService implements CaptureService {
     Log.d('Capture', 'shot ok in ${sw.elapsedMilliseconds}ms → ${w.filePath}');
 
     // 缩略图 + 尺寸：**不 await**（异步补，失败不影响入库）
-    unawaited(_enrich(projectId, photoId, w.filePath));
+    _derive(() => _enrich(projectId, photoId, w.filePath));
 
     // 相册镜像：同样不 await。哪怕复制慢半拍，也绝不拖住下一张快门
     //    —— 它排 缩略图 后面，失败静默（GalleryService 纪律 2）。
-    unawaited(_toGallery(projectId, w.filePath, takenAt));
+    _derive(() => _toGallery(projectId, w.filePath, takenAt));
 
     // 内容指纹（查重用，2026-10-04）：同样不 await。
     //    刚拍完的文件在页缓存里，读 64KB 是微秒级；等它算完只会
     //    让快门下一张迟到。失败留 NULL —— backfillHashes 会补。
-    unawaited(_hashOne(photoId, w.filePath));
+    _derive(() => _hashOne(photoId, w.filePath));
 
     if (!done.isCompleted) done.complete(photoId);
   }
@@ -1410,10 +1428,11 @@ class CameraCaptureService implements CaptureService {
     _lastShotController.add(photoId);
 
     // ⑥ 派生三连：缩略图 / 相册镜像 / 指纹 —— 与 _persist 完全同款，
-    // 全部不 await（失败各自由 backfill* 补救，绝不拖住下一张快门）。
-    unawaited(_enrich(projectId, photoId, dst));
-    unawaited(_toGallery(projectId, dst, takenAt));
-    unawaited(_hashOne(photoId, dst));
+    // 全部不 await（失败各自由 backfill* 补救，绝不拖住下一张快门），
+    // 但登记进 [_derived]：dispose 会等它们收尾（直拍一次性服务）。
+    _derive(() => _enrich(projectId, photoId, dst));
+    _derive(() => _toGallery(projectId, dst, takenAt));
+    _derive(() => _hashOne(photoId, dst));
 
     sw.stop();
     Log.i('Capture', 'system shot ingested in ${sw.elapsedMilliseconds}ms → $dst');
@@ -1438,6 +1457,12 @@ class CameraCaptureService implements CaptureService {
     // 队列排空再放相机：正在写的文件用的是项目目录，与相机无关，
     // 但入库完会把张数/事件发出去 —— 排在 dispose 之后发就等于丢事件。
     await _sink.drain();
+    // 在途派生（缩略图 / 镜像 / 指纹）也要收尾：系统相机直拍是一次性
+    // 服务，ingest 完就 dispose —— 不等就是「最新照片缩略图出不来」
+    // （2026-10-14 真机）。派生自己带失败兜底，这里只等完成。
+    if (_derived.isNotEmpty) {
+      await Future.wait(_derived.toList());
+    }
     await _unlockFocusAfterBurst();
     await _controller?.dispose();
     _controller = null;

@@ -6,6 +6,7 @@ import 'package:intl/intl.dart';
 import '../../app/providers.dart';
 import '../../app/router.dart';
 import '../../app/theme.dart';
+import '../../core/app_info.dart';
 import '../../domain/model/enums.dart';
 import '../../domain/model/project_summary.dart';
 import '../widgets/stage_progress.dart';
@@ -173,7 +174,23 @@ class _ProjectListPageState extends ConsumerState<ProjectListPage> {
                 onPressed: _clearSelection,
               )
             : null,
-        title: Text(selecting ? '已选 ${_selected.length} 个' : '预检拍照'),
+        // 主页显示 APP 名称（2026-10-14 v0.23.0 老板诉求）：主标题是
+        // App 名，下面挂一行小字说明这一页是干什么的 —— 两个信息都在，
+        // 且不与项目工作台顶栏（那里显示项目名）打架。
+        title: selecting
+            ? Text('已选 ${_selected.length} 个')
+            : const Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Text(kAppName),
+                  Text(
+                    '仓库预检监装取证',
+                    style: TextStyle(
+                        fontSize: 11.5, fontWeight: FontWeight.w400),
+                  ),
+                ],
+              ),
         actions: [
           if (selecting)
             TextButton.icon(

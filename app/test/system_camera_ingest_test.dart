@@ -297,4 +297,26 @@ void main() {
     expect(counts, contains(1));
     expect(lastShots, contains(id));
   });
+
+  test('ingest 完立刻 dispose：缩略图派生已落库（直拍一次性服务的收摊语义）', () async {
+    // 2026-10-14 真机「最新照片缩略图显示不出来」：系统相机直拍用的是
+    // 一次性服务 —— ingest 返回就 dispose。派生（缩略图/镜像/指纹）是
+    // fire-and-forget，但 dispose 必须等它们收尾，否则派生被丢掉。
+    await svc.startSession(projectId);
+    final shot = await makeShot('dispose.jpg', exifWhen: '2026:10:14 09:28:00');
+    final id = await svc.captureFromFile(projectId, shot.path);
+
+    // 关键：**不 settle**，直接收摊 —— 派生必须由 dispose 自己等
+    await svc.dispose();
+    svc = CameraCaptureService(
+      capture,
+      gallery: gallery,
+      prefs: null,
+    ); // tearDown 还会 dispose 一次，给个新实例
+
+    final photo = await capture.getPhoto(id);
+    expect(photo!.thumbPath, isNotNull,
+        reason: 'dispose 不等在途派生 → 缩略图永久缺失（列表停在占位图）');
+    expect(photo.thumbPath, isNotEmpty);
+  });
 }

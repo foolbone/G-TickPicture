@@ -132,20 +132,24 @@ void main() {
     await tester.pumpWidget(buildApp());
     await tester.pumpAndSettle();
 
-    expect(find.text('预检拍照'), findsOneWidget);
+    // 常态顶栏 = App 名 + 职能副标题（2026-10-14 v0.23.0 老板诉求
+    // 「主页显示 APP 名称」；原「预检拍照」降为副标题）。
+    expect(find.text('集刻-采集'), findsOneWidget);
+    expect(find.text('仓库预检监装取证'), findsOneWidget);
 
     await tester.longPress(find.text('预检-20260901'));
     await tester.pumpAndSettle();
 
     expect(find.text('已选 1 个'), findsOneWidget);
-    expect(find.text('预检拍照'), findsNothing);
+    expect(find.text('集刻-采集'), findsNothing,
+        reason: '多选态顶栏必须是「已选 N 个」，不让人以为还能点标题');
 
     // 再点一次同一行取消选择 → 退出多选模式
     await tester.tap(find.text('预检-20260901'));
     await tester.pumpAndSettle();
 
     expect(find.text('已选 1 个'), findsNothing);
-    expect(find.text('预检拍照'), findsOneWidget);
+    expect(find.text('集刻-采集'), findsOneWidget);
   });
 
   testWidgets('排序切到「照片最多」后按照片数降序', (tester) async {

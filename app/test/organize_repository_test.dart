@@ -8,8 +8,10 @@ import 'package:g_tick_picture/data/repo/item_repository.dart';
 import 'package:g_tick_picture/data/repo/organize_repository.dart';
 import 'package:g_tick_picture/data/repo/project_repository.dart';
 import 'package:g_tick_picture/domain/assign/assign_service.dart';
+import 'package:g_tick_picture/domain/model/assigned_group.dart';
 import 'package:g_tick_picture/domain/model/checklist_row.dart';
 import 'package:g_tick_picture/domain/model/enums.dart';
+import 'package:g_tick_picture/domain/model/open_group.dart';
 
 /// [OrganizeRepository] 的契约测试 —— 整理页数据引擎（M3 / §5.4）。
 ///
@@ -110,6 +112,19 @@ void main() {
           ..where((p) => p.groupId.equals(groupId)))
         .get();
     return rows.length;
+  }
+
+  /// 轮询等条件成立（drift 的写→推流是异步的，测试不能靠固定 sleep）。
+  Future<bool> waitUntil(
+    bool Function() cond, {
+    Duration timeout = const Duration(seconds: 3),
+  }) async {
+    final deadline = DateTime.now().add(timeout);
+    while (DateTime.now().isBefore(deadline)) {
+      if (cond()) return true;
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+    }
+    return cond();
   }
 
   /// 模拟 AssignService 确认归属后的终态（组 + 组内照片都写 itemId）。
@@ -938,6 +953,67 @@ void main() {
       expect(gs.single.photoCount, 2);
       // 监装墙空了（两栖照片不再两边都看不见）
       expect(await organize.watchSupervisionPhotos(projectId).first, isEmpty);
+    });
+  });
+
+  // ═════════════════════════════════════════════════════════
+  // 缩略图刷新（2026-10-14 真机「最新照片缩略图显示不出来」）
+  //
+  // 缩略图是**入库之后**异步落库的（不阻塞快门），而组查询只监听
+  // photo_groups —— 照片行的 thumbPath 变化不推新值，列表就永远停在
+  // 占位图。触发流（缺缩略图张数，distinct）就是为这个补的。
+  // ═════════════════════════════════════════════════════════
+
+  group('缩略图落库后列表自己刷新', () {
+    test('watchOpenGroups：thumbPath 从 NULL 落库后推出新值（不用重新进页）', () async {
+      await cameraSession(2, gapSec: 5);
+      await organize.regroupPending(projectId);
+      final ids = (await photos()).map((p) => p.id).toList();
+
+      // 模拟「刚入库、缩略图还没生成」
+      await (db.update(db.photos)..where((p) => p.id.isIn(ids)))
+          .write(const PhotosCompanion(thumbPath: Value(null)));
+
+      final seen = <List<OpenGroup>>[];
+      final sub = organize.watchOpenGroups(projectId).listen(seen.add);
+      addTearDown(sub.cancel);
+      await waitUntil(() => seen.isNotEmpty);
+      expect(seen.last.single.photos.every((p) => p.thumbPath == null), isTrue,
+          reason: '前置：首值确实还没有缩略图');
+
+      // 派生异步落库（真实路径：PhotoFileSink 写完 → patchMediaInfo）
+      await (db.update(db.photos)..where((p) => p.id.isIn(ids)))
+          .write(const PhotosCompanion(thumbPath: Value('/data/thumbs/x.jpg')));
+
+      final refreshed = await waitUntil(() =>
+          seen.isNotEmpty &&
+          seen.last.single.photos.every((p) => p.thumbPath == '/data/thumbs/x.jpg'));
+      expect(refreshed, isTrue,
+          reason: '缩略图落库后组流必须自己推新值 —— 否则用户看到的是永久占位图');
+    });
+
+    test('watchAssignedGroups：同样跟随缩略图落库刷新', () async {
+      await cameraSession(2, gapSec: 5);
+      await organize.regroupPending(projectId);
+      final g = (await groups()).single;
+      final ids = (await photos()).map((p) => p.id).toList();
+      // 模拟已确认归属（写 itemId —— 测试里直接写库模拟终态）
+      await (db.update(db.photoGroups)..where((t) => t.id.equals(g.id)))
+          .write(const PhotoGroupsCompanion(itemId: Value('item-x')));
+      await (db.update(db.photos)..where((p) => p.id.isIn(ids)))
+          .write(const PhotosCompanion(thumbPath: Value(null)));
+
+      final seen = <List<AssignedGroup>>[];
+      final sub = organize.watchAssignedGroups(projectId).listen(seen.add);
+      addTearDown(sub.cancel);
+      await waitUntil(() => seen.isNotEmpty);
+
+      await (db.update(db.photos)..where((p) => p.id.isIn(ids)))
+          .write(const PhotosCompanion(thumbPath: Value('/data/thumbs/y.jpg')));
+      final refreshed = await waitUntil(() =>
+          seen.isNotEmpty &&
+          seen.last.single.photos.every((p) => p.thumbPath == '/data/thumbs/y.jpg'));
+      expect(refreshed, isTrue);
     });
   });
 }

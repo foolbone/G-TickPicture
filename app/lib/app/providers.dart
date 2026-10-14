@@ -5,6 +5,7 @@ import 'package:drift/drift.dart' show Variable;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import '../core/app_info.dart';
 import '../core/logger.dart';
 import '../data/db/database.dart';
 import '../data/db/integrity_checks.dart';
@@ -115,6 +116,14 @@ final cameraPreferencesProvider = Provider<CameraPreferences>(
 /// 系统相机拍照通道（2026-10-14 v0.22.0）。纯无状态薄封装，单例即可。
 final systemCameraServiceProvider = Provider<SystemCameraService>(
   (ref) => const SystemCameraService(),
+);
+
+/// App 版本号（「关于」面板用，2026-10-14 v0.23.0）。
+///
+/// 读 pubspec（见 [AppInfo.version]），读不到回落「版本未知」——
+/// 展示信息缺失不该让面板报错。autoDispose：面板关掉就不用留着。
+final appVersionProvider = FutureProvider.autoDispose<String>(
+  (ref) => AppInfo.version(),
 );
 
 /// 相机采集服务。

@@ -16,6 +16,7 @@ import '../../domain/model/delivery_readiness.dart';
 import '../../domain/model/project_summary.dart';
 import '../organize/organize_page.dart';
 import '../widgets/stage_progress.dart';
+import 'about_sheet.dart';
 
 /// P2 · 项目工作台。
 ///
@@ -229,6 +230,8 @@ class _ProjectConsolePageState extends ConsumerState<ProjectConsolePage> {
                     _openGalleryMirror(context, widget.projectId);
                   } else if (v == 'merge') {
                     _mergeIntoOtherProject(summary);
+                  } else if (v == 'about') {
+                    openAboutSheet(context);
                   }
                 },
                 itemBuilder: (_) => [
@@ -265,6 +268,19 @@ class _ProjectConsolePageState extends ConsumerState<ProjectConsolePage> {
                         Icon(Icons.photo_album_outlined, size: 18),
                         SizedBox(width: 8),
                         Text('拍照同步到手机相册'),
+                      ],
+                    ),
+                  ),
+                  // 「关于」（2026-10-14 v0.23.0）：APP 介绍 + 版本号。
+                  // 放菜单最末位 —— 低频中的低频，但它必须在（现场反馈
+                  // 「这是第几版、怎么升级」时，唯一该去的地方）。
+                  const PopupMenuItem(
+                    value: 'about',
+                    child: Row(
+                      children: [
+                        Icon(Icons.info_outline, size: 18),
+                        SizedBox(width: 8),
+                        Text('关于集刻-采集'),
                       ],
                     ),
                   ),

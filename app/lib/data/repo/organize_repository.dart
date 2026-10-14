@@ -1,6 +1,7 @@
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:async/async.dart';
 import 'package:drift/drift.dart';
 import 'package:path/path.dart' as p;
 import 'package:uuid/uuid.dart';
@@ -512,86 +513,102 @@ class OrganizeRepository {
               t.category.equals(PhotoCategory.precheck.code)))
         .watch();
 
-    return groupsQuery.asyncMap((groups) async {
-      if (groups.isEmpty) return const <OpenGroup>[];
+    // 照片行的缩略图是**入库之后**才异步落库的（不阻塞快门，见
+    // CameraCaptureService 的派生三连），而组查询只监听 photo_groups
+    // —— 照片列变化不会推新值，列表就永远停在占位图（2026-10-14 真机
+    // 「最新照片缩略图显示不出来」）。触发流见 [_thumbsKick]。
+    return StreamGroup.merge([groupsQuery, _thumbsKick(projectId)])
+        .asyncMap((_) => _assembleOpenGroups(projectId));
+  }
 
-      // 一把查出照片，避免 N+1（几百组 × 2 张的量级毫无压力）
-      final ids = groups.map((g) => g.id).toList();
-      final photos = await (_db.select(_db.photos)
-            ..where((t) => t.groupId.isIn(ids))
-            ..orderBy([(t) => OrderingTerm.asc(t.takenAt)]))
+  /// 组 → 缩略图投影 → 建议货品信息 → 排序，一次组装。
+  ///
+  /// 抽成独立方法是因为它现在有两个触发源（组变化 / 缩略图缺口变化）。
+  Future<List<OpenGroup>> _assembleOpenGroups(String projectId) async {
+    final groups = await (_db.select(_db.photoGroups)
+          ..where((t) =>
+              t.projectId.equals(projectId) &
+              t.itemId.isNull() &
+              t.category.equals(PhotoCategory.precheck.code)))
+        .get();
+    if (groups.isEmpty) return const <OpenGroup>[];
+
+    // 一把查出照片，避免 N+1（几百组 × 2 张的量级毫无压力）
+    final ids = groups.map((g) => g.id).toList();
+    final photos = await (_db.select(_db.photos)
+          ..where((t) => t.groupId.isIn(ids))
+          ..orderBy([(t) => OrderingTerm.asc(t.takenAt)]))
+        .get();
+
+    final photosByGroup = <String, List<GroupPhotoThumb>>{};
+    // 原始行另存一份：OCR 状态计数要用（缩略图投影不带状态字段）。
+    final rawByGroup = <String, List<Photo>>{};
+    for (final p in photos) {
+      final gid = p.groupId;
+      if (gid == null) continue;
+      photosByGroup
+          .putIfAbsent(gid, () => [])
+          .add(GroupPhotoThumb(
+            id: p.id,
+            takenAtMs: p.takenAt,
+            thumbPath: p.thumbPath,
+            // P4 诉求 2：全屏查看用。列表**不得**拿它去解码（见模型注释）。
+            originalPath: p.filePath,
+          ));
+      rawByGroup.putIfAbsent(gid, () => []).add(p);
+    }
+
+    // ── 建议货品的清单信息（编码/品名）一把查，同样避免 N+1 ──
+    final suggestedIds = groups
+        .map((g) => g.suggestedItemId)
+        .whereType<String>()
+        .toSet();
+    final itemInfo = <String, ({String code, String? name})>{};
+    if (suggestedIds.isNotEmpty) {
+      final items = await (_db.select(_db.items)
+            ..where((t) => t.id.isIn(suggestedIds)))
           .get();
-
-      final photosByGroup = <String, List<GroupPhotoThumb>>{};
-      // 原始行另存一份：OCR 状态计数要用（缩略图投影不带状态字段）。
-      final rawByGroup = <String, List<Photo>>{};
-      for (final p in photos) {
-        final gid = p.groupId;
-        if (gid == null) continue;
-        photosByGroup
-            .putIfAbsent(gid, () => [])
-            .add(GroupPhotoThumb(
-              id: p.id,
-              takenAtMs: p.takenAt,
-              thumbPath: p.thumbPath,
-              // P4 诉求 2：全屏查看用。列表**不得**拿它去解码（见模型注释）。
-              originalPath: p.filePath,
-            ));
-        rawByGroup.putIfAbsent(gid, () => []).add(p);
+      for (final it in items) {
+        itemInfo[it.id] = (code: it.code, name: it.name);
       }
+    }
 
-      // ── 建议货品的清单信息（编码/品名）一把查，同样避免 N+1 ──
-      final suggestedIds = groups
-          .map((g) => g.suggestedItemId)
-          .whereType<String>()
-          .toSet();
-      final itemInfo = <String, ({String code, String? name})>{};
-      if (suggestedIds.isNotEmpty) {
-        final items = await (_db.select(_db.items)
-              ..where((t) => t.id.isIn(suggestedIds)))
-            .get();
-        for (final it in items) {
-          itemInfo[it.id] = (code: it.code, name: it.name);
+    final result = groups.map((g) {
+      final suggested = g.suggestedItemId;
+      final info = suggested == null ? null : itemInfo[suggested];
+      final groupPhotos = photosByGroup[g.id] ?? const <GroupPhotoThumb>[];
+      // 组内 OCR 状态计数（P4 · 真机反馈）：失败必须可见，
+      // 否则"识别崩了"会被「未识别到清晰编码」这句话说成"没有编码"。
+      var pendingCount = 0;
+      var failedCount = 0;
+      for (final p in rawByGroup[g.id] ?? const <Photo>[]) {
+        switch (p.ocrState) {
+          case 'pending':
+          case 'running':
+            pendingCount++;
+          case 'failed':
+            failedCount++;
         }
       }
-
-      final result = groups.map((g) {
-        final suggested = g.suggestedItemId;
-        final info = suggested == null ? null : itemInfo[suggested];
-        final groupPhotos = photosByGroup[g.id] ?? const <GroupPhotoThumb>[];
-        // 组内 OCR 状态计数（P4 · 真机反馈）：失败必须可见，
-        // 否则"识别崩了"会被「未识别到清晰编码」这句话说成"没有编码"。
-        var pendingCount = 0;
-        var failedCount = 0;
-        for (final p in rawByGroup[g.id] ?? const <Photo>[]) {
-          switch (p.ocrState) {
-            case 'pending':
-            case 'running':
-              pendingCount++;
-            case 'failed':
-              failedCount++;
-          }
-        }
-        return OpenGroup(
-          groupId: g.id,
-          seq: g.seq,
-          takenAtMs: photosByGroup[g.id]?.first.takenAtMs ?? 0,
-          photos: groupPhotos,
-          suggestedItemId: suggested,
-          suggestedCode: info?.code,
-          suggestedName: info?.name,
-          suggestionConf: g.suggestionConf,
-          suggestState: GroupSuggestState.fromCode(g.suggestState),
-          evidence: _evidenceOf(g.suggestionJson),
-          ocrPendingCount: pendingCount,
-          ocrFailedCount: failedCount,
-          category: PhotoCategory.fromCode(g.category),
-          carton: g.carton,
-        );
-      }).toList()
-        ..sort((a, b) => a.takenAtMs.compareTo(b.takenAtMs));
-      return result;
-    });
+      return OpenGroup(
+        groupId: g.id,
+        seq: g.seq,
+        takenAtMs: photosByGroup[g.id]?.first.takenAtMs ?? 0,
+        photos: groupPhotos,
+        suggestedItemId: suggested,
+        suggestedCode: info?.code,
+        suggestedName: info?.name,
+        suggestionConf: g.suggestionConf,
+        suggestState: GroupSuggestState.fromCode(g.suggestState),
+        evidence: _evidenceOf(g.suggestionJson),
+        ocrPendingCount: pendingCount,
+        ocrFailedCount: failedCount,
+        category: PhotoCategory.fromCode(g.category),
+        carton: g.carton,
+      );
+    }).toList()
+      ..sort((a, b) => a.takenAtMs.compareTo(b.takenAtMs));
+    return result;
   }
 
   /// 从 `suggestionJson` 里只取 UI 要的 evidence。
@@ -638,27 +655,58 @@ class OrganizeRepository {
               t.category.equals(PhotoCategory.precheck.code)))
         .watch();
 
-    return groupsQuery.asyncMap((groups) async {
-      if (groups.isEmpty) return const <AssignedGroup>[];
+    return StreamGroup.merge([groupsQuery, _thumbsKick(projectId)])
+        .asyncMap((_) => _assembleAssignedGroups(projectId));
+  }
 
-      final ids = groups.map((g) => g.id).toList();
-      final photos = await (_db.select(_db.photos)
-            ..where((t) => t.groupId.isIn(ids))
-            ..orderBy([(t) => OrderingTerm.asc(t.takenAt)]))
-          .get();
+  /// 「本项目缺缩略图的照片数」触发流（distinct 后只在数字变化时发）。
+  ///
+  /// 缩略图是入库之后异步落库的（不阻塞快门），而组查询只监听
+  /// photo_groups —— 照片列变化不推新值，列表就停在占位图
+  /// （2026-10-14 真机「最新照片缩略图显示不出来」）。
+  ///
+  /// 为什么用「缺缩略图的张数」而不是「照片行的任何变化」：
+  /// OCR / 指纹回填也在写照片行，用行变化当触发源，一次导入几百张
+  /// 会把整份列表重组装几百次（每组还要查建议信息）。缺缩略图张数
+  /// 只在缩略图真正落库（或又失败）时变化 —— 精准、无风暴。
+  Stream<int> _thumbsKick(String projectId) =>
+      (_db.selectOnly(_db.photos)
+            ..addColumns([_db.photos.thumbPath])
+            ..where(_db.photos.projectId.equals(projectId)))
+          .watch()
+          .map((rows) =>
+              rows.where((r) => r.read(_db.photos.thumbPath) == null).length)
+          .distinct();
 
-      final photosByGroup = <String, List<GroupPhotoThumb>>{};
-      for (final p in photos) {
-        final gid = p.groupId;
-        if (gid == null) continue;
-        photosByGroup
-            .putIfAbsent(gid, () => [])
-            .add(GroupPhotoThumb(
-              id: p.id,
-              takenAtMs: p.takenAt,
-              thumbPath: p.thumbPath,
-              // 全屏查看用；列表同样只准读缩略图。
-              originalPath: p.filePath,
+  Future<List<AssignedGroup>> _assembleAssignedGroups(String projectId) async {
+    final groups = await (_db.select(_db.photoGroups)
+          ..where((t) =>
+              t.projectId.equals(projectId) &
+              t.itemId.isNotNull() &
+              // 「已指派」是预检这一段的事 —— 监装照片不与清单对应，
+              // 也就不存在"指派给哪件货"。
+              t.category.equals(PhotoCategory.precheck.code)))
+        .get();
+    if (groups.isEmpty) return const <AssignedGroup>[];
+
+    final ids = groups.map((g) => g.id).toList();
+    final photos = await (_db.select(_db.photos)
+          ..where((t) => t.groupId.isIn(ids))
+          ..orderBy([(t) => OrderingTerm.asc(t.takenAt)]))
+        .get();
+
+    final photosByGroup = <String, List<GroupPhotoThumb>>{};
+    for (final p in photos) {
+      final gid = p.groupId;
+      if (gid == null) continue;
+      photosByGroup
+          .putIfAbsent(gid, () => [])
+          .add(GroupPhotoThumb(
+            id: p.id,
+            takenAtMs: p.takenAt,
+            thumbPath: p.thumbPath,
+            // 全屏查看用；列表同样只准读缩略图。
+            originalPath: p.filePath,
             ));
       }
 
@@ -701,7 +749,6 @@ class OrganizeRepository {
         // 因为"刚指派完发现错了要改"是本流存在的第一理由。
         ..sort((a, b) => b.confirmedAtMs.compareTo(a.confirmedAtMs));
       return result;
-    });
   }
 
   // ─────────────────────────────────────────────────────────
