@@ -596,13 +596,13 @@ function detailPhotos(){
   return '<div class="wdh" style="margin-top:2px">本柜照片' +
       '<span class="faint" id="wShotsTotal"></span>' +
       '<span class="spacer"></span>' +
-      // 待确认视图才出现的一行操作（合并进树后的落脚点，不单独占块）：
-      // 批量采用建议 + 批量选择（标记无效）。
+      // 待确认视图才出现的一行操作：批量采用建议（细分待办专用）。
+      // 🔴 「批量选择」原先也在这条里（只在待确认视图显示）—— 四档化后
+      //    老板在正常视图根本找不到批量入口（2026-10-15 反馈），挪进
+      //    常驻工具条，任何档位都能进批量勾选。
       '<span id="wSupBar" style="display:none;gap:6px;align-items:center">' +
         '<button class="btn ghost sm" id="wSupPendAll" disabled' +
           ' title="把还挂着 AI 建议且没确认的监装照，批量采用建议值">全部采用建议</button>' +
-        '<button class="btn ghost sm" id="wSelBtn"' +
-          ' title="批量选择：勾选后可批量标记无效照片">批量选择</button>' +
       '</span>' +
     '</div>' +
     '<div class="prow">' +
@@ -639,6 +639,10 @@ function detailPhotos(){
           ' title="识别未关联的清单/包装照，确认后批量标为无效">清单/包装清理</button>' +
         '<button class="btn ghost sm" id="wDupBtn"' +
           ' title="自动找出拍重了的相似照片，确认后只留一张">重复图片</button>' +
+        // 批量选择：任何档位都能进（勾选后操作条批量标无效，2026-10-15
+        // 从只在待确认视图显示的 wSupBar 挪进来 —— 老板找不到入口）
+        '<button class="btn sm" id="wSelBtn"' +
+          ' title="批量选择：勾选后可批量标记无效照片">批量选择</button>' +
       '</div>' +
       // 五档分组选项卡（10-07 第二轮）：全部 / 已关联 / 未关联 / 待确认关联 / 新产品确认。
       // 常驻、不藏在复选框后面 —— 这两档是**要去干活**的入口（确认关联 / 确认新产品），

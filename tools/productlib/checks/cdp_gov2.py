@@ -228,6 +228,18 @@ async def main():
             '#wShTabs [data-ptab]')].find(b=>b.dataset.ptab==='invalid');
             return b? b.querySelector('.n').textContent : 'NO-TAB';})()""")
         chk('2 无效档徽章初始为 0', str(inv_n) == '0', inv_n)
+        # 🔴 老板反馈「③看不到批量选择」—— 按钮原先藏在只在待确认视图
+        #    显示的 wSupBar 里。挪进常驻工具条后：正常视图必须可见可用
+        vis = await js("""(()=>{const b=document.querySelector('#wSelBtn');
+            return b? (b.offsetParent !== null) : 'NO-BTN';})()""")
+        chk('2b 正常视图「批量选择」按钮可见', vis is True, vis)
+        await js("document.querySelector('#wSelBtn').click()")
+        await asyncio.sleep(0.8)
+        bar_on = await js(
+            "document.querySelector('#wSelBar').style.display !== 'none'")
+        chk('2c 点后批量操作条出现', bar_on is True, bar_on)
+        await js("document.querySelector('#wSelExit').click()")
+        await asyncio.sleep(0.5)
 
         # ════ ② 抽屉全景图 ════
         await js("document.querySelector('#wizShots .shot[data-id=\\'%s\\']').click()"
