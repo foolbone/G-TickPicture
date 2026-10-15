@@ -25,8 +25,8 @@ import websockets
 EDGE = r'C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe'
 PORT = int(os.environ.get('PL_PORT', '8814'))
 CDP_PORT = int(os.environ.get('PL_CDP', '9374'))
-HOME = os.path.join(tempfile.gettempdir(), 'pl_cdp_gv_edge')
-DBHOME = os.path.join(tempfile.gettempdir(), 'pl_cdp_gv_db')
+HOME = tempfile.mkdtemp(prefix='pl_gv_edge_')
+DBHOME = tempfile.mkdtemp(prefix='pl_gv_db_')
 URL = 'http://127.0.0.1:%d/' % PORT
 PY = os.environ.get('PL_PY') or sys.executable
 REPO = os.path.dirname(os.path.dirname(os.path.dirname(
@@ -389,6 +389,86 @@ async def main():
         await drain()
         cards = await js("document.querySelectorAll('#wizShots .shot').length")
         chk('15 无效图片档列出 2 张', cards == 2, cards)
+
+        # ════ 5d ③ 关联待办下拉 + 全选筛选结果 + 抽屉标无效（老板 10-15 追加）══
+        # ⚠️ 先切回「全部」档 —— 15 的无效档是当前筛选的一部分，后续全选/
+        #    抽屉操作都得在无档位筛选的状态下做，口径才对得上。
+        await js("""(()=>{const b=[...document.querySelectorAll(
+            '#wShTabs [data-ptab]')].find(x=>x.dataset.ptab==='');
+            if(b) b.click();})()""")
+        await asyncio.sleep(2.5)
+        await drain()
+        # 待办下拉：选「待确认关联」后网格与 linkstate 同口径收窄
+        await js("""(()=>{const s=document.querySelector('#wShCand');
+            s.value='cand'; s.dispatchEvent(new Event('change'));})()""")
+        wgrid = 'NO'
+        for _ in range(16):
+            await asyncio.sleep(0.5)
+            await drain()
+            wgrid = await js("document.querySelectorAll('#wizShots .shot').length")
+            ls_w = http_json('/api/photos/linkstate?container_id=%s&todo=cand' % cid) or {}
+            if wgrid == min(ls_w.get('all', -1), 60):
+                break
+        chk('15b ③待办下拉收窄（网格=待办集合）',
+            wgrid == min(ls_w.get('all', -1), 60),
+            'grid=%s linkstate.all=%s' % (wgrid, ls_w.get('all')))
+        # 全选筛选结果在③（todo=cand 下 0 张 → 选 0；复位后再选全部）
+        await js("document.querySelector('#wSelBtn').click()")
+        await asyncio.sleep(0.6)
+        await js("document.querySelector('#wSelAllFiltered').click()")
+        await asyncio.sleep(2.5)
+        await drain()
+        sel_n = await js("document.querySelector('#wSelN').textContent")
+        chk('15c ③全选筛选结果（待办口径）', str(sel_n) == str(ls_w.get('all', -1)),
+            'selN=%s all=%s' % (sel_n, ls_w.get('all')))
+        await js("""(()=>{const s=document.querySelector('#wShCand');
+            s.value=''; s.dispatchEvent(new Event('change'));})()""")
+        await asyncio.sleep(2.5)
+        await drain()
+        await js("document.querySelector('#wSelAllFiltered').click()")
+        await asyncio.sleep(3.0)
+        await drain()
+        sel_n2 = await js("document.querySelector('#wSelN').textContent")
+        t_d = await js("(document.querySelector('#toast')||{}).textContent||''")
+        api_total = (http_json('/api/photos?container_id=%s&limit=1' % cid) or {}).get('total')
+        print('[DBG] 15d selN=%r toast=%r api=%r' % (sel_n2, t_d[-80:], api_total),
+              flush=True)
+        chk('15d ③全选筛选结果=筛选总数', str(sel_n2) == str(api_total),
+            'selN=%s api=%s' % (sel_n2, api_total))
+        await js("document.querySelector('#wSelExit').click()")
+        await asyncio.sleep(0.5)
+        # 抽屉标无效在③（共享抽屉，老板要求详情页就地操作）
+        opened = 'NO-CARD'
+        for _ in range(16):
+            await asyncio.sleep(0.5)
+            opened = await js("""(()=>{const c=document.querySelector(
+                '#wizShots .shot');
+                if(!c) return 'NO-CARD';
+                c.click();
+                return document.querySelector('#dwImg')?
+                    (document.querySelector('#dwImg').dataset.pid||'opened'):
+                    'no-img';})()""")
+            if opened not in ('NO-CARD', 'no-img'):
+                break
+        print('[DBG] 15e drawer opened pid:', opened, flush=True)
+        inv_pid = opened if opened not in ('NO-CARD', 'no-img', 'opened') else ''
+        has_inv = await js("!!document.querySelector('#dwInvalid')")
+        print('[DBG] 15e dwInvalid exists:', has_inv, flush=True)
+        await js("document.querySelector('#dwInvalid').click()")
+        await asyncio.sleep(2.0)
+        await drain()
+        t_e = await js("(document.querySelector('#toast')||{}).textContent||''")
+        inv_now = (http_json('/api/photos/%s' % inv_pid) or {}).get('is_invalid')
+        print('[DBG] 15e toast:', repr(t_e[-60:]), 'is_invalid:', inv_now,
+              flush=True)
+        chk('15e ③抽屉标无效落库', inv_now == 1, inv_now)
+        await js("document.querySelector('#dwInvalid').click()")
+        await asyncio.sleep(2.0)
+        await drain()
+        inv_now2 = (http_json('/api/photos/%s' % inv_pid) or {}).get('is_invalid')
+        chk('15f ③抽屉取消无效', inv_now2 == 0, inv_now2)
+        await js("document.querySelector('#dwClose').click()")
+        await asyncio.sleep(0.5)
 
         # ════ ⑥ 照片库：待办下拉 / 全选筛选结果 / 抽屉标无效 ════
         await js("window.go('batches')")

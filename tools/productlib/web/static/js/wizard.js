@@ -624,6 +624,12 @@ function detailPhotos(){
         '<input type="text" id="wShQ" placeholder="搜编码 / 文件名 / 描述" style="min-width:200px" ' +
           'title="同时搜：文件名、大模型描述、大模型读出的编码、已关联的产品编码">' +
         '<label class="faint"><input type="checkbox" id="wShUnlinked"> 只看未关联</label>' +
+        // 关联待办进查询条件（2026-10-15 老板需求）：③四档化后待确认关联
+        // 在这里筛 —— 与树/状态/关键词自由组合
+        '<select id="wShCand" title="关联待办：照片里读出了编码、等人工确认的那部分">' +
+          '<option value="">全部待办</option>' +
+          '<option value="cand">待确认关联</option>' +
+          '<option value="newprod">新产品确认</option></select>' +
         '<button class="btn sm" id="wShSearch">查询</button>' +
         '<button class="btn ghost sm" id="wShReset">重置</button>' +
         '<button class="btn ghost sm" id="wShCarton"' +
@@ -685,7 +691,8 @@ function _wTreeCtx(){
     container_id: getCid() || '',
     batch: '', state: val('wShState'), q: val('wShQ').trim(),
     unlinked: ($('#wShUnlinked') && $('#wShUnlinked').checked) ? 1 : 0,
-    invalid: 'hide'};
+    invalid: 'hide',
+    todo: val('wShCand')};
 }
 function refreshWizardTree(){
   return loadPhotoTree({
@@ -821,6 +828,7 @@ function _wBaseQs(cid){
     state: val('wShState'), kind: val('wShKind'), usage: val('wShUsage'),
     q: val('wShQ').trim(),
     unlinked: ($('#wShUnlinked') && $('#wShUnlinked').checked) ? 1 : 0,
+    todo: val('wShCand'),
     invalid: 'hide',
     pending: _wTree.pending ? 1 : 0};
 }
@@ -1470,9 +1478,12 @@ function bindStep(key){
     const ul = $('#wShUnlinked');
     if(ul) ul.onchange = ()=>{ _wReload(cid, true); refreshWizardTree(); };
     const sb = $('#wShSearch'); if(sb) sb.onclick = ()=>{ _wReload(cid, true); refreshWizardTree(); };
+    // 关联待办下拉（2026-10-15 老板需求）：改动即刷新，列表与树同口径
+    const wc = $('#wShCand');
+    if(wc) wc.onchange = ()=>{ _wReload(cid, true); refreshWizardTree(); };
     const rs = $('#wShReset');
     if(rs) rs.onclick = ()=>{
-      ['wShState','wShKind','wShUsage'].forEach(id=>{ const e = $('#'+id); if(e) e.value = ''; });
+      ['wShState','wShKind','wShUsage','wShCand'].forEach(id=>{ const e = $('#'+id); if(e) e.value = ''; });
       if(ql) ql.value = '';
       if(ul) ul.checked = false;
       _wTabs = tabsInit();          // 重置也把分组档拨回「全部」
