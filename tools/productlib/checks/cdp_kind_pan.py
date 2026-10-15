@@ -1,10 +1,14 @@
 # -*- coding: utf-8 -*-
-"""CDP 实跑：①照片分类可手改 ②大图支持拖动平移（2026-10-15 老板需求）。
+"""CDP 实跑：①照片分类可手改 ②大图支持拖动平移 ③改分类后各处同步刷新
+   （2026-10-15 老板需求 + 追加反馈「详情页改了分类其他部分没同步刷新」）。
 
   · 抽屉里分类下拉改判 → 落库、角标跟着变；
   · 照片库批量选择 → 勾一批改判分类；
   · 大图放大后用鼠标拖动 → transform 出现 translate 位移（真输入事件，
-    CDP Input.dispatchMouseEvent，不是 JS 造的假事件）；重置后归零。
+    CDP Input.dispatchMouseEvent，不是 JS 造的假事件）；重置后归零；
+  · 同步刷新：照片库左侧树「按分类」计数、柜作业③左侧树计数（#wPhTree，
+    老板报「其他部分没刷新」的修复点）、③网格卡片角标 —— 改动前后
+    计数比对（旧 -1 / 新 +1），不修就挂，不会假绿。
 
 ⚠️ 隔离实例 8811 / CDP 9371，不碰 8765。evaluate 顶层 const 跨调用残留，
    表达式一律包 IIFE。
@@ -203,11 +207,13 @@ async def main():
             s.value='packing_list'; s.dispatchEvent(new Event('change'));})()""")
         await asyncio.sleep(0.8)
         await drain()
-        # ⚠️ 「已保存」提示 1.5s 后自清 —— 早读，别等过头
-        msg = await js("(document.querySelector('#dwKindMsg')||{}).textContent||''")
-        chk('5 抽屉提示已保存', '已保存' in (msg or ''), msg)
-        await asyncio.sleep(1.8)
-        await drain()
+        # 2026-10-15 老板反馈后改整体重绘：提示走全局 toast（3.2s 自清），
+        # 元数据行角标 #dwKindTag 也要换成新分类（不再有内联「已保存」）
+        msg = await js("(document.querySelector('#toast')||{}).textContent||''")
+        chk('5 toast 提示已改判', '已改判为「清单」' in (msg or ''), msg)
+        tag = await js("(document.querySelector('#dwKindTag')||{}).textContent||''")
+        chk('5b 抽屉元数据行角标同步（清单）',
+            '物料清单' in (tag or ''), tag)
         p0 = http_json('/api/photos/' + pids[0]) or {}
         chk('3 抽屉改判落库（→ packing_list）',
             (p0.get('photo_kind') or '') == 'packing_list', p0.get('photo_kind'))
@@ -284,6 +290,91 @@ async def main():
         # 后端核对：应有 2 张变成 scene
         d2 = http_json('/api/photos?container_id=%s&kind=scene&limit=20' % cid) or {}
         chk('12 后端 2 张被改判为 scene', d2.get('total') == 2, d2.get('total'))
+
+        # ════ ④ 照片库左侧树「按分类」计数同步（2026-10-15 老板反馈）═══
+        # 抽屉里改完分类，列表角标/树计数都要跟着变 —— 树不刷就是「其他部分
+        # 没有同步刷新」。当前应：packing_list×1、scene×2、unknown×1。
+        async def tree_kinds(bar):
+            return await js("""(()=>{const secs=[...document.querySelectorAll(
+                '%s .ptree-sec')];
+                const sec=secs.find(s=>s.querySelector('.ptree-t')
+                    .textContent==='按分类');
+                if(!sec) return 'NO-SEC';
+                const out={};
+                sec.querySelectorAll('.ptree-i').forEach(b=>{
+                    out[b.dataset.v]=parseInt(
+                        b.querySelector('.ptree-n').textContent)||0;});
+                return JSON.stringify(out);})()""" % bar)
+        await asyncio.sleep(2.0)
+        await drain()
+        tk = await tree_kinds('#phTree')
+        try:
+            tko = json.loads(tk or '{}')
+        except Exception:  # noqa: BLE001
+            tko = {}
+        chk('14 照片库树：清单=1、场景=2、未识别=1',
+            tko.get('packing_list') == 1 and tko.get('scene') == 2
+            and tko.get('_unset') == 1, tk)
+        # 点树上的「未分类」= kind=_unset → 按 NULL 过滤，应命中 1 张
+        d3 = http_json('/api/photos?container_id=%s&kind=_unset&limit=20' % cid) or {}
+        chk('14b kind=_unset 按 NULL 过滤命中 1 张', d3.get('total') == 1, d3.get('total'))
+
+        # ════ ⑤ 柜作业③树计数同步（老板报的「其他部分不刷新」修复点）═══
+        # 同一棵树的另一个挂载点 #wPhTree。进③ → 记录改动前的分类计数 →
+        # 抽屉改判一张 → 再读：旧分类 -1、新分类 +1，一个都不能差。
+        await js("window.enterWizard('%s', 'photos')" % cid)
+        for _ in range(30):
+            await asyncio.sleep(0.5)
+            n = await js("document.querySelectorAll('#wizShots .shot').length")
+            if n:
+                break
+        await asyncio.sleep(1.5)
+        await drain()
+        n_shots = await js("document.querySelectorAll('#wizShots .shot').length")
+        chk('15 进入柜作业③且有照片网格', bool(n_shots), n_shots)
+        wtree0 = await tree_kinds('#wPhTree')
+        try:
+            w0 = json.loads(wtree0 or '{}')
+        except Exception:  # noqa: BLE001
+            w0 = {}
+        # 点开第一张的抽屉，读它当前的分类，挑一个不同的目标分类改判
+        await js("document.querySelector('#wizShots .shot').click()")
+        await asyncio.sleep(2.0)
+        await drain()
+        cur_kind = await js("(document.querySelector('#dwKind')||{}).value||''")
+        target = 'label' if cur_kind != 'label' else 'packaging'
+        chk('15b ③抽屉可打开且读到当前分类', bool(cur_kind), cur_kind)
+        await js("""(()=>{const s=document.querySelector('#dwKind');
+            s.value='%s'; s.dispatchEvent(new Event('change'));})()""" % target)
+        # 轮询等树刷新（修好 = 新分类计数 +1；没修 = 等到超时也不动，
+        # 下面两条断言自然挂，不会假绿）
+        wtree1 = wtree0
+        for _ in range(24):
+            await asyncio.sleep(0.5)
+            await drain()
+            wtree1 = await tree_kinds('#wPhTree')
+            try:
+                _w1 = json.loads(wtree1 or '{}')
+            except Exception:  # noqa: BLE001
+                _w1 = {}
+            if _w1.get(target, 0) - w0.get(target, 0) == 1:
+                break
+        try:
+            w1 = json.loads(wtree1 or '{}')
+        except Exception:  # noqa: BLE001
+            w1 = {}
+        chk('16 ③树：旧分类计数 -1',
+            w0.get(cur_kind, 0) - w1.get(cur_kind, 0) == 1,
+            '%s: %s → %s' % (cur_kind, w0.get(cur_kind), w1.get(cur_kind)))
+        chk('17 ③树：新分类计数 +1',
+            w1.get(target, 0) - w0.get(target, 0) == 1,
+            '%s: %s → %s' % (target, w0.get(target), w1.get(target)))
+        # 抽屉里改完，网格卡片角标也要是新的（视图本身刷新，别只刷树）
+        grid_has = await js("""(()=>{const cs=[...document.querySelectorAll(
+            '#wizShots .shot')];
+            return cs.some(c=>c.textContent.indexOf('标识卡')>=0
+                || c.textContent.indexOf('包装')>=0);})()""")
+        chk('18 ③网格卡片角标同步（新分类可见）', grid_has is True, grid_has)
 
         bad = [e for e in excs if 'favicon' not in json.dumps(e, ensure_ascii=False)]
         chk('13 全程无 JS 异常', not bad,

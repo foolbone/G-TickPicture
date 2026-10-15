@@ -252,7 +252,7 @@ async function openDrawer(pid){
 
   // ④ 分类与文件信息（低频，放操作区后面）
   right += '<div class="kv"><span class="k">文件</span>'+esc(p.file)+'</div>';
-  right += '<div class="kv"><span class="k">分类</span><span class="tag '+kindCls(kind)+'">'+esc(kindLabel)+'</span>'+
+  right += '<div class="kv"><span class="k">分类</span><span class="tag '+kindCls(kind)+'" id="dwKindTag">'+esc(kindLabel)+'</span>'+
           (conf? ' <span class="faint">置信 '+conf.toFixed(2)+'</span>':'')+
           (p.vision_model?' <span class="faint">· '+esc(p.vision_model)+'</span>':'')+
           (p.govern_state!=='done'?' <span class="tag '+((p.govern_state==='failed')?'err':'')+'">'+esc(p.govern_state)+'</span>':'')+'</div>';
@@ -356,18 +356,23 @@ async function openDrawer(pid){
   _dwImgProgressive(p);
 
   // 照片分类：切换即保存（2026-10-15：模型判错时人工改判）
+  // 2026-10-15 老板反馈「改了分类其他部分没同步刷新」：抽屉里不止下拉一处
+  // 显示分类 —— 元数据行角标、关联区文案（isDoc）、标准图入口（scene/清单
+  // 隐藏）、识别细节提示全跟着分类走。就地逐个补丁必漏，干脆整体重绘
+  // （openDrawer 会保持滚动位置，_drawerCache 已更新所以读到新值）；
+  // 提示改走全局 toast —— 内联「已保存」会随重绘一起没掉。
   const kindSel = $('#dwKind');
   if(kindSel) kindSel.onchange = async ()=>{
-    const msg = $('#dwKindMsg');
     try{
       await post('/api/photos/kind', {photo_ids:[pid], kind: kindSel.value});
       p.photo_kind = kindSel.value || 'unknown';
       p.kind_conf = null;               // 人工拍板，不再挂模型的置信度
       _drawerCache.set(pid, p);
-      if(msg){ msg.textContent = '已保存'; setTimeout(()=>{ if(msg) msg.textContent=''; }, 1500); }
+      await openDrawer(pid);
+      toast('已改判为「'+kindName(p.photo_kind)+'」', 'ok');
       // 列表/树的分类计数与角标跟着变（分类是筛选维度之一）
       window.dispatchEvent(new Event('photos:changed'));
-    }catch(e){ if(msg) msg.textContent = '保存失败：'+e.message; }
+    }catch(e){ toast('保存失败：'+e.message, 'err'); }
   };
 
   // 用途分类：切换即保存

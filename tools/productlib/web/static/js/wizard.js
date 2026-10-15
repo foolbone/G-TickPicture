@@ -614,7 +614,10 @@ function detailPhotos(){
           '<option value="done">已治理</option><option value="skipped">已跳过</option>' +
           '<option value="failed">失败</option></select>' +
         // 分类/用途改到左侧树（2026-10-14）；下拉保留为筛选状态真源，隐藏
-        '<select id="wShKind" style="display:none"><option value="">全部分类</option>' + kindOpts + '</select>' +
+        // ⚠️ '_unset'（未识别）必须有自己的 option：树上点「未分类」时
+        //    真源下拉没有这个值 = 筛选丢失，列表跟树对不上（2026-10-15）
+        '<select id="wShKind" style="display:none"><option value="">全部分类</option>' + kindOpts +
+          '<option value="_unset">未分类</option></select>' +
         '<select id="wShUsage" style="display:none">' +
           '<option value="">全部用途</option><option value="预检">预检</option>' +
           '<option value="监装">监装</option><option value="_unset">未分类</option></select>' +
@@ -1527,8 +1530,13 @@ window.addEventListener('photos:changed', async ()=>{
     }
   }
   window.scrollTo(0, y);
-  // 待办计数/卡片装饰、树计数一起跟新（标记无效会让待办集合变小）
-  loadSupPending(getCid());
+  // 待办计数/卡片装饰、树计数一起跟新（标记无效会让待办集合变小；
+  // 抽屉里改判分类也会动「按分类」的计数 —— 不刷树，改完分类左边
+  // 的数字还是旧的，老板一眼看出没同步，2026-10-15）
+  // ⚠️ 先 await loadSupPending：树的「待确认」计数读 _supPend，
+  //    并行发会拿到上一轮的旧数。
+  await loadSupPending(getCid());
+  refreshWizardTree();
   // 进度摘要数字（步骤条上的「N 张 · 治理 x/y」）跟着刷 —— 只重绘步骤条
   // DOM，不碰 body、不跳步。drawer 关联后不再发 wizard:refresh（它带
   // advance 语义会把③推到④），摘要的时效就靠这里补。

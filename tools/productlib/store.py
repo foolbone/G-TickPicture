@@ -3413,7 +3413,12 @@ def photo_where_sql(state='', kind='', batch='', usage='', unlinked=0,
     if state:
         add('p.govern_state=?', [state])
     if kind:
-        add('p.photo_kind=?', [kind])
+        # 树的「按分类」把 NULL 归到 '_unset'（与 facets 的 IFNULL 一致）——
+        # 点它要按 NULL 过滤，不然点「未分类」永远 0 行（2026-10-15）
+        if kind == '_unset':
+            add('p.photo_kind IS NULL')
+        else:
+            add('p.photo_kind=?', [kind])
     if batch:
         add('p.batch_id=?', [batch])
     if usage:

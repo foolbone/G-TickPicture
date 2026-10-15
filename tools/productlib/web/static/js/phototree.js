@@ -23,6 +23,9 @@ function usageLabel(u){
   return u;
 }
 function kindLabel(k){
+  // facets 把 NULL 归到 '_unset'（IFNULL），与用途侧同款 —— 显示成
+  // 「未分类」，别把内部键名裸露给用户（2026-10-15）
+  if(k === '_unset') return '未分类';
   return KIND_LABELS[k] || k || '未识别';
 }
 

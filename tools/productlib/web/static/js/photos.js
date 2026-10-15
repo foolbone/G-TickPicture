@@ -6,7 +6,7 @@ import { openDrawer, setDrawerList } from './drawer.js';
 import { loadStats } from './home.js';
 import { loadPhotoTree } from './phototree.js';
 import { selOn, selHas, selToggle, selSetMode, selBindBar,
-         selSetIds, selReset, selIds, selSize, selClear } from './selbatch.js';
+         selSetIds, selReset, selIds, selSize, selClear, selUpdBar } from './selbatch.js';
 // 不导入 batches.js —— 批次刷新由 batches.js 自行注册 onTab('batches') 完成
 
 /* ── 照片 ── */
@@ -592,6 +592,9 @@ async function loadKinds(){
   const sel = $('#fKind');
   if(sel.options.length<=1){
     for(const k in d.kinds) sel.add(new Option(k+' — '+d.kinds[k], k));
+    // 未识别（NULL）：树上点「未分类」时真源下拉必须有这个值，
+    // 否则筛选丢失、列表跟树对不上（2026-10-15）
+    sel.add(new Option('_unset — 未分类（未识别）', '_unset'));
   }
 }
 
