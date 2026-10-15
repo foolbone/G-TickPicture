@@ -19,7 +19,8 @@ import { openImportChecklistModal } from './products.js';
 import { openImportPhotosModal, shotCard, bindShots,
          loadPhotoTabs, tabsInit, PHOTO_TABS_WIZ } from './photos.js';
 import { loadPhotoTree } from './phototree.js';
-import { selReset, selSetMode, selBindBar, selSetIds, selAddIds } from './selbatch.js';
+import { selReset, selSetMode, selBindBar, selSetIds, selAddIds,
+         selOn, selIds, selSize, selClear, selUpdBar } from './selbatch.js';
 import { loadBatches, loadGovernInfo } from './batches.js';
 
 const STEPS = ['container', 'checklist', 'photos', 'picks', 'report'];
@@ -588,8 +589,19 @@ let _wTabs = tabsInit();      // ③ 五档分组选项卡的翻页/计数状态
 let _wTree = {usage:'', kind:'', pending:false};   // ③ 左侧树选中态
 const W_SEL_IDS = {btn:'#wSelBtn', bar:'#wSelBar', n:'#wSelN',
                    invalid:'#wSelInvalid', valid:'#wSelValid', all:'#wSelAll',
+                   clear:'#wSelClear',
                    exit:'#wSelExit', boxSel:'#wizShots',
                    onMode: ()=>bindShots('#wizShots')};
+/* 工具条小图标（2026-10-15）：一排同样的 ghost 文字按钮分不出「筛选」和
+   「工具」—— 现在筛选带放大镜、工具各带专用图形，扫一眼就知道点它是
+   缩小范围还是对结果做事。13px stroke 风格与全站轻量图标一致。 */
+const W_ICO = {
+  q:  '<svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"><circle cx="7" cy="7" r="4.2"/><path d="M10.2 10.2 14 14"/></svg>',
+  box:'<svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M8 1.8 14 5v6L8 14.2 2 11V5z"/><path d="M2 5l6 3.2L14 5M8 8.2v6"/></svg>',
+  clean:'<svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"><path d="M8 2v2.6M8 11.4V14M2 8h2.6M11.4 8H14M4.3 4.3l1.8 1.8M9.9 9.9l1.8 1.8M11.7 4.3l-1.8 1.8M6.1 9.9l-1.8 1.8"/></svg>',
+  dup:'<svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><rect x="5.6" y="5.6" width="8" height="8" rx="1.6"/><path d="M10.4 5.6v-1a2 2 0 0 0-2-2h-5a2 2 0 0 0-2 2v5a2 2 0 0 0 2 2h1"/></svg>',
+  more:'<svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M4.5 6.5 8 10l3.5-3.5"/></svg>'
+};
 function detailPhotos(){
   const kindOpts = Object.keys(KIND_LABELS)
     .map(k=>'<option value="'+esc(k)+'">'+esc(KIND_LABELS[k])+'</option>').join('');
@@ -608,11 +620,46 @@ function detailPhotos(){
     '<div class="prow">' +
       '<div class="ptree" id="wPhTree"></div>' +
       '<div class="pmain">' +
+      // ── 工具条分区（2026-10-15 老板反馈：10 个控件挤一行）──
+      // ① 查询区：缩小范围的控件（状态 / 关键词 / 未关联 / 待办 + 查询/重置）；
+      // ② 工具区：对结果做事的按钮（按箱号分组 / 批量选择 / 更多▾）；
+      // ③ 低频工具（清理、重复图片）收进「更多 ▾」—— 干完一次就走的
+      //    工具不该常驻占地；下拉点外面自动关（document 监听见文件末尾）。
       '<div class="wclbar">' +
-        '<select id="wShState" title="按治理状态筛">' +
-          '<option value="">全部治理状态</option><option value="pending">待治理</option>' +
-          '<option value="done">已治理</option><option value="skipped">已跳过</option>' +
-          '<option value="failed">失败</option></select>' +
+        '<span class="tgrp">' +
+          '<select id="wShState" title="按治理状态筛">' +
+            '<option value="">全部治理状态</option><option value="pending">待治理</option>' +
+            '<option value="done">已治理</option><option value="skipped">已跳过</option>' +
+            '<option value="failed">失败</option></select>' +
+          '<input type="text" id="wShQ" placeholder="搜编码 / 文件名 / 描述" style="min-width:200px" ' +
+            'title="同时搜：文件名、大模型描述、大模型读出的编码、已关联的产品编码">' +
+          '<label class="faint"><input type="checkbox" id="wShUnlinked"> 只看未关联</label>' +
+          // 关联待办进查询条件（2026-10-15 老板需求）：③四档化后待确认关联
+          // 在这里筛 —— 与树/状态/关键词自由组合
+          '<select id="wShCand" title="关联待办：照片里读出了编码、等人工确认的那部分">' +
+            '<option value="">全部待办</option>' +
+            '<option value="cand">待确认关联</option>' +
+            '<option value="newprod">新产品确认</option></select>' +
+          '<button class="btn sm" id="wShSearch">'+W_ICO.q+'查询</button>' +
+          '<button class="btn ghost sm" id="wShReset">重置</button>' +
+        '</span>' +
+        '<span class="spacer"></span>' +
+        '<span class="tgrp tgrp-tool">' +
+          '<button class="btn ghost sm tool" id="wShCarton"' +
+            ' title="按箱号聚合展示照片（再点一次恢复四档列表）">'+W_ICO.box+'按箱号分组</button>' +
+          '<button class="btn sm" id="wSelBtn"' +
+            ' title="批量选择：勾选后可批量标记无效 / 改判分类">批量选择</button>' +
+          '<span class="tdrop" id="wMoreDrop">' +
+            '<button class="btn ghost sm tool" id="wMoreBtn"' +
+              ' title="低频工具：清单/包装清理、重复图片检测">更多'+W_ICO.more+'</button>' +
+            '<span class="tdrop-m">' +
+              '<button class="titem" id="wCleanInvalid"' +
+                ' title="识别未关联的清单/包装照，确认后批量标为无效">'+W_ICO.clean+'清单/包装清理</button>' +
+              '<button class="titem" id="wDupBtn"' +
+                ' title="自动找出拍重了的相似照片，确认后只留一张">'+W_ICO.dup+'重复图片</button>' +
+            '</span>' +
+          '</span>' +
+        '</span>' +
         // 分类/用途改到左侧树（2026-10-14）；下拉保留为筛选状态真源，隐藏
         // ⚠️ '_unset'（未识别）必须有自己的 option：树上点「未分类」时
         //    真源下拉没有这个值 = 筛选丢失，列表跟树对不上（2026-10-15）
@@ -621,28 +668,6 @@ function detailPhotos(){
         '<select id="wShUsage" style="display:none">' +
           '<option value="">全部用途</option><option value="预检">预检</option>' +
           '<option value="监装">监装</option><option value="_unset">未分类</option></select>' +
-        '<input type="text" id="wShQ" placeholder="搜编码 / 文件名 / 描述" style="min-width:200px" ' +
-          'title="同时搜：文件名、大模型描述、大模型读出的编码、已关联的产品编码">' +
-        '<label class="faint"><input type="checkbox" id="wShUnlinked"> 只看未关联</label>' +
-        // 关联待办进查询条件（2026-10-15 老板需求）：③四档化后待确认关联
-        // 在这里筛 —— 与树/状态/关键词自由组合
-        '<select id="wShCand" title="关联待办：照片里读出了编码、等人工确认的那部分">' +
-          '<option value="">全部待办</option>' +
-          '<option value="cand">待确认关联</option>' +
-          '<option value="newprod">新产品确认</option></select>' +
-        '<button class="btn sm" id="wShSearch">查询</button>' +
-        '<button class="btn ghost sm" id="wShReset">重置</button>' +
-        '<button class="btn ghost sm" id="wShCarton"' +
-          ' title="按箱号聚合展示照片（再点一次恢复四档列表）">按箱号分组</button>' +
-        // 系统识别 + 人工确认的两个批量清理入口（2026-10-15 需求2/3）
-        '<button class="btn ghost sm" id="wCleanInvalid"' +
-          ' title="识别未关联的清单/包装照，确认后批量标为无效">清单/包装清理</button>' +
-        '<button class="btn ghost sm" id="wDupBtn"' +
-          ' title="自动找出拍重了的相似照片，确认后只留一张">重复图片</button>' +
-        // 批量选择：任何档位都能进（勾选后操作条批量标无效，2026-10-15
-        // 从只在待确认视图显示的 wSupBar 挪进来 —— 老板找不到入口）
-        '<button class="btn sm" id="wSelBtn"' +
-          ' title="批量选择：勾选后可批量标记无效照片">批量选择</button>' +
       '</div>' +
       // 五档分组选项卡（10-07 第二轮）：全部 / 已关联 / 未关联 / 待确认关联 / 新产品确认。
       // 常驻、不藏在复选框后面 —— 这两档是**要去干活**的入口（确认关联 / 确认新产品），
@@ -658,9 +683,18 @@ function detailPhotos(){
         '<span class="faint">已选 <b id="wSelN">0</b> 张</span>' +
         '<button class="btn sm" id="wSelInvalid">标记无效</button>' +
         '<button class="btn sm ghost" id="wSelValid">取消无效</button>' +
+        // 批量改判分类（2026-10-15，与照片库选择条同款）：模型识别不一定准，
+        // ③ 是几百张照片的主战场 —— 改判入口不能只在照片库有，勾一批 → 选
+        // 分类 → 应用（POST /api/photos/kind，只写标记不动文件）。
+        '<select id="wSelKind" title="把勾选的照片改判为这个分类">' +
+          '<option value="">改判分类…</option></select>' +
+        '<button class="btn sm ghost" id="wSelKindDo">应用分类</button>' +
         '<button class="btn sm ghost" id="wSelAll">全选本页</button>' +
         '<button class="btn sm ghost" id="wSelAllFiltered"' +
           ' title="按当前筛选条件选中全部照片（跨页，含未加载的）">全选筛选结果</button>' +
+        // 清除已选（2026-10-15）：清空勾选但留在选择模式（与「退出选择」不同）
+        '<button class="btn sm ghost" id="wSelClear"' +
+          ' title="清空已勾选的照片（仍在选择模式，可继续勾）">清除已选</button>' +
         '<button class="btn sm ghost" id="wSelExit">退出选择</button>' +
         '<span class="faint">无效照片默认退出各工作队列，可随时撤销</span>' +
       '</div>' +
@@ -1510,17 +1544,52 @@ function bindStep(key){
       }
       _wReload(cid, true);
     };
-    // 系统识别 + 人工确认的两个清理入口（2026-10-15 需求2/3）
-    const ci = $('#wCleanInvalid'); if(ci) ci.onclick = _openCleanInvalid;
-    const db = $('#wDupBtn'); if(db) db.onclick = _openDupModal;
-    // 批量选择（标记无效）：成功后的刷新走 photos:changed 监听（下面那个），
-    // 这里只负责把操作条接到③的 id 上。
-    $('#wSelBtn').onclick = ()=>selSetMode(true, W_SEL_IDS, ()=>{
+    // 系统识别 + 人工确认的两个清理入口（2026-10-15 需求2/3）——
+    // 现在收在「更多 ▾」里（工具条分区），点完一项就收起下拉
+    const _closeMore = ()=>{ const m = $('#wMoreDrop'); if(m) m.classList.remove('open'); };
+    const ci = $('#wCleanInvalid');
+    if(ci) ci.onclick = ()=>{ _closeMore(); _openCleanInvalid(); };
+    const db = $('#wDupBtn');
+    if(db) db.onclick = ()=>{ _closeMore(); _openDupModal(); };
+    // 「更多 ▾」开关。⚠️ ③ 的 DOM 是进视图才渲染的 —— 必须在这里（渲染后）
+    // 绑，模块加载期 $('#wMoreBtn') 是 null，绑了会打断整个 wizard.js。
+    // stopPropagation：别让 document 那个「点外面关」的监听立刻把它关掉。
+    const mb2 = $('#wMoreBtn');
+    if(mb2) mb2.onclick = e=>{ e.stopPropagation();
+      const d = $('#wMoreDrop'); if(d) d.classList.toggle('open'); };
+    // 批量选择（标记无效 / 改判分类）：成功后的刷新走 photos:changed 监听
+    // （下面那个），这里只负责把操作条接到③的 id 上。
+    // ⚠️ 必须 !selOn() 切换：写死 true 的话，进了选择模式再点顶部按钮
+    //    （文字已变成「退出选择」）退不出来（2026-10-15 修，与照片库一致）。
+    $('#wSelBtn').onclick = ()=>selSetMode(!selOn(), W_SEL_IDS, ()=>{
       window.dispatchEvent(new Event('photos:changed'));
     });
     selBindBar(W_SEL_IDS, ()=>{
       window.dispatchEvent(new Event('photos:changed'));
     });
+    // 批量改判分类（2026-10-15 需求2）：③ 与照片库同一份实现 —— 勾一批 →
+    // 选分类 → 应用（POST /api/photos/kind，只写 kind 标记不动文件）。
+    // 改完清勾选、**不退出选择模式**（与照片库行为一致）。
+    const wsk = $('#wSelKind');
+    if(wsk && wsk.options.length<=1){
+      wsk.innerHTML = '<option value="">改判分类…</option>' +
+        Object.keys(KIND_LABELS).map(k=>'<option value="'+esc(k)+'">'+
+          esc(KIND_LABELS[k])+'</option>').join('');
+    }
+    const wskd = $('#wSelKindDo');
+    if(wskd) wskd.onclick = async ()=>{
+      const k = wsk ? wsk.value : '';
+      if(!k) return toast('先选要改成哪个分类', 'err');
+      if(!selSize()) return toast('先勾选照片', 'err');
+      try{
+        const r = await post('/api/photos/kind', {photo_ids: selIds(), kind: k});
+        toast('已把 ' + r.updated + ' 张改判为「' + kindName(k) + '」', 'ok');
+        if(wsk) wsk.value = '';
+        selClear(); selUpdBar(W_SEL_IDS);
+        // 列表/徽章/树/待办计数一把刷（改分类会动「按分类」计数与关联待办集合）
+        window.dispatchEvent(new Event('photos:changed'));
+      }catch(e){ toast('改判失败：' + e.message, 'err'); }
+    };
     // 全选当前筛选结果（2026-10-15 需求1）：口径与列表一致（含当前档）
     const waf = $('#wSelAllFiltered');
     if(waf) waf.onclick = async ()=>{
@@ -1682,6 +1751,16 @@ window.addEventListener('photos:changed', async ()=>{
   // DOM，不碰 body、不跳步。drawer 关联后不再发 wizard:refresh（它带
   // advance 语义会把③推到④），摘要的时效就靠这里补。
   renderBar();
+});
+/* 「更多 ▾」下拉：点外面自动关（2026-10-15 工具条分区）。
+   ⚠️ 只注册**一次**、处理器里现查元素 —— ③ 的 DOM 是进视图才渲染的，
+   模块加载期 $('#wMoreDrop') 是 null；而 bindStep 每进一次③都会跑，
+   监听挂进去会栈泄漏（进一次多一层）。按钮自己的 click 里
+   stopPropagation，不会被这个监听立刻关掉。 */
+document.addEventListener('click', e=>{
+  const d = $('#wMoreDrop');
+  if(d && d.classList.contains('open') && !d.contains(e.target))
+    d.classList.remove('open');
 });
 // 进入柜作业（柜列表每行 / 建柜后的快速进入条 / 照片库「去③」都走这条）。
 // ⚠️ step 允许为空：**没给就落到第一个未完成的步骤** —— 老板点进来要的是

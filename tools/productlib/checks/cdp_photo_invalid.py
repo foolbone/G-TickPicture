@@ -203,9 +203,16 @@ async def main():
         nsel = await js("document.querySelector('#selN').textContent")
         chk('3 勾选 2 张', str(nsel) == '2', nsel)
         await js("document.querySelector('#selInvalid').click()")
-        await asyncio.sleep(2.0)
+        # ⚠️ 轮询而不是睡死 2s：标记 POST 发那会儿服务端可能还在跑
+        #    applyFlagBadges 引发的全库 cand/newprod 冷计算（纯 Python 占
+        #    GIL），响应被拖过 2s 时旧列表还没刷完 —— 睡死会偶发读到 3 张。
+        n1 = 3
+        for _ in range(24):
+            await asyncio.sleep(0.5)
+            n1 = await js("document.querySelectorAll('#shots .shot').length")
+            if n1 == 1:
+                break
         await drain()
-        n1 = await js("document.querySelectorAll('#shots .shot').length")
         chk('4 标记后默认列表剩 1 张（hide 生效）', n1 == 1, n1)
         # 仅看无效（⚠️ 必须包 IIFE：evaluate 顶层 const 会跨调用残留，
         # 第二次同名 const 直接 SyntaxError 静默失败 —— 本脚本踩过）
@@ -249,7 +256,8 @@ async def main():
             if(!r) return false; return !!r.querySelector('#dwUsage');})()""")
         top_first = await js("""(()=>{const r=document.querySelector('#drawer .dw-right');
             if(!r) return ''; const f=r.firstElementChild;
-            return (f && f.querySelector('#dwUsage')) ? 'usage-first'
+            return (f && f.querySelector('#dwInvalid')) ? 'actions-first'
+                   : (f && f.querySelector('#dwUsage')) ? 'usage-first'
                    : (f ? (f.id||f.className) : '');})()""")
         folded = await js("!!document.querySelector('#drawer details.dw-more')"
                           " && !document.querySelector('#drawer details.dw-more[open]')")
@@ -259,7 +267,9 @@ async def main():
             'on=%s cards=%s body=%r' % (dbg_on, ncards, dbg_body))
         chk('8 左栏是大图', left_img is True)
         chk('9 右栏含用途选择（高频操作）', right_usage is True, top_first)
-        chk('10 右栏第一个元素 = 用途行（操作置顶）', top_first == 'usage-first', top_first)
+        # 2026-10-15 需求1/4 起右栏顶部是「标无效 / 重新识别」按钮行
+        # （详情页就地操作），用途行紧随其后 —— 断言跟着改成 actions-first
+        chk('10 右栏第一个元素 = 操作按钮行（置顶）', top_first == 'actions-first', top_first)
         chk('11 识别细节默认折叠', folded is True)
         chk('12 左栏 sticky（右栏滚动图不动）', sticky is True)
         # 关抽屉

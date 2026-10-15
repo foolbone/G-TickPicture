@@ -52,10 +52,19 @@ export function selUpdBar(ids){
   if(n) n.textContent = _set.size;
 }
 
-/** 把操作条的按钮接到当前这份 id 配置上（每次模式切换/页面重绑时调）。 */
+/** 把操作条的按钮接到当前这份 id 配置上（每次模式切换/页面重绑时调）。
+ *  [ids.clear] 「清除已选」（2026-10-15）：选错不用一个个点掉 —— 清空勾选集
+ *  但**留在选择模式**（退出选择是 exit 的活，两个按钮语义不同）。 */
 export function selBindBar(ids, onDone){
   const b = k => $(ids[k]);
   const ex = b('exit'); if(ex) ex.onclick = ()=>selSetMode(false, ids, onDone);
+  const cl = b('clear');
+  if(cl) cl.onclick = ()=>{
+    _set.clear(); selUpdBar(ids);
+    // 已加载卡片的 ✓ 也抹掉 —— 没加载到的页无所谓（翻到那里本来就是未勾态）
+    (ids.boxSel ? $$(ids.boxSel + ' .shot') : [])
+      .forEach(c=>c.classList.remove('sel-on'));
+  };
   const all = b('all');
   if(all) all.onclick = ()=>{
     (ids.boxSel ? $$(ids.boxSel + ' .shot') : []).forEach(c=>{

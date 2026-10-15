@@ -69,6 +69,7 @@ function bindShots(sel){
    实现抽到 selbatch.js（柜作业③复用同一份，2026-10-14）。 */
 const SEL_IDS = {btn:'#selBtn', bar:'#selBar', n:'#selN', invalid:'#selInvalid',
                  valid:'#selValid', all:'#selAll', exit:'#selExit', tip:'#selTip',
+                 clear:'#selClear',
                  boxSel:'#shots', onMode: ()=>bindShots('#shots')};
 selSetIds(SEL_IDS);
 // 批量改判的分类选项：与抽屉下拉同一份 KIND_LABELS（core.js 一处定义）

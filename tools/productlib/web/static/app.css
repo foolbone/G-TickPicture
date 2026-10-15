@@ -192,10 +192,13 @@ td.code{font-family:ui-monospace,Consolas,monospace;font-size:12px}
 .shot.sel-on::after{content:'✓';position:absolute;left:6px;top:6px;z-index:2;
   width:20px;height:20px;border-radius:50%;background:var(--brand);color:#fff;
   font-size:13px;line-height:20px;text-align:center}
-/* 批量选择操作条：吸底常驻，选择模式下不随页面滚走 */
+/* 批量选择操作条：吸底常驻，选择模式下不随页面滚走。
+   flex-wrap：改判分类/清除已选加进来后控件更多，窄屏允许折行（2026-10-15） */
 .selbar{position:sticky;bottom:0;z-index:30;display:flex;align-items:center;gap:10px;
+  flex-wrap:wrap;row-gap:8px;
   margin-top:14px;padding:10px 14px;background:var(--panel);
   border:1px solid var(--line);border-radius:var(--radius-sm);box-shadow:var(--shadow-lg)}
+.selbar select{max-width:150px}
 .shot .acts{position:absolute;right:6px;top:6px;display:none}
 .shot:hover .acts{display:block}
 /* 悬停浮层：紧凑模式下鼠标移上去才出文件名/时间/大小 */
@@ -895,6 +898,27 @@ td.code{font-family:ui-monospace,Consolas,monospace;font-size:12px}
 .wclbar{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:8px}
 .wclbar select{max-width:320px}
 .wclbar .wdirty{color:var(--warn);font-size:12px}
+/* ── ③ 工具条分区（2026-10-15）：查询区 / 工具区 ──
+   原来 10 个控件平铺一行，查询条件与动作工具混排；现在分组排放，低频
+   工具（清理/重复图片）收进「更多 ▾」。spacer 把工具区推到右侧。 */
+.wclbar .tgrp{display:inline-flex;align-items:center;gap:8px;flex-wrap:wrap}
+.wclbar .tgrp-tool{gap:6px}
+/* 带图标的按钮：图标与文字对齐（查询=放大镜，工具=专用图形 —— 与纯
+   文字筛选控件一眼区分，不再是一排分不清用途的 ghost 按钮） */
+.wclbar .btn{display:inline-flex;align-items:center;gap:5px}
+.wclbar .btn svg{width:13px;height:13px;flex:none}
+/* 「更多 ▾」下拉：.open 加在外层 .tdrop 上（JS 切换），点外面自动关 */
+.tdrop{position:relative;display:inline-flex}
+.tdrop-m{position:absolute;top:calc(100% + 6px);right:0;z-index:40;display:none;
+  min-width:150px;padding:4px;background:var(--panel);border:1px solid var(--line);
+  border-radius:var(--radius-sm);box-shadow:var(--shadow-lg)}
+.tdrop.open .tdrop-m{display:block}
+.tdrop-m .titem{display:flex;width:100%;align-items:center;gap:7px;
+  border:0;background:none;color:var(--text);font-size:13px;line-height:1.5;
+  padding:7px 10px;border-radius:6px;cursor:pointer;text-align:left}
+.tdrop-m .titem:hover{background:var(--line-2)}
+.tdrop-m .titem svg{width:13px;height:13px;flex:none;color:var(--muted)}
+.tdrop-m .titem:hover svg{color:var(--brand)}
 /* ④选图 · 柜级统计条：两组数字（编码维度 / 照片维度）+ 命中占比条。
    数字全部来自后端 steps.picks.stats，前端不另算。 */
 .wpstat{border:1px solid var(--line);border-radius:8px;background:var(--panel-2);

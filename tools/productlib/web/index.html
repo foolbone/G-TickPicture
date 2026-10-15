@@ -397,6 +397,9 @@
       <!-- 全选当前搜索条件下的全部数据（2026-10-15 需求1）：不止本页 -->
       <button class="btn sm ghost" id="selAllFiltered"
         title="按当前筛选条件选中全部照片（跨页，含未加载的）">全选筛选结果</button>
+      <!-- 清除已选（2026-10-15）：清空勾选但留在选择模式（与「退出选择」不同） -->
+      <button class="btn sm ghost" id="selClear"
+        title="清空已勾选的照片（仍在选择模式，可继续勾）">清除已选</button>
       <button class="btn sm ghost" id="selExit">退出选择</button>
       <span class="faint" id="selTip"></span>
     </div>
