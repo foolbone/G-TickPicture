@@ -244,6 +244,21 @@ chk('22 dups 端点返回分组与 remaining',
     dup_api['total_groups'] == 1 and dup_api['remaining'] == 13,
     'groups=%s remaining=%s' % (dup_api['total_groups'], dup_api['remaining']))
 
+# ══ ⑦ 待办进查询条件（需求3）：todo 收窄与列表同源 ════════════════
+_orig_cpi = store.cand_photo_ids
+try:
+    # 造两个「待确认关联」：r1（label，未关联）与 d3（product，未关联）
+    store.cand_photo_ids = lambda con: {'r1', 'd3'}
+    cnt = store.photo_flag_counts(con, container_id='c1', todo='cand')
+    chk('23 todo=cand 收窄：all=2、invalid=0',
+        cnt['all'] == 2 and cnt['invalid'] == 0,
+        {k: v for k, v in cnt.items() if not k.endswith('_ids')})
+    fac = store.photo_facet_counts(con, container_id='c1', todo='cand')
+    chk('24 todo=cand 下树分类计数只算待办集合',
+        sum(fac['kind'].values()) == 2, fac['kind'])
+finally:
+    store.cand_photo_ids = _orig_cpi
+
 print()
 print('PASS' if not FAILS else 'FAIL %d 项: %s' % (len(FAILS), FAILS))
 sys.exit(0 if not FAILS else 1)

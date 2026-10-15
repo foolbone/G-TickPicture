@@ -24,6 +24,13 @@ export function selToggle(id){
 export function selClear(){ _set.clear(); }
 export function selReset(){ _on = false; _set.clear(); }
 
+/** 把一批 id 直接灌进勾选集（「全选筛选结果」用，2026-10-15 需求1）。
+ *  与 selToggle 不同：只加不删 —— 已勾的保持勾选。 */
+export function selAddIds(ids){
+  (ids || []).forEach(id=>{ if(id) _set.add(id); });
+  selUpdBar(_curIds || {});
+}
+
 /** 进入/退出选择模式。onDone 在批量动作成功后回调（各页面自己刷新）。
  *  ids.onMode：模式切换后回调（页面用它重绑卡片点击行为）。 */
 export function selSetMode(on, ids, onDone){

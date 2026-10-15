@@ -60,7 +60,8 @@ export async function loadPhotoTree(o){
       q: ctx.q || '', unlinked: ctx.unlinked ? 1 : 0,
       invalid: ctx.invalid || 'hide',
       // 交叉筛选：数用途时带上已选分类，数分类时带上已选用途
-      kind: o.value.kind || '', usage: o.value.usage || ''}));
+      kind: o.value.kind || '', usage: o.value.usage || '',
+      todo: ctx.todo || ''}));
   }catch(e){
     bar.innerHTML = '<div class="faint">计数读取失败</div>';
     return;

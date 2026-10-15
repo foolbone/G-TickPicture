@@ -225,22 +225,13 @@ def govern_one(con, photo, index, use_vision=True, use_ocr=True):
     out['usage'] = usage
     out['sup_tag'] = sup_tag
 
-    # ── 分路 ──
+    # ── 分路（2026-10-15 需求4：全量 OCR，「先小模型铺底、大模型补充」）──
+    # OCR 是本地小模型，便宜且稳 —— **所有分类都跑**（scene 也不例外），
+    # token 全部落库。此前按分类跳过（scene/低置信外直接不跑）是「编码丢失、
+    # 关联上不去」的根源之一：分类错一步，编码丢全程。
+    # 高置信 scene 仍按 'skipped' 口径落库（统计口径不变），但 token 照存。
     ocr_texts = []
-    # 低置信兜底（2026-10-15 需求1）：阈值 0.5 → 0.85。
-    # 分类错是「编码丢失」的根源 —— scene 高置信才敢跳过 OCR；模型不太
-    # 自信（conf<0.85）时宁可多跑一次**本地** OCR 把 token 存下来：
-    # token 在，抽屉里能看到文字、改判后重治也快。scene 永不自动关联
-    # （NO_LINK_KINDS 已含 scene），多跑的只是展示层成本。
-    if kind in schema.SKIP_KINDS and conf >= 0.85:
-        # 明确判定为无关场景 → 不跑 OCR
-        store.set_govern(con, photo['id'], 'skipped', kind=kind, kind_conf=conf,
-                         desc=reason, model=model, usage=usage,
-                         sup_tag=sup_tag, sup_tag_conf=sup_conf,
-                         sup_tag_reason=sup_reason)
-        return out
-
-    if use_ocr and (kind in schema.OCR_WORTHY_KINDS or conf < 0.85):
+    if use_ocr:
         cached = _OCR_CACHE.get(photo['file'])
         try:
             if cached is not None:
@@ -320,7 +311,10 @@ def govern_one(con, photo, index, use_vision=True, use_ocr=True):
         kind = _kind_from_ocr(len(out['hits']), len(ocr_texts), 0)
         out['kind'] = kind
 
-    store.set_govern(con, photo['id'], 'done', kind=kind, kind_conf=conf,
+    # 高置信场景照 → 'skipped' 口径不变（统计/筛选不漂），但 token 已在上面
+    # 全量落库 —— 「跳过」跳的只是视觉读码与关联，不再是「什么都没做」。
+    state = 'skipped' if (kind in schema.SKIP_KINDS and conf >= 0.85) else 'done'
+    store.set_govern(con, photo['id'], state, kind=kind, kind_conf=conf,
                      desc=out['desc'] or reason, codes=out['vision_codes'],
                      model=model, meta=out.get('vision_meta'), usage=out.get('usage'),
                      sup_tag=sup_tag, sup_tag_conf=sup_conf,
@@ -346,28 +340,27 @@ def regovern_one(con, photo, kind, index):
     pid = photo['id']
 
     # ── OCR：库里已有 token 直接复用（重治是高频小操作，别反复跑识别）──
-    ocr_texts = []
-    if kind != 'scene':          # 场景照没有编码语义，尊重人工判定
-        have = con.execute(
-            'SELECT raw_text,confidence FROM ocr_tokens WHERE photo_id=?',
-            (pid,)).fetchall()
-        if have:
-            ocr_texts = [{'t': r['raw_text'], 'c': r['confidence']} for r in have]
-        else:
-            try:
-                sys.path.insert(0, os.path.dirname(
-                    os.path.dirname(os.path.abspath(__file__))))
-                import pc_ocr_probe as P
-                P.FOUR_DIR_CONF = BL.FOUR_DIR_CONF
-                r = P.run_photo(photo['path'], four_dir=True)
-                texts = r.get('texts', [])
-                ocr_texts = [{'t': t.get('t', ''), 'c': t.get('c', 0.0)}
-                             for t in texts]
-                if ocr_texts:
-                    store.add_tokens(con, pid, ocr_texts)
-            except Exception as e:  # noqa: BLE001  降级：token 匹配跳过，视觉照走
-                out['ocr_ok'] = False
-                out['ocr_error'] = str(e)[:160]
+    # 全量口径（2026-10-15 需求4）：scene 也跑 —— token 铺底不挑分类。
+    have = con.execute(
+        'SELECT raw_text,confidence FROM ocr_tokens WHERE photo_id=?',
+        (pid,)).fetchall()
+    if have:
+        ocr_texts = [{'t': r['raw_text'], 'c': r['confidence']} for r in have]
+    else:
+        try:
+            sys.path.insert(0, os.path.dirname(
+                os.path.dirname(os.path.abspath(__file__))))
+            import pc_ocr_probe as P
+            P.FOUR_DIR_CONF = BL.FOUR_DIR_CONF
+            r = P.run_photo(photo['path'], four_dir=True)
+            texts = r.get('texts', [])
+            ocr_texts = [{'t': t.get('t', ''), 'c': t.get('c', 0.0)}
+                         for t in texts]
+            if ocr_texts:
+                store.add_tokens(con, pid, ocr_texts)
+        except Exception as e:  # noqa: BLE001  降级：token 匹配跳过，视觉照走
+            out['ocr_ok'] = False
+            out['ocr_error'] = str(e)[:160]
     out['tokens_n'] = len(ocr_texts)
 
     # ── token 匹配（口径与 govern_one 一致：精确命中才进 hits）──
@@ -418,6 +411,65 @@ def regovern_one(con, photo, kind, index):
                      (prev['vision_model'] if prev else None))
     con.commit()
     return out
+
+
+def ocr_backfill(con, container_id='', batch_id='', progress=None):
+    """给「治理过但没有 OCR token」的照片补跑本地 OCR（2026-10-15 需求4）。
+
+    背景：早期治理时 OCR 不可用、或被旧的分类门槛跳过 —— 编码没提出来，
+    关联上不去（真实库 2501 张里约 790 张零 token）。只跑**本地小模型**，
+    一分钱多模态 API 都不花；跑完按当前产品索引重新匹配：
+      精确命中且分类允许 → 自动关联；其余 token 留档供人工候选/抽屉展示。
+    可重复执行：已补过（有 token）的自动跳过，中断了再点一次接着跑。
+
+    [progress] fn(done, total, file, linked) —— 后台线程喂进度。
+    """
+    rows = con.execute(
+        'SELECT p.* FROM photos p JOIN batches b ON b.id=p.batch_id '
+        "WHERE (?='' OR b.container_id=?) AND (?='' OR p.batch_id=?) "
+        'AND NOT EXISTS (SELECT 1 FROM ocr_tokens t WHERE t.photo_id=p.id) '
+        'ORDER BY p.batch_id, p.import_seq, p.rowid',
+        (container_id or '', container_id or '',
+         batch_id or '', batch_id or '')).fetchall()
+    total = len(rows)
+    if progress:
+        progress(0, total, '', 0)
+    if not total:
+        return {'done': 0, 'total': 0, 'linked': 0}
+    index = _build_index(con)
+    done = linked = 0
+    for photo in rows:
+        kind = photo['photo_kind'] or 'unknown'
+        texts = []
+        try:
+            sys.path.insert(0, os.path.dirname(
+                os.path.dirname(os.path.abspath(__file__))))
+            import pc_ocr_probe as P
+            P.FOUR_DIR_CONF = BL.FOUR_DIR_CONF
+            r = P.run_photo(photo['path'], four_dir=True)
+            texts = [{'t': t.get('t', ''), 'c': t.get('c', 0.0)}
+                     for t in (r.get('texts') or [])]
+        except Exception:  # noqa: BLE001  单张失败继续跑，别让一张坏图停全场
+            pass
+        if texts:
+            store.add_tokens(con, photo['id'], texts)
+        hits = []
+        hit_codes = set()
+        for t in texts:
+            m = _match_token(index, t.get('t'), t.get('c'))
+            if m and kind not in schema.NO_LINK_KINDS:
+                code, score, mode = m
+                if code not in hit_codes:
+                    hit_codes.add(code)
+                    hits.append((code, score, mode,
+                                 'OCR:%s「%s」' % (mode, (t.get('t') or '')[:40])))
+        if hits and kind not in schema.NO_LINK_KINDS:
+            linked += apply_auto_links(con, photo['id'], hits)
+        done += 1
+        if progress:
+            progress(done, total, photo['file'], linked)
+    con.commit()
+    return {'done': done, 'total': total, 'linked': linked}
 
 
 # ═══════════════════════════════════════════════════════════════════

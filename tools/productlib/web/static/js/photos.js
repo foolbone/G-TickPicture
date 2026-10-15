@@ -6,7 +6,8 @@ import { openDrawer, setDrawerList } from './drawer.js';
 import { loadStats } from './home.js';
 import { loadPhotoTree } from './phototree.js';
 import { selOn, selHas, selToggle, selSetMode, selBindBar,
-         selSetIds, selReset, selIds, selSize, selClear, selUpdBar } from './selbatch.js';
+         selSetIds, selReset, selIds, selSize, selClear, selUpdBar,
+         selAddIds } from './selbatch.js';
 // 不导入 batches.js —— 批次刷新由 batches.js 自行注册 onTab('batches') 完成
 
 /* ── 照片 ── */
@@ -103,6 +104,23 @@ $('#selKindDo').onclick = async ()=>{
     selClear(); selUpdBar(SEL_IDS);
     _afterInvalid();          // 列表/徽章/树计数统一刷新
   }catch(e){ toast('改判失败：' + e.message, 'err'); }
+};
+
+// 全选当前搜索条件下的全部数据（2026-10-15 需求1）：跨页、含未加载的。
+// 口径 = 树/下拉筛选 + 当前档（flag），与列表同一套参数。
+$('#selAllFiltered').onclick = async ()=>{
+  const qs = new URLSearchParams(Object.assign({}, _tabBaseQs(),
+    {flag: _tabs.tab, limit: 5000, offset: 0}));
+  if(_tabs.tab === 'invalid') qs.set('invalid', 'only');
+  busy(true);
+  let d;
+  try{ d = await api('/api/photos?' + qs); }
+  catch(e){ busy(false); return toast('读取失败：' + e.message, 'err'); }
+  busy(false);
+  const ids = (d.items || []).map(x=>x.id);
+  if(!ids.length) return toast('当前筛选条件下没有照片', 'err');
+  selAddIds(ids);
+  toast('已选中当前筛选结果 ' + ids.length + ' 张（含未加载的页）', 'ok');
 };
 
 /* ── 「待确认 / 新产品」角标：渲染后异步补 ──────────────────────
@@ -268,7 +286,9 @@ async function loadShots(reset){
     state:$('#fState').value, kind:$('#fKind').value,
     batch:$('#fBatch').value, usage:$('#fUsage').value,
     invalid:$('#fInvalid').value,
-    unlinked:$('#fUnlinked').checked?1:0, q:$('#fQ').value.trim(),
+    unlinked:$('#fUnlinked').checked?1:0,
+    todo:(($('#fCand') && $('#fCand').value) || ''),
+    q:$('#fQ').value.trim(),
     container_id:(($('#fContainer') && $('#fContainer').value) || ''),
     limit:60, offset:fOffset});
   const d = await api('/api/photos?'+qs);
@@ -322,7 +342,9 @@ async function loadGroups(reset){
     state:$('#fState').value, kind:$('#fKind').value,
     batch:$('#fBatch').value, usage:$('#fUsage').value,
     invalid:$('#fInvalid').value,
-    unlinked:$('#fUnlinked').checked?1:0, q:$('#fQ').value.trim(),
+    unlinked:$('#fUnlinked').checked?1:0,
+    todo:(($('#fCand') && $('#fCand').value) || ''),
+    q:$('#fQ').value.trim(),
     container_id:(($('#fContainer') && $('#fContainer').value) || ''),
     limit:30, offset:fOffset});
   const d = await api('/api/photos/groups?'+qs);
@@ -420,7 +442,8 @@ export async function loadPhotoTabs(o){
       container_id: bq.container_id || '', batch: bq.batch || '',
       state: bq.state || '', kind: bq.kind || '', usage: bq.usage || '',
       q: bq.q || '', unlinked: bq.unlinked || 0,
-      invalid: bq.invalid || 'hide', pending: bq.pending || 0});
+      invalid: bq.invalid || 'hide', pending: bq.pending || 0,
+      todo: bq.todo || ''});
     st.counts = await api('/api/photos/linkstate?' + q);
   }catch(e){ st.counts = null; }
   renderTabBar(o);
@@ -473,6 +496,7 @@ function _tabBaseQs(){
     batch:$('#fBatch').value, usage:$('#fUsage').value,
     invalid:$('#fInvalid').value,
     unlinked:$('#fUnlinked').checked?1:0,
+    todo:(($('#fCand') && $('#fCand').value) || ''),
     q:$('#fQ').value.trim(),
     container_id:(($('#fContainer') && $('#fContainer').value) || '')};
 }
@@ -543,7 +567,8 @@ function _treeCtx(){
     container_id: ($('#fContainer') && $('#fContainer').value) || '',
     batch: $('#fBatch').value, state: $('#fState').value,
     q: $('#fQ').value.trim(), unlinked: $('#fUnlinked').checked ? 1 : 0,
-    invalid: $('#fInvalid').value};
+    invalid: $('#fInvalid').value,
+    todo:(($('#fCand') && $('#fCand').value) || '')};
 }
 function refreshPhotoTree(){
   return loadPhotoTree({
@@ -558,7 +583,7 @@ function refreshPhotoTree(){
 }
 
 $('#fState').onchange = $('#fKind').onchange = $('#fUsage').onchange = $('#fUnlinked').onchange
-                      = $('#fBatch').onchange = $('#fInvalid').onchange = ()=>{
+                      = $('#fBatch').onchange = $('#fInvalid').onchange = $('#fCand').onchange = ()=>{
   loadCurrent(true); refreshPhotoTree();
 };
 

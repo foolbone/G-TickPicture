@@ -343,6 +343,22 @@ async def main():
             return JSON.stringify(boxes.map(x=>x.dataset.dupId));})()""")
         picked = json.loads(keeps_ok or '[]')
         chk('13 勾选集=重复张（dup_b）', picked == [pid_b], picked)
+        # 🔴 老板实测：模态里图片裂的（thumb 字段没下发）—— 图片必须真加载
+        img_ok = False
+        for _ in range(20):
+            await asyncio.sleep(0.5)
+            w = await js("""(()=>{const im=document.querySelector('.duprow img');
+                return im? im.naturalWidth : -1;})()""")
+            if w and w > 0:
+                img_ok = True
+                break
+        chk('12b 重复模态图片真实加载（naturalWidth>0）', img_ok,
+            'naturalWidth=%s' % w)
+        # 顺带核：占位兜底 —— thumb 对不存在路径返回 SVG 而非 500
+        code_ph = http_json('/api/photos/dups?container_id=%s' % cid) or {}
+        chk('12c dups 数据带 thumb 字段',
+            bool((code_ph.get('groups') or [{}])[0].get('keep', {}).get('thumb')),
+            'thumb')
         await js("document.querySelector('[data-m-ok]').click()")
         # 数据面探针：dup_b 是否真的标上了 + linkstate 是否给出 2
         await asyncio.sleep(1.5)
@@ -373,6 +389,66 @@ async def main():
         await drain()
         cards = await js("document.querySelectorAll('#wizShots .shot').length")
         chk('15 无效图片档列出 2 张', cards == 2, cards)
+
+        # ════ ⑥ 照片库：待办下拉 / 全选筛选结果 / 抽屉标无效 ════
+        await js("window.go('batches')")
+        await asyncio.sleep(3.0)
+        await drain()
+        # 待确认关联进查询条件（需求3）：选了之后列表=待办集合
+        await js("""(()=>{const s=document.querySelector('#fCand');
+            s.value='cand'; s.dispatchEvent(new Event('change'));})()""")
+        await asyncio.sleep(3.0)
+        await drain()
+        ls_c = http_json('/api/photos/linkstate?container_id=%s&todo=cand' % cid) or {}
+        grid_n = await js("document.querySelectorAll('#shots .shot').length")
+        # 列表与徽章同源：网格首屏条数 = min(待办数, 每页 60)
+        chk('17 待办下拉收窄（列表=待办集合）',
+            grid_n == min(ls_c.get('all', -1), 60),
+            'grid=%s linkstate.all=%s' % (grid_n, ls_c.get('all')))
+        # 复位
+        await js("""(()=>{const s=document.querySelector('#fCand');
+            s.value=''; s.dispatchEvent(new Event('change'));})()""")
+        await asyncio.sleep(2.5)
+        await drain()
+        # 全选当前筛选结果（需求1）：勾选数 = 筛选总数（跨页）
+        await js("document.querySelector('#selBtn').click()")
+        await asyncio.sleep(0.8)
+        await js("document.querySelector('#selAllFiltered').click()")
+        await asyncio.sleep(3.0)
+        await drain()
+        sel_n = await js("document.querySelector('#selN').textContent")
+        api_total = (http_json('/api/photos?container_id=%s&limit=1' % cid) or {}).get('total')
+        chk('18 全选筛选结果=筛选总数（跨页）', str(sel_n) == str(api_total),
+            'selN=%s api=%s' % (sel_n, api_total))
+        await js("document.querySelector('#selExit').click()")
+        await asyncio.sleep(0.5)
+        # 抽屉标无效 + 重新识别按钮（需求1/4）
+        await js("document.querySelector('#shots .shot').click()")
+        await asyncio.sleep(2.0)
+        await drain()
+        has_btn = await js("!!document.querySelector('#dwInvalid')")
+        has_rg = await js("!!document.querySelector('#dwRegov')")
+        chk('19 抽屉有标无效+重新识别按钮', has_btn is True and has_rg is True,
+            'inv=%s regov=%s' % (has_btn, has_rg))
+        inv_pid = await js(
+            "(document.querySelector('#dwImg')||{dataset:{}}).dataset.pid||''")
+        await js("document.querySelector('#dwInvalid').click()")
+        await asyncio.sleep(2.0)
+        await drain()
+        inv_now = (http_json('/api/photos/%s' % inv_pid) or {}).get('is_invalid')
+        chk('20 抽屉标无效落库', inv_now == 1, inv_now)
+        await js("document.querySelector('#dwInvalid').click()")
+        await asyncio.sleep(2.0)
+        await drain()
+        inv_now2 = (http_json('/api/photos/%s' % inv_pid) or {}).get('is_invalid')
+        chk('21 再点取消无效', inv_now2 == 0, inv_now2)
+        await js("document.querySelector('#dwClose').click()")
+        await asyncio.sleep(0.5)
+
+        # OCR 补跑端点形状（需求4）：status 可查、字段齐
+        st_o = http_json('/api/govern/ocr-backfill/status') or {}
+        chk('22 OCR 补跑状态端点字段齐',
+            all(k in st_o for k in ('running', 'done', 'total', 'linked')), st_o)
 
         bad = [e for e in excs if 'favicon' not in json.dumps(e, ensure_ascii=False)]
         chk('16 全程无 JS 异常', not bad,

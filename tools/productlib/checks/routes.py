@@ -29,6 +29,8 @@ BEFORE = [
     ('GET', '/img/{pid}'),
     ('POST', '/api/govern'),
     ('GET', '/api/govern/status'),
+    ('POST', '/api/govern/ocr-backfill'),
+    ('GET', '/api/govern/ocr-backfill/status'),
     ('GET', '/api/workbench'),
     ('GET', '/api/photos/{pid}/candidates'),
     ('GET', '/api/search-products'),
@@ -111,6 +113,10 @@ ADDED = {
         'wizard.js ③「重复图片」模态（dHash 相似重复分组，2026-10-15）',
     ('GET', '/api/photos/{pid}/panoramas'):
         'drawer.js「可能的全景图」段（确认归入同一产品，2026-10-15）',
+    ('POST', '/api/govern/ocr-backfill'):
+        'batches.js 治理面板「OCR 补跑」（存量零 token 照片补提编码，2026-10-15）',
+    ('GET', '/api/govern/ocr-backfill/status'):
+        'batches.js 治理面板（补跑进度轮询，2026-10-15）',
     ('POST', '/api/photos/import-auto'): 'photos.js（自动识别格式导入）',
     ('POST', '/api/photos/import-standard'): 'photos.js（标准格式导入）',
     ('PATCH', '/api/photos/{pid}/usage'): 'photos.js（单张标用途）',

@@ -136,6 +136,44 @@ $('#gRetry').onclick = async ()=>{
     toast('重试失败已启动（' + scopeName + '，' + n + ' 张）');
   }catch(e){ toast('启动失败：'+e.message,'err'); }
 };
+/* OCR 补跑（2026-10-15 需求4）：给治理过但没有 OCR 文本的照片补跑
+   本地小模型 + 按当前产品库重新匹配。零多模态开销，可中断续跑。 */
+let ocrbfTimer = null;
+$('#gOcrBackfill').onclick = async ()=>{
+  const bid = $('#gBatch').value;
+  const b = _batchItems.find(x=>x.id===bid);
+  const scopeName = bid ? ('批次「'+(b? b.name : bid)+'」') : '全部照片';
+  if(!confirm('给'+scopeName+'里没有 OCR 文本的照片补跑本地 OCR？\n'
+      + '· 只跑本地小模型，不花多模态额度\n'
+      + '· 读出的编码会按当前产品库重新匹配：精确命中自动关联，其余进「待确认关联」\n'
+      + '· 已有 OCR 文本的照片自动跳过，中断了再点一次接着跑')) return;
+  try{
+    const r = await post('/api/govern/ocr-backfill',
+      {container_id:'', batch_id:bid});
+    if(!r.started) return toast(r.reason, 'err');
+    ocrbfTimer = setInterval(pollOcrBackfill, 1000);
+    setGovFold(true);
+    toast('OCR 补跑已启动（' + scopeName + '）');
+  }catch(e){ toast('启动失败：'+e.message, 'err'); }
+};
+async function pollOcrBackfill(){
+  const s = await api('/api/govern/ocr-backfill/status');
+  const pct = s.total? Math.round(s.done/s.total*100) : 0;
+  $('#gBar').style.width = pct+'%';
+  $('#gText').textContent = s.running
+    ? ('OCR 补跑中 '+s.done+'/'+s.total+'（'+pct+'%）· 已自动关联 '+s.linked+' 条 · 当前：'+s.file)
+    : (s.error ? ('失败：'+s.error)
+      : ('OCR 补跑完成：补提 '+s.done+' 张，自动关联 '+s.linked+' 条'
+        + '（其余命中进「待确认关联」，抽屉里也能看到 OCR 文本了）'));
+  if(!s.running){
+    clearInterval(ocrbfTimer); ocrbfTimer=null;
+    loadStats(); loadGovernInfo(); loadBatches();
+    window.dispatchEvent(new Event('photos:changed'));
+    window.dispatchEvent(new Event('wizard:refresh'));
+    if(s.error) toast('OCR 补跑失败：'+s.error, 'err');
+    else toast('OCR 补跑完成：补提 '+s.done+' 张，自动关联 '+s.linked+' 条', 'ok');
+  }
+}
 async function pollGovern(){
   const s = await api('/api/govern/status');
   const pct = s.total? Math.round(s.done/s.total*100) : 0;

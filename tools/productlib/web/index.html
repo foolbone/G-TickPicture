@@ -187,6 +187,10 @@
           <button class="btn" id="gRun">开始治理</button>
           <button class="btn ghost" id="gRetry" title="只把所选范围内治理失败的照片重置为待治理并重跑，不清关联">重试失败</button>
           <button class="btn ghost" id="gReset" style="display:none" title="重置所选范围（批次或全部）后重跑">重新治理（重跑所选范围）</button>
+          <!-- OCR 补跑（2026-10-15 需求4）：只跑本地小模型，零多模态开销；
+               给早期治理时没提出编码的照片补 token + 重新匹配关联 -->
+          <button class="btn ghost" id="gOcrBackfill"
+            title="给治理过但没有 OCR 文本的照片补跑本地 OCR，并按当前产品库重新匹配关联（不花多模态额度）">OCR 补跑</button>
           <label class="faint"><input type="checkbox" id="gVision" checked> 用多模态（未配 key 自动降级）</label>
           <label class="faint"><input type="checkbox" id="gOcr" checked> 跑 OCR</label>
           <input type="text" id="gLimit" placeholder="只跑前 N 张（留空=全部）" style="width:170px">
@@ -342,6 +346,13 @@
           <option value="all">含无效全部</option>
         </select>
         <label class="faint"><input type="checkbox" id="fUnlinked"> 只看未关联</label>
+        <!-- 关联待办进查询条件（2026-10-15 需求3）：与树/分类/状态自由组合 ——
+             选项卡只给快速入口，组合筛选靠这里 -->
+        <select id="fCand" title="关联待办：照片里读出了编码、等人工确认的那部分">
+          <option value="">全部待办</option>
+          <option value="cand">待确认关联</option>
+          <option value="newprod">新产品确认</option>
+        </select>
         <input type="text" id="fQ" placeholder="搜编码 / 描述 / 文件名" style="min-width:220px"
                title="同时搜四处：文件名、大模型描述、大模型提取的编码、已关联的产品编码">
         <button class="btn" id="fSearch">筛选</button>
@@ -383,6 +394,9 @@
       </select>
       <button class="btn sm ghost" id="selKindDo">应用分类</button>
       <button class="btn sm ghost" id="selAll">全选本页</button>
+      <!-- 全选当前搜索条件下的全部数据（2026-10-15 需求1）：不止本页 -->
+      <button class="btn sm ghost" id="selAllFiltered"
+        title="按当前筛选条件选中全部照片（跨页，含未加载的）">全选筛选结果</button>
       <button class="btn sm ghost" id="selExit">退出选择</button>
       <span class="faint" id="selTip"></span>
     </div>

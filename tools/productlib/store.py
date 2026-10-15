@@ -2306,8 +2306,7 @@ def dup_groups(con, container_id, max_dist=6, max_groups=200):
     n×组数 次比对就够了，两千张也是毫秒级。
     """
     rows = con.execute(
-        'SELECT p.id, p.file, p.batch_id, p.import_seq, p.photo_kind, p.phash,'
-        '       EXISTS(SELECT 1 FROM links l WHERE l.photo_id=p.id) AS linked'
+        'SELECT p.*, EXISTS(SELECT 1 FROM links l WHERE l.photo_id=p.id) AS linked'
         ' FROM photos p JOIN batches b ON b.id=p.batch_id'
         ' WHERE b.container_id=? AND IFNULL(p.is_invalid,0)=0'
         '   AND p.phash IS NOT NULL AND IFNULL(p.is_dup,0)=0'
@@ -2648,7 +2647,7 @@ def regroup_photos_by_time(con, batch_id=None, dry_run=False, gap_sec=None,
 
 
 def photo_groups(con, state='', kind='', batch='', unlinked=0, q='',
-                 usage='', limit=30, offset=0, invalid='hide'):
+                 usage='', limit=30, offset=0, invalid='hide', todo=''):
     """按 (batch_id, group_idx) 聚合照片，返回组列表。
 
     筛选条件匹配到的照片 → 找到它们所属的组 → 返回这些组的**全部**照片
@@ -2682,6 +2681,20 @@ def photo_groups(con, state='', kind='', batch='', unlinked=0, q='',
         frag, qargs = _q_filter(q)
         sql += frag
         args += qargs
+    if todo in ('cand', 'newprod'):
+        # 待办收窄（2026-10-15 需求3）：分组视图与网格/五档同一口径
+        ids = set(cand_photo_ids(con)) if todo == 'cand' \
+            else set(newprod_photo_map(con))
+        ids = sorted(ids)
+        parts, ea = [], []
+        for i in range(0, len(ids), 400):
+            chunk = ids[i:i + 400]
+            parts.append('p.id IN (%s)' % ','.join('?' * len(chunk)))
+            ea.extend(chunk)
+        if not parts:
+            return {'total': 0, 'items': []}
+        sql += ' AND (%s)' % ' OR '.join(parts)
+        args += ea
     matched = con.execute(sql, args).fetchall()
     if not matched:
         return {'total': 0, 'items': []}
@@ -3580,7 +3593,8 @@ def photo_where_sql(state='', kind='', batch='', usage='', unlinked=0,
 
 
 def photo_flag_counts(con, container_id='', batch_id='', state='', kind='',
-                      usage='', q='', unlinked=0, invalid='hide', pending=0):
+                      usage='', q='', unlinked=0, invalid='hide', pending=0,
+                      todo=''):
     """五档分组计数（全部 / 已关联 / 未关联 / 待确认关联 / 新产品确认）。
 
     [container_id/batch_id] 给了就只数该范围（向导③按柜、照片页按筛选）。
@@ -3594,11 +3608,35 @@ def photo_flag_counts(con, container_id='', batch_id='', state='', kind='',
     否则徽章数字与列表条数会漂。
     [pending] 1 = 整个计数按「监装细分待确认」集合收窄（③待办视图的
       「共 N 张」应该是待办数，不是全柜数）。
+    [todo] 'cand' / 'newprod'（2026-10-15 需求3：待办进查询条件）——
+      整个计数（含 invalid 档）按对应待办集合收窄，与列表同一口径。
     """
     join, where, args = photo_where_sql(state=state, kind=kind, batch=batch_id,
                                         usage=usage, q=q, unlinked=unlinked,
                                         container_id=container_id,
                                         invalid=invalid)
+    # 关联待办收窄（需求3）：把待办集合作为 id 条件追加进 WHERE ——
+    # 徽章、列表、facets 三处必须同一口径，否则「树上计数与列表对不上」。
+    if todo in ('cand', 'newprod'):
+        ids = set(cand_photo_ids(con)) if todo == 'cand' \
+            else set(newprod_photo_map(con))
+        if container_id:
+            scope = {r[0] for r in con.execute(
+                'SELECT p.id FROM photos p JOIN batches b ON b.id=p.batch_id'
+                ' WHERE b.container_id=?', [container_id])}
+            ids &= scope
+        ids = sorted(ids)
+        if not ids:
+            return {'all': 0, 'linked': 0, 'unlinked': 0, 'invalid': 0,
+                    'cand': 0, 'newprod': 0, 'cand_ids': [], 'newprod_ids': []}
+        parts, ea = [], []
+        for i in range(0, len(ids), 400):
+            chunk = ids[i:i + 400]
+            parts.append('p.id IN (%s)' % ','.join('?' * len(chunk)))
+            ea.extend(chunk)
+        suffix = '(%s)' % ' OR '.join(parts)
+        where += (' WHERE ' if not where.strip() else ' AND ') + suffix
+        args = list(args) + ea
     # ⚠️ join 必须拼进来：container_id 筛在 b.container_id 上，
     #    漏了 join 就是「no such column: b.container_id」。
     base = 'FROM photos p' + join + where
@@ -3685,6 +3723,10 @@ def photo_flag_counts(con, container_id='', batch_id='', state='', kind='',
     join_v, where_v, args_v = photo_where_sql(
         state=state, kind=kind, batch=batch_id, usage=usage, q=q,
         unlinked=unlinked_arg, container_id=container_id, invalid='only')
+    if todo in ('cand', 'newprod'):
+        # 与上面主计数同一条待办收窄 —— invalid 徽章和列表同源
+        where_v += (' WHERE ' if not where_v.strip() else ' AND ') + suffix
+        args_v = list(args_v) + ea
     invalid_n = con.execute(
         'SELECT COUNT(*) FROM photos p' + join_v + where_v,
         list(args_v)).fetchone()[0]
@@ -3695,7 +3737,7 @@ def photo_flag_counts(con, container_id='', batch_id='', state='', kind='',
 
 
 def photo_facet_counts(con, state='', kind='', batch='', q='', usage='',
-                       container_id='', unlinked=0, invalid='hide'):
+                       container_id='', unlinked=0, invalid='hide', todo=''):
     """用途 / 分类（photo_kind）的分布计数 —— 左侧树形筛选的数据源。
 
     🔴 与 /api/photos 列表**共用 photo_where_sql**（铁律 23）：树上的数字
@@ -3711,6 +3753,26 @@ def photo_facet_counts(con, state='', kind='', batch='', q='', usage='',
     join, where, args = photo_where_sql(
         state=state, kind=kind, batch=batch, q=q, usage=usage,
         unlinked=unlinked, container_id=container_id, invalid=invalid)
+    # 待办收窄（2026-10-15 需求3）：树上的计数与列表同一口径 ——
+    # 选了「待确认关联」后，树里各分类的计数只算待办集合内的。
+    if todo in ('cand', 'newprod'):
+        ids = set(cand_photo_ids(con)) if todo == 'cand' \
+            else set(newprod_photo_map(con))
+        if container_id:
+            scope = {r[0] for r in con.execute(
+                'SELECT p.id FROM photos p JOIN batches b ON b.id=p.batch_id'
+                ' WHERE b.container_id=?', [container_id])}
+            ids &= scope
+        ids = sorted(ids)
+        parts, ea = [], []
+        for i in range(0, len(ids), 400):
+            chunk = ids[i:i + 400]
+            parts.append('p.id IN (%s)' % ','.join('?' * len(chunk)))
+            ea.extend(chunk)
+        if parts:
+            where += (' WHERE ' if not where.strip() else ' AND ') + \
+                '(%s)' % ' OR '.join(parts)
+            args = list(args) + ea
     base = 'FROM photos p' + join + where
 
     def group_by(col):

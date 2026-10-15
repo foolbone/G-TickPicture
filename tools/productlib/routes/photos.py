@@ -13,7 +13,7 @@ import functools
 from datetime import datetime
 
 from fastapi import APIRouter, File, Form, HTTPException, UploadFile
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
 
 # deps 放最前：它负责 sys.path 引导
 from tools.productlib.deps import (  # noqa: F401
@@ -201,7 +201,7 @@ def api_photos(state: str = '', kind: str = '', unlinked: int = 0,
                batch: str = '', q: str = '', usage: str = '',
                container_id: str = '', limit: int = 60, offset: int = 0,
                flag: str = '', mark: int = 0, invalid: str = 'hide',
-               pending: int = 0):
+               pending: int = 0, todo: str = ''):
     """[linked] 1 = 只要已关联的（10-07 老板：照片要能按「已关联/未关联」分组看）。
 
     ⚠️ 与 `unlinked` 是**两把独立的筛子**，不是同一个开关的两态 —— 前端分组视图
@@ -255,6 +255,22 @@ def api_photos(state: str = '', kind: str = '', unlinked: int = 0,
             extra_ids = sorted(store.newprod_photo_map(c))
             if not extra_ids:
                 return {'total': 0, 'items': [], 'flag': flag}
+        # 关联待办进查询条件（2026-10-15 需求3）：与树/状态/分类自由组合。
+        # 与 flag 的 extra_ids 取交集 —— 两个筛子同时给时不许互相覆盖。
+        if todo in ('cand', 'newprod'):
+            ids = set(store.cand_photo_ids(c)) if todo == 'cand' \
+                else set(store.newprod_photo_map(c))
+            if container_id:
+                scope = {r[0] for r in c.execute(
+                    'SELECT p.id FROM photos p JOIN batches b ON b.id=p.batch_id'
+                    ' WHERE b.container_id=?', [container_id])}
+                ids &= scope
+            extra = sorted(ids)
+            if not extra:
+                return {'total': 0, 'items': [], 'todo': todo}
+            extra_ids = sorted(set(extra_ids) & set(extra)) if extra_ids else extra
+            if not extra_ids:
+                return {'total': 0, 'items': [], 'todo': todo}
         join, frag, args = store.photo_where_sql(
             state=state, kind=kind, batch=batch, usage=usage,
             unlinked=unlinked, linked=linked, q=q, container_id=container_id,
@@ -315,7 +331,7 @@ def api_photo_flags(ids: str = ''):
 def api_photo_linkstate(container_id: str = '', batch: str = '',
                         state: str = '', kind: str = '', usage: str = '',
                         q: str = '', unlinked: int = 0, invalid: str = 'hide',
-                        pending: int = 0):
+                        pending: int = 0, todo: str = ''):
     """五档分组计数（全部 / 已关联 / 未关联 / 待确认关联 / 新产品确认）。
 
     选项卡徽章的数据源 —— 与 /api/photos 列表**共用 `_photo_where_sql`**，
@@ -330,7 +346,8 @@ def api_photo_linkstate(container_id: str = '', batch: str = '',
         return store.photo_flag_counts(c, container_id=container_id,
                                        batch_id=batch, state=state, kind=kind,
                                        usage=usage, q=q, unlinked=unlinked,
-                                       invalid=invalid, pending=pending)
+                                       invalid=invalid, pending=pending,
+                                       todo=todo)
     finally:
         c.close()
 
@@ -338,7 +355,7 @@ def api_photo_linkstate(container_id: str = '', batch: str = '',
 @router.get('/api/photos/facets')
 def api_photo_facets(state: str = '', kind: str = '', batch: str = '',
                      q: str = '', usage: str = '', container_id: str = '',
-                     unlinked: int = 0, invalid: str = 'hide'):
+                     unlinked: int = 0, invalid: str = 'hide', todo: str = ''):
     """用途 / 分类分布计数（左侧树形筛选，2026-10-14 老板需求）。
 
     与 /api/photos 列表共用 photo_where_sql —— 树上的数字和点进去的条数
@@ -349,7 +366,8 @@ def api_photo_facets(state: str = '', kind: str = '', batch: str = '',
         return store.photo_facet_counts(c, state=state, kind=kind, batch=batch,
                                         q=q, usage=usage,
                                         container_id=container_id,
-                                        unlinked=unlinked, invalid=invalid)
+                                        unlinked=unlinked, invalid=invalid,
+                                        todo=todo)
     finally:
         c.close()
 
@@ -398,7 +416,8 @@ def api_batches(kind: str = 'photos', container_id: str = ''):
 @router.get('/api/photos/groups')
 def api_photo_groups(state: str = '', kind: str = '', unlinked: int = 0,
                      batch: str = '', q: str = '', usage: str = '',
-                     limit: int = 30, offset: int = 0, invalid: str = 'hide'):
+                     limit: int = 30, offset: int = 0, invalid: str = 'hide',
+                     todo: str = ''):
     """按 (batch_id, group_idx) 聚合的照片组视图。
 
     筛选条件匹配到的照片 → 返回其所属组的全部照片。
@@ -409,7 +428,8 @@ def api_photo_groups(state: str = '', kind: str = '', unlinked: int = 0,
     try:
         return store.photo_groups(c, state=state, kind=kind, batch=batch,
                                   unlinked=unlinked, q=q, usage=usage,
-                                  limit=limit, offset=offset, invalid=invalid)
+                                  limit=limit, offset=offset, invalid=invalid,
+                                  todo=todo)
     finally:
         c.close()
 
@@ -627,6 +647,8 @@ def api_photo_dups(container_id: str = '', backfill: int = 1):
 
     缺指纹的先补算一批（backfill=1 时最多 600 张，防止单请求卡死）；
     remaining>0 表示还没算完，前端提示稍后再开一次。
+    🔴 分组行是裸 SQL —— thumb/view 必须在这里补上，否则模态
+       src='undefined' 全裂图（2026-10-15 老板实测）。
     🔴 字面量端点，必须排在 /api/photos/{pid} 之前（路由顺序陷阱）。
     """
     if not container_id:
@@ -637,6 +659,9 @@ def api_photo_dups(container_id: str = '', backfill: int = 1):
         if backfill:
             remaining = store.backfill_phash(c, container_id, limit=600)
         groups = store.dup_groups(c, container_id)
+        for g in groups:
+            g['keep'] = _photo_out(c, g['keep'])
+            g['others'] = [_photo_out(c, o) for o in g['others']]
         return {'groups': groups[:60], 'total_groups': len(groups),
                 'remaining': remaining}
     finally:
@@ -725,6 +750,23 @@ _THUMB_HEADERS = {'Cache-Control': 'public, max-age=2592000'}
 _VIEW_HEADERS = {'Cache-Control': 'public, max-age=2592000'}
 
 
+def _placeholder_svg(text='源文件缺失'):
+    """源文件不在磁盘时的占位图（移动硬盘没挂载/路径迁移的现场常态）。
+
+    返回 500/404 的话页面上全是裂图图标，用户不知道发生了什么；
+    一张写着原因的灰底 SVG 至少把「文件不在了」说出口。
+    """
+    svg = ('<svg xmlns="http://www.w3.org/2000/svg" width="360" height="270">'
+           '<rect width="100%" height="100%" fill="#e8e6e1"/>'
+           '<text x="50%" y="46%" text-anchor="middle" font-size="16" '
+           'fill="#8a877f" font-family="sans-serif">' + text + '</text>'
+           '<text x="50%" y="58%" text-anchor="middle" font-size="11" '
+           'fill="#b0ada5" font-family="sans-serif">'
+           '请检查照片源盘是否已挂载</text></svg>')
+    return Response(content=svg, media_type='image/svg+xml',
+                    headers={'Cache-Control': 'no-store'})
+
+
 @router.get('/thumb/{pid}')
 def thumb(pid: str):
     """缩略图 —— 首次生成后落盘缓存。原图 3072x4096，不缓存必卡。
@@ -737,6 +779,7 @@ def thumb(pid: str):
          key 是 photo id、内容由原图唯一确定，长期可缓存。
          ⚠️ 失效场景：原图被替换成另一张且照片 id 不变（本系统中不会发生，
          照片是取证原件、导入后 id 即固定）。真要强制刷新，删掉 thumbs/ 即可。
+    2026-10-15：源文件不在磁盘 → 返回占位 SVG（不再 404/500 裂图满屏）。
     """
     tp = os.path.join(THUMB_DIR, '%s.jpg' % pid)
     if os.path.exists(tp):
@@ -747,7 +790,7 @@ def thumb(pid: str):
     finally:
         c.close()
     if not r or not os.path.exists(r['path']):
-        raise HTTPException(404, '文件不在磁盘上：%s' % (r['path'] if r else pid))
+        return _placeholder_svg()
     try:
         from PIL import Image
         im = Image.open(r['path'])

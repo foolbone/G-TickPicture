@@ -67,3 +67,73 @@ def api_govern(payload: dict):
 def api_govern_status():
     with _LOCK:
         return dict(_GOVERN)
+
+
+# ═══════════════════════════════════════════════════════════════════
+# OCR 补跑（2026-10-15 需求4：先小模型全量铺底，大模型补充校正）
+# ═══════════════════════════════════════════════════════════════════
+
+# 与 _GOVERN 分开记账：补跑是纯本地小模型，可以和「重治理」共存与否要
+# 明确判断，不能共用一个 running 位互相看不见。
+_OCRBF = {'running': False, 'done': 0, 'total': 0, 'linked': 0,
+          'file': '', 'error': None,
+          'started': ''}
+
+
+@router.post('/api/govern/ocr-backfill')
+def api_ocr_backfill(payload: dict):
+    """给「治理过但没有 OCR token」的照片补跑本地 OCR（后台线程）。
+
+    body: {container_id?, batch_id?} —— 都不给 = 全库补。
+    可重复执行：已有 token 的自动跳过，中断了再点一次接着跑。
+    轮询 /api/govern/ocr-backfill/status 看进度。
+    """
+    with _LOCK:
+        if _OCRBF['running']:
+            return {'started': False, 'reason': '已有 OCR 补跑在跑'}
+        if _GOVERN['running']:
+            return {'started': False, 'reason': '已有治理任务在跑（先等它完成）'}
+        _OCRBF.update(running=True, done=0, total=0, linked=0, file='',
+                      error=None,
+                      started=datetime.now().isoformat(timespec='seconds'))
+    cid = (payload.get('container_id') or '').strip()
+    bid = (payload.get('batch_id') or '').strip()
+    t = threading.Thread(target=_run_ocrbf, args=(cid, bid), daemon=True)
+    try:
+        t.start()
+    except Exception as e:  # noqa: BLE001
+        with _LOCK:
+            _OCRBF.update(running=False, error='启动失败：%s' % str(e)[:200])
+        raise HTTPException(status_code=500, detail='OCR 补跑线程启动失败')
+    return {'started': True, 'container_id': cid, 'batch_id': bid}
+
+
+def _run_ocrbf(cid, bid):
+    c = None
+    try:
+        c = store.connect()
+
+        def prog(done, total, fname, linked):
+            with _LOCK:
+                _OCRBF.update(done=done, total=total, file=fname, linked=linked)
+
+        res = pipeline.ocr_backfill(c, container_id=cid, batch_id=bid,
+                                    progress=prog)
+        with _LOCK:
+            _OCRBF.update(running=False, done=res['done'], total=res['total'],
+                          linked=res['linked'], file='')
+    except Exception as e:  # noqa: BLE001
+        with _LOCK:
+            _OCRBF.update(running=False, error=str(e)[:500])
+    finally:
+        if c:
+            try:
+                c.close()
+            except Exception:  # noqa: BLE001
+                pass
+
+
+@router.get('/api/govern/ocr-backfill/status')
+def api_ocrbf_status():
+    with _LOCK:
+        return dict(_OCRBF)

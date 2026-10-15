@@ -19,7 +19,7 @@ import { openImportChecklistModal } from './products.js';
 import { openImportPhotosModal, shotCard, bindShots,
          loadPhotoTabs, tabsInit, PHOTO_TABS_WIZ } from './photos.js';
 import { loadPhotoTree } from './phototree.js';
-import { selReset, selSetMode, selBindBar, selSetIds } from './selbatch.js';
+import { selReset, selSetMode, selBindBar, selSetIds, selAddIds } from './selbatch.js';
 import { loadBatches, loadGovernInfo } from './batches.js';
 
 const STEPS = ['container', 'checklist', 'photos', 'picks', 'report'];
@@ -649,6 +649,8 @@ function detailPhotos(){
         '<button class="btn sm" id="wSelInvalid">标记无效</button>' +
         '<button class="btn sm ghost" id="wSelValid">取消无效</button>' +
         '<button class="btn sm ghost" id="wSelAll">全选本页</button>' +
+        '<button class="btn sm ghost" id="wSelAllFiltered"' +
+          ' title="按当前筛选条件选中全部照片（跨页，含未加载的）">全选筛选结果</button>' +
         '<button class="btn sm ghost" id="wSelExit">退出选择</button>' +
         '<span class="faint">无效照片默认退出各工作队列，可随时撤销</span>' +
       '</div>' +
@@ -1504,6 +1506,22 @@ function bindStep(key){
     selBindBar(W_SEL_IDS, ()=>{
       window.dispatchEvent(new Event('photos:changed'));
     });
+    // 全选当前筛选结果（2026-10-15 需求1）：口径与列表一致（含当前档）
+    const waf = $('#wSelAllFiltered');
+    if(waf) waf.onclick = async ()=>{
+      const qs = new URLSearchParams(Object.assign({}, _wBaseQs(cid),
+        {flag: _wTabs.tab, limit: 5000, offset: 0}));
+      if(_wTabs.tab === 'invalid') qs.set('invalid', 'only');
+      busy(true);
+      let d;
+      try{ d = await api('/api/photos?' + qs); }
+      catch(e){ busy(false); return toast('读取失败：' + e.message, 'err'); }
+      busy(false);
+      const ids = (d.items || []).map(x=>x.id);
+      if(!ids.length) return toast('当前筛选条件下没有照片', 'err');
+      selAddIds(ids);
+      toast('已选中当前筛选结果 ' + ids.length + ' 张（含未加载的页）', 'ok');
+    };
     const mb = $('#wShMore');
     // 「加载更多」：翻的是**当前分组档/箱号组**，不是当前筛选 —— 必须带
     // reset=false，否则会把已取到的追加内容清掉（铁律：追加与重建是两条路）。

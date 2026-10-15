@@ -144,6 +144,17 @@ async function openDrawer(pid){
                  : (kind==='scene' ? '场景照（车辆/车牌等 · 无标签）' : kind);
 
   let right = '';
+  // 无效标记（2026-10-15 需求1）：详情页直接标，不用回列表勾选。
+  // 标过无效的照片按钮翻成「取消」—— 撤销入口就在手边。
+  // 「重新识别」（需求4）：手动触发 regovern —— 存量照片早期治理漏提
+  // 编码时的就地补救，不用回治理面板全量重跑。
+  right += '<div class="row" style="justify-content:flex-end;align-items:center;'+
+    'gap:6px;margin-bottom:6px">'+
+    (p.is_invalid ? '<span class="tag err">已无效 —— 默认退出各工作队列</span>' : '')+
+    '<button class="btn sm ghost" id="dwRegov"'+
+      ' title="按当前分类重跑本地 OCR 与编码匹配（不花多模态额度）">重新识别</button>'+
+    '<button class="btn sm '+(p.is_invalid?'ghost':'')+'" id="dwInvalid">'+
+    (p.is_invalid?'取消无效标记':'标记为无效')+'</button></div>';
   // ⓪ 照片分类（清单/产品/场景…）：模型识别不一定准，人工可改（2026-10-15 老板需求）。
   //   放在最上面 —— 它是这张照片「是什么」的第一属性，用途/关联都跟着它走。
   const kindOpts = Object.keys(KIND_LABELS).map(k=>
@@ -285,7 +296,14 @@ async function openDrawer(pid){
   if(tok.length){
     right += tok.slice(0,8).map(t=>'<span class="chip">'+esc(t.raw_text)+' <span class="faint">'+Math.round((t.confidence||0)*100)+'%</span></span>').join('');
   } else {
-    right += '<div class="faint">无 OCR 文本（可能无文字，或 OCR 未跑）。</div>';
+    // 诊断口径（2026-10-15 需求4）：区分「没跑」和「跑了没文字」——
+    // 有码类（label/清单）治理过却零 token = 漏提，给一键补跑入口
+    const needOcr = (kind === 'label' || kind === 'packing_list' ||
+                     kind === 'unknown' || kind === 'product' || kind === 'packaging');
+    right += needOcr && p.govern_state === 'done'
+      ? '<div class="faint">这张治理过但没有 OCR 文本 —— 早期治理时可能没跑/没跑成。'+
+        '点上方「重新识别」补跑本地 OCR（不花多模态额度）。</div>'
+      : '<div class="faint">无 OCR 文本（画面上可能确实没有文字）。</div>';
   }
   right += '</div>';
 
@@ -361,6 +379,43 @@ async function openDrawer(pid){
   // 大图「先模糊后清晰」：缩略图（~20KB，几乎必定已缓存）先顶上，
   // 预览图到位再换。慢盘/大图上这一下是「立刻有画面」和「白等几秒」的区别。
   _dwImgProgressive(p);
+
+  // 标记/取消无效（2026-10-15 需求1）：详情页就地操作，背后列表同源刷新
+  const invBtn = $('#dwInvalid');
+  if(invBtn) invBtn.onclick = async ()=>{
+    const to = !p.is_invalid;
+    try{
+      await post('/api/photos/invalid', {photo_ids:[pid], invalid: to});
+      p.is_invalid = to ? 1 : 0;
+      _drawerCache.set(pid, p);
+      toast(to ? '已标记为无效' : '已取消无效标记', 'ok');
+      window.dispatchEvent(new Event('photos:changed'));
+      await openDrawer(pid);          // 重绘按钮/角标状态
+    }catch(e){ toast('操作失败：' + e.message, 'err'); }
+  };
+
+  // 重新识别（2026-10-15 需求4）：手动触发 regovern 补提编码
+  const rgBtn = $('#dwRegov');
+  if(rgBtn) rgBtn.onclick = async ()=>{
+    rgBtn.disabled = true;
+    rgBtn.textContent = '识别中…';
+    try{
+      const r = await post('/api/photos/'+pid+'/regovern', {});
+      const bits = [];
+      if((r.codes||[]).length) bits.push('读到 '+r.codes.length+' 个编码');
+      if(r.links_added) bits.push('自动关联 '+r.links_added+' 条');
+      if(r.hits_n > r.links_added) bits.push((r.hits_n - r.links_added)+' 条进待确认');
+      toast('重新识别完成'+(bits.length?'：'+bits.join('，'):''), 'ok');
+      const fresh = await api('/api/photos/'+pid);
+      _drawerCache.set(pid, fresh);
+      await openDrawer(pid);
+      window.dispatchEvent(new Event('photos:changed'));
+    }catch(e){
+      toast('重新识别失败：'+e.message, 'err');
+      rgBtn.disabled = false;
+      rgBtn.textContent = '重新识别';
+    }
+  };
 
   // 可能的全景图：懒加载（2026-10-15 需求4）。有关联产品才发请求；
   // 抽屉被重绘后 $('#dwPano') 会换成新节点 —— 回调里先查再写，别写进旧 DOM。
