@@ -161,6 +161,11 @@ def _migrate(con):
         # 箱号：标准采集格式 {柜号}/预检/{箱号}/照片.jpg 中自动提取
         con.execute('ALTER TABLE photos ADD COLUMN carton_no TEXT')
         con.commit()
+    if 'phash' not in pcols:
+        # 相似重复检测指纹（2026-10-15 需求3）：dHash 64-bit hex。
+        # 存量库不回填 —— dups 端点按需补算（一次一批），不挡 connect()。
+        con.execute('ALTER TABLE photos ADD COLUMN phash TEXT')
+        con.commit()
     if not _has_index(con, 'idx_photos_carton'):
         con.execute('CREATE INDEX IF NOT EXISTS idx_photos_carton ON photos(carton_no)')
         con.commit()
@@ -1334,12 +1339,12 @@ def add_photos(con, folder, batch_name=None, storage_dir=None, container_id=None
             dup_of = dup_map.get(ph['dup_of']) if ph['dup_of'] else None
             con.execute(
                 'INSERT INTO photos(id,file,path,batch_id,taken_at,time_src,bytes,'
-                'md5,is_dup,dup_of,group_idx,govern_state,created_at,carton_no)'
-                ' VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+                'md5,is_dup,dup_of,group_idx,govern_state,created_at,carton_no,phash)'
+                ' VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
                 (pid, rel, path, bid, ph['taken_at'].isoformat(),
                  ph.get('time_src'), ph['bytes'], ph['md5'],
                  1 if dup_of else 0, dup_of, ph['group_idx'],
-                 'pending', ts, carton))
+                 'pending', ts, carton, dhash_of(path)))
             added += 1
         except sqlite3.IntegrityError:
             # file 唯一冲突 = 这张已经在库里了（同一批交付重复导入）
@@ -2204,6 +2209,132 @@ def set_photos_invalid(con, photo_ids, invalid, by='user'):
         total += cur.rowcount
     con.commit()
     return total
+
+
+def auto_invalid_candidates(con, container_id):
+    """清单/包装照清理名单（2026-10-15 需求2）：系统识别、用户确认、批量无效。
+
+    口径：本柜 + 分类是 packing_list / packaging + 未标无效 + **未关联**。
+    清单/包装照是老板明确说「用户都当无效图」的两类；但**已关联的不进
+    名单** —— 有人手动关联过说明另有打算，系统不替人做主。
+    返回 {total, linked_n, ids, preview}；preview 给前端摸缩略图（截 60 张，
+    确认时按 ids 全量提交 —— 列表只是让人看，不是选择范围）。
+    """
+    base = ('FROM photos p JOIN batches b ON b.id=p.batch_id '
+            'WHERE b.container_id=? AND IFNULL(p.is_invalid,0)=0 '
+            "AND p.photo_kind IN ('packing_list','packaging')")
+    ids = [r['id'] for r in con.execute(
+        'SELECT p.id ' + base + ' '
+        'AND p.id NOT IN (SELECT photo_id FROM links) '
+        'ORDER BY p.batch_id, p.import_seq, p.rowid', (container_id,))]
+    linked_n = con.execute(
+        'SELECT COUNT(*) ' + base + ' '
+        'AND p.id IN (SELECT photo_id FROM links)', (container_id,)).fetchone()[0]
+    return {'total': len(ids), 'linked_n': linked_n, 'ids': ids}
+
+
+# ── 相似重复照片检测（2026-10-15 需求3）──────────────────────────
+# 连拍多张同物是现场常态：同样的编码读三遍会在候选区出现三次「N 待关」，
+# 报告选图也要人工去翻。用 dHash（9×8 灰度相邻比较 = 64 位指纹）把
+# 「看起来一样」的图找出来，人工确认后只留一张。
+# 为什么不用 md5：连拍两张构图/曝光必然有微差，md5 只能抓「完全同一文件」，
+# 抓不住「同一张货拍了两遍」—— 需求要的是后者。
+
+def dhash_of(path):
+    """dHash 64-bit → 16 位 hex；失败返回 None（指纹算不出不能挡导入）。
+
+    ⚠️ 与下面 _phash（DCT，报告选图 near_std 排序用）是两套：
+    这套为「重复照片分组」持久化在 photos.phash 列 —— 导入时算一次，
+    重启不重算；DCT 那套按需现算，不落库。别互相覆盖。
+
+    JPEG 走 Image.draft 快速降采样（大图 ~10ms，不走全量解码）；
+    PNG/WebP 不支持 draft，全量 decode 会慢些，但只发生在导入时一次。
+    """
+    try:
+        from PIL import Image
+        im = Image.open(path)
+        try:
+            im.draft('L', (160, 120))
+        except Exception:  # noqa: BLE001  非 JPEG 没有 draft，忽略
+            pass
+        im = im.convert('L').resize((9, 8))
+        px = list(im.getdata())
+        bits = 0
+        for row in range(8):
+            base = row * 9
+            for col in range(8):
+                bits = (bits << 1) | (1 if px[base + col] > px[base + col + 1] else 0)
+        return '%016x' % bits
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def backfill_phash(con, container_id, limit=600):
+    """给本柜缺指纹的照片补算。返回剩余未算数（>0 = 前端该提示稍后再开）。"""
+    rows = con.execute(
+        'SELECT p.id, p.path FROM photos p JOIN batches b ON b.id=p.batch_id '
+        'WHERE b.container_id=? AND p.phash IS NULL LIMIT ?',
+        (container_id, limit)).fetchall()
+    done = 0
+    for r in rows:
+        h = dhash_of(r['path'])
+        if h:
+            con.execute('UPDATE photos SET phash=? WHERE id=?', (h, r['id']))
+            done += 1
+    con.commit()
+    remain = con.execute(
+        'SELECT COUNT(*) FROM photos p JOIN batches b ON b.id=p.batch_id '
+        'WHERE b.container_id=? AND p.phash IS NULL', (container_id,)).fetchone()[0]
+    return remain
+
+
+def _hex_dist(a, b):
+    """两个 16 位 hex 指纹的汉明距离；解析失败返回 99（视为不相似）。"""
+    try:
+        return bin(int(a, 16) ^ int(b, 16)).count('1')
+    except (ValueError, TypeError):
+        return 99
+
+
+def dup_groups(con, container_id, max_dist=6, max_groups=200):
+    """相似重复分组（贪心代表聚类）。
+
+    每组返回 {keep, others}：keep = 建议保留张（已关联 > 已有分类 > 序号小），
+    others = 与 keep 指纹汉明距离 ≤ max_dist 的其余张。
+    只对未标无效的照片分组 —— 已经标过的别再翻出来。
+    贪心代表（每张只跟已有组的代表比）而不是两两全比：组数通常几十，
+    n×组数 次比对就够了，两千张也是毫秒级。
+    """
+    rows = con.execute(
+        'SELECT p.id, p.file, p.batch_id, p.import_seq, p.photo_kind, p.phash,'
+        '       EXISTS(SELECT 1 FROM links l WHERE l.photo_id=p.id) AS linked'
+        ' FROM photos p JOIN batches b ON b.id=p.batch_id'
+        ' WHERE b.container_id=? AND IFNULL(p.is_invalid,0)=0'
+        '   AND p.phash IS NOT NULL AND IFNULL(p.is_dup,0)=0'
+        ' ORDER BY p.batch_id, p.import_seq, p.rowid', (container_id,)).fetchall()
+    groups = []          # [{keep: row, others: [row]}]
+    for r in rows:
+        placed = False
+        for g in groups:
+            if _hex_dist(g['keep']['phash'], r['phash']) <= max_dist:
+                g['others'].append(dict(r))
+                placed = True
+                break
+        if not placed:
+            groups.append({'keep': dict(r), 'others': []})
+    # 只留真有重复的组；keep 重选：已关联的优先当代表
+    out = []
+    for g in groups:
+        if not g['others']:
+            continue
+        members = [g['keep']] + g['others']
+        keep = max(members, key=lambda m: (m['linked'],
+                                           1 if m['photo_kind'] else 0,
+                                           -(m['import_seq'] or 0)))
+        others = [m for m in members if m['id'] != keep['id']]
+        out.append({'keep': keep, 'others': others})
+    out.sort(key=lambda g: (g['keep']['batch_id'], g['keep']['import_seq'] or 0))
+    return out[:max_groups]
 
 
 def set_supervision_tag(con, photo_ids, tag, by='user'):
@@ -3479,16 +3610,21 @@ def photo_flag_counts(con, container_id='', batch_id='', state='', kind='',
         return con.execute('SELECT COUNT(*) ' + base + tail,
                            list(args) + list(ea)).fetchone()[0]
 
+    # 🔴 入参 unlinked 会被下面 `unlinked = one(...)` 覆盖成**计数值** ——
+    #    尾部 invalid 档计算要用的必须是原始入参（2026-10-15 CDP 实测抓到：
+    #    invalid 徽章少 1，因为把「未关联数」当筛子传了进去）。
+    unlinked_arg = unlinked
+
     pend_ids = None
     if pending:
         if not container_id:
-            return {'all': 0, 'linked': 0, 'unlinked': 0,
+            return {'all': 0, 'linked': 0, 'unlinked': 0, 'invalid': 0,
                     'cand': 0, 'newprod': 0, 'cand_ids': [], 'newprod_ids': []}
         # 与③待办同一集合（supervision_pending_of 已含 invalid=0 口径）
         pend_ids = [r['photo_id']
                     for r in supervision_pending_of(con, container_id)['items']]
         if not pend_ids:
-            return {'all': 0, 'linked': 0, 'unlinked': 0,
+            return {'all': 0, 'linked': 0, 'unlinked': 0, 'invalid': 0,
                     'cand': 0, 'newprod': 0, 'cand_ids': [], 'newprod_ids': []}
         parts, ea = [], []
         for i in range(0, len(pend_ids), 400):
@@ -3503,6 +3639,7 @@ def photo_flag_counts(con, container_id='', batch_id='', state='', kind='',
         cand_ids = sorted(set(pend_ids) & set(cand_photo_ids(con)))
         np_ids = sorted(set(pend_ids) & set(newprod_photo_map(con)))
         return {'all': all_n, 'linked': linked, 'unlinked': unlinked,
+                'invalid': 0,
                 'cand': len(cand_ids), 'newprod': len(np_ids),
                 'cand_ids': cand_ids, 'newprod_ids': np_ids}
 
@@ -3543,7 +3680,16 @@ def photo_flag_counts(con, container_id='', batch_id='', state='', kind='',
 
     cand_n, cand_ids = _count_in(sorted(cand_photo_ids(con)))
     np_n, np_ids = _count_in(sorted(newprod_photo_map(con)))
+    # 无效图片档（2026-10-15 需求5）：同一筛选上下文，invalid 翻成 'only'
+    # 再数一次 —— 与列表 flag=invalid 的 WHERE 同源，徽章不会漂。
+    join_v, where_v, args_v = photo_where_sql(
+        state=state, kind=kind, batch=batch_id, usage=usage, q=q,
+        unlinked=unlinked_arg, container_id=container_id, invalid='only')
+    invalid_n = con.execute(
+        'SELECT COUNT(*) FROM photos p' + join_v + where_v,
+        list(args_v)).fetchone()[0]
     return {'all': all_n, 'linked': linked, 'unlinked': unlinked,
+            'invalid': invalid_n,
             'cand': cand_n, 'newprod': np_n,
             'cand_ids': cand_ids, 'newprod_ids': np_ids}
 

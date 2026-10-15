@@ -1,0 +1,398 @@
+# -*- coding: utf-8 -*-
+"""CDP 实跑：五需求前端链路（2026-10-15）。
+
+  · ③ 四档选项卡（全部/已关联/未关联/无效图片）渲染 + 徽章计数；
+  · 「清单/包装清理」模态：系统识别 → 确认 → 批量无效；
+  · 「重复图片」模态：dHash 分组 → 确认 → 保留张外的标无效；
+  · 抽屉「可能的全景图」：候选渲染 + 确认为同一产品（真关联落库）；
+  · 改判即重治：抽屉改分类 → 自动 regovern → toast 提示。
+
+⚠️ 隔离实例 8814 / CDP 9374，不碰 8765。evaluate 表达式一律包 IIFE。
+跑法：python tools/productlib/checks/cdp_gov2.py
+"""
+import asyncio
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.request
+
+import websockets
+
+EDGE = r'C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe'
+PORT = int(os.environ.get('PL_PORT', '8814'))
+CDP_PORT = int(os.environ.get('PL_CDP', '9374'))
+HOME = os.path.join(tempfile.gettempdir(), 'pl_cdp_gv_edge')
+DBHOME = os.path.join(tempfile.gettempdir(), 'pl_cdp_gv_db')
+URL = 'http://127.0.0.1:%d/' % PORT
+PY = os.environ.get('PL_PY') or sys.executable
+REPO = os.path.dirname(os.path.dirname(os.path.dirname(
+    os.path.dirname(os.path.abspath(__file__)))))
+
+fails = []
+
+
+def chk(name, cond, info=''):
+    print(('[ OK ] ' if cond else '[FAIL] ') + name
+          + ((' | ' + str(info)) if info else ''), flush=True)
+    if not cond:
+        fails.append(name)
+
+
+def http_json(path, port=PORT, retries=40, timeout=8):
+    for _ in range(retries):
+        try:
+            with urllib.request.urlopen('http://127.0.0.1:%d%s' % (port, path),
+                                        timeout=timeout) as r:
+                return json.loads(r.read().decode('utf-8'))
+        except Exception:  # noqa: BLE001
+            time.sleep(0.5)
+    return None
+
+
+def _req(method, path, obj=None, timeout=120):
+    data = json.dumps(obj).encode('utf8') if obj is not None else None
+    req = urllib.request.Request('http://127.0.0.1:%d%s' % (PORT, path),
+                                 data=data, method=method,
+                                 headers={'Content-Type': 'application/json'})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return r.status, json.loads(r.read().decode('utf-8'))
+    except urllib.error.HTTPError as e:
+        return e.code, {'raw': e.read().decode('utf8', 'replace')[:200]}
+
+
+def post_file(path, fields, files, timeout=600):
+    b = '----plgv' + str(int(time.time()))
+    buf = b''
+    for k, v in fields.items():
+        buf += ('--%s\r\nContent-Disposition: form-data; name="%s"\r\n\r\n%s\r\n'
+                % (b, k, v)).encode('utf8')
+    for k, fp, fn in files:
+        with open(fp, 'rb') as f:
+            data = f.read()
+        buf += ('--%s\r\nContent-Disposition: form-data; name="%s"; filename="%s"\r\n'
+                'Content-Type: application/octet-stream\r\n\r\n' % (b, k, fn)).encode('utf8')
+        buf += data + b'\r\n'
+    buf += ('--%s--\r\n' % b).encode('utf8')
+    req = urllib.request.Request('http://127.0.0.1:%d%s' % (PORT, path), data=buf,
+                                 headers={'Content-Type':
+                                          'multipart/form-data; boundary=%s' % b})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return r.status, json.loads(r.read().decode('utf-8'))
+    except urllib.error.HTTPError as e:
+        return e.code, {'raw': e.read().decode('utf8', 'replace')[:200]}
+
+
+shutil.rmtree(HOME, ignore_errors=True)
+shutil.rmtree(DBHOME, ignore_errors=True)
+os.makedirs(HOME, exist_ok=True)
+os.makedirs(DBHOME, exist_ok=True)
+
+srv = subprocess.Popen(
+    [PY, '-m', 'tools.productlib.server', '--port', str(PORT)],
+    env={**os.environ, 'PL_HOME': DBHOME}, cwd=REPO,
+    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+for _ in range(60):
+    try:
+        with urllib.request.urlopen('http://127.0.0.1:%d/api/ping' % PORT, timeout=2) as r:
+            json.loads(r.read()); break
+    except Exception:  # noqa: BLE001
+        time.sleep(0.5)
+else:
+    print('[FAIL] 隔离实例没起来')
+    sys.exit(1)
+
+code, c = _req('POST', '/api/containers',
+               {'container_no': 'GV01', 'seal_no': 'S1', 'inspector': 'cdp'})
+cid = (c or {}).get('id')
+chk('0 建柜', bool(cid), cid)
+
+from PIL import Image, ImageDraw  # noqa: E402
+tmpd = os.path.join(tempfile.gettempdir(), 'pl_gv_photos')
+shutil.rmtree(tmpd, ignore_errors=True)
+os.makedirs(tmpd)
+
+
+def _pat(path, seed, extra_mark=False):
+    im = Image.new('RGB', (480, 360), (245, 245, 245))
+    dr = ImageDraw.Draw(im)
+    for i in range(0, 480, 19):
+        dr.line([(i, 0), (i - 360, 360)], fill=(40 + seed * 30, 90, 160), width=5)
+    dr.ellipse([60 + seed * 50, 60, 220 + seed * 50, 220], fill=(200, 50, 50))
+    if extra_mark:
+        # 与 dup_a 同图案但多一小块白斑 —— 视觉上是「重复拍」，字节上不是
+        # 同一文件（导入去重不抓它，正留给「重复图片」模态处理）
+        dr.rectangle([300, 40, 360, 100], fill=(245, 245, 245))
+    im.save(path)
+
+
+_pat(os.path.join(tmpd, 'dup_a.jpg'), 0)
+_pat(os.path.join(tmpd, 'dup_b.jpg'), 0, extra_mark=True)   # 相似≠相同
+_pat(os.path.join(tmpd, 'solo.jpg'), 3)       # 图案不同
+_pat(os.path.join(tmpd, 'plist.jpg'), 5)      # 会被全景确认关联走
+_pat(os.path.join(tmpd, 'pkg.jpg'), 8)        # 当包装照用（清理模态）
+files = [('files', os.path.join(tmpd, f), f)
+         for f in ('dup_a.jpg', 'dup_b.jpg', 'solo.jpg', 'plist.jpg', 'pkg.jpg')]
+code, r = post_file('/api/photos/upload', {'container_id': cid}, files)
+chk('0 上传 5 张', code == 200 and (r or {}).get('added', 0) == 5,
+    '%s %s' % (code, json.dumps(r, ensure_ascii=False)[:100]))
+
+d = http_json('/api/photos?container_id=%s&limit=20' % cid) or {}
+byfile = {x['file'].split('/')[-1].split('\\')[-1]: x['id']
+          for x in (d.get('items') or [])}
+pid_a = byfile.get('dup_a.jpg')
+pid_b = byfile.get('dup_b.jpg')
+pid_g = byfile.get('pkg.jpg')
+chk('0b 取到照片 id', all([pid_a, pid_b, pid_g]), byfile)
+
+# 产品 + 关联 dup_a（全景候选与「建议保留已关联」都吃这条）
+code, r = _req('POST', '/api/products/from-photo',
+               {'code': 'GT-900', 'name': '全景产品', 'photo_ids': [pid_a]})
+chk('0c 建产品并关联 dup_a', code == 200, r)
+
+time.sleep(1)
+edge = subprocess.Popen(
+    [EDGE, '--headless=new', '--disable-gpu', '--no-sandbox', '--no-proxy-server',
+     '--remote-debugging-port=%d' % CDP_PORT, '--user-data-dir=' + HOME,
+     '--window-size=1500,900', URL],
+    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+async def main():
+    if not http_json('/json/version', port=CDP_PORT, retries=40, timeout=3):
+        print('[FAIL] 调试端口未就绪'); return False
+    page = next((t for t in (http_json('/json/list', port=CDP_PORT) or [])
+                 if t.get('type') == 'page'), None)
+    if not page:
+        print('[FAIL] 找不到 page'); return False
+
+    async with websockets.connect(page['webSocketDebuggerUrl'], max_size=None) as ws:
+        _id = [0]
+        excs = []
+
+        async def cmd(method, params=None):
+            _id[0] += 1
+            await ws.send(json.dumps({'id': _id[0], 'method': method,
+                                      'params': params or {}}))
+            while True:
+                m = json.loads(await ws.recv())
+                if m.get('id') == _id[0]:
+                    return m.get('result', {})
+                if m.get('method') == 'Runtime.exceptionThrown':
+                    excs.append(m['params'])
+
+        async def drain():
+            try:
+                while True:
+                    m = json.loads(await asyncio.wait_for(ws.recv(), 0.3))
+                    if m.get('method') == 'Runtime.exceptionThrown':
+                        excs.append(m['params'])
+            except asyncio.TimeoutError:
+                pass
+
+        await cmd('Runtime.enable')
+        await cmd('Page.enable')
+        await cmd('Page.navigate', {'url': URL})
+        await asyncio.sleep(4.5)
+        await drain()
+
+        async def js(expr):
+            r = await cmd('Runtime.evaluate', {'expression': expr,
+                                               'returnByValue': True,
+                                               'awaitPromise': True})
+            ex = r.get('exceptionDetails')
+            if ex:
+                return 'EXC: ' + str((ex.get('exception') or {}).get('description')
+                                     or ex.get('text'))[:200]
+            return (r.get('result') or {}).get('value')
+
+        # ════ ① ③ 四档选项卡 ════
+        await js("window.enterWizard('%s', 'photos')" % cid)
+        for _ in range(30):
+            await asyncio.sleep(0.5)
+            n = await js("document.querySelectorAll('#wizShots .shot').length")
+            if n:
+                break
+        await asyncio.sleep(1.5)
+        await drain()
+        tabs = await js("""(()=>[...document.querySelectorAll('#wShTabs [data-ptab]')]
+            .map(b=>b.textContent.replace(/—|\\d+/g,'').trim()))()""")
+        chk('1 ③ 选项卡=全部/已关联/未关联/无效图片',
+            tabs == ['全部', '已关联', '未关联', '无效图片'], tabs)
+        inv_n = await js("""(()=>{const b=[...document.querySelectorAll(
+            '#wShTabs [data-ptab]')].find(b=>b.dataset.ptab==='invalid');
+            return b? b.querySelector('.n').textContent : 'NO-TAB';})()""")
+        chk('2 无效档徽章初始为 0', str(inv_n) == '0', inv_n)
+
+        # ════ ② 抽屉全景图 ════
+        await js("document.querySelector('#wizShots .shot[data-id=\\'%s\\']').click()"
+                 % pid_a)
+        await asyncio.sleep(2.5)
+        await drain()
+        pano_on = await js(
+            "(()=>{const s=document.querySelector('#dwPanoSec');"
+            "return s? s.style.display!=='none' : 'NO-SEC';})()")
+        chk('3 全景段可见', pano_on is True, pano_on)
+        pano_n = await js("document.querySelectorAll('#dwPano .pano-item').length")
+        chk('4 全景候选 ≥2（dup_b/solo/plist 邻近）', (pano_n or 0) >= 2, pano_n)
+        # 确认第一张候选 → 真关联落库（记录点的是哪张，别硬编码 dup_b）
+        pano_pid = await js("""(()=>{const b=document.querySelector(
+            '#dwPano [data-pano-link]');
+            return b? b.dataset.panoLink : '';})()""")
+        await js("document.querySelector('#dwPano [data-pano-link]').click()")
+        await asyncio.sleep(1.2)
+        await drain()
+        await asyncio.sleep(1.3)
+        await drain()
+        links_c = http_json('/api/photos/%s' % pano_pid) or {}
+        n_links = len(links_c.get('links') or [])
+        chk('5 确认全景=真关联落库（候选张挂上 GT-900）', n_links == 1,
+            'pid=%s links=%s' % (pano_pid,
+                [l.get('code_norm') for l in (links_c.get('links') or [])]))
+
+        # ════ ③ 改判即重治 ════
+        # ⚠️ 全景确认成功后 doDrawerLink 把抽屉切到了被确认的那张 ——
+        #    关掉重开 dup_a，改判才改的是目标照片。重开前必须等网格
+        #    重渲完（photos:changed 会触发 loadWizardPhotos），并校验
+        #    抽屉当前照片（#dwImg 的 data-pid），别改错张。
+        await js("document.querySelector('#dwClose').click()")
+        await asyncio.sleep(1.0)
+        reopen = 'NO-CARD'
+        for _ in range(30):
+            await asyncio.sleep(0.5)
+            reopen = await js("""(()=>{const c=document.querySelector(
+                '#wizShots .shot[data-id="%s"]');
+                if(!c) return 'NO-CARD';
+                c.click(); return 'clicked';})()""" % pid_a)
+            if reopen == 'clicked':
+                break
+        chk('5b 重开 dup_a 抽屉', reopen == 'clicked', reopen)
+        await asyncio.sleep(2.0)
+        await drain()
+        cur_pid = await js(
+            "(document.querySelector('#dwImg')||{dataset:{}}).dataset.pid||''")
+        chk('5c 抽屉当前照片=dup_a', cur_pid == pid_a, cur_pid)
+        await js("""(()=>{const s=document.querySelector('#dwKind');
+            s.value='label'; s.dispatchEvent(new Event('change'));})()""")
+        got_reg = 'NO'
+        for _ in range(30):                       # OCR 可能要几秒，轮询 toast
+            await asyncio.sleep(0.5)
+            await drain()
+            t = await js("(document.querySelector('#toast')||{}).textContent||''")
+            if '重新识别' in (t or ''):
+                got_reg = t
+                break
+        chk('6 改判后自动重治（toast 提示）', '已按「标识卡」重新识别' in (got_reg or ''),
+            got_reg)
+        kind_db = (http_json('/api/photos/%s' % pid_a) or {}).get('photo_kind')
+        chk('7 改判落库 kind=label', kind_db == 'label', kind_db)
+        await js("document.querySelector('#dwClose').click()")
+        await asyncio.sleep(0.5)
+
+        # ════ ④ 清单/包装清理 ════
+        # plist 已被全景确认关联走了 —— 用独立的 pkg.jpg（包装照，未关联）
+        code, r = _req('POST', '/api/photos/kind',
+                       {'photo_ids': [pid_g], 'kind': 'packaging'})
+        chk('8 后端把 pkg 判为包装', code == 200, r)
+        await cmd('Page.navigate', {'url': URL})
+        await asyncio.sleep(4.0)
+        await drain()
+        await js("window.enterWizard('%s', 'photos')" % cid)
+        for _ in range(30):
+            await asyncio.sleep(0.5)
+            n = await js("document.querySelectorAll('#wizShots .shot').length")
+            if n:
+                break
+        await asyncio.sleep(1.0)
+        await js("document.querySelector('#wCleanInvalid').click()")
+        await asyncio.sleep(1.5)
+        await drain()
+        dbg2 = await js("(()=>{return JSON.stringify({cid:(window.getCid? 'fn':'nofn'),"
+            " toast:(document.querySelector('#toast')||{}).textContent?.slice(0,120)||'',"
+            " modal:!!document.querySelector('.modal-head')});})()")
+        print('[DBG] after-clean-click:', dbg2, flush=True)
+        mt = await js("(document.querySelector('.modal-head b')||{}).textContent||''")
+        chk('9 清理模态弹出（清单/包装照）', '清理' in (mt or ''), mt)
+        body = await js("(document.querySelector('.modal-body')||{}).textContent||''")
+        chk('10 模态识别到 1 张未关联清单照', '识别到 1 张' in (body or ''),
+            (body or '')[:80])
+        await js("document.querySelector('[data-m-ok]').click()")
+        await asyncio.sleep(2.5)
+        await drain()
+        inv_n = await js("""(()=>{const b=[...document.querySelectorAll(
+            '#wShTabs [data-ptab]')].find(b=>b.dataset.ptab==='invalid');
+            return b? b.querySelector('.n').textContent : 'NO-TAB';})()""")
+        chk('11 确认后无效档徽章=1（且同步刷新）', str(inv_n) == '1', inv_n)
+
+        # ════ ⑤ 重复图片 ════
+        await js("document.querySelector('#wDupBtn').click()")
+        await asyncio.sleep(2.5)
+        await drain()
+        mt = await js("(document.querySelector('.modal-head b')||{}).textContent||''")
+        chk('12 重复模态弹出（1 组）', '重复图片（1 组）' in (mt or ''), mt)
+        keeps = await js("""(()=>{const k=document.querySelector('.duprow .keep .tag');
+            return k? k.textContent : 'NO';})()""")
+        # dup_a 已改判 label 且关联着 → 它当保留张；dup_b 进勾选
+        keeps_ok = await js("""(()=>{const boxes=[...document.querySelectorAll(
+            'input[data-dup-id]')];
+            return JSON.stringify(boxes.map(x=>x.dataset.dupId));})()""")
+        picked = json.loads(keeps_ok or '[]')
+        chk('13 勾选集=重复张（dup_b）', picked == [pid_b], picked)
+        await js("document.querySelector('[data-m-ok]').click()")
+        # 数据面探针：dup_b 是否真的标上了 + linkstate 是否给出 2
+        await asyncio.sleep(1.5)
+        await drain()
+        pb = http_json('/api/photos/%s' % pid_b) or {}
+        ls = http_json('/api/photos/linkstate?container_id=%s' % cid) or {}
+        chk('14b 数据面：dup_b 已标无效且 linkstate 给出 2',
+            pb.get('is_invalid') == 1 and ls.get('invalid') == 2,
+            'is_invalid=%s linkstate=%s' % (pb.get('is_invalid'), ls.get('invalid')))
+        # 徽章刷新走 photos:changed → loadPhotoTabs 重拉 linkstate ——
+        # 轮询等它到 2，别用固定 sleep 读中间态
+        inv_n = 'NO'
+        for _ in range(20):
+            await asyncio.sleep(0.5)
+            await drain()
+            inv_n = await js("""(()=>{const b=[...document.querySelectorAll(
+                '#wShTabs [data-ptab]')].find(b=>b.dataset.ptab==='invalid');
+                return b? b.querySelector('.n').textContent : 'NO-TAB';})()""")
+            if str(inv_n) == '2':
+                break
+        chk('14 确认后无效档徽章=2（清单+重复张）', str(inv_n) == '2', inv_n)
+
+        # 无效图片档列表
+        await js("""(()=>{const b=[...document.querySelectorAll(
+            '#wShTabs [data-ptab]')].find(b=>b.dataset.ptab==='invalid');
+            b.click();})()""")
+        await asyncio.sleep(2.5)
+        await drain()
+        cards = await js("document.querySelectorAll('#wizShots .shot').length")
+        chk('15 无效图片档列出 2 张', cards == 2, cards)
+
+        bad = [e for e in excs if 'favicon' not in json.dumps(e, ensure_ascii=False)]
+        chk('16 全程无 JS 异常', not bad,
+            (json.dumps(bad[:2], ensure_ascii=False)[:300] if bad else ''))
+    return not bad
+
+
+try:
+    res = asyncio.run(main())
+except Exception as e:  # noqa: BLE001
+    print('[FAIL] 脚本异常：%s' % e)
+    res = False
+finally:
+    try:
+        edge.terminate()
+    except Exception:  # noqa: BLE001
+        pass
+    if srv:
+        srv.terminate()
+
+print()
+print('PASS' if (res and not fails) else ('FAIL %d 项' % len(fails)))
+sys.exit(0 if (res and not fails) else 1)

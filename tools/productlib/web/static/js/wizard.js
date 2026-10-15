@@ -17,7 +17,7 @@ import { openModal } from './modal.js';
 import { loadContainerOptions, openContainerModal, loadContainers } from './containers.js';
 import { openImportChecklistModal } from './products.js';
 import { openImportPhotosModal, shotCard, bindShots,
-         loadPhotoTabs, tabsInit } from './photos.js';
+         loadPhotoTabs, tabsInit, PHOTO_TABS_WIZ } from './photos.js';
 import { loadPhotoTree } from './phototree.js';
 import { selReset, selSetMode, selBindBar, selSetIds } from './selbatch.js';
 import { loadBatches, loadGovernInfo } from './batches.js';
@@ -627,7 +627,12 @@ function detailPhotos(){
         '<button class="btn sm" id="wShSearch">查询</button>' +
         '<button class="btn ghost sm" id="wShReset">重置</button>' +
         '<button class="btn ghost sm" id="wShCarton"' +
-          ' title="按箱号聚合展示照片（再点一次恢复五档列表）">按箱号分组</button>' +
+          ' title="按箱号聚合展示照片（再点一次恢复四档列表）">按箱号分组</button>' +
+        // 系统识别 + 人工确认的两个批量清理入口（2026-10-15 需求2/3）
+        '<button class="btn ghost sm" id="wCleanInvalid"' +
+          ' title="识别未关联的清单/包装照，确认后批量标为无效">清单/包装清理</button>' +
+        '<button class="btn ghost sm" id="wDupBtn"' +
+          ' title="自动找出拍重了的相似照片，确认后只留一张">重复图片</button>' +
       '</div>' +
       // 五档分组选项卡（10-07 第二轮）：全部 / 已关联 / 未关联 / 待确认关联 / 新产品确认。
       // 常驻、不藏在复选框后面 —— 这两档是**要去干活**的入口（确认关联 / 确认新产品），
@@ -655,6 +660,7 @@ async function loadWizardPhotos(cid, reset){
   if(!box) return;
   await loadPhotoTabs({
     bar: '#wShTabs', box: '#wizShots', more: '#wShMore',
+    tabs: PHOTO_TABS_WIZ,               // ③ 四档（2026-10-15 需求5）：含无效图片档
     st: _wTabs, baseQs: _wBaseQs(cid), reset: reset,
     onCounts: (c, st)=>{
       const tot = $('#wShotsTotal');
@@ -698,6 +704,105 @@ function refreshWizardTree(){
 function _showSupBar(on){
   const bar = $('#wSupBar');
   if(bar) bar.style.display = on ? 'inline-flex' : 'none';
+}
+
+/* ── 清单/包装照清理（2026-10-15 需求2）：系统识别 + 用户确认批量无效 ──
+   老板口径：清单/包装照用户都当无效图。系统按分类把未关联的这两类
+   找出来，人确认后一键标无效 —— 只写标记不删文件，无效图片档可撤销。
+   ⚠️ 函数声明 + 进③渲染后再绑 onclick —— ③的 DOM 是进视图才有的，
+   模块加载时绑 = null.onclick，整个 wizard.js 初始化都会被打断。 */
+async function _openCleanInvalid(){
+  const cid = getCid();
+  if(!cid) return toast('先在右上角选择柜', 'err');
+  busy(true);
+  let d;
+  try{ d = await api('/api/photos/auto-invalid?container_id=' + cid); }
+  catch(e){ busy(false); return toast('读取失败：' + e.message, 'err'); }
+  busy(false);
+  if(!d.total) return toast('没有识别到未关联的清单/包装照', 'ok');
+  const prevN = (d.preview || []).length;
+  const cells = (d.preview || []).map(p=>
+    '<div class="dupcell"><img loading="lazy" src="'+p.thumb+'" title="'+esc(p.file)+'">'+
+    '<span class="tag">'+esc(kindName(p.photo_kind))+'</span></div>').join('');
+  openModal({
+    title: '清理清单/包装照',
+    width: 760,
+    bodyHtml:
+      '<p>识别到 <b>'+d.total+'</b> 张未关联的<b>清单 / 包装</b>照'+
+      (d.linked_n ? '（另有 '+d.linked_n+' 张已关联过，不在名单）' : '')+
+      '。确认后批量标记为<b>无效</b> —— 只做标记不删文件，'+
+      '在「无效图片」档可随时撤销。</p>'+
+      '<div class="dupgrid">'+cells+'</div>'+
+      (d.total > prevN ? '<p class="faint">仅预览前 '+prevN+
+        ' 张，确认时全部 '+d.total+' 张一并标记。</p>' : ''),
+    okText: '全部标为无效（'+d.total+' 张）',
+    danger: true,
+    onOk: async ()=>{
+      let n = 0;
+      for(let i = 0; i < d.ids.length; i += 400){   // 端点一次限 500
+        const r = await post('/api/photos/invalid',
+          {photo_ids: d.ids.slice(i, i + 400), invalid: true});
+        n += r.updated || 0;
+      }
+      toast('已把 ' + n + ' 张标为无效', 'ok');
+      window.dispatchEvent(new Event('photos:changed'));
+    },
+  });
+}
+
+/* ── 相似重复图片（2026-10-15 需求3）：dHash 指纹近邻 + 人工确认 ──
+   每组建议保留一张（已关联优先），勾选其余张批量标无效。 */
+async function _openDupModal(){
+  const cid = getCid();
+  if(!cid) return toast('先在右上角选择柜', 'err');
+  busy(true);
+  let d;
+  try{ d = await api('/api/photos/dups?container_id=' + cid); }
+  catch(e){ busy(false); return toast('读取失败：' + e.message, 'err'); }
+  busy(false);
+  if(!(d.groups || []).length){
+    return toast(d.remaining
+      ? '相似指纹还在计算（剩 ' + d.remaining + ' 张），请稍后再点一次'
+      : '没发现相似的重复照片', 'ok');
+  }
+  const rows = (d.groups || []).map(g=>
+    '<div class="duprow">'+
+      '<div class="dupcell keep"><img loading="lazy" src="'+g.keep.thumb+'" '+
+        'title="'+esc(g.keep.file)+'">'+
+        '<span class="tag ok">建议保留'+(g.keep.linked ? ' · 已关联' : '')+'</span></div>'+
+      g.others.map(o=>
+        '<div class="dupcell"><label style="display:flex;align-items:center;gap:4px">'+
+        '<input type="checkbox" checked data-dup-id="'+o.id+'">'+
+        '<img loading="lazy" src="'+o.thumb+'" title="'+esc(o.file)+'"></label>'+
+        '<span class="tag">'+esc(kindName(o.photo_kind) || '未分类')+'</span></div>').join('')+
+    '</div>').join('');
+  openModal({
+    title: '重复图片（' + d.total_groups + ' 组）',
+    width: 860,
+    bodyHtml:
+      '<p>每组左边是<b>建议保留</b>的一张（已关联的优先），'+
+      '勾选的重复张将标记为<b>无效</b>（不删文件，可撤销）。</p>'+
+      '<div class="duplist">'+rows+'</div>'+
+      (d.remaining ? '<p class="faint">⚠️ 还有 ' + d.remaining +
+        ' 张指纹未算完，稍后再点一次能找出更多。</p>' : '') +
+      (d.total_groups > (d.groups || []).length ? '<p class="faint">仅显示前 ' +
+        d.groups.length + ' 组。</p>' : ''),
+    okText: '把勾选的标为无效',
+    danger: true,
+    onOk: async ()=>{
+      const picked = [...document.querySelectorAll('input[data-dup-id]:checked')]
+        .map(x => x.dataset.dupId);
+      if(!picked.length) return '请先勾选要标无效的重复照片';
+      let n = 0;
+      for(let i = 0; i < picked.length; i += 400){
+        const r = await post('/api/photos/invalid',
+          {photo_ids: picked.slice(i, i + 400), invalid: true});
+        n += r.updated || 0;
+      }
+      toast('已把 ' + n + ' 张重复照片标为无效', 'ok');
+      window.dispatchEvent(new Event('photos:changed'));
+    },
+  });
 }
 
 /* ── ③ 按箱号分组展示（2026-10-14 老板需求）──
@@ -1388,6 +1493,9 @@ function bindStep(key){
       }
       _wReload(cid, true);
     };
+    // 系统识别 + 人工确认的两个清理入口（2026-10-15 需求2/3）
+    const ci = $('#wCleanInvalid'); if(ci) ci.onclick = _openCleanInvalid;
+    const db = $('#wDupBtn'); if(db) db.onclick = _openDupModal;
     // 批量选择（标记无效）：成功后的刷新走 photos:changed 监听（下面那个），
     // 这里只负责把操作条接到③的 id 上。
     $('#wSelBtn').onclick = ()=>selSetMode(true, W_SEL_IDS, ()=>{

@@ -103,6 +103,14 @@ ADDED = {
     ('POST', '/api/photos/regroup'): 'photos.js（按时序重算分组）',
     ('POST', '/api/photos/invalid'): 'photos.js（批量标记/撤销无效照片，2026-10-12）',
     ('POST', '/api/photos/kind'): 'drawer.js / photos.js（人工改照片分类，2026-10-15）',
+    ('POST', '/api/photos/{pid}/regovern'):
+        'drawer.js（改判即重治：按人工分类重跑读码链路，2026-10-15）',
+    ('GET', '/api/photos/auto-invalid'):
+        'wizard.js ③「清单/包装清理」模态（系统识别+确认批量无效，2026-10-15）',
+    ('GET', '/api/photos/dups'):
+        'wizard.js ③「重复图片」模态（dHash 相似重复分组，2026-10-15）',
+    ('GET', '/api/photos/{pid}/panoramas'):
+        'drawer.js「可能的全景图」段（确认归入同一产品，2026-10-15）',
     ('POST', '/api/photos/import-auto'): 'photos.js（自动识别格式导入）',
     ('POST', '/api/photos/import-standard'): 'photos.js（标准格式导入）',
     ('PATCH', '/api/photos/{pid}/usage'): 'photos.js（单张标用途）',
@@ -156,6 +164,12 @@ def main():
     chk('/api/photos/skipped 早于 /api/photos/{pid}',
         order.index('/api/photos/skipped') < order.index('/api/photos/{pid}'),
         '%d < %d' % (order.index('/api/photos/skipped'), order.index('/api/photos/{pid}')))
+    chk('/api/photos/auto-invalid 早于 /api/photos/{pid}',
+        order.index('/api/photos/auto-invalid') < order.index('/api/photos/{pid}'),
+        '字面量端点被 {pid} 吞掉 = 永远拿到照片详情的形状')
+    chk('/api/photos/dups 早于 /api/photos/{pid}',
+        order.index('/api/photos/dups') < order.index('/api/photos/{pid}'),
+        '同上')
     chk('/api/containers/{cid}/checklist 早于 /api/containers/{cid}',
         _lt(order, '/api/containers/{cid}/checklist', '/api/containers/{cid}')
         if '/api/containers/{cid}/checklist' in order else True,

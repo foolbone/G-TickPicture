@@ -227,7 +227,12 @@ def govern_one(con, photo, index, use_vision=True, use_ocr=True):
 
     # ── 分路 ──
     ocr_texts = []
-    if kind in schema.SKIP_KINDS and conf >= 0.5:
+    # 低置信兜底（2026-10-15 需求1）：阈值 0.5 → 0.85。
+    # 分类错是「编码丢失」的根源 —— scene 高置信才敢跳过 OCR；模型不太
+    # 自信（conf<0.85）时宁可多跑一次**本地** OCR 把 token 存下来：
+    # token 在，抽屉里能看到文字、改判后重治也快。scene 永不自动关联
+    # （NO_LINK_KINDS 已含 scene），多跑的只是展示层成本。
+    if kind in schema.SKIP_KINDS and conf >= 0.85:
         # 明确判定为无关场景 → 不跑 OCR
         store.set_govern(con, photo['id'], 'skipped', kind=kind, kind_conf=conf,
                          desc=reason, model=model, usage=usage,
@@ -235,7 +240,7 @@ def govern_one(con, photo, index, use_vision=True, use_ocr=True):
                          sup_tag_reason=sup_reason)
         return out
 
-    if use_ocr and kind in schema.OCR_WORTHY_KINDS:
+    if use_ocr and (kind in schema.OCR_WORTHY_KINDS or conf < 0.85):
         cached = _OCR_CACHE.get(photo['file'])
         try:
             if cached is not None:
@@ -289,7 +294,7 @@ def govern_one(con, photo, index, use_vision=True, use_ocr=True):
     # 只有"像标签"的类（标识卡/未知）才请求读码；
     # 产品/外包装本体照上没有标签，模型会脑补编码，干脆不请求（expect_codes=False）。
     # packing_list 是参考文档，OCR 已能提文字，不必再花一次视觉 API，且不关联 → 跳过视觉。
-    # scene 已在上面 early-return，不会到这里。
+    # scene 低置信时也会走到附近，但被下面的 kind 条件排除 —— 它没有「读码」语义。
     if use_vision and vision.enabled() and kind in ('label', 'unknown', 'product', 'packaging'):
         expect_codes = kind in ('label', 'unknown')
         d = vision.describe(photo['path'], expect_codes=expect_codes)
@@ -320,6 +325,98 @@ def govern_one(con, photo, index, use_vision=True, use_ocr=True):
                      model=model, meta=out.get('vision_meta'), usage=out.get('usage'),
                      sup_tag=sup_tag, sup_tag_conf=sup_conf,
                      sup_tag_reason=sup_reason)
+    return out
+
+
+def regovern_one(con, photo, kind, index):
+    """人工改判后按新分类重跑「读码链路」（2026-10-15 需求1：分类准确性保障）。
+
+    与 govern_one 的本质区别：**不重新分类** —— 人刚拍板的 kind 就是权威，
+    模型无权翻案。重跑的是这个分类下该做的动作：
+      OCR（scene 除外）→ token 匹配 → 视觉读码（label/unknown 才要码）
+      → 精确命中自动关联（NO_LINK_KINDS 照旧不写）。
+    这条链路是把「分类错 → 编码丢 → 关联不上」变成「人纠错 → 机器补码」
+    的闭环：模型判错的图，人工改一个下拉框，编码和候选就回来了。
+
+    容错：OCR 环境坏了（缺 cv2 等）只降级不炸 —— 已有 token 照样匹配，
+    视觉照样跑，否则一次依赖故障就把人工的改判卡死。
+    """
+    out = {'kind': kind, 'hits': [], 'vision_codes': [], 'links_added': 0,
+           'tokens_n': 0, 'ocr_ok': True}
+    pid = photo['id']
+
+    # ── OCR：库里已有 token 直接复用（重治是高频小操作，别反复跑识别）──
+    ocr_texts = []
+    if kind != 'scene':          # 场景照没有编码语义，尊重人工判定
+        have = con.execute(
+            'SELECT raw_text,confidence FROM ocr_tokens WHERE photo_id=?',
+            (pid,)).fetchall()
+        if have:
+            ocr_texts = [{'t': r['raw_text'], 'c': r['confidence']} for r in have]
+        else:
+            try:
+                sys.path.insert(0, os.path.dirname(
+                    os.path.dirname(os.path.abspath(__file__))))
+                import pc_ocr_probe as P
+                P.FOUR_DIR_CONF = BL.FOUR_DIR_CONF
+                r = P.run_photo(photo['path'], four_dir=True)
+                texts = r.get('texts', [])
+                ocr_texts = [{'t': t.get('t', ''), 'c': t.get('c', 0.0)}
+                             for t in texts]
+                if ocr_texts:
+                    store.add_tokens(con, pid, ocr_texts)
+            except Exception as e:  # noqa: BLE001  降级：token 匹配跳过，视觉照走
+                out['ocr_ok'] = False
+                out['ocr_error'] = str(e)[:160]
+    out['tokens_n'] = len(ocr_texts)
+
+    # ── token 匹配（口径与 govern_one 一致：精确命中才进 hits）──
+    hit_codes = set()
+    for t in ocr_texts:
+        r = _match_token(index, t.get('t'), t.get('c'))
+        if r and kind not in schema.NO_LINK_KINDS:
+            code, score, mode = r
+            if code not in hit_codes:
+                hit_codes.add(code)
+                out['hits'].append((code, score, mode,
+                                    'OCR:%s「%s」' % (mode, (t.get('t') or '')[:40])))
+
+    # ── 视觉读码 + 描述（与 govern_one 同一套口径）──
+    model = None
+    if vision.enabled() and kind in ('label', 'unknown', 'product', 'packaging'):
+        model = vision.load_config().get('model', 'vision')
+        expect_codes = kind in ('label', 'unknown')
+        d = vision.describe(photo['path'], expect_codes=expect_codes)
+        if d:
+            codes, desc, has_product, vmeta = d
+            out['vision_codes'] = codes
+            out['desc'] = desc
+            for c in codes:
+                m = index.best(c, 0.95)
+                if m:
+                    code, _n, score, mode = m
+                    if (mode == 'exact' and score >= 0.5
+                            and code not in hit_codes
+                            and kind not in schema.NO_LINK_KINDS):
+                        hit_codes.add(code)
+                        out['hits'].append((code, score, mode,
+                                            'VISION:%s「%s」' % (mode, c)))
+
+    # ── 自动关联（NO_LINK_KINDS 绝不写；阈值/否决逻辑都在 apply_auto_links）──
+    if kind not in schema.NO_LINK_KINDS and out['hits']:
+        out['links_added'] = apply_auto_links(con, pid, out['hits'])
+
+    # ── 写回。人工改判的 kind 原样写回（set_govern 会覆写 photo_kind）；
+    #     desc 保留原描述 —— 治理描述是模型对画面的陈述，跟分类无关。
+    prev = con.execute('SELECT vision_desc,vision_model FROM photos WHERE id=?',
+                       (pid,)).fetchone()
+    state = 'skipped' if kind == 'scene' else 'done'
+    store.set_govern(con, pid, state, kind=kind, kind_conf=None,
+                     desc=out.get('desc') or (prev['vision_desc'] if prev else None)
+                     or '人工改判后重新识别',
+                     codes=out['vision_codes'], model=model or
+                     (prev['vision_model'] if prev else None))
+    con.commit()
     return out
 
 

@@ -224,6 +224,13 @@ async function openDrawer(pid){
   }
   right += '</div>';
 
+  // ②' 可能的全景图（2026-10-15 需求4）：懒加载占位 —— 有关联产品才请求。
+  //    引擎与产品审核页同一份（product_panorama_candidates）：由已关联的
+  //    标签近景按拍照顺序推邻近照，人工确认 = 关联到同一产品。
+  right += '<div class="dsec" id="dwPanoSec" style="display:none">'+
+    '<h4>可能的全景图<span class="sub">与当前照片是同一件货吗？确认后归入同一产品</span></h4>'+
+    '<div id="dwPano" class="dw-pano"><span class="faint">读取中…</span></div></div>';
+
   // 建议关联：**已关联产品的照片不再显示**（老板 10-04 要求）。
   // 已经确认归属的照片，候选列表只会带来干扰和误点；
   // 要改关联就先在上方「已关联产品」里解除，候选自然回来。
@@ -355,6 +362,43 @@ async function openDrawer(pid){
   // 预览图到位再换。慢盘/大图上这一下是「立刻有画面」和「白等几秒」的区别。
   _dwImgProgressive(p);
 
+  // 可能的全景图：懒加载（2026-10-15 需求4）。有关联产品才发请求；
+  // 抽屉被重绘后 $('#dwPano') 会换成新节点 —— 回调里先查再写，别写进旧 DOM。
+  if((p.links || []).length){
+    api('/api/photos/' + pid + '/panoramas').then(d=>{
+      const box = $('#dwPano'), sec = $('#dwPanoSec');
+      if(!box || !sec) return;                     // 抽屉已切到别的照片
+      const items = d.items || [];
+      if(!items.length){ sec.style.display = 'none'; return; }
+      box.innerHTML = items.map(s=>
+        '<div class="pano-item">'+
+          '<img loading="lazy" src="'+s.thumb+'" data-full="/img/'+esc(s.photo_id)+'" '+
+            'title="'+esc(s.file)+'（点击看大图）">'+
+          '<div class="pano-info">'+
+            '<span class="tag'+(s.same_group?' ok':'')+'">'+
+              (s.same_group ? '同组连拍'
+                : (s.gap_txt ? '间隔 '+esc(s.gap_txt) : '紧邻拍摄'))+'</span>'+
+            '<span class="faint">'+esc(kindName(s.photo_kind) || '未分类')+'</span>'+
+            ((s.used_by || 0) > 0
+              ? '<span class="tag warn" title="整托盘常装多件货">已用于 '+s.used_by+' 个产品</span>' : '')+
+          '</div>'+
+          '<button class="btn sm ghost" data-pano-link="'+esc(s.photo_id)+'"'+
+            ' data-pano-code="'+esc(s.code)+'">确认为同一产品</button>'+
+        '</div>').join('');
+      sec.style.display = '';
+      $$('#dwPano .pano-item img').forEach(im=>{
+        im.onclick = ()=>openViewer(im.dataset.full);
+      });
+      $$('#dwPano [data-pano-link]').forEach(btn=>{
+        btn.onclick = async ()=>{
+          btn.disabled = true;
+          await doDrawerLink(btn.dataset.panoLink, btn.dataset.panoCode);
+          btn.textContent = '已确认 ✓';
+        };
+      });
+    }).catch(()=>{ const s = $('#dwPanoSec'); if(s) s.style.display = 'none'; });
+  }
+
   // 照片分类：切换即保存（2026-10-15：模型判错时人工改判）
   // 2026-10-15 老板反馈「改了分类其他部分没同步刷新」：抽屉里不止下拉一处
   // 显示分类 —— 元数据行角标、关联区文案（isDoc）、标准图入口（scene/清单
@@ -372,6 +416,22 @@ async function openDrawer(pid){
       toast('已改判为「'+kindName(p.photo_kind)+'」', 'ok');
       // 列表/树的分类计数与角标跟着变（分类是筛选维度之一）
       window.dispatchEvent(new Event('photos:changed'));
+      // 改判即重治（2026-10-15 需求1）：人工纠偏分类后，按新分类重跑
+      // 读码链路 —— 分类判错导致编码没识别的图，改一个下拉框就救回来。
+      // 异步跑（OCR/视觉要几秒），完成后回填缓存 + 重绘，编码/候选就位。
+      post('/api/photos/'+pid+'/regovern', {}).then(async r=>{
+        const bits = [];
+        if((r.codes||[]).length) bits.push('读到 '+r.codes.length+' 个编码');
+        if(r.links_added) bits.push('自动关联 '+r.links_added+' 条');
+        if(r.hits_n > r.links_added) bits.push((r.hits_n - r.links_added)+' 条进待确认');
+        toast('已按「'+kindName(r.kind)+'」重新识别'+(bits.length?'：'+bits.join('，'):''), 'ok');
+        try{
+          const fresh = await api('/api/photos/'+pid);
+          _drawerCache.set(pid, fresh);
+          if($('#drawer').classList.contains('on')) await openDrawer(pid);
+        }catch(_e){ /* 缓存回填失败不影响主流程 */ }
+        window.dispatchEvent(new Event('photos:changed'));
+      }).catch(e=>{ toast('重新识别失败：'+e.message, 'err'); });
     }catch(e){ toast('保存失败：'+e.message, 'err'); }
   };
 
@@ -524,11 +584,12 @@ async function openDrawer(pid){
   if(_dwKeepScroll >= 0 && db){ db.scrollTop = _dwKeepScroll; _dwKeepScroll = -1; }
 }
 async function doDrawerLink(pid, code){
-  code = (code||'').trim() || $('#dwCode').value.trim();
+  code = (code||'').trim() || ($('#dwCode') ? $('#dwCode').value.trim() : '');
   if(!code) return;
   try{
     await post('/api/links',{photo_id:pid, code:code, by:'web'});
-    toast('已关联 '+code,'ok'); $('#dwCode').value='';
+    toast('已关联 '+code,'ok');
+    const dc = $('#dwCode'); if(dc) dc.value='';   // 手输框只在「未关联」时渲染，必须判空
     _drawerCache.delete(pid);          // 关联关系变了，缓存详情作废，重开必须重取
     openDrawer(pid); loadStats();
     // ② 关联后自动刷新背后的列表（五档徽章与列表同源，数字自动一致）

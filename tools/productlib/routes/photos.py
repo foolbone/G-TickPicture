@@ -235,6 +235,10 @@ def api_photos(state: str = '', kind: str = '', unlinked: int = 0,
             linked = 1
         elif flag == 'unlinked':
             unlinked = 1
+        elif flag == 'invalid':
+            # 无效图片档（2026-10-15 需求5）：翻成「只看无效」。
+            # 与徽章 photo_flag_counts 的 invalid 档同一口径（photo_where_sql）。
+            invalid = 'only'
         if pending:
             if not container_id:
                 return {'total': 0, 'items': [], 'pending': 1}
@@ -458,6 +462,34 @@ def api_set_photo_kind(payload: dict):
     return {'ok': True, 'updated': n, 'kind': kind or 'unknown'}
 
 
+@router.post('/api/photos/{pid}/regovern')
+def api_photo_regovern(pid: str):
+    """改判即重治（2026-10-15 需求1：分类准确性保障）。
+
+    人工在抽屉里改了分类 → 前端紧接着调这里：按**人工的 kind** 重跑
+    读码链路（OCR token 匹配 + 视觉读码 + 精确命中自动关联），把「分类
+    判错导致编码没识别」的图救回来。不重新分类 —— 人拍板的值是权威。
+    同步执行（单张本地 OCR 1~3s / 视觉 API 2~5s），前端 toast 等结果。
+    """
+    c = con()
+    try:
+        row = c.execute('SELECT * FROM photos WHERE id=?', (pid,)).fetchone()
+        if not row:
+            raise HTTPException(404, '照片不存在')
+        index = pipeline._build_index(c)
+        out = pipeline.regovern_one(c, row, row['photo_kind'] or 'unknown', index)
+        c.commit()
+        return {'ok': True, 'kind': out['kind'], 'tokens_n': out['tokens_n'],
+                'hits_n': len(out['hits']), 'links_added': out['links_added'],
+                'codes': out['vision_codes'], 'ocr_ok': out['ocr_ok']}
+    except HTTPException:
+        raise
+    except Exception as e:  # noqa: BLE001
+        raise HTTPException(500, '重新识别失败：%s' % str(e)[:200])
+    finally:
+        c.close()
+
+
 @router.post('/api/photos/invalid')
 @retry_write
 def api_set_photos_invalid(payload: dict):
@@ -564,6 +596,53 @@ def api_supervision_tags(batch: str = ''):
         c.close()
 
 
+@router.get('/api/photos/auto-invalid')
+def api_auto_invalid(container_id: str = ''):
+    """清单/包装照清理名单（2026-10-15 需求2）：系统识别、用户确认。
+
+    未关联的 packing_list / packaging 照片 —— 老板口径「用户都当无效图」。
+    只出名单不动数据，确认走既有的 POST /api/photos/invalid。
+    🔴 字面量端点，必须排在 /api/photos/{pid} 之前（路由顺序陷阱）。
+    """
+    if not container_id:
+        return {'total': 0, 'linked_n': 0, 'ids': [], 'preview': []}
+    c = con()
+    try:
+        d = store.auto_invalid_candidates(c, container_id)
+        rows = []
+        if d['ids']:
+            qs = ','.join('?' * len(d['ids'][:60]))
+            rows = [ _photo_out(c, r) for r in c.execute(
+                'SELECT p.* FROM photos p WHERE p.id IN (%s)' % qs,
+                d['ids'][:60])]
+        d['preview'] = rows
+        return d
+    finally:
+        c.close()
+
+
+@router.get('/api/photos/dups')
+def api_photo_dups(container_id: str = '', backfill: int = 1):
+    """相似重复照片分组（2026-10-15 需求3）：dHash 指纹近邻。
+
+    缺指纹的先补算一批（backfill=1 时最多 600 张，防止单请求卡死）；
+    remaining>0 表示还没算完，前端提示稍后再开一次。
+    🔴 字面量端点，必须排在 /api/photos/{pid} 之前（路由顺序陷阱）。
+    """
+    if not container_id:
+        return {'groups': [], 'total_groups': 0, 'remaining': 0}
+    c = con()
+    try:
+        remaining = 0
+        if backfill:
+            remaining = store.backfill_phash(c, container_id, limit=600)
+        groups = store.dup_groups(c, container_id)
+        return {'groups': groups[:60], 'total_groups': len(groups),
+                'remaining': remaining}
+    finally:
+        c.close()
+
+
 # 🔴 这条**必须**排在上面那三个字面量路由之后 —— FastAPI 按注册顺序匹配，
 #    '/api/photos/{pid}' 会把 'supervision-tags' 当成 pid 吞掉
 #    （表现为：端点写对了、路由检查也绿，但 GET 返回的是照片详情的形状）。
@@ -595,6 +674,37 @@ def api_photo(pid: str):
         else:
             out['group_photos'] = []
         return out
+    finally:
+        c.close()
+
+
+@router.get('/api/photos/{pid}/panoramas')
+def api_photo_panoramas(pid: str):
+    """这张照片关联产品的「可能的全景图」（2026-10-15 需求4）。
+
+    复用 product_panorama_candidates（产品审核页同一引擎）：由已关联的
+    标签近景按拍照顺序推邻近照 —— 抽屉里确认 = 人工关联到同一产品。
+    产品的全景缺口补上后引擎自然收声（只给缺全景的产品出候选）。
+    多个关联编码时合并去重，每条带上来源编码。
+    """
+    c = con()
+    try:
+        row = c.execute('SELECT id FROM photos WHERE id=?', (pid,)).fetchone()
+        if not row:
+            return {'items': []}
+        codes = [r['code_norm'] for r in c.execute(
+            'SELECT code_norm FROM links WHERE photo_id=?', (pid,))]
+        items, seen = [], set()
+        for cn in codes:
+            for s in store.product_panorama_candidates(c, cn, k=4):
+                if s['photo_id'] in seen:
+                    continue
+                seen.add(s['photo_id'])
+                s = dict(s)
+                s['code'] = cn
+                items.append(s)
+        items.sort(key=lambda x: -x.get('score', 0))
+        return {'items': items[:8]}
     finally:
         c.close()
 

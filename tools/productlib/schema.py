@@ -77,7 +77,9 @@ SKIP_KINDS = ('scene',)
 #   · packing_list 含很多编码，但它是「参考文档」——把整页关联到某个单一产品是错的
 #   · scene（车辆 / 集装箱 / 车牌 / 空场）本身无产品信息
 # 这两类只做内容提取（OCR 文字 / 大模型描述）用于展示，绝不写 links。
-NO_LINK_KINDS = ('packing_list',)
+# 2026-10-15 scene 并入：低置信兜底让 scene 也跑 OCR 存 token 了，必须同时
+# 挡住自动关联，否则「分类错成 scene 的标识卡」读到的编码会被整页关联。
+NO_LINK_KINDS = ('packing_list', 'scene')
 
 # 照片用途分类（人工标注，用于筛选/统计，不影响治理）
 PHOTO_USAGES = {
@@ -360,7 +362,11 @@ CREATE TABLE IF NOT EXISTS photos (
     -- （「仅看无效」筛选可单独查看/撤销）。永不删文件 —— 取证原件只读。
     is_invalid    INTEGER DEFAULT 0,
     invalid_at    TEXT,
-    invalid_by    TEXT
+    invalid_by    TEXT,
+    -- 相似重复检测指纹（2026-10-15 需求3）：dHash 64-bit 的 16 位 hex。
+    -- 导入时算（JPEG draft 快速降采样 ~10ms/张），存量库由 dups 端点按需补算。
+    -- NULL = 还没算过（不算失败也算没算，补算时重试）。
+    phash         TEXT
 );
 
 CREATE INDEX IF NOT EXISTS idx_photos_state ON photos(govern_state);

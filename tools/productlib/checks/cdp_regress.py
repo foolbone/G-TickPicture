@@ -372,23 +372,31 @@ async def main():
         await ev("""(()=>{const s=document.querySelector('#wizBar .wstep[data-step=photos]');
             if(s) s.click();})()""")
         await wait(3.5)
+        # ── ③ 选项卡：2026-10-15 起改四档（全部/已关联/未关联/无效图片），
+        #    待确认关联/新产品确认的工作台仍在审核页与照片库页。
         wtabs = await ev("""(()=>[...document.querySelectorAll('#wShTabs [data-ptab]')]
             .map(b=>b.dataset.ptab))()""")
-        chk('向导③本柜照片也是五档选项卡（共用同一份实现）',
-            wtabs == ['', 'linked', 'unlinked', 'cand', 'newprod'], wtabs)
+        chk('向导③本柜照片是四档选项卡（共用同一份实现）',
+            wtabs == ['', 'linked', 'unlinked', 'invalid'], wtabs)
         chk('向导③不再有「按关联分组」复选框（选项卡常驻，不需要藏）',
             await ev("!!document.querySelector('#wShGroupLink')") is False)
-        wcand = await ev("""(async()=>{
-            const b=[...document.querySelectorAll('#wShTabs [data-ptab]')]
-              .find(x=>x.dataset.ptab==='cand'); if(!b) return null;
-            const n=+b.querySelector('.n').textContent.trim();
-            b.click(); await new Promise(r=>setTimeout(r,3000));
-            return [n, document.querySelectorAll('#wizShots .shot').length];})()""")
-        chk('向导③切档后列表条数与徽章一致',
-            isinstance(wcand, list) and wcand[1] == min(wcand[0], 60),
-            'badge=%s shown=%s' % (wcand[0] if wcand else '?', wcand[1] if wcand else '?'))
-        chk('向导③该档照片带「待确认」角标',
-            await wait_badges('#wizShots', '.fbadge.cand'))
+        for _tab in ('unlinked', 'invalid'):
+            wcand = await ev("""(async()=>{
+                const b=[...document.querySelectorAll('#wShTabs [data-ptab]')]
+                  .find(x=>x.dataset.ptab==='%s'); if(!b) return null;
+                const n=+b.querySelector('.n').textContent.trim();
+                b.click(); await new Promise(r=>setTimeout(r,3000));
+                return [n, document.querySelectorAll('#wizShots .shot').length];})()"""
+                % _tab)
+            chk('向导③切到「%s」档后列表条数与徽章一致' % _tab,
+                isinstance(wcand, list) and wcand[1] == min(wcand[0], 60),
+                'badge=%s shown=%s' % (wcand[0] if wcand else '?',
+                                       wcand[1] if wcand else '?'))
+        # 空档（无效 0 张）下 #wShotsShown 为空是设计行为 —— 后面的
+        # 「当前档计数」检查要有数据，切回未关联档再继续。
+        await ev("""(()=>{const b=[...document.querySelectorAll('#wShTabs [data-ptab]')]
+            .find(x=>x.dataset.ptab==='unlinked'); if(b) b.click();})()""")
+        await wait(3.0)
         # 「当前档已显示 n / total」必须与列表条数一致，且要说清是当前档 ——
         # 徽章上的全柜数与下面的档内数摆在一起不点名，会被当成不一致。
         shown = await ev("""(()=>{const e=document.querySelector('#wShotsShown');

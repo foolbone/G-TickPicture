@@ -947,3 +947,21 @@ td.code{font-family:ui-monospace,Consolas,monospace;font-size:12px}
 .wshots .grid{grid-template-columns:repeat(auto-fill,minmax(96px,1fr));gap:8px}
 .wshots .shot img{height:72px}
 .wshots .shot .meta{display:none}
+
+/* ── 清单/包装清理 & 重复图片确认模态（2026-10-15 需求2/3）── */
+.dupgrid,.duplist{display:flex;flex-direction:column;gap:8px;margin-top:8px}
+.duprow{display:flex;gap:8px;align-items:flex-start;flex-wrap:wrap;
+  border:1px dashed var(--line);border-radius:8px;padding:8px}
+.dupcell{display:flex;flex-direction:column;gap:4px;align-items:flex-start}
+.dupcell img{width:110px;height:82px;object-fit:cover;border-radius:6px;
+  border:1px solid var(--line);cursor:pointer}
+.dupcell.keep img{border-color:#0F766E;border-width:2px}
+.dupcell .tag{font-size:10px;padding:1px 6px}
+
+/* ── 抽屉「可能的全景图」（2026-10-15 需求4）── */
+.dw-pano{display:flex;flex-direction:column;gap:8px}
+.pano-item{display:flex;gap:8px;align-items:center}
+.pano-item img{width:96px;height:72px;object-fit:cover;border-radius:6px;
+  border:1px solid var(--line);cursor:pointer}
+.pano-info{display:flex;gap:6px;align-items:center;flex-wrap:wrap;flex:1}
+.pano-info .tag{font-size:10px;padding:1px 6px}

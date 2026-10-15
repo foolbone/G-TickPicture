@@ -368,11 +368,22 @@ export const PHOTO_TABS = [
    hint: '照片里读出的编码产品库里根本没有 —— 需要你确认是不是新产品并入库'},
 ];
 const LK_PAGE = 60;
+/* 柜作业③专用四档（2026-10-15 需求5）：全部/已关联/未关联/无效图片。
+   待确认关联/新产品确认的工作台在审核页与照片库页仍保留 —— ③的口径是
+   「这柜的照片都在什么状态」，无效档是清单/包装清理与重复图确认的落脚点。 */
+export const PHOTO_TABS_WIZ = [
+  {key: '',        label: '全部'},
+  {key: 'linked',  label: '已关联'},
+  {key: 'unlinked',label: '未关联',
+   hint: '还没关联到任何产品，且不是重复照片'},
+  {key: 'invalid', label: '无效图片',
+   hint: '已标记无效的照片 —— 默认退出各工作队列，可在这里查看与撤销'},
+];
 export function tabsInit(){
   return {tab: '', off: 0, html: '', n: 0, total: 0, counts: null};
 }
-function tabBarHtml(active, counts){
-  return PHOTO_TABS.map(t=>{
+function tabBarHtml(active, counts, tabs){
+  return (tabs || PHOTO_TABS).map(t=>{
     const k = t.key || 'all';
     const n = counts ? counts[k] : null;
     return '<button data-ptab="'+t.key+'" title="'+esc(t.hint || (t.label+'（本筛选范围内）'))+'"'+
@@ -416,6 +427,8 @@ export async function loadPhotoTabs(o){
   // ② 当前档的照片
   const qs = new URLSearchParams(Object.assign({}, o.baseQs,
     {flag: st.tab, mark: 1, limit: LK_PAGE, offset: st.off}));
+  // 无效图片档：把「排除无效」翻成「只看无效」—— 列表与徽章同一口径
+  if(st.tab === 'invalid') qs.set('invalid', 'only');
   if(o.reset) box.innerHTML = '<span class="faint">读取中…</span>';
   let d;
   try{ d = await api('/api/photos?' + qs); }
@@ -441,7 +454,7 @@ export async function loadPhotoTabs(o){
 function renderTabBar(o){
   const bar = o.bar ? $(o.bar) : null;
   if(!bar) return;
-  bar.innerHTML = tabBarHtml(o.st.tab, o.st.counts);
+  bar.innerHTML = tabBarHtml(o.st.tab, o.st.counts, o.tabs);
   $$('[data-ptab]', bar).forEach(b=>b.onclick=()=>{
     const k = b.dataset.ptab;
     if(o.st.tab === k) return;
