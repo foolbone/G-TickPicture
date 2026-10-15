@@ -287,6 +287,73 @@ void main() {
     });
   });
 
+  group('索引缓存与失效（v0.24.1）', () {
+    test('搜过以后再拍新照片，新照片立刻能搜到（缓存不挡"刚拍的"）', () async {
+      final item = await insertItem('ABC-123');
+      final (ids1, gid1) = await shoot(1);
+      await assign.confirmGroup(gid1!, itemId: item, source: AssignSource.manual);
+
+      // 第一次搜索：建立索引缓存
+      expect(await search.search(query: '123'), hasLength(1));
+
+      // 再拍一批、再确认归属（写事务 → 索引版本 +1 → 缓存失效）
+      final (ids2, gid2) = await shoot(1);
+      await assign.confirmGroup(gid2!, itemId: item, source: AssignSource.manual);
+
+      final hits = await search.search(query: '123');
+      expect(hits, hasLength(2));
+      expect(hits.map((h) => h.photoId).toSet(), {...ids1, ...ids2});
+    });
+
+    test('OCR 是后写入的，也要能立刻搜到', () async {
+      final (ids, _) = await shoot(1);
+      expect(await search.search(query: '777'), isEmpty);
+
+      await insertOcrToken(ids.first, 'ZZ-777');
+
+      expect(await search.search(query: '777'), hasLength(1));
+    });
+
+    test('改派（UPDATE photos.item_id）后新归属能搜到', () async {
+      final itemA = await insertItem('AAA-100');
+      final itemB = await insertItem('BBB-200');
+      final (ids, gid) = await shoot(1);
+      await assign.confirmGroup(gid!, itemId: itemA, source: AssignSource.manual);
+      expect(await search.search(query: '100'), hasLength(1));
+      expect(await search.search(query: '200'), isEmpty);
+
+      // 改派到 B：UPDATE 触发器必须让索引失效
+      await assign.confirmGroup(gid, itemId: itemB, source: AssignSource.manual);
+
+      expect(await search.search(query: '200'), hasLength(1));
+      expect(await search.search(query: '100'), isEmpty);
+    });
+
+    test('项目归档后，它的照片从搜索结果里消失', () async {
+      final item = await insertItem('QQ-321');
+      final (_, gid) = await shoot(1);
+      await assign.confirmGroup(gid!, itemId: item, source: AssignSource.manual);
+      expect(await search.search(query: '321'), hasLength(1));
+
+      await projects.softDelete(projectId);
+
+      expect(await search.search(query: '321'), isEmpty);
+    });
+
+    test('没数据变化时索引复用（版本号不变 → 不重建）', () async {
+      final item = await insertItem('ABC-123');
+      final (_, gid) = await shoot(2);
+      await assign.confirmGroup(gid!, itemId: item, source: AssignSource.manual);
+
+      // 两次搜索之间没有任何写入 → 索引版本号必须没变
+      await search.search(query: '123');
+      final v1 = await readSearchIndexVersion(db);
+      await search.search(query: '12');
+      final v2 = await readSearchIndexVersion(db);
+      expect(v2, v1, reason: '无写事务时版本号不该动');
+    });
+  });
+
   group('边界', () {
     test('超长 OCR 文本不参与匹配（那是噪音不是编码）', () async {
       final (ids, _) = await shoot(1);

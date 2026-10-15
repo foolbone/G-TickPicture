@@ -33,6 +33,57 @@ Future<void> rescueMisfiledPrecheckPhotos(DatabaseConnectionUser db) async {
   );
 }
 
+/// 检索索引的**变更版本**表 + 触发器（2026-10-15 v0.24.1）。
+///
+/// 用途：`PhotoSearchRepository` 把「照片 → 编码」建了内存索引缓存，
+/// 后续搜索只付内存比对；但这套缓存必须能**及时失效** —— 拍完新照片
+/// 回来搜不到是不能接受的。
+///
+/// 为什么不用 `PRAGMA data_version`：它对**同一连接自己的提交**不递增
+/// （SQLite 文档原文），而 App 全程单连接（drift 单例）—— 用它等于
+/// 缓存永不失效。
+///
+/// 所以用触发器：五张业务表（photos / items / photo_groups /
+/// ocr_tokens / projects）上各挂 INSERT / UPDATE / DELETE 三个触发器，
+/// 任何写事务提交都把版本号 +1。检索前读一次版本号即可判断索引是否
+/// 过期。**写入侧零改动** —— 没有哪个仓储需要知道检索索引的存在。
+///
+/// 幂等：全部 `IF NOT EXISTS`，在 beforeOpen 里每次打开都执行（16 条
+/// DDL，微秒级）；新库（createAll）与老库走同一条路径，结构不漂。
+Future<void> ensureSearchIndexVersion(DatabaseConnectionUser db) async {
+  await db.customStatement(
+    'CREATE TABLE IF NOT EXISTS search_index_version ('
+    'id INTEGER PRIMARY KEY CHECK (id = 0), '
+    'v INTEGER NOT NULL DEFAULT 0)',
+  );
+  await db.customStatement(
+    'INSERT OR IGNORE INTO search_index_version (id, v) VALUES (0, 0)',
+  );
+  for (final t in const [
+    'photos',
+    'items',
+    'photo_groups',
+    'ocr_tokens',
+    'projects',
+  ]) {
+    for (final op in const ['INSERT', 'UPDATE', 'DELETE']) {
+      await db.customStatement(
+        'CREATE TRIGGER IF NOT EXISTS trg_${t}_search_index_$op '
+        'AFTER $op ON $t BEGIN '
+        'UPDATE search_index_version SET v = v + 1 WHERE id = 0; END',
+      );
+    }
+  }
+}
+
+/// 读检索索引的当前版本号（[ensureSearchIndexVersion] 保证表存在）。
+Future<int> readSearchIndexVersion(DatabaseConnectionUser db) async {
+  final row = await db
+      .customSelect('SELECT v FROM search_index_version WHERE id = 0')
+      .getSingle();
+  return row.read<int>('v');
+}
+
 /// 应用数据库。
 ///
 /// 只在 `lib/data/` 下被 import —— 由 tools/check_architecture.ps1 强制。
@@ -160,6 +211,9 @@ class AppDatabase extends _$AppDatabase {
         beforeOpen: (details) async {
           // 外键约束：项目删除时级联清掉子表，避免孤儿数据
           await customStatement('PRAGMA foreign_keys = ON');
+          // 检索索引版本表 + 触发器（v0.24.1）：让搜索缓存能及时失效，
+          // 又不逼任何仓储知道检索索引的存在。幂等，新老库同一路径。
+          await ensureSearchIndexVersion(this);
         },
       );
 }
