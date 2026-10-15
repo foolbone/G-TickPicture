@@ -36,6 +36,9 @@ class SystemCameraBridge(private val activity: Activity) {
     private var pendingResult: MethodChannel.Result? = null
     private var pendingPath: String? = null
 
+    /** 会话模式（v0.24.2）的 MediaStore 基线：启动时已有的最大图片 _id。 */
+    private var pendingBaseline = -1L
+
     /** 是否正等系统相机回来（防双启）。 */
     val isPending: Boolean get() = pendingResult != null
 
@@ -82,6 +85,97 @@ class SystemCameraBridge(private val activity: Activity) {
     }
 
     /**
+     * 连拍会话（2026-10-15 v0.24.2，老板反馈"拍完一张就退出来系统相机"）。
+     *
+     * `ACTION_IMAGE_CAPTURE` 一次 intent 只允许拍一张、拍完必回 —— 这是
+     * Android 的 intent 契约，改不掉。要连拍就换 intent：
+     * `INTENT_ACTION_STILL_IMAGE_CAMERA` 把系统相机以**普通拍照模式**拉起，
+     * 用户想拍多少张拍多少张，按返回键才回到本 App；期间照片由相机 App
+     * 自行落进媒体库（通常 DCIM/Camera）。
+     *
+     * 收图口径：启动前记 MediaStore 图片表的 max(_id) 做基线；回来后查
+     * `_id > 基线` 的全部新图（按 _id 升序），连同 DATE_TAKEN 一起交回
+     * Dart 侧复制入库。没有 EXTRA_OUTPUT、没有 FileProvider、不需要
+     * 写授权 —— 但读媒体库需要 READ_MEDIA_IMAGES（相册导入同款权限，
+     * Dart 侧 launchSession 前确认，没有就退回单张模式）。
+     *
+     * 已知取舍（写下来是为了将来不重新吵一遍）：
+     *  · 会话期间**其他 App** 若也往媒体库里插了图，会一并收进来 ——
+     *    现场动线里相机在前台时不干别的，接受。
+     *  · App 在系统相机前台被杀 → 基线丢了，这批照片收不进来；
+     *    照片还在相册里，用户可从「从相册导入」补收。接受。
+     */
+    fun launchSession(result: MethodChannel.Result) {
+        if (pendingResult != null) {
+            result.error("ALREADY_RUNNING", "system camera is already running", null)
+            return
+        }
+        val baseline = queryMaxImageId()
+        if (baseline < 0) {
+            result.error("MEDIA_QUERY_FAILED", "cannot read MediaStore images", null)
+            return
+        }
+        pendingResult = result
+        pendingBaseline = baseline
+        val intent = Intent(MediaStore.INTENT_ACTION_STILL_IMAGE_CAMERA)
+        try {
+            activity.startActivityForResult(intent, REQUEST_SESSION_CODE)
+        } catch (e: ActivityNotFoundException) {
+            pendingResult = null
+            pendingBaseline = -1L
+            result.error("NO_CAMERA_APP", "no app can handle still image camera intent", null)
+        }
+    }
+
+    /** 启动前的 MediaStore 图片 max(_id)。表空回 0；查询失败回 -1（调用方报错）。 */
+    private fun queryMaxImageId(): Long {
+        try {
+            activity.contentResolver.query(
+                MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+                arrayOf(MediaStore.Images.Media._ID),
+                null,
+                null,
+                "${MediaStore.Images.Media._ID} DESC",
+            )?.use { cur -> if (cur.moveToFirst()) return cur.getLong(0) }
+        } catch (e: Exception) {
+            // 权限被运行时收回 / 媒体库异常 —— 交由 Dart 侧退回单张模式
+        }
+        return -1L
+    }
+
+    /** 查基线之后新入媒体库的图片（_id 升序），带 DATE_TAKEN。 */
+    @Suppress("DEPRECATION") // DATA 列虽废弃，仍是拿真实文件路径最省事的口
+    private fun queryImagesAfter(baselineId: Long): List<Map<String, Any?>> {
+        val out = mutableListOf<Map<String, Any?>>()
+        try {
+            activity.contentResolver.query(
+                MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+                arrayOf(
+                    MediaStore.Images.Media._ID,
+                    MediaStore.Images.Media.DATA,
+                    MediaStore.Images.Media.DATE_TAKEN,
+                ),
+                "${MediaStore.Images.Media._ID} > ?",
+                arrayOf(baselineId.toString()),
+                "${MediaStore.Images.Media._ID} ASC",
+            )?.use { cur ->
+                val iPath = cur.getColumnIndexOrThrow(MediaStore.Images.Media.DATA)
+                val iDate = cur.getColumnIndexOrThrow(MediaStore.Images.Media.DATE_TAKEN)
+                while (cur.moveToNext()) {
+                    val path = cur.getString(iPath)
+                    if (path.isNullOrEmpty()) continue
+                    val dateMs = if (cur.isNull(iDate)) null else cur.getLong(iDate)
+                    out.add(mapOf("path" to path, "dateTakenMs" to dateMs))
+                }
+            }
+        } catch (e: Exception) {
+            // 查询失败 = 收不到图，返回已收到的部分（可能为空）；
+            // 让「一张都没收下」走 cancelled 静默，而不是把会话报成错误。
+        }
+        return out
+    }
+
+    /**
      * MainActivity.onActivityResult 转发。
      *
      * 用户拍了 → RESULT_OK：交回 path，由 Dart 侧校验文件真的落下来了
@@ -95,21 +189,35 @@ class SystemCameraBridge(private val activity: Activity) {
      */
     @Suppress("UNUSED_PARAMETER")
     fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
-        if (requestCode != REQUEST_CODE) return
-        val result = pendingResult ?: return
-        val path = pendingPath
-        pendingResult = null
-        pendingPath = null
-        result.success(
-            mapOf(
-                "ok" to (resultCode == Activity.RESULT_OK),
-                "path" to path,
-            ),
-        )
+        if (requestCode == REQUEST_CODE) {
+            val result = pendingResult ?: return
+            val path = pendingPath
+            pendingResult = null
+            pendingPath = null
+            result.success(
+                mapOf(
+                    "ok" to (resultCode == Activity.RESULT_OK),
+                    "path" to path,
+                ),
+            )
+            return
+        }
+        if (requestCode == REQUEST_SESSION_CODE) {
+            // resultCode 刻意不看：普通模式拉起的相机 App 返回值不承载
+            // 语义（通常 CANCELED），收多少张只由媒体库增量说了算。
+            val result = pendingResult ?: return
+            pendingResult = null
+            val baseline = pendingBaseline
+            pendingBaseline = -1L
+            result.success(mapOf("shots" to queryImagesAfter(baseline)))
+        }
     }
 
     private companion object {
         /// 取个高位值，避开 Flutter 插件注册表的 requestCode 区间。
         const val REQUEST_CODE = 0x5C01
+
+        /// 连拍会话（v0.24.2）。
+        const val REQUEST_SESSION_CODE = 0x5C02
     }
 }

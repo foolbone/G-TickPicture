@@ -1346,7 +1346,26 @@ class CameraCaptureService implements CaptureService {
   /// `takePicture()`，这里字节来自系统相机落的文件。续接批次、EXIF 时刻、
   /// 原子移动、入库、镜像、缩略图、指纹——**一环不少，全部复用现有机制**。
   @override
-  Future<String> captureFromFile(String projectId, String filePath) async {
+  /// 把一张已落盘的照片收进当前项目（2026-10-14 v0.22.0 系统相机路径）。
+  ///
+  /// [takenAtOverride] 非空时直接用作拍摄时刻（2026-10-15 v0.24.2 连拍
+  /// 会话传 MediaStore DATE_TAKEN —— 比重读 EXIF 更可靠还省一次文件读取，
+  /// 与 importFromGallery 的 takenAts 覆盖同款优先级）。
+  ///
+  /// [move] 默认 true：临时文件与项目目录同根，rename 是同卷原子移动。
+  /// 连拍会话传 **false** —— 会话原图在 DCIM（媒体库），主人是系统相册，
+  /// 动它等于偷用户的底片；且跨卷 rename 会失败，这里明确走 copy。
+  ///
+  /// [galleryMirror] 默认 true（拍一张抄一份进「集刻-采集」相册）。
+  /// 连拍会话传 **false** —— 会话照片本来就在相册里（DCIM），再抄一份
+  /// 就是相册重复件（GalleryService 纪律 6：只有 App 内拍的照片才进相册）。
+  Future<String> captureFromFile(
+    String projectId,
+    String filePath, {
+    DateTime? takenAtOverride,
+    bool move = true,
+    bool galleryMirror = true,
+  }) async {
     if (_disposed) return '';
 
     // ① 文件校验：个别 ROM 返回 RESULT_OK 却不写 EXTRA_OUTPUT 的文件。
@@ -1371,11 +1390,12 @@ class CameraCaptureService implements CaptureService {
     // 5 分钟窗口内回到采集页拍的照片仍属同一批（DB 语义零改动）。
     final session = _sessionId ?? await startSession(projectId);
 
-    // ③ 拍摄时刻：EXIF（系统相机写的真快门时刻）→ 文件修改时间。
+    // ③ 拍摄时刻：调用方覆盖值（连拍会话的 MediaStore DATE_TAKEN）→
+    // EXIF（系统相机写的真快门时刻）→ 文件修改时间。
     // 不用 DateTime.now()：往返有几秒，now() 会把「回来的时刻」当成
-    // 「快门时刻」，批量交付时排序失真（与 importFromGallery 同款优先级，
-    // 只是没有调用方覆盖值 —— EXIF 就是最可靠的源）。
-    final takenAt = await PhotoExif.takenAt(filePath) ?? stat.modified;
+    // 「快门时刻」，批量交付时排序失真（与 importFromGallery 同款优先级）。
+    final takenAt =
+        takenAtOverride ?? await PhotoExif.takenAt(filePath) ?? stat.modified;
 
     final seq = _nextSeq++;
     final ext = _ext(filePath);
@@ -1387,14 +1407,20 @@ class CameraCaptureService implements CaptureService {
       ext: ext,
     );
 
-    // ④ 落点：临时目录与项目目录**同根**（都在 getExternalFilesDir 下），
-    // rename 是同一卷原子移动，零字节拷贝；跨卷等异常回退 copy
-    // （与 importFromGallery 同款，含文件大小校验）。
+    // ④ 落点：move=true（默认）时临时目录与项目目录**同根**（都在
+    // getExternalFilesDir 下），rename 是同一卷原子移动，零字节拷贝；
+    // 跨卷等异常回退 copy（与 importFromGallery 同款，含文件大小校验）。
+    // move=false（连拍会话）：直接 copy —— 原图在 DCIM 归相册管，不能动。
     var bytes = 0;
-    try {
-      final moved = await File(filePath).rename(dst);
-      bytes = await moved.length();
-    } catch (_) {
+    if (move) {
+      try {
+        final moved = await File(filePath).rename(dst);
+        bytes = await moved.length();
+      } catch (_) {
+        await File(filePath).copy(dst);
+        bytes = await File(dst).length();
+      }
+    } else {
       await File(filePath).copy(dst);
       bytes = await File(dst).length();
     }
@@ -1431,7 +1457,9 @@ class CameraCaptureService implements CaptureService {
     // 全部不 await（失败各自由 backfill* 补救，绝不拖住下一张快门），
     // 但登记进 [_derived]：dispose 会等它们收尾（直拍一次性服务）。
     _derive(() => _enrich(projectId, photoId, dst));
-    _derive(() => _toGallery(projectId, dst, takenAt));
+    if (galleryMirror) {
+      _derive(() => _toGallery(projectId, dst, takenAt));
+    }
     _derive(() => _hashOne(photoId, dst));
 
     sw.stop();

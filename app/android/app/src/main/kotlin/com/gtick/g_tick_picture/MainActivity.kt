@@ -93,15 +93,18 @@ class MainActivity : FlutterActivity() {
         systemCameraBridge = sysCam
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, SYSTEM_CAMERA_CHANNEL)
             .setMethodCallHandler { call, result ->
-                if (call.method == "launch") {
-                    val path = call.argument<String>("path")
-                    if (path.isNullOrEmpty()) {
-                        result.error("BAD_ARGS", "path is required", null)
-                    } else {
-                        sysCam.launch(path, result)
+                when (call.method) {
+                    "launch" -> {
+                        val path = call.argument<String>("path")
+                        if (path.isNullOrEmpty()) {
+                            result.error("BAD_ARGS", "path is required", null)
+                        } else {
+                            sysCam.launch(path, result)
+                        }
                     }
-                } else {
-                    result.notImplemented()
+                    // 连拍会话（v0.24.2）：不带 EXTRA_OUTPUT，收图靠媒体库增量
+                    "launchSession" -> sysCam.launchSession(result)
+                    else -> result.notImplemented()
                 }
             }
     }

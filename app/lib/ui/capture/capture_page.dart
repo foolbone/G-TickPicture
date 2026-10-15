@@ -501,11 +501,13 @@ class _CapturePageState extends ConsumerState<CapturePage>
     }
   }
 
-  /// 系统相机快门（2026-10-14 v0.22.0）。
+  /// 系统相机快门（2026-10-14 v0.22.0；v0.24.2 升级为连拍会话）。
   ///
   /// 与内置路径的差别只在「字节从哪来」：取景与成像都在系统相机里完成，
   /// 回来走 [CaptureService.captureFromFile] —— 续接批次、EXIF 时刻、
   /// 原子移动、入库、镜像、缩略图一环不少（存量管线全继承）。
+  /// v0.24.2 起会话模式：相机普通模式拉起想拍多少拍多少，按返回一次性
+  /// 收图；会话不可用时编排层自动退回单张往返，这里两种结局都按列表收。
   Future<void> _onSystemShutter(CaptureService svc) async {
     // 忙态防抖：系统相机往返有几秒，这期间的再次点击静默忽略
     // （原生语义：上一张还没回来就不响应），给一次轻震动表示收到。
@@ -517,7 +519,7 @@ class _CapturePageState extends ConsumerState<CapturePage>
     setState(() => _systemLaunching = true);
     _showHudFor('正在打开系统相机…', const Duration(seconds: 8));
     try {
-      final (outcome, id) = await runSystemCameraShot(
+      final (outcome, ids) = await runSystemCameraSession(
         ref: ref,
         projectId: widget.projectId,
         svc: svc,
@@ -529,9 +531,12 @@ class _CapturePageState extends ConsumerState<CapturePage>
           // 反馈"确认两次"）：取景画面用户刚在系统相机里亲眼看过，
           // 拍糊了重拍一张就行 —— 删图入口在整理页，采集期不拦截。
           // 回看仍是内置路径的开关（那里取景与成片可能不一致，值得看）。
-          if (widget.intoGroupId != null) _groupShots.add(id);
+          if (widget.intoGroupId != null) _groupShots.addAll(ids);
+          if (ids.length > 1) {
+            _showHudFor('已收下 ${ids.length} 张', const Duration(seconds: 2));
+          }
         case SystemShotOutcome.cancelled:
-          // 用户反悔 —— 静默收场（不建批次、不计错、不打扰）
+          // 用户反悔（一张没拍就返回）—— 静默收场
           break;
         case SystemShotOutcome.noImage:
           _showHudFor('系统相机没有返回原图 · 可重试，或设置里改用内置相机',

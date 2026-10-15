@@ -17,6 +17,7 @@ import '../../core/logger.dart';
 import '../../domain/capture/camera_capture_service.dart';
 import '../../domain/capture/camera_preferences.dart';
 import '../../domain/capture/capture_service.dart';
+import 'import_actions.dart' show requestGalleryPermission;
 
 /// 一次系统相机拍照的结局。
 enum SystemShotOutcome {
@@ -55,38 +56,11 @@ class SystemCameraLaunch {
 
 /// 启动系统相机拍一张，拍完收进当前采集批次。
 ///
-/// [svc] 传 null 时内部构造一次性 [CameraCaptureService]（入口直拍路径，
-/// 2026-10-14 v0.22.2：拍照不再经过 App 内相机页）—— ingest 只用
-/// 仓库/相册/偏好，不碰相机控制器，用完即弃是安全的。
+/// v0.24.2 起为**内部单张路径**：只被 [runSystemCameraSession] 的降级
+/// 分支（无读权限 / 会话启动失败）经 [_singleShotAsList] 调用 ——
+/// 对外统一入口是 [runSystemCameraSession] / [openSystemCameraDirect]。
 ///
 /// 返回 `(结局, 照片 id)`；id 仅 [SystemShotOutcome.shot] 时有效。
-Future<(SystemShotOutcome, String)> runSystemCameraShot({
-  required WidgetRef ref,
-  required String projectId,
-  CaptureService? svc,
-}) async {
-  // 入口直拍路径：一次性服务，ingest 完成后释放（未初始化时 dispose
-  // 只排空队列、关流，无相机可放）。
-  CameraCaptureService? owned;
-  if (svc == null) {
-    owned = CameraCaptureService(
-      ref.read(captureRepositoryProvider),
-      gallery: ref.read(galleryServiceProvider),
-      prefs: ref.read(cameraPreferencesProvider),
-    );
-    svc = owned;
-  }
-  try {
-    return await _launchAndIngest(ref, projectId, svc);
-  } finally {
-    if (owned != null) {
-      try {
-        await owned.dispose();
-      } catch (_) {}
-    }
-  }
-}
-
 Future<(SystemShotOutcome, String)> _launchAndIngest(
   WidgetRef ref,
   String projectId,
@@ -150,10 +124,15 @@ Future<String> recoverPendingSystemShot({
 ///   点入口 → 先补收进程被杀留下的待收照片 → 直接拉起系统相机 →
 ///   拍完 ingest → 返回。全程没有发射台，没有内置相机的壳。
 ///
-/// 返回 `(null, '')` = 内置相机模式，调用方 push 全屏采集页；
+/// v0.24.2（老板反馈"拍完一张就退出来系统相机拍照界面"）：
+/// 系统相机路径升级为**连拍会话**（[runSystemCameraSession]）——
+/// 相机以普通模式拉起，想拍多少拍多少，按返回一次性收图；
+/// 会话不可用（无相册读权限 / 原生不支持）时自动退回单张往返。
+///
+/// 返回 `(null, [])` = 内置相机模式，调用方 push 全屏采集页；
 /// 否则返回系统直拍的完整结局（含 cancelled / noImage / failed，
-/// 由调用方决定提示口径），`id` 仅 shot 时有效。
-Future<(SystemShotOutcome?, String)> openSystemCameraDirect({
+/// 由调用方决定提示口径），`ids` 仅 shot 时非空。
+Future<(SystemShotOutcome?, List<String>)> openSystemCameraDirect({
   required WidgetRef ref,
   required String projectId,
 }) async {
@@ -163,10 +142,12 @@ Future<(SystemShotOutcome?, String)> openSystemCameraDirect({
     mode = await ref.read(cameraPreferencesProvider).captureMode();
   } catch (_) {}
   if (mode == CameraCaptureMode.builtin) {
-    return (null, '');
+    return (null, const <String>[]);
   }
 
   // 进程被杀的待收照片：先收（一次性服务），再开新的快门。
+  // （只覆盖单张往返模式；连拍会话被杀时基线丢失，照片仍在相册里，
+  // 用户可走「从相册导入」补收 —— 见 runSystemCameraSession 注释。）
   try {
     final recoverSvc = CameraCaptureService(
       ref.read(captureRepositoryProvider),
@@ -191,5 +172,97 @@ Future<(SystemShotOutcome?, String)> openSystemCameraDirect({
     Log.w('Capture', 'recover at entry failed :: $e');
   }
 
-  return runSystemCameraShot(ref: ref, projectId: projectId);
+  return runSystemCameraSession(ref: ref, projectId: projectId);
+}
+
+/// 连拍会话（2026-10-15 v0.24.2，老板反馈"拍完一张就退出来系统相机"）。
+///
+///   拉起系统相机（普通模式，想拍多少拍多少）→ 用户按返回 →
+///   原生按媒体库增量收图 → Dart 逐张**复制**入库（一个相机批次，
+///   与连拍/单拍同批次语义；不写相册镜像 —— 照片本来就在相册里）。
+///
+/// 降级路径（都在本函数内消化，调用方无感）：
+///  · 没有相册读权限（收图靠它）→ 退回单张往返 [runSystemCameraShot]；
+///  · 原生 `NO_CAMERA_APP` / `MEDIA_QUERY_FAILED` 等会话启动失败 →
+///    同样退回单张往返（单张走 EXTRA_OUTPUT，不需要读权限）。
+///
+/// 返回 `(结局, 入库照片 id 列表)`：shot 时 ids 非空（≥1，含降级单张）；
+/// cancelled = 一张都没拍就返回了（静默收场）；failed = 两条路都没走通。
+Future<(SystemShotOutcome, List<String>)> runSystemCameraSession({
+  required WidgetRef ref,
+  required String projectId,
+  CaptureService? svc,
+}) async {
+  CameraCaptureService? owned;
+  if (svc == null) {
+    owned = CameraCaptureService(
+      ref.read(captureRepositoryProvider),
+      gallery: ref.read(galleryServiceProvider),
+      prefs: ref.read(cameraPreferencesProvider),
+    );
+    svc = owned;
+  }
+  try {
+    // 会话收图的前提是能读媒体库。没有就退回单张 —— 单张走
+    // EXTRA_OUTPUT 文件直收，不需要读权限，永远可用。
+    var canRead = false;
+    try {
+      canRead = await requestGalleryPermission(ref);
+    } catch (_) {}
+    if (!canRead) {
+      Log.w('Capture', 'session fallback: no gallery read permission');
+      return _singleShotAsList(ref, projectId, svc);
+    }
+
+    try {
+      final shots =
+          await ref.read(systemCameraServiceProvider).launchSession();
+      final ids = <String>[];
+      for (final s in shots) {
+        try {
+          final id = await svc.captureFromFile(
+            projectId,
+            s.path,
+            takenAtOverride: s.takenAt,
+            move: false,
+            galleryMirror: false,
+          );
+          if (id.isNotEmpty) ids.add(id);
+        } catch (e) {
+          // 单张失败不上报整批：继续收剩下的（错误已由
+          // captureFromFile 内部走 errorStream 上报）。
+          Log.w('Capture', 'session shot failed: ${s.path} :: $e');
+        }
+      }
+      return (
+        ids.isEmpty ? SystemShotOutcome.cancelled : SystemShotOutcome.shot,
+        ids,
+      );
+    } on PlatformException catch (e) {
+      // 会话拉不起来（NO_CAMERA_APP / MEDIA_QUERY_FAILED / 双启）——
+      // 退回单张往返，别让升级把人拍个精光。
+      Log.w('Capture', 'session launch failed, fallback to single: '
+          '${e.code} / ${e.message}');
+      return _singleShotAsList(ref, projectId, svc);
+    }
+  } catch (e) {
+    Log.e('Capture', 'system camera session failed', e);
+    return (SystemShotOutcome.failed, const <String>[]);
+  } finally {
+    if (owned != null) {
+      try {
+        await owned.dispose();
+      } catch (_) {}
+    }
+  }
+}
+
+/// 单张往返包一层列表返回（降级路径共用）。
+Future<(SystemShotOutcome, List<String>)> _singleShotAsList(
+  WidgetRef ref,
+  String projectId,
+  CaptureService svc,
+) async {
+  final (outcome, id) = await _launchAndIngest(ref, projectId, svc);
+  return (outcome, id.isEmpty ? const <String>[] : <String>[id]);
 }

@@ -127,7 +127,13 @@ abstract interface class CaptureService {
   /// [filePath] 临时文件绝对路径。文件缺失/为空 = 这张没拍上（个别 ROM
   /// 不尊重 EXTRA_OUTPUT）——上报 shot 错误、**不结束批次**（用户在连续
   /// 拍节奏里，不能因一张失败就收摊），返回空串。
-  Future<String> captureFromFile(String projectId, String filePath);
+  Future<String> captureFromFile(
+    String projectId,
+    String filePath, {
+    DateTime? takenAtOverride,
+    bool move = true,
+    bool galleryMirror = true,
+  });
 
   /// 连拍：每 [intervalMs] 一张，共 [count] 张。
   ///

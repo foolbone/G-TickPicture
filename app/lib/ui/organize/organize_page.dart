@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/material.dart';
@@ -10,6 +11,7 @@ import '../../app/theme.dart';
 import '../../domain/model/enums.dart';
 import '../../domain/model/open_group.dart';
 import '../../domain/model/project_summary.dart';
+import '../../domain/suggest/suggest_service.dart';
 import '../capture/import_actions.dart';
 import '../capture/system_camera_actions.dart';
 import '../widgets/stage_progress.dart';
@@ -70,6 +72,18 @@ class _OrganizePageState extends ConsumerState<OrganizePage> {
   /// 列表就是全部组，一眼看到底。
   int _sectionIndex = 0;
 
+  /// OCR 识别进度订阅（v0.24.2 接线）。
+  ///
+  /// SuggestPipeline 自 M4 起就写好了（识别 → token 落库 → 组级合成），
+  /// 但**进页触发一直没接上** —— 全仓没有任何调用点，`ocr_state` 永远
+  /// 停在 pending、`ocr_tokens` 永远为空，按编码搜照片自然一个都搜不到
+  /// （2026-10-15 真机反馈）。这里把设计文档 §5.3.3 的既定口径补上：
+  /// 「进页跑一轮」，采集期零智能，识别只发生在整理阶段。
+  StreamSubscription<SuggestProgress>? _ocrSub;
+
+  /// 正在跑的那轮的进度；null = 当前没在识别。
+  SuggestProgress? _ocrProgress;
+
   @override
   void initState() {
     super.initState();
@@ -95,10 +109,25 @@ class _OrganizePageState extends ConsumerState<OrganizePage> {
         ref.invalidate(supervisionPhotosProvider(widget.projectId));
       } catch (_) {/* 缩略图只影响观感，绝不挡路 */}
     });
+
+    // OCR 识别（v0.24.2 接线，见 [_ocrSub] 注释）：
+    // 进度先订阅再触发，顺序反了会漏掉前几张的进度。
+    _ocrSub = ref.read(suggestPipelineProvider).progressStream.listen((p) {
+      if (!mounted) return;
+      setState(() => _ocrProgress = p.finished ? null : p);
+    });
+    Future.microtask(() async {
+      try {
+        await ref
+            .read(suggestPipelineProvider)
+            .ensurePendingProcessed(widget.projectId);
+      } catch (_) {/* 识别是增强能力：失败绝不挡照片列表 */}
+    });
   }
 
   @override
   void dispose() {
+    _ocrSub?.cancel();
     super.dispose();
   }
 
@@ -115,6 +144,13 @@ class _OrganizePageState extends ConsumerState<OrganizePage> {
       // provider 是 family 流的，补组写库后 watchOpenGroups 会自动推新值；
       // 但 invalidate 一次能确保「下拉」这个动作有确定的反馈。
       ref.invalidate(openGroupsProvider(widget.projectId));
+      // OCR 补跑（v0.24.2）：下拉 = 人主动要「最新」。进页那一轮之后
+      // 新拍的照片可能还没识别，这里一并排上。**不 await** ——
+      // 几百张要跑几分钟，进度走 [_OcrStrip]，别把刷新手势挂住；
+      // 管道内部有防并发 + 排队，撞上正在跑的一轮会自动续跑。
+      unawaited(ref
+          .read(suggestPipelineProvider)
+          .ensurePendingProcessed(widget.projectId));
       if (!mounted) return;
       messenger.showSnackBar(
         SnackBar(
@@ -299,14 +335,15 @@ class _OrganizePageState extends ConsumerState<OrganizePage> {
   ///
   /// v0.22.2（老板反馈"经由内置相机到系统相机，整个路径是错误的"）：
   /// **系统相机模式下不再路由进 App 内相机页** —— 点这里直接拉起系统
-  /// 相机，拍完 ingest 完人在照片页，一次交互 = 一次拍照入库。
-  /// 全屏采集页只剩内置相机模式（设置回退）在用。
+  /// 相机，拍完 ingest 完人在照片页。v0.24.2 起为连拍会话：相机普通
+  /// 模式想拍多少拍多少，按返回一次性收图入库（详见 system_camera_
+  /// actions.dart）。全屏采集页只剩内置相机模式（设置回退）在用。
   ///
   /// 组内补拍走另一条链路（[_addPhotosToGroup]，路由带 `?group=`），
   /// 那条同样分流；这里是"往项目里加照片"的通用入口。
   Future<void> _openCamera() async {
     final projectId = widget.projectId;
-    final (outcome, _) = await openSystemCameraDirect(
+    final (outcome, shotIds) = await openSystemCameraDirect(
       ref: ref,
       projectId: projectId,
     );
@@ -317,7 +354,7 @@ class _OrganizePageState extends ConsumerState<OrganizePage> {
         '${AppRoutes.project}/$projectId/${AppRoutes.capture}',
       );
     } else if (outcome != SystemShotOutcome.cancelled && mounted) {
-      _showShotOutcome(outcome);
+      _showShotOutcome(outcome, count: shotIds.length);
     }
     if (!mounted) return;
     // 拍完回来：照片入库时分好组，流推送本身会更新；这里再 invalidate
@@ -329,9 +366,11 @@ class _OrganizePageState extends ConsumerState<OrganizePage> {
 
   /// 系统直拍的结局提示（照片页无 HUD，用 SnackBar；cancelled 静默不提示
   /// —— 用户反悔不是错误）。文案说清"拍了没有、没拍上怎么办"。
-  void _showShotOutcome(SystemShotOutcome outcome) {
+  /// v0.24.2 连拍会话：一次能收多张，count > 1 时文案带张数。
+  void _showShotOutcome(SystemShotOutcome outcome, {int count = 0}) {
     final msg = switch (outcome) {
-      SystemShotOutcome.shot => '已拍照入库',
+      SystemShotOutcome.shot =>
+        count > 1 ? '已收下 $count 张照片' : '已拍照入库',
       SystemShotOutcome.noImage =>
         '系统相机没有返回原图，这张没收下 · 可再拍一次，'
             '或在相机设置里改用内置相机',
@@ -408,11 +447,12 @@ class _OrganizePageState extends ConsumerState<OrganizePage> {
       return;
     }
 
-    // 相机补拍（v0.22.2 分流）：系统相机模式直拍（不进 App 内相机页，
-    // 拍完单张回来挂组）；内置相机模式照旧走全屏采集页带回整批。
+    // 相机补拍（v0.22.2 分流；v0.24.2 系统模式升级为连拍会话，可收多张）：
+    // 系统相机模式直拍（不进 App 内相机页，拍完回来整批挂组）；
+    // 内置相机模式照旧走全屏采集页带回整批。
     final messenger = ScaffoldMessenger.of(context);
     List<String>? shots;
-    final (outcome, shotId) = await openSystemCameraDirect(
+    final (outcome, shotIds) = await openSystemCameraDirect(
       ref: ref,
       projectId: projectId,
     );
@@ -424,9 +464,9 @@ class _OrganizePageState extends ConsumerState<OrganizePage> {
       );
     } else {
       if (outcome != SystemShotOutcome.cancelled && mounted) {
-        _showShotOutcome(outcome);
+        _showShotOutcome(outcome, count: shotIds.length);
       }
-      if (outcome == SystemShotOutcome.shot) shots = [shotId];
+      if (outcome == SystemShotOutcome.shot) shots = shotIds;
     }
     if (shots == null || shots.isEmpty || !mounted) return;
 
@@ -846,6 +886,13 @@ class _OrganizePageState extends ConsumerState<OrganizePage> {
             sortByCarton: _sortByCarton,
             onToggleSort: () => setState(() => _sortByCarton = !_sortByCarton),
           ),
+          // ── ④b OCR 识别状态（v0.24.2）──
+          // 回答现场提问「怎么知道这些照片识别过了没有」—— 识别结果
+          // 就是按编码搜照片的数据来源，覆盖情况必须摆在明面上。
+          _OcrStrip(
+            projectId: widget.projectId,
+            progress: _ocrProgress,
+          ),
           Expanded(
             child: RefreshIndicator(
                 // P4 · 诉求 3 的手动兜底：万一自动补组因为某些原因没跟上，
@@ -1030,6 +1077,142 @@ class _StatusStrip extends StatelessWidget {
                 style: const TextStyle(fontSize: 12.5),
               ),
             ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+// ═══════════════════════════════════════════════════════════════
+// OCR 识别状态行（v0.24.2）
+// ═══════════════════════════════════════════════════════════════
+//
+// 一条 26px 的小行，只在「有事可说」时出现：
+//   · 正在识别   → 进度条 + done/total（实时，来自 progressStream）；
+//   · 有失败     → 失败张数 + 重试入口（P4 真机反馈：失败必须可见可恢复）；
+//   · 还有 pending → 还剩几张，并说明「打开本页会自动开始」；
+//   · 全部完成   → 「已识别 N 张 · 可按编码搜索」—— 这是「照片识别过
+//     了没有」的正面回答（2026-10-15 真机提问）。
+//
+// 统计走 [ocrPhotoStatsProvider]（drift 流）：照片状态一变自动推新。
+class _OcrStrip extends ConsumerWidget {
+  const _OcrStrip({required this.projectId, this.progress});
+
+  final String projectId;
+
+  /// 来自 `SuggestPipeline.progressStream` 的实时进度（null = 没在跑）。
+  final SuggestProgress? progress;
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final stats = ref.watch(ocrPhotoStatsProvider(projectId)).valueOrNull;
+
+    // 正在识别：进度优先于统计 —— 统计要等写库才变，进度是实时的。
+    final p = progress;
+    if (p != null && p.total > 0 && !p.finished) {
+      return _OcrLine(
+        icon: Icons.document_scanner_outlined,
+        color: AppTheme.accent,
+        text: '正在识别 ${p.done}/${p.total}…',
+        trailing: SizedBox(
+          width: 72,
+          child: LinearProgressIndicator(
+            value: p.ratio,
+            minHeight: 3,
+            backgroundColor: AppTheme.line,
+          ),
+        ),
+      );
+    }
+
+    // 没照片 / 流还没就绪：什么都不说（显示「0 张」比不说更糟）。
+    if (stats == null || stats.total == 0) return const SizedBox.shrink();
+
+    if (stats.hasFailed) {
+      return _OcrLine(
+        icon: Icons.error_outline,
+        color: AppTheme.red,
+        text: '识别失败 ${stats.failed} 张',
+        trailing: TextButton(
+          onPressed: () => _retryFailed(context, ref),
+          style: TextButton.styleFrom(
+            padding: const EdgeInsets.symmetric(horizontal: 8),
+            minimumSize: Size.zero,
+            tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+          ),
+          child: const Text('重试', style: TextStyle(fontSize: 12)),
+        ),
+      );
+    }
+
+    if (stats.pending > 0) {
+      return _OcrLine(
+        icon: Icons.hourglass_bottom,
+        color: AppTheme.amber,
+        text: '还有 ${stats.pending} 张待识别 —— 打开本页会自动开始',
+      );
+    }
+
+    return _OcrLine(
+      icon: Icons.check_circle_outline,
+      color: AppTheme.green,
+      text: '已识别 ${stats.done} 张 · 可按编码搜索',
+    );
+  }
+
+  /// 失败重试（P4 真机反馈）。管道内部把 failed 标回 pending 再跑一轮，
+  /// 进度照常走 progressStream；撞上正在跑的一轮会排队，不丢请求。
+  Future<void> _retryFailed(BuildContext context, WidgetRef ref) async {
+    final messenger = ScaffoldMessenger.of(context);
+    try {
+      final n =
+          await ref.read(suggestPipelineProvider).retryFailedPhotos(projectId);
+      messenger.showSnackBar(
+        SnackBar(
+          content: Text(n > 0 ? '已重新识别 $n 张' : '没有失败的照片'),
+          duration: const Duration(seconds: 2),
+        ),
+      );
+    } catch (e) {
+      messenger.showSnackBar(SnackBar(content: Text('重试失败：$e')));
+    }
+  }
+}
+
+/// [_OcrStrip] 的一行排版（图标 + 文字 + 尾部控件）。
+class _OcrLine extends StatelessWidget {
+  const _OcrLine({
+    required this.icon,
+    required this.color,
+    required this.text,
+    this.trailing,
+  });
+
+  final IconData icon;
+  final Color color;
+  final String text;
+  final Widget? trailing;
+
+  @override
+  Widget build(BuildContext context) {
+    return SizedBox(
+      height: 26,
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(14, 0, 8, 0),
+        child: Row(
+          children: [
+            Icon(icon, size: 13, color: color),
+            const SizedBox(width: 5),
+            Expanded(
+              child: Text(
+                text,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(fontSize: 11.5, color: color),
+              ),
+            ),
+            if (trailing != null) trailing!,
           ],
         ),
       ),

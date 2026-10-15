@@ -1,7 +1,7 @@
 import 'dart:async';
 import 'dart:io';
 
-import 'package:drift/drift.dart' show Variable;
+import 'package:drift/drift.dart' show QueryRow, Variable;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -452,23 +452,38 @@ final cartonsProvider = FutureProvider.family<List<String>, String>(
       ref.watch(organizeRepositoryProvider).listCartons(projectId),
 );
 
-/// 项目内照片的 OCR 状态计数（P4 · 真机反馈：失败必须可见可恢复）。
+/// 照片的 OCR 状态计数（P4 · 真机反馈：失败必须可见可恢复）。
 ///
-/// OCR 设置面板用它显示「待识别 / 已完成 / 失败」，失败 > 0 时给
-/// 重试入口。只读 drift 流，照片状态一变自动推新。
+/// [projectId] 传项目 id = 本项目口径；传 **null = 全库口径**
+/// （跨所有未软删的项目，与 photoSearchRepository 的可见范围同一口径）。
+/// v0.24.2 起两处消费：
+///   · 整理页 OCR 状态行 ——「这些照片识别过了没有」的正面回答；
+///   · 搜索页空态 —— 区分「没识别」与「没命中」。
+/// 只读 drift 流，照片状态一变自动推新。
 final ocrPhotoStatsProvider = StreamProvider.autoDispose
-    .family<OcrPhotoStats, String>((ref, projectId) {
+    .family<OcrPhotoStats, String?>((ref, projectId) {
   final db = ref.watch(appDatabaseProvider);
-  final query = db.customSelect(
-    'SELECT ocr_state, COUNT(*) AS c FROM photos '
-    'WHERE project_id = ? GROUP BY ocr_state',
-    variables: [Variable.withString(projectId)],
-    readsFrom: {db.photos},
-  ).watch();
+  final Stream<List<QueryRow>> rows;
+  if (projectId == null) {
+    // 全局口径：join projects 排除软删项目（deleted_at 非空）。
+    rows = db.customSelect(
+      'SELECT p.ocr_state AS ocr_state, COUNT(*) AS c '
+      'FROM photos p JOIN projects pr ON pr.id = p.project_id '
+      'WHERE pr.deleted_at IS NULL GROUP BY p.ocr_state',
+      readsFrom: {db.photos, db.projects},
+    ).watch();
+  } else {
+    rows = db.customSelect(
+      'SELECT ocr_state, COUNT(*) AS c FROM photos '
+      'WHERE project_id = ? GROUP BY ocr_state',
+      variables: [Variable.withString(projectId)],
+      readsFrom: {db.photos},
+    ).watch();
+  }
 
-  return query.map((rows) {
+  return rows.map((rs) {
     var pending = 0, done = 0, failed = 0;
-    for (final r in rows) {
+    for (final r in rs) {
       switch (r.read<String>('ocr_state')) {
         case 'pending':
         case 'running':

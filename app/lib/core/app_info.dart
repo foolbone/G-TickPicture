@@ -1,7 +1,10 @@
 /// App 身份信息（2026-10-14 v0.23.0：设置-关于面板）。
 ///
-/// 版本号来源：**读 pubspec.yaml**（Flutter 会把它打进 assets），而不是
-/// 加 package_info_plus 依赖 —— 一条版本号不值得给发布链加一个原生插件
+/// 版本号来源：**读 pubspec.yaml**（必须以 assets 显式声明它才会进包，
+/// 见 app/pubspec.yaml 的 flutter.assets —— v0.24.2 修复「版本未知」：
+/// 曾假设 Flutter 自动打包 pubspec，实际不声明就没有这份资产，
+/// release 包里 rootBundle.loadString 必失败），而不是加
+/// package_info_plus 依赖 —— 一条版本号不值得给发布链加一个原生插件
 /// （每个插件都要过发版门禁、真机验证、签名体积）。
 ///
 /// 读不到时（单测环境、极端 ROM 裁剪资产）回落 [unknownVersion]：

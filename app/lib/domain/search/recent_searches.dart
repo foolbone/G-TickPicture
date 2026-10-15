@@ -25,9 +25,14 @@ class RecentSearches {
   static const int maxEntries = 10;
 
   /// 读最近搜索（新的在前）。
+  ///
+  /// ⚠️ 返回值**必须可修改**：`push` 要在上面 removeWhere/insert。
+  ///    曾经空历史时返回 `const []`（不可变）→ 现场第一次搜索就抛
+  ///    UnsupportedError，最近搜索功能其实一次都没存成功过
+  ///    （2026-10-15 v0.24.2 由 widget 测试抓出）。
   Future<List<String>> load() async {
     final v = (await _prefs).getStringList(_kKey);
-    if (v == null || v.isEmpty) return const <String>[];
+    if (v == null || v.isEmpty) return <String>[];
     return v.where((e) => e.trim().isNotEmpty).toList();
   }
 

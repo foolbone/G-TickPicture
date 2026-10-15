@@ -5,6 +5,8 @@
 /// （[AppInfo.version] 会按设计回落「版本未知」，不抛）。
 library;
 
+import 'dart:io';
+
 import 'package:flutter_test/flutter_test.dart';
 import 'package:g_tick_picture/core/app_info.dart';
 
@@ -37,5 +39,31 @@ void main() {
     expect(kAppName.trim(), isNotEmpty);
     expect(AppInfo.tagline.trim(), isNotEmpty);
     expect(AppInfo.intro.trim(), isNotEmpty);
+  });
+
+  test('pubspec.yaml 声明为资产且带 version（版本号展示的地基）', () {
+    // v0.24.2 踩坑：曾假设"Flutter 会自动把 pubspec.yaml 打进 assets"，
+    // 实际不显式声明就没有这份资产 → release 包里
+    // rootBundle.loadString('pubspec.yaml') 必失败 → 关于面板显示
+    // 「版本未知」。这里把地基钉住：谁把 assets 段删了，这个测试就红。
+    // flutter test 的 cwd 就是包根目录。
+    final yaml = File('pubspec.yaml').readAsStringSync();
+
+    expect(
+      yaml
+          .split('\n')
+          .any((l) => l.startsWith('version:') && l.substring(8).trim().isNotEmpty),
+      isTrue,
+      reason: '顶层 version: 行是 AppInfo._rawVersion 的数据源',
+    );
+
+    final flutterAt = yaml.indexOf(RegExp(r'^flutter:$', multiLine: true));
+    expect(flutterAt, greaterThan(-1), reason: 'flutter: 段必须存在');
+    expect(
+      RegExp(r'^\s*-\s*pubspec\.yaml\s*$', multiLine: true)
+          .hasMatch(yaml.substring(flutterAt)),
+      isTrue,
+      reason: 'pubspec.yaml 必须显式声明为 asset，否则 release 包读不到',
+    );
   });
 }

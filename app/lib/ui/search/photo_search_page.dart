@@ -139,7 +139,7 @@ class _PhotoSearchPageState extends ConsumerState<PhotoSearchPage> {
                     : _ResultPane(
                         async: async,
                         query: _query,
-                        scoped: scoped,
+                        projectId: widget.projectId,
                         onOpen: _openViewer,
                         onLocate: _locateInProject,
                       ),
@@ -373,23 +373,29 @@ class _HintPane extends StatelessWidget {
 // 结果区
 // ─────────────────────────────────────────────────────────────
 
-class _ResultPane extends StatelessWidget {
+class _ResultPane extends ConsumerWidget {
   const _ResultPane({
     required this.async,
     required this.query,
-    required this.scoped,
+    required this.projectId,
     required this.onOpen,
     required this.onLocate,
   });
 
   final AsyncValue<List<PhotoSearchHit>> async;
   final String query;
-  final bool scoped;
+
+  /// 搜索范围；null = 全部项目。空态提示要用它取对应的 OCR 覆盖统计。
+  final String? projectId;
+
   final void Function(List<PhotoSearchHit> hits, int index) onOpen;
   final ValueChanged<PhotoSearchHit> onLocate;
 
+  /// 是否限定当前项目。
+  bool get scoped => projectId != null;
+
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context, WidgetRef ref) {
     return async.when(
       loading: () => const Center(
         child: Padding(
@@ -404,11 +410,29 @@ class _ResultPane extends StatelessWidget {
       ),
       data: (hits) {
         if (hits.isEmpty) {
+          // v0.24.2：零命中不再只说「没找到」—— 先分清是**没识别**
+          // 还是**没命中**。OCR 从未跑过时（v0.24.1 及以前的现场），
+          // 库里一条 token 都没有，说「换个关键词搜」是误导。
+          final stats = ref.watch(ocrPhotoStatsProvider(projectId)).valueOrNull;
+          final String subtitle;
+          if (stats == null || stats.total == 0) {
+            subtitle = '还没有可用于搜索的照片 —— 先拍照入库。';
+          } else if (stats.hasFailed) {
+            subtitle = '注意：${stats.failed} 张识别失败、'
+                '${stats.pending} 张还没识别，可能因此搜不到。'
+                '打开项目照片页可查看进度并重试。';
+          } else if (stats.pending > 0) {
+            subtitle = '还有 ${stats.pending} 张照片没识别'
+                '（打开对应项目照片页会自动开始）。'
+                '已识别的部分也没有匹配。';
+          } else {
+            subtitle = '试试编码的后几位，或换个项目搜（本页'
+                '${scoped ? '只搜当前项目' : '搜全部项目'}）。';
+          }
           return _HintPane(
             icon: Icons.search_off,
             title: '没找到「$query」',
-            subtitle: '试试编码的后几位，或换个项目搜（本页'
-                '${scoped ? '只搜当前项目' : '搜全部项目'}）。',
+            subtitle: subtitle,
           );
         }
         final projects = hits.map((h) => h.projectId).toSet().length;
