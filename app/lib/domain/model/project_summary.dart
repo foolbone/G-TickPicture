@@ -16,6 +16,7 @@ class ProjectSummary {
     required this.photoTotal,
     required this.photoConfirmed,
     required this.photoUnassigned,
+    required this.photoOrphan,
     required this.groupPending,
   });
 
@@ -37,8 +38,20 @@ class ProjectSummary {
   /// 已确认归属的照片
   final int photoConfirmed;
 
-  /// 还没指派归属的照片（"待整理"）
+  /// 还没指派归属的照片（photos.state = 'unassigned'）。
+  ///
+  /// ⚠️ 口径注意（2026-10-15 老板"多处统计数对不上"）：预检流程里
+  /// 照片**入了组也算 unassigned** —— 归属确认才写 state。所以这个数
+  /// 回答的是「确认进度」，不能当「没整理的照片」用；后者看
+  /// [photoOrphan]。交付就绪与 organizeDone 用它是对的（确认了才算完）。
   final int photoUnassigned;
+
+  /// **没进任何组**的预检照片（group_id IS NULL）。
+  ///
+  /// 真正的"散着没人管"口径 —— 已入组的照片由 [groupPending] 代表待办，
+  /// 不在这里重复计数（角标 6 组 + 19 张 = 25 的重复计量事故就出在
+  /// 把两者相加上）。监装照片无组语义，刻意不算（2026-10-15）。
+  final int photoOrphan;
 
   /// 待人工确认的组数（"待处理"）
   final int groupPending;

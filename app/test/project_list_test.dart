@@ -37,6 +37,7 @@ void main() {
         photoTotal: photos,
         photoConfirmed: 0,
         photoUnassigned: 0,
+        photoOrphan: 0,
         groupPending: 0,
       );
 

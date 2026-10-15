@@ -74,6 +74,7 @@ void main() {
     photoTotal: 0,
     photoConfirmed: 0,
     photoUnassigned: 0,
+    photoOrphan: 0,
     groupPending: 0,
   );
 

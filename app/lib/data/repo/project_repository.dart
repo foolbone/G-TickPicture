@@ -32,6 +32,9 @@ class ProjectRepository {
         WHERE ph.project_id = p.id AND ph.state = 'confirmed')                       AS photo_confirmed,
       (SELECT COUNT(*) FROM photos ph
         WHERE ph.project_id = p.id AND ph.state = 'unassigned')                      AS photo_unassigned,
+      (SELECT COUNT(*) FROM photos ph
+        WHERE ph.project_id = p.id AND ph.group_id IS NULL
+          AND ph.category = 'precheck')                                              AS photo_orphan,
       (SELECT COUNT(*) FROM photo_groups g
         WHERE g.project_id = p.id AND g.item_id IS NULL)                             AS group_pending
     FROM projects p
@@ -191,6 +194,7 @@ class ProjectRepository {
         photoTotal: r.read<int>('photo_total'),
         photoConfirmed: r.read<int>('photo_confirmed'),
         photoUnassigned: r.read<int>('photo_unassigned'),
+        photoOrphan: r.read<int>('photo_orphan'),
         groupPending: r.read<int>('group_pending'),
       );
 }

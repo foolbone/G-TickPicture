@@ -207,7 +207,15 @@ class _ProjectConsolePageState extends ConsumerState<ProjectConsolePage> {
           );
         }
 
-        final pending = summary.groupPending + summary.photoUnassigned;
+        // 底栏角标 = 「待办件数」：待确认的组 + 没进任何组的预检照片。
+        // ⚠️ 不能用 photoUnassigned（2026-10-15 老板反馈"统计数对不上"）：
+        // 预检流程里照片入了组也还是 unassigned（归属确认才写 state），
+        // 组内照片会同时被「组待办」和「照片待办」数两遍 —— 6 组 · 19 张
+        // 的项目角标显示 25，看起来像照片数对不上。已入组的照片由
+        // groupPending 代表，photoOrphan 只数真正散着的（监装照片无组
+        // 语义，不计）。photoUnassigned 的「确认进度」口径继续给
+        // organizeDone 与交付就绪用，不受影响。
+        final pending = summary.groupPending + summary.photoOrphan;
 
         return Scaffold(
           appBar: AppBar(
