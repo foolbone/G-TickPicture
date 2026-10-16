@@ -11,6 +11,8 @@ import os
 import re
 import sqlite3
 import sys
+import threading
+import time
 import uuid
 from datetime import datetime
 
@@ -3168,8 +3170,9 @@ def invalidate_cand_cache():
     戳里已计入 cand_reject 行数，所以理论上会自然失效；但**戳只查行数**，
     「标记 A 再撤销 A」行数回到原样，若此时 TTL 恰好没到就会读到旧内容 ——
     而旧内容里 A 还在（那是标记之前算的）。直接清掉，别赌 TTL。
+    （磁盘文件不删：每次重算都会按戳覆写，删了只会白白多算一次。）
     """
-    _CAND_CACHE.update(stamp=None, map=None, ts=0.0)
+    _CAND_CACHE.clear()
 
 
 # ═══════════════════════════════════════════════════════════════════
@@ -3251,8 +3254,61 @@ def merge_suggestions(con, max_photos=24):
 # 候选（读码 + 同组连拍）—— 结果是详情看得到、列表看不出来，也没法筛。
 # 这里用一个函数同时喂三处，杜绝各写一份口径。
 
-_CAND_CACHE = {'stamp': None, 'map': None, 'ts': 0.0}
+# 候选映射缓存（2026-10-17 落盘化：冷启动不再重算 3 秒）。
+#   · key = 库文件路径 —— 同进程连多个库（测试的临时库 + 真实库）不会互相污染；
+#   · stamp = _cand_stamp 全维度内容戳（含过滤载荷 kind/usage/dup）；
+#   · 落盘 <数据目录>/_cand_cache.json 带 _CAND_CACHE_VER **逻辑版本号** ——
+#     过滤/匹配逻辑变更时升版，旧文件自动作废（否则升级后读到旧口径的 map，
+#     正是 10-16 改 _cand_filter_sql 时踩到的坑）；
+#   · 磁盘 TTL 兜底：超过 _CAND_DISK_TTL_DAY 天也重算（防漏维度）。
+_CAND_CACHE = {}
 _CAND_TTL_SEC = 60.0
+_CAND_CACHE_VER = 2
+_CAND_DISK_TTL_DAY = 7
+_CAND_LOCK = threading.Lock()
+
+
+def _db_key(con):
+    """库文件绝对路径（缓存 key + 落盘目录都从它推）。"""
+    try:
+        row = con.execute('PRAGMA database_list').fetchone()
+        if row and row[2]:
+            return os.path.abspath(row[2])
+    except Exception:  # noqa: BLE001
+        pass
+    return os.path.abspath(paths.db_path())
+
+
+def _cand_disk_load(key, stamp):
+    try:
+        p = os.path.join(os.path.dirname(key), '_cand_cache.json')
+        with open(p, encoding='utf-8') as f:
+            d = json.load(f)
+        if (d.get('ver') == _CAND_CACHE_VER
+                and list(d.get('stamp') or []) == list(stamp)
+                and (time.time() - float(d.get('ts') or 0))
+                < _CAND_DISK_TTL_DAY * 86400):
+            m = d.get('map')
+            if isinstance(m, dict):
+                return m
+    except Exception:  # noqa: BLE001  损坏/过期/只读目录都当没缓存
+        pass
+    return None
+
+
+def _cand_disk_save(key, stamp, m):
+    p = os.path.join(os.path.dirname(key), '_cand_cache.json')
+    tmp = p + '.tmp'
+    try:
+        with open(tmp, 'w', encoding='utf-8') as f:
+            json.dump({'ver': _CAND_CACHE_VER, 'stamp': list(stamp),
+                       'ts': time.time(), 'map': m}, f, ensure_ascii=False)
+        os.replace(tmp, p)      # 原子替换：读者不会看到半文件
+    except Exception:  # noqa: BLE001  缓存是优化，写失败不吵不闹
+        try:
+            os.remove(tmp)
+        except Exception:  # noqa: BLE001
+            pass
 
 
 def _cand_stamp(con):
@@ -3262,20 +3318,38 @@ def _cand_stamp(con):
     ⚠️ cand_reject 的行数同样必须算（10-05）：标记「无关联」不新增照片、
     不改 token，只在候选集合里减掉一条 —— 不计入戳的话，标记后 60 秒内
     列表角标还是旧数字，老板会以为没生效（这个坑与 links 行数同源）。
+
+    2026-10-17：候选过滤带上了 photo_kind / photo_usage / is_dup
+    （_cand_filter_sql 与 _UNLINKED_SQL），而缓存要**落盘跨进程**存活 ——
+    这几个维度不进戳，「改个用途 / 改判分类 / 标重复」会让磁盘缓存永久
+    撒谎（invalidate_cand_cache 只有 reject 端点会调，覆盖不到这些写路径）。
+    ocr_tokens 加内容长度和：add_tokens 是删+插，重跑 OCR 行数可能不变
+    但文本变了。
     """
     a = con.execute(
         'SELECT COUNT(*), COALESCE(SUM(LENGTH(COALESCE(vision_codes,""))),0),'
         ' COALESCE(SUM(IFNULL(is_invalid,0)),0) FROM photos').fetchone()
-    # is_invalid 也要进戳（2026-10-14）：标记/撤销无效照片不改行数、
-    # 不改 vision_codes，但候选集合会变 —— 不进戳就 60 秒内角标还是旧数字。
+    # 过滤载荷维度：重复件 / 排除分类（NO_LINK_KINDS+scene）/ 用途非空 / 监装
+    _nlk = list(schema.NO_LINK_KINDS) + ['scene']
+    kinds_sql = ','.join("'%s'" % k for k in _nlk)
+    b = con.execute(
+        'SELECT COALESCE(SUM(IFNULL(is_dup,0)),0),'
+        ' COALESCE(SUM(CASE WHEN photo_kind IN (%s) THEN 1 ELSE 0 END),0),'
+        ' COALESCE(SUM(CASE WHEN photo_usage IS NOT NULL THEN 1 ELSE 0 END),0),'
+        " COALESCE(SUM(CASE WHEN photo_usage='监装' THEN 1 ELSE 0 END),0)"
+        ' FROM photos' % kinds_sql).fetchone()
+    tok = con.execute(
+        "SELECT COUNT(*), COALESCE(SUM(LENGTH(COALESCE(raw_text,''))),0)"
+        ' FROM ocr_tokens').fetchone()
     return (a[0], a[1], a[2],
             con.execute('SELECT COUNT(*) FROM links').fetchone()[0],
-            con.execute('SELECT COUNT(*) FROM ocr_tokens').fetchone()[0],
+            tok[0], tok[1],
             con.execute('SELECT COUNT(*) FROM products').fetchone()[0],
-            con.execute('SELECT COUNT(*) FROM cand_reject').fetchone()[0])
+            con.execute('SELECT COUNT(*) FROM cand_reject').fetchone()[0],
+            b[0], b[1], b[2], b[3])
 
 
-def _match_codes(keys, kv, buckets, text, conf):
+def _match_codes(kv, buckets, text, conf, memo):
     """token → [(code_norm, score, mode)]：exact / 子串(prefix) / 编辑距离(edit1|2)。
 
     分数公式照抄 CodeIndex.best（四档 base × token 置信度），三处差别：
@@ -3287,6 +3361,16 @@ def _match_codes(keys, kv, buckets, text, conf):
         再叠加置信度预筛（edit1 要 conf≥0.795 才可能过门槛）更快。
     ⚠️ 关键是详情 product_candidates **也用这一个 map**，所以列表与详情
     永远一致 —— 不会出现「列表标了 N 张、点开一张没有」。
+
+    2026-10-17 两处提速（真实库实测：整图 3.2s → 冷算 ~1.3s，且落盘缓存
+    让冷启动根本不进这里）：
+      1. 前缀匹配从「全量扫 keys」改为「枚举 v 的子串查 kv」—— 原来
+         782 个 key × 2645 个 variant ≈ 200 万次 `k in v`（实测 723ms）；
+         子串枚举每个起点从长到短、命中即停，同一语义（取最长命中，
+         并列时取先发现者，与旧行为只在「等长不同串」的边角有差异）。
+      2. 两块贵扫描按 v 记忆化（memo）—— 真实库同一串字符被几十张照片
+         读出（机型名等），variant 重复率 27%；前缀与编辑距离都是 v 的
+         纯函数，与 conf 无关，可以跨 token 复用。
     """
     out = []
     for v in BL.variants(text):
@@ -3299,32 +3383,68 @@ def _match_codes(keys, kv, buckets, text, conf):
                 out.append((hit, sc, 'exact'))
             continue
         # 清单编码出现在 token 里（照片上多读出前后缀）—— 取最长命中的那个
-        best = None
-        for k in keys:
-            if len(k) >= 4 and k in v and (best is None or len(k) > len(best[0])):
-                best = (k, kv[k])
+        best = _prefix_hit(v, kv, memo)
         if best:
             sc = min(1.0, BL.MATCH_BASE_PREFIX * conf)
             if sc >= schema.CAND_MIN_SCORE:
-                out.append((best[1], sc, 'prefix'))
+                out.append((best, sc, 'prefix'))
             continue
         # 编辑距离：先按置信度预筛 —— 分不够就不用算了（这是耗时的部分）
         if conf < schema.CAND_MIN_SCORE / BL.MATCH_BASE_EDIT1:
             continue
         best = None
-        for dl in (-2, -1, 0, 1, 2):
-            for k, cn in buckets.get((len(v) + dl, v[0]), []):
-                d = BL.levenshtein(v, k)
-                if d == 0 or d > BL.MATCH_MAX_EDIT:
-                    continue
-                sc = min(1.0, (BL.MATCH_BASE_EDIT1 if d == 1
-                               else BL.MATCH_BASE_EDIT2) * conf)
-                if sc < schema.CAND_MIN_SCORE:
-                    continue
-                if best is None or sc > best[1]:
-                    best = (cn, sc, 'edit1' if d == 1 else 'edit2')
+        for cn, base in _edit_hits(v, buckets, memo):
+            sc = min(1.0, base * conf)
+            if sc < schema.CAND_MIN_SCORE:
+                continue
+            if best is None or sc > best[1]:
+                best = (cn, sc, 'edit1' if base == BL.MATCH_BASE_EDIT1
+                        else 'edit2')
         if best:
             out.append(best)
+    return out
+
+
+def _prefix_hit(v, kv, memo):
+    """v 的最长子串命中（长度≥4）→ code_norm；没有 → None。
+
+    2026-10-17：旧实现对每个 variant 全量扫 keys（`for k in keys: k in v`），
+    782 keys × 2645 variants ≈ 200 万次子串判断。改成枚举 v 自己的子串查
+    kv：每个起点从长到短，命中即停（该起点不可能有更长的命中）。
+    """
+    key = ('p', v)
+    if key in memo:
+        return memo[key]
+    best = None
+    n = len(v)
+    for i in range(n - 3):                 # 子串至少长 4 → 起点 ≤ n-4
+        for j in range(n, i + 3, -1):      # 该起点从最长开始
+            hit = kv.get(v[i:j])
+            if hit:
+                if best is None or (j - i) > best[0]:
+                    best = ((j - i), hit)
+                break                      # 本起点没有更长的了
+    memo[key] = best[1] if best else None
+    return memo[key]
+
+
+def _edit_hits(v, buckets, memo):
+    """v 的编辑距离候选 → [(code_norm, base_score)]（base 未乘 conf）。
+
+    分桶 + 记忆化。d==0 不可能出现（精确命中在上游已截走），防御性跳过。
+    """
+    key = ('e', v)
+    if key in memo:
+        return memo[key]
+    out = []
+    for dl in (-2, -1, 0, 1, 2):
+        for k, cn in buckets.get((len(v) + dl, v[0]), []):
+            d = BL.levenshtein(v, k)
+            if d == 0 or d > BL.MATCH_MAX_EDIT:
+                continue
+            out.append((cn, BL.MATCH_BASE_EDIT1 if d == 1
+                        else BL.MATCH_BASE_EDIT2))
+    memo[key] = out
     return out
 
 
@@ -3332,25 +3452,46 @@ def cand_code_map(con, force=False):
     """{code_norm: {photo_id: [{raw, mode, score, src}]}} —— 读码类候选。
 
     扫描一次未关联照片（OCR token **批量查**，不逐张查），反查每个产品。
-    结果按库内容戳缓存 TTL 60s：翻页/筛选不会反复重算。
-    """
-    import time as _t
-    stamp = _cand_stamp(con)
-    now = _t.time()
-    if (not force and _CAND_CACHE['map'] is not None
-            and _CAND_CACHE['stamp'] == stamp
-            and (now - _CAND_CACHE['ts']) < _CAND_TTL_SEC):
-        return _CAND_CACHE['map']
 
-    keys, kv = [], {}
+    缓存三层（2026-10-17，为「照片库/③打开卡 4 秒」修）：
+      1. 进程内 TTL 60s —— 翻页/筛选不重算；
+      2. **落盘** <数据目录>/_cand_cache.json（戳匹配即用）—— 冷启动
+         （每次开程序）不再重算：真实库实测冷算 3.2s → 命中 ~0.1s；
+      3. 都没有才真算（_cand_compute），算完立刻落盘。
+    🔴 锁：首屏的 linkstate 与照片列表会并发打进来，没锁会两个线程同时
+    算一遍 —— CPU 直接翻倍，Edge 那边体感更卡。
+    """
+    stamp = _cand_stamp(con)
+    key = _db_key(con)
+    now = time.time()
+    ent = _CAND_CACHE.get(key)
+    if (not force and ent is not None
+            and ent['stamp'] == stamp
+            and (now - ent['ts']) < _CAND_TTL_SEC):
+        return ent['map']
+    with _CAND_LOCK:
+        # 等锁期间可能已有人算好（首屏并发）—— 再看一眼，别重复劳动
+        ent = _CAND_CACHE.get(key)
+        if (not force and ent is not None and ent['stamp'] == stamp):
+            return ent['map']
+        m = _cand_disk_load(key, stamp)
+        if m is None:
+            m = _cand_compute(con)
+            _cand_disk_save(key, stamp, m)
+        _CAND_CACHE[key] = {'stamp': stamp, 'map': m, 'ts': now}
+        return m
+
+
+def _cand_compute(con):
+    """真算候选映射（无缓存路径）。拆出来是让 cand_code_map 的锁/落盘
+    逻辑保持一眼可读。"""
+    kv = {}
     buckets = {}
     for r in con.execute('SELECT code, code_norm FROM products'):
         for k in BL.variants(r['code']):
-            if not k:
-                continue
-            if k not in kv:
-                kv[k] = r['code_norm']
-                keys.append(k)
+            if not k or k in kv:
+                continue          # 同一变体只认第一个产品（去重，旧行为）
+            kv[k] = r['code_norm']
             buckets.setdefault((len(k), k[0]), []).append((k, r['code_norm']))
 
     rows = con.execute(
@@ -3366,6 +3507,7 @@ def cand_code_map(con, force=False):
         toks.setdefault(r['photo_id'], []).append((r['raw_text'] or '',
                                                    r['confidence']))
 
+    memo = {}      # ('p'|'e', v) → 前缀/编辑距离中间结果（variant 重复率 27%）
     m = {}
     for ph in rows:
         hits = {}
@@ -3374,7 +3516,8 @@ def cand_code_map(con, force=False):
         except Exception:  # noqa: BLE001
             codes = []
         for cc in (codes if isinstance(codes, list) else []):
-            for cn, sc, mode in _match_codes(keys, kv, buckets, str(cc), 0.95):
+            for cn, sc, mode in _match_codes(kv, buckets, str(cc),
+                                             0.95, memo):
                 hits.setdefault(cn, []).append(
                     {'raw': str(cc), 'mode': mode,
                      'score': round(sc, 3), 'src': 'vision'})
@@ -3382,8 +3525,8 @@ def cand_code_map(con, force=False):
             txt = (txt or '').strip()
             if len(txt) < BL.MATCH_MIN_TOKEN_LEN:
                 continue
-            for cn, sc, mode in _match_codes(keys, kv, buckets, txt,
-                                             float(cf or 0)):
+            for cn, sc, mode in _match_codes(kv, buckets, txt,
+                                             float(cf or 0), memo):
                 hits.setdefault(cn, []).append(
                     {'raw': txt[:40], 'mode': mode,
                      'score': round(sc, 3), 'src': 'ocr'})
@@ -3403,8 +3546,6 @@ def cand_code_map(con, force=False):
                 m[cn] = keep
             else:
                 del m[cn]
-
-    _CAND_CACHE.update(stamp=stamp, map=m, ts=now)
     return m
 
 

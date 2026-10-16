@@ -435,7 +435,8 @@ export async function loadPhotoTabs(o){
   if(o.reset || st._inited !== true){
     st.off = 0; st.html = ''; st.n = 0; st.total = 0; st._inited = true;
   }
-  // ① 徽章：先拿计数（失败时显示「—」而不是 0 —— 0 会被读成「一张都没有」）
+  // ① 徽章：**不阻塞网格**（2026-10-17：linkstate 冷算要扫全库候选，
+  //    曾让首屏白等 4 秒才看到照片）。先渲染「—」，计数回来只重排选项卡。
   try{
     // ⚠️ 把**当前筛选上下文整体**带给 linkstate（2026-10-14）：树选了
     //    用途/分类后徽章与「共 N 张」必须跟着收窄，只传柜/批就是数字撒谎。
@@ -446,10 +447,16 @@ export async function loadPhotoTabs(o){
       q: bq.q || '', unlinked: bq.unlinked || 0,
       invalid: bq.invalid || 'hide', pending: bq.pending || 0,
       todo: bq.todo || ''});
-    st.counts = await api('/api/photos/linkstate?' + q);
-  }catch(e){ st.counts = null; }
-  renderTabBar(o);
-  // ② 当前档的照片
+    st.counts = null;
+    renderTabBar(o);
+    var pCounts = api('/api/photos/linkstate?' + q).then(d => {
+      if(seq !== st._seq) return null;    // 已有更新的请求，旧响应丢弃
+      st.counts = d;
+      renderTabBar(o);
+      return d;
+    }).catch(() => null);
+  }catch(e){ st.counts = null; var pCounts = Promise.resolve(null); }
+  // ② 当前档的照片（与徽章并行，不等它）
   const qs = new URLSearchParams(Object.assign({}, o.baseQs,
     {flag: st.tab, mark: 1, limit: LK_PAGE, offset: st.off}));
   // 无效图片档：把「排除无效」翻成「只看无效」—— 列表与徽章同一口径
@@ -466,12 +473,19 @@ export async function loadPhotoTabs(o){
   st.n += items.length;
   st.off += items.length;
   st.total = d.total || 0;
-  box.innerHTML = st.html ||
-    '<span class="faint">' + (st.counts ? '这一档没有照片' : '读取中…') + '</span>';
+  // 列表已成功（走到这里就是取到了）→ 空就是空，
+  // 别再拿「徽章还没回」显示「读取中…」（2026-10-17 徽章异步化）
+  box.innerHTML = st.html || '<span class="faint">这一档没有照片</span>';
   bindShots(o.box);
   applyFlagBadges(o.box);
   const mb = o.more ? $(o.more) : null;
   if(mb) mb.style.display = (st.n < st.total) ? '' : 'none';
+  // 徽章可能还没回（冷算兜底）—— 等它到了再报计数，「共 N 张」不撒谎；
+  // seq 不匹配说明已有更新的请求，这份旧响应连计数都不许覆盖。
+  const counts = await pCounts;
+  if(seq !== st._seq) return;
+  st.counts = counts;
+  renderTabBar(o);
   // ⚠️ onCounts 放在**最后**：它要报「已显示 n / total 张」，n 与 total 得是
   //    当前档的真实值。放在取照片之前会永远显示「已显示 0 / 0 张」。
   if(o.onCounts) o.onCounts(st.counts, st);

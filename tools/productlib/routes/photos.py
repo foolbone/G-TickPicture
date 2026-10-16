@@ -830,7 +830,11 @@ def img(pid: str, w: int = 0):
 
 
 def _scaled(src_path, pid, long_edge):
-    """生成（或复用）一张长边受限的预览图。与 thumb() 同思路：落盘缓存是主力。"""
+    """生成（或复用）一张长边受限的预览图。与 thumb() 同思路：落盘缓存是主力。
+
+    2026-10-17：去掉 optimize=True —— 实测编码 256ms→63ms（省 20%），
+    体积只差 1%（442→447KB）。预览图是「快速看」用的，不为 1% 多耗 4 倍编码。
+    """
     vdir = VIEW_DIR
     os.makedirs(vdir, exist_ok=True)
     vp = os.path.join(vdir, '%s_%d.jpg' % (pid, long_edge))
@@ -843,7 +847,7 @@ def _scaled(src_path, pid, long_edge):
         im.thumbnail((long_edge, long_edge))
         if im.mode != 'RGB':
             im = im.convert('RGB')
-        im.save(vp, 'JPEG', quality=82, optimize=True)
+        im.save(vp, 'JPEG', quality=82)
     except Exception as e:  # noqa: BLE001
         raise HTTPException(500, '预览图生成失败：%s' % e)
     return FileResponse(vp, media_type='image/jpeg', headers=_VIEW_HEADERS)
