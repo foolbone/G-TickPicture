@@ -71,6 +71,9 @@ mk('p_dup', dup=1, vision=['C-EXACT1'])                 # 重复件
 mk('p_pack', kind='packing_list', vision=['C-EXACT1'])  # 装箱单（NO_LINK_KINDS）
 mk('p_scene', kind='scene', vision=['C-EXACT1'])        # 场景照
 mk('p_none', vision=['ZZZZZZZZZZZZ'])                   # 读出来的码不在库里
+# ⑦ 监装照：读出码也不算候选（2026-10-16 老板需求：监装不关联产品）
+mk('p_sup', vision=['C-EXACT1'])
+con.execute("UPDATE photos SET photo_usage='监装' WHERE id='p_sup'")
 
 # ⑤ 同组：C-GRP 关联 p_a，同组还有 p_b（未关联）与 p_c（关联给了别的产品）
 mk('p_a', grp=1); mk('p_b', grp=1); mk('p_c', grp=1); mk('p_pack2', grp=1, kind='packing_list')
@@ -113,6 +116,8 @@ chk('重复件不计', all(x['photo_id'] != 'p_dup'
 chk('装箱单不计（读码）', all(x['photo_id'] != 'p_pack'
                        for x in store.product_candidates(con, 'C-EXACT1')))
 chk('场景照不计（读码）', all(x['photo_id'] != 'p_scene'
+                       for x in store.product_candidates(con, 'C-EXACT1')))
+chk('监装照不计（读码）', all(x['photo_id'] != 'p_sup'
                        for x in store.product_candidates(con, 'C-EXACT1')))
 chk('装箱单不计（同组）', all(x['photo_id'] != 'p_pack2'
                        for x in store.product_group_siblings(con, 'C-GRP')))

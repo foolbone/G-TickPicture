@@ -33,6 +33,22 @@ DEFAULT_DB = paths.db_path()
 DATA_DIR = paths.data_dir()
 STANDARD_DIR = paths.standard_dir()      # 标准图资产目录
 
+# ── 「未关联 / 关联候选」口径（2026-10-16 老板需求：监装照片不需要关联）──
+# 监装照片（柜况/封条/箱号/车辆）本就不关联产品编码 —— 放进未关联队列只会
+# 制造一个永远清不零的待办，还会把首页/徽章上的"待认领工作量"带偏。
+# 🔴 同源铁律：这一份条件被下列各处共用，各写一份必然漂一位 ——
+#    · photo_where_sql（未关联列表/左侧树/箱号分组/全选筛选）
+#    · photo_groups（分组视图）
+#    · photo_flag_counts ×2（五档徽章 / /api/photos/linkstate）
+#    · _cand_filter_sql（待确认关联候选：列表角标/详情/③待办下拉）
+#    · discovered_products（新产品确认）
+#    · merge_suggestions（产品视角合并建议）
+#    · stats（首页仪表盘 + 工作台总数）/ unlinked_photos（工作台列表）
+#    注意：supervision_pending_of（③监装细分待办）是监装照片的**正当**
+#    流程，与关联队列无关，不走这一条。
+_UNLINKED_SQL = ("p.id NOT IN (SELECT photo_id FROM links) AND p.is_dup=0"
+                 " AND IFNULL(p.photo_usage,'')<>'监装'")
+
 
 def now_iso():
     return datetime.now().isoformat(timespec='seconds')
@@ -1806,14 +1822,18 @@ def _cand_filter_sql(alias=''):
     照片是装箱单（packing_list），列表 SQL 没排除，进详情又被
     NO_LINK_KINDS 滤掉了。装箱单上印着整箱所有编码，拿它去关联会把
     一件货连到几十个产品上，所以两边都不算它。
+
+    2026-10-16：photo_usage='监装' 的照片同样不算候选 —— 监装不关联
+    产品（老板需求），且「待确认 ⊆ 未关联」的不变量要求两边同口径。
     """
     kinds = list(schema.NO_LINK_KINDS) + ['scene']
     a = (alias + '.') if alias else ''
     # 无效照片（2026-10-12）不进任何候选/待确认队列 —— 拍糊的图读出来的
     # 编码本来就不该信，标记无效后连「待确认」都别再烦人。
     return ('%sis_dup=0 AND IFNULL(%sis_invalid,0)=0 '
-            'AND (%sphoto_kind IS NULL OR %sphoto_kind NOT IN (%s))'
-            % (a, a, a, a, ','.join("'%s'" % k for k in kinds)))
+            'AND (%sphoto_kind IS NULL OR %sphoto_kind NOT IN (%s)) '
+            'AND IFNULL(%sphoto_usage,\'\')<>\'监装\''
+            % (a, a, a, a, ','.join("'%s'" % k for k in kinds), a))
 
 
 # ═══════════════════════════════════════════════════════════════════
@@ -2109,9 +2129,11 @@ def unlinked_photos(con, limit=60, offset=0, exclude_kinds=()):
 
     [exclude_kinds]：这些分类不进工作台。比如 packing_list（物料清单）是参考文档，
     本就不该关联产品，放进工作台只会污染人工认领队列。
+    2026-10-16：photo_usage='监装' 的照片同样不进（监装不关联产品，
+    与未关联选项卡同一口径 _UNLINKED_SQL）。
     """
-    sql = ('SELECT * FROM photos WHERE id NOT IN (SELECT photo_id FROM links)'
-           ' AND is_dup=0 AND COALESCE(manual_skip,0)=0')
+    sql = ('SELECT * FROM photos p WHERE ' + _UNLINKED_SQL
+           + ' AND COALESCE(manual_skip,0)=0')
     args = []
     if exclude_kinds:
         ph = ','.join('?' * len(exclude_kinds))
@@ -2480,17 +2502,17 @@ def stats(con):
     d['pending'] = con.execute(
         "SELECT COUNT(*) FROM photos WHERE govern_state='pending'").fetchone()[0]
     # 未关联计数排除 NO_LINK_KINDS（物料清单/场景照本就不该关联，
-    # 计入会虚高"待认领"，误导人工工作量）。
+    # 计入会虚高"待认领"，误导人工工作量）+ 监装照片（2026-10-16：
+    # 监装不关联产品，同口径见 _UNLINKED_SQL）。
     if schema.NO_LINK_KINDS:
         nk = ','.join('?' * len(schema.NO_LINK_KINDS))
         d['unlinked'] = con.execute(
-            'SELECT COUNT(*) FROM photos WHERE id NOT IN (SELECT photo_id FROM links)'
-            ' AND is_dup=0 AND photo_kind NOT IN (%s)' % nk,
+            'SELECT COUNT(*) FROM photos p WHERE ' + _UNLINKED_SQL
+            + ' AND photo_kind NOT IN (%s)' % nk,
             list(schema.NO_LINK_KINDS)).fetchone()[0]
     else:
         d['unlinked'] = con.execute(
-            'SELECT COUNT(*) FROM photos WHERE id NOT IN (SELECT photo_id FROM links)'
-            ' AND is_dup=0').fetchone()[0]
+            'SELECT COUNT(*) FROM photos p WHERE ' + _UNLINKED_SQL).fetchone()[0]
     d['by_kind'] = {r['photo_kind'] or 'unknown': r['n'] for r in con.execute(
         'SELECT photo_kind, COUNT(*) n FROM photos GROUP BY photo_kind')}
     d['by_source'] = {r['source']: r['n'] for r in con.execute(
@@ -2676,7 +2698,9 @@ def photo_groups(con, state='', kind='', batch='', unlinked=0, q='',
         else:
             sql += ' AND p.photo_usage=?'; args.append(usage)
     if unlinked:
-        sql += ' AND p.id NOT IN (SELECT photo_id FROM links) AND p.is_dup=0'
+        # 与 photo_where_sql 同一份口径（含 2026-10-16 监装排除）——
+        # 网格列表与分组视图各写一份必然漂。
+        sql += ' AND ' + _UNLINKED_SQL
     if q:
         frag, qargs = _q_filter(q)
         sql += frag
@@ -2920,6 +2944,7 @@ def discovered_products(con, ocr_min_conf=0.85, min_conf=0.60, max_photos=12, ba
     排除：
       · 已存在于 products（那就不叫"新产品"）
       · packing_list / scene 来源照片（清单是参考文档、场景照无产品信息）
+      · photo_usage='监装' 的照片（2026-10-16：监装不关联产品）
       · 用户已忽略的（discover_ignore 表）
 
     返回按置信度降序的 list[dict]。
@@ -2948,7 +2973,9 @@ def discovered_products(con, ocr_min_conf=0.85, min_conf=0.60, max_photos=12, ba
              " WHERE vision_codes IS NOT NULL"
              " AND vision_codes NOT IN ('', '[]')"
              " AND is_dup=0"
-             " AND id NOT IN (SELECT photo_id FROM links)")
+             " AND id NOT IN (SELECT photo_id FROM links)"
+             # 监装照片不参与新产品确认（2026-10-16：监装不需要关联）
+             " AND IFNULL(photo_usage,'')<>'监装'")
     args_a = []
     if batch_id:
         sql_a += " AND batch_id=?"
@@ -2978,6 +3005,7 @@ def discovered_products(con, ocr_min_conf=0.85, min_conf=0.60, max_photos=12, ba
     sql_b = ('SELECT p.id pid, p.photo_kind, t.raw_text, t.confidence'
              ' FROM ocr_tokens t JOIN photos p ON p.id = t.photo_id'
              ' WHERE p.id NOT IN (SELECT photo_id FROM links)'
+             " AND IFNULL(p.photo_usage,'')<>'监装'"
              ' AND p.is_dup=0')
     args_b = []
     if batch_id:
@@ -3165,7 +3193,10 @@ def merge_suggestions(con, max_photos=24):
     not_in = ' AND (photo_kind IS NULL OR photo_kind NOT IN (%s))' % ','.join('?' * len(kinds))
     rows = con.execute(
         'SELECT * FROM photos WHERE id NOT IN (SELECT photo_id FROM links)'
-        ' AND is_dup=0' + not_in + ' ORDER BY taken_at', kinds).fetchall()
+        ' AND is_dup=0' + not_in
+        # 监装照片不进合并建议（2026-10-16：监装不关联产品，同 _UNLINKED_SQL）
+        + " AND IFNULL(photo_usage,'')<>'监装'"
+        + ' ORDER BY taken_at', kinds).fetchall()
 
     sugg = {}
 
@@ -3571,7 +3602,9 @@ def photo_where_sql(state='', kind='', batch='', usage='', unlinked=0,
         else:
             add('p.photo_usage=?', [usage])
     if unlinked:
-        add('p.id NOT IN (SELECT photo_id FROM links) AND p.is_dup=0')
+        # 监装照片不进未关联（2026-10-16 老板需求：监装不需要关联）——
+        # 与徽章/树/分组视图/工作台同用 _UNLINKED_SQL，数字同源。
+        add(_UNLINKED_SQL)
     if linked:
         add('p.id IN (SELECT photo_id FROM links)')
     if q:
@@ -3602,8 +3635,9 @@ def photo_flag_counts(con, container_id='', batch_id='', state='', kind='',
       左侧树选了用途/分类后，徽章与「共 N 张」必须跟着收窄 —— 与列表
       **同一个 photo_where_sql**，不给这几个参数统计就永远显示全范围。
 
-    ⚠️ 「未关联」沿用既有口径（`NOT IN links AND is_dup=0`），所以
-    「待确认 + 新产品」之和 ≤ 未关联 —— 差值是重复照片与场景照。
+    ⚠️ 「未关联」口径（2026-10-16 起）：无 links、非重复照片、且**用途不是
+    监装**（监装不关联产品，见 _UNLINKED_SQL）。所以「待确认 + 新产品」
+    之和 ≤ 未关联 —— 差值是重复照片、场景照与没读出码的照片。
     计数与 /api/photos 的筛选**同一个 WHERE 拼装函数**（photo_where_sql），
     否则徽章数字与列表条数会漂。
     [pending] 1 = 整个计数按「监装细分待确认」集合收窄（③待办视图的
@@ -3672,8 +3706,7 @@ def photo_flag_counts(con, container_id='', batch_id='', state='', kind='',
         pextra = ' AND (%s)' % ' OR '.join(parts)
         all_n = one(pextra, ea)
         linked = one(pextra + ' AND p.id IN (SELECT photo_id FROM links)', ea)
-        unlinked = one(pextra + ' AND p.id NOT IN (SELECT photo_id FROM links)'
-                       ' AND p.is_dup=0', ea)
+        unlinked = one(pextra + ' AND ' + _UNLINKED_SQL, ea)
         cand_ids = sorted(set(pend_ids) & set(cand_photo_ids(con)))
         np_ids = sorted(set(pend_ids) & set(newprod_photo_map(con)))
         return {'all': all_n, 'linked': linked, 'unlinked': unlinked,
@@ -3683,7 +3716,7 @@ def photo_flag_counts(con, container_id='', batch_id='', state='', kind='',
 
     all_n = one('')
     linked = one(' AND p.id IN (SELECT photo_id FROM links)')
-    unlinked = one(' AND p.id NOT IN (SELECT photo_id FROM links) AND p.is_dup=0')
+    unlinked = one(' AND ' + _UNLINKED_SQL)
 
     # 两个「待办」集合是 Python 算的（模糊匹配 / OCR 聚合），落到 SQL 只能
     # 把 id 集合灌进 IN。单次几百个参数可接受；>999 就分批用 OR 串。

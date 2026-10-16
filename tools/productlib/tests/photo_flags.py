@@ -229,6 +229,62 @@ chk('F29 空范围五档全 0 且不抛异常',
 chk('F30 空范围的 id 列表是空数组（不是 null）',
     c3['cand_ids'] == [] and c3['newprod_ids'] == [], c3)
 
+# ══════════════════════════════════════════════════════════════════
+# ⑦ 监装照片不进关联队列（2026-10-16 老板需求：监装不需要关联）
+# ══════════════════════════════════════════════════════════════════
+_base = store.photo_flag_counts(con)
+_st_before = store.stats(con)['unlinked']
+mk('p_sup_unl')                              # 监装 + 没读出码 → 只该在「全部」
+mk('p_sup_code', vision=['C-EXACT1'])        # 监装 + 读出库内码 → 不进待确认
+mk('p_sup_new', vision=['7777777777777'])    # 监装 + 读出库外码 → 不进新产品
+mk('p_pre_plain')                            # 预检 + 没读出码 → 仍然算未关联
+for pid in ('p_sup_unl', 'p_sup_code', 'p_sup_new'):
+    con.execute("UPDATE photos SET photo_usage='监装' WHERE id=?", (pid,))
+con.execute("UPDATE photos SET photo_usage='预检' WHERE id='p_pre_plain'")
+con.commit()
+
+c4 = store.photo_flag_counts(con)
+chk('F34 全部计数 +4（监装/预检照片都还是照片）',
+    c4['all'] == _base['all'] + 4,
+    '%s -> %s' % (_base['all'], c4['all']))
+chk('F35 未关联计数只 +1（4 张新照片里只有预检那张进队列）',
+    c4['unlinked'] == _base['unlinked'] + 1,
+    '%s -> %s' % (_base['unlinked'], c4['unlinked']))
+chk('F36 待确认计数不变（监装照片读出的码不算候选）',
+    c4['cand'] == _base['cand'],
+    '%s -> %s' % (_base['cand'], c4['cand']))
+chk('F37 新产品计数不变（监装照片读出的新码不算新产品）',
+    c4['newprod'] == _base['newprod'],
+    '%s -> %s' % (_base['newprod'], c4['newprod']))
+chk('F38 首页未关联数只 +1（stats 同口径）',
+    store.stats(con)['unlinked'] == _st_before + 1,
+    '%s -> %s' % (_st_before, store.stats(con)['unlinked']))
+
+
+def list_ids(**kw):
+    """按 photo_where_sql 取 id 列表 —— 与 /api/photos 的 total 同源。"""
+    _j, frag, args = store.photo_where_sql(**kw)
+    return [r[0] for r in con.execute(
+        'SELECT p.id FROM photos p' + _j + frag, args)]
+
+
+_ul = list_ids(unlinked=1)
+chk('F39 未关联列表不含监装照片、含预检照片',
+    not ({'p_sup_unl', 'p_sup_code', 'p_sup_new'} & set(_ul))
+    and 'p_pre_plain' in _ul, sorted(_ul))
+chk('F40 未关联工作台（unlinked_photos）不含监装照片',
+    'p_sup_unl' not in {r['id'] for r in
+                        store.unlinked_photos(con, limit=200)})
+chk('F41 待确认集合不含监装照片',
+    not ({'p_sup_code'} & set(store.cand_photo_ids(con))),
+    sorted(store.cand_photo_ids(con)))
+chk('F42 新产品集合不含监装照片',
+    'p_sup_new' not in set(store.newprod_photo_map(con)),
+    sorted(store.newprod_photo_map(con)))
+chk('F43 合并建议（merge_suggestions）不含监装照片',
+    'p_sup_code' not in {it['photo_id'] for s in store.merge_suggestions(con)
+                         for k in ('exact', 'fuzzy') for it in s.get(k, [])})
+
 con.close()
 shutil.rmtree(tmp, ignore_errors=True)
 print('\n%d 项检查，%d 失败' % (CNT[0], len(FAILS)))

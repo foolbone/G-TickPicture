@@ -154,6 +154,18 @@ con.execute("UPDATE photos SET carton_no='CTN-A' WHERE photo_usage='监装'")
 con.execute("UPDATE photos SET carton_no='CTN-B' WHERE photo_usage='预检'")
 con.commit(); con.close()
 
+# ── 未关联口径（2026-10-16 老板需求：监装照片不需要关联）────────────
+# 8 张无关联照片里 3 张是监装 → 徽章与列表都只能是 5（API 层先钉死，
+# UI 层断言在下面 5d/5e）
+_ls = http_json('/api/photos/linkstate?container_id=%s' % cid) or {}
+chk('0c 未关联徽章排除监装（8 张无关联 - 3 监装 = 5）',
+    _ls.get('unlinked') == N_PHOTOS - 3, _ls.get('unlinked'))
+chk('0c2 全部徽章仍是 8（监装照片本身没被藏）',
+    _ls.get('all') == N_PHOTOS, _ls.get('all'))
+_ul = http_json('/api/photos?container_id=%s&flag=unlinked&limit=50' % cid) or {}
+chk('0d 未关联列表排除监装', (_ul.get('total') or 0) == N_PHOTOS - 3,
+    _ul.get('total'))
+
 edge = subprocess.Popen(
     [EDGE, '--headless=new', '--disable-gpu', '--no-sandbox',
      '--remote-debugging-port=%d' % CDP_PORT, '--user-data-dir=' + HOME,
@@ -236,13 +248,19 @@ async def main():
             usage_counts)
 
         # 点「监装」→ 筛选
+        # ⚠️ 轮询等列表刷完再断言：2026-10-16 实测固定睡眠在 loaded 机器上
+        #    会读到旧列表（n=8 但下拉已是监装）—— 睡死改轮询，同 photo_invalid 修法。
         await js("""(()=>{const b=[...document.querySelectorAll(
             '#phTree .ptree-i')].find(x=>x.querySelector('.ptree-l')
               .textContent==='监装'); if(b) b.click();})()""")
-        await asyncio.sleep(2.5)
+        n_sup, hid = None, None
+        for _ in range(40):
+            await asyncio.sleep(0.5)
+            hid = await js("document.querySelector('#fUsage').value")
+            n_sup = await js("document.querySelectorAll('#shots .shot').length")
+            if hid == '监装' and n_sup == 3:
+                break
         await drain()
-        n_sup = await js("document.querySelectorAll('#shots .shot').length")
-        hid = await js("document.querySelector('#fUsage').value")
         chk('3 点「监装」→ 列表 3 张（隐藏下拉同步为状态真源）',
             n_sup == 3 and hid == '监装', 'n=%s fUsage=%s' % (n_sup, hid))
 
@@ -256,12 +274,16 @@ async def main():
         chk('4 交叉筛选：监装下的分类计数收窄', json.loads(kind_counts or '[]') != [],
             kind_counts)
 
-        # 再点一次 → 取消
+        # 再点一次 → 取消（同样轮询等列表刷完，别读旧列表）
         await js("""(()=>{const b=[...document.querySelectorAll(
             '#phTree .ptree-i')].find(x=>x.querySelector('.ptree-l')
               .textContent==='监装'); if(b) b.click();})()""")
-        await asyncio.sleep(2.5)
-        n_all = await js("document.querySelectorAll('#shots .shot').length")
+        n_all = None
+        for _ in range(40):
+            await asyncio.sleep(0.5)
+            n_all = await js("document.querySelectorAll('#shots .shot').length")
+            if n_all == 8:
+                break
         chk('5 再点一次取消 → 回到 8 张', n_all == 8, n_all)
 
         # 5b. 树筛选后**右边统计也要跟着收窄**（2026-10-14 老板实测反馈）：
@@ -287,19 +309,49 @@ async def main():
               .textContent==='监装'); if(b) b.click();})()""")
         await asyncio.sleep(2.5)
 
+        # 5d/5e. 未关联口径（2026-10-16 老板需求：监装照片不需要关联）——
+        #   8 张无关联照片里 3 张是监装 → 徽章与列表都只能是 5。
+        #   API 层已由 0c/0d 钉死，这里验前端真实渲染。
+        tab_unl = await js("""(()=>{const b=document.querySelector(
+            '#shotTabs [data-ptab="unlinked"] .n'); return b?b.textContent:'?';})()""")
+        chk('5d 未关联徽章排除监装（8-3=5）', str(tab_unl) == '5', tab_unl)
+        await js("""(()=>{const b=document.querySelector(
+            '#shotTabs [data-ptab="unlinked"]'); if(b) b.click();})()""")
+        await asyncio.sleep(2.5)
+        await drain()
+        n_unl = await js("document.querySelectorAll('#shots .shot').length")
+        chk('5e 未关联列表排除监装（5 张）', n_unl == 5, n_unl)
+        # 切回全部档，别把档位状态留给后面的③断言
+        await js("""(()=>{const b=document.querySelector(
+            '#shotTabs [data-ptab=""]'); if(b) b.click();})()""")
+        await asyncio.sleep(2.0)
+
         # ════ ② 柜作业③：树 + 待办合并 + 批量无效 ════
         await js("window.enterWizard(%r, 'photos')" % cid)
-        await asyncio.sleep(4.0)
+        # 轮询等③渲染（固定睡眠在 loaded 机器上不够 —— 2026-10-16 实测：
+        # 4s 睡死时③还没渲染，步骤 6/8/9 连锁假红；最多等 25s）
+        has_tree = False
+        for _ in range(50):
+            await asyncio.sleep(0.5)
+            has_tree = await js("!!document.querySelector('#wPhTree')"
+                                " && document.querySelectorAll('#wPhTree .ptree-i').length>0")
+            if has_tree is True:
+                break
         await drain()
-        has_tree = await js("!!document.querySelector('#wPhTree')"
-                            " && document.querySelectorAll('#wPhTree .ptree-i').length>0")
         chk('6 ③左侧树已渲染（含待确认段）', has_tree is True, has_tree)
         no_block = await js("!document.querySelector('#wSupPend')")
         chk('7 独立待办清单块已移除（合并进树）', no_block is True, no_block)
 
-        pend_n = await js("""(()=>{const b=[...document.querySelectorAll(
-            '#wPhTree .ptree-i')].find(x=>x.dataset.pending);
-            return b ? b.querySelector('.ptree-n').textContent : 'none';})()""")
+        # 树上「待确认细分」节点是树数据到位后才渲染的（③树分段渲染）——
+        # 轮询等它出现，别读半棵树的 none（2026-10-16 实测 flaky）
+        pend_n = 'none'
+        for _ in range(40):
+            await asyncio.sleep(0.5)
+            pend_n = await js("""(()=>{const b=[...document.querySelectorAll(
+                '#wPhTree .ptree-i')].find(x=>x.dataset.pending);
+                return b ? b.querySelector('.ptree-n').textContent : 'none';})()""")
+            if str(pend_n) == '3':
+                break
         chk('8 树上「待确认细分」计数 = 3', str(pend_n) == '3', pend_n)
 
         # 点「待确认细分」→ 网格出待办照片，卡片带操作行
