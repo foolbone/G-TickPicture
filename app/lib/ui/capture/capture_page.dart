@@ -517,7 +517,17 @@ class _CapturePageState extends ConsumerState<CapturePage>
     }
     HapticFeedback.lightImpact();
     setState(() => _systemLaunching = true);
-    _showHudFor('正在打开系统相机…', const Duration(seconds: 8));
+    // v0.24.4：HUD 改常驻 + 随收图进度刷新。原来「正在打开系统相机…」
+    // 只显示 8 秒，多张 ingest 期间界面没有任何反馈 —— 老板反馈
+    // 「一次拍多张，很久才进 App」，感知放大器就是这段静默。
+    // 系统相机前台期间这行字用户看不到；拍完返回后它接管成
+    // 「正在收图… 已 N 张」，ingest 完成再由结局分支收尾。
+    _showHud('正在打开系统相机…');
+    var ingested = 0;
+    final progressSub = svc.lastShotStream.listen((_) {
+      ingested++;
+      if (mounted) _showHud('正在收图… 已 $ingested 张');
+    });
     try {
       final (outcome, ids) = await runSystemCameraSession(
         ref: ref,
@@ -534,9 +544,16 @@ class _CapturePageState extends ConsumerState<CapturePage>
           if (widget.intoGroupId != null) _groupShots.addAll(ids);
           if (ids.length > 1) {
             _showHudFor('已收下 ${ids.length} 张', const Duration(seconds: 2));
+          } else {
+            // 单张：ingest 已完成，清掉常驻 HUD（胶片条自己会刷新）
+            _hudTimer?.cancel();
+            setState(() => _hudText = null);
           }
         case SystemShotOutcome.cancelled:
-          // 用户反悔（一张没拍就返回）—— 静默收场
+          // 用户反悔（一张没拍就返回）—— 静默收场；清掉常驻 HUD，
+          // 别把「正在打开系统相机…」留在屏幕上。
+          _hudTimer?.cancel();
+          setState(() => _hudText = null);
           break;
         case SystemShotOutcome.noImage:
           _showHudFor('系统相机没有返回原图 · 可重试，或设置里改用内置相机',
@@ -545,6 +562,7 @@ class _CapturePageState extends ConsumerState<CapturePage>
           _showHudFor('拍照没成功 · 请再按一次快门', const Duration(seconds: 3));
       }
     } finally {
+      await progressSub.cancel();
       if (mounted) setState(() => _systemLaunching = false);
     }
   }

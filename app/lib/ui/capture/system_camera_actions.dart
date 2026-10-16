@@ -13,6 +13,7 @@ import 'package:flutter/services.dart' show PlatformException;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../app/providers.dart';
+import '../../core/async_limiter.dart';
 import '../../core/logger.dart';
 import '../../domain/capture/camera_capture_service.dart';
 import '../../domain/capture/camera_preferences.dart';
@@ -217,26 +218,51 @@ Future<(SystemShotOutcome, List<String>)> runSystemCameraSession({
     try {
       final shots =
           await ref.read(systemCameraServiceProvider).launchSession();
-      final ids = <String>[];
-      for (final s in shots) {
-        try {
-          final id = await svc.captureFromFile(
-            projectId,
-            s.path,
-            takenAtOverride: s.takenAt,
-            move: false,
-            galleryMirror: false,
-          );
-          if (id.isNotEmpty) ids.add(id);
-        } catch (e) {
-          // 单张失败不上报整批：继续收剩下的（错误已由
-          // captureFromFile 内部走 errorStream 上报）。
-          Log.w('Capture', 'session shot failed: ${s.path} :: $e');
-        }
+      if (shots.isEmpty) {
+        // 原生带索引重试后仍为空 = 用户真的一张没拍就返回了 ——
+        // 静默收场，不建批次（空批次会在 5 分钟窗里被续上，添乱）。
+        return (SystemShotOutcome.cancelled, const <String>[]);
       }
+      // 会话 ingest 前置开批次（v0.24.4）：并发 ingest 时，多张可能
+      // 同时看到 _sessionId 为空、都去 startSession —— 两个
+      // startSession 并发完成会把 _nextSeq 回写成旧值（后完成的
+      // 覆盖先完成的），seq 就有重复风险。这里先开一次（幂等：
+      // 命中当前 open 批次，与采集页同批），循环内全部命中
+      // _sessionId，无竞态。
+      await svc.startSession(projectId);
+      // flow analysis 的非空提升不穿透闭包 —— 落一个非空局部给
+      // 下面的并发闭包用。
+      final CaptureService target = svc;
+      // 并发 ingest（v0.24.4，老板反馈「一次拍多张，很久才进 App」）：
+      // 串行 copy N 张大图是会话收图的主要耗时；上限 3 并发 ——
+      // 现代机 IO 队列吃得下，又不至于把低配机打满。ids 按 shots
+      // 顺序回填（与 seq 解耦：seq 保证唯一，先后由 takenAt 说话）。
+      final gate = AsyncLimiter(3);
+      final ids = List<String?>.filled(shots.length, null);
+      await Future.wait([
+        for (var i = 0; i < shots.length; i++)
+          gate.run(() async {
+            final s = shots[i];
+            try {
+              final id = await target.captureFromFile(
+                projectId,
+                s.path,
+                takenAtOverride: s.takenAt,
+                move: false,
+                galleryMirror: false,
+              );
+              if (id.isNotEmpty) ids[i] = id;
+            } catch (e) {
+              // 单张失败不上报整批：继续收剩下的（错误已由
+              // captureFromFile 内部走 errorStream 上报）。
+              Log.w('Capture', 'session shot failed: ${s.path} :: $e');
+            }
+          }),
+      ]);
+      final out = ids.whereType<String>().toList();
       return (
-        ids.isEmpty ? SystemShotOutcome.cancelled : SystemShotOutcome.shot,
-        ids,
+        out.isEmpty ? SystemShotOutcome.cancelled : SystemShotOutcome.shot,
+        out,
       );
     } on PlatformException catch (e) {
       // 会话拉不起来（NO_CAMERA_APP / MEDIA_QUERY_FAILED / 双启）——
@@ -251,7 +277,12 @@ Future<(SystemShotOutcome, List<String>)> runSystemCameraSession({
   } finally {
     if (owned != null) {
       try {
-        await owned.dispose();
+        // v0.24.4：一次性会话服务**不等派生**（缩略图/指纹）——
+        // 收完图立刻回 App（老板反馈「一次拍多张，很久才进 App」）。
+        // 派生是独立 future，dispose 返回后继续跑完并落库（DB 更新
+        // 触发整理页流查询自动刷新）；万一半路中断，backfillThumbnails /
+        // backfillHashes 在整理页兜底。
+        await owned.dispose(awaitDerived: false);
       } catch (_) {}
     }
   }

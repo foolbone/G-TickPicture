@@ -193,6 +193,7 @@ class CameraCaptureService implements CaptureService {
   Offset? get focusPoint => _focusPoint;
 
   /// 新照片落盘的通知（采集页用它触发缩略图刷新）。
+  @override
   Stream<String> get lastShotStream => _lastShotController.stream;
 
   /// 某张照片的**缩略图已生成**的通知（2026-10-08 真机反馈修复）。
@@ -1479,16 +1480,22 @@ class CameraCaptureService implements CaptureService {
   // ─────────────────────────────────────────────────────────
 
   @override
-  Future<void> dispose() async {
+  Future<void> dispose({bool awaitDerived = true}) async {
     _disposed = true;
     _sessionId = null;
     // 队列排空再放相机：正在写的文件用的是项目目录，与相机无关，
     // 但入库完会把张数/事件发出去 —— 排在 dispose 之后发就等于丢事件。
     await _sink.drain();
-    // 在途派生（缩略图 / 镜像 / 指纹）也要收尾：系统相机直拍是一次性
-    // 服务，ingest 完就 dispose —— 不等就是「最新照片缩略图出不来」
-    // （2026-10-14 真机）。派生自己带失败兜底，这里只等完成。
-    if (_derived.isNotEmpty) {
+    // 在途派生（缩略图 / 镜像 / 指纹）收尾：
+    //  · awaitDerived=true（页面级服务退出）：等全部跑完再放 ——
+    //    系统相机直拍是一次性服务时 ingest 完就 dispose，不等就是
+    //    「最新照片缩略图出不来」（2026-10-14 真机）；
+    //  · awaitDerived=false（v0.24.4 一次性会话服务）：**不等** ——
+    //    会话收完图要立刻回 App（老板反馈「一次拍多张，很久才进
+    //    App」）。派生任务本身是独立 future，dispose 返回后继续
+    //    跑完并落库（DB 更新会触发整理页流查询自动刷新）；万一
+    //    进程被杀的半成品，backfillThumbnails/backfillHashes 兜底。
+    if (awaitDerived && _derived.isNotEmpty) {
       await Future.wait(_derived.toList());
     }
     await _unlockFocusAfterBurst();

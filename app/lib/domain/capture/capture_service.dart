@@ -100,6 +100,12 @@ abstract interface class CaptureService {
   /// 张数变化流（UI 据此更新顶部数字与胶片条）。
   Stream<int> get photoCountStream;
 
+  /// 新照片落库的通知流（每 ingest 一张发一次其 id）。
+  ///
+  /// 采集页系统相机路径用它做收图进度 HUD（v0.24.4）；内置路径的
+  /// 胶片条刷新也走它（thumbReady 之前的即时反馈）。
+  Stream<String> get lastShotStream;
+
   /// 开始一次采集。写入 capture_sessions(source=camera)。
   ///
   /// ⚠️ 若项目下已有**未结束**的批次，实现必须**续接**它而不是新开——
@@ -210,7 +216,17 @@ abstract interface class CaptureService {
   Future<void> endSession();
 
   /// 释放相机资源。离开采集页时调用。
-  Future<void> dispose();
+  ///
+  /// [awaitDerived]（2026-10-15 v0.24.4）：是否等在途派生任务
+  /// （缩略图 / 相册镜像 / 指纹）收尾再放。
+  ///  · true（默认）= 页面级服务退出用：等完再放，胶片条不丢
+  ///    thumbReady 刷新事件（2026-10-14 真机「最新照片缩略图
+  ///    显示不出来」的修复语义）；
+  ///  · false = 一次性会话服务（系统相机连拍收图）用：ingest 完
+  ///    立刻回 App（老板反馈「拍完很久才进来」）。派生是独立
+  ///    future，不等也会继续跑完并落库；万一半路中断，由
+  ///    [backfillThumbnails] / [backfillHashes] 在整理页兜底。
+  Future<void> dispose({bool awaitDerived = true});
 }
 
 /// 采集期被禁止的行为 —— 用注释固化，M2 实现时对照检查。
