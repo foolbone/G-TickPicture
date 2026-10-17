@@ -1,9 +1,11 @@
 // core.js —— 由 index.html 内联脚本拆分而来，逻辑未改
-// 分类文案（2026-10-17 编号化 = 老板分类表的预检段 0201–0205）。
-// scene 是监装照在 photo_kind 上的占位（细分在监装下拉，见 drawer.js SUPTAGS）。
-const KIND_LABELS = {label:'0201 产品·有编码', product:'0202 产品',
-                     packaging:'0203 包装', packing_list:'0204 清单',
-                     scene:'场景（监装照）', unknown:'0205 其他预检'};
+// 分类文案（2026-10-17 老板分类表：预检段 0201–0205）。
+// ⚠️ 键序 = 0201→0205 编号序（下拉按 Object.keys 顺序枚举）；UI 文案**不带编号**
+//   （老板原话：编号只是为了显示顺序）。scene 是监装照在 photo_kind 上的占位
+//   （细分在监装下拉，见 drawer.js SUPTAGS），编号体系外，收尾。
+const KIND_LABELS = {label:'产品·有编码', product:'产品·无编码',
+                     packaging:'包装', packing_list:'清单',
+                     unknown:'其他预检', scene:'场景（监装照）'};
 const $ = s => document.querySelector(s);
 const $$ = s => Array.from(document.querySelectorAll(s));
 

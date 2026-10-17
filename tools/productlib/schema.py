@@ -69,13 +69,14 @@ REQUIRED_FIELDS = [f for f, _, req, _ in PRODUCT_FIELDS if req]
 #     unknown      = 0205 其他预检照片 —— 不属于以上四类的预检照
 #   photo_usage='监装' 时 photo_kind='scene'，细分见 supervision_tag
 
+# 编号 0201–0205 只决定**枚举顺序**（下拉按此序），UI 文案不带编号。
 PHOTO_KINDS = {
-    'packing_list': '0204 清单（白色纸质货品清单）',
-    'label': '0201 产品·有编码（标识卡/手写编码）',
-    'product': '0202 产品·无编码（产品本体特写）',
-    'packaging': '0203 包装（被包装覆盖或多款混放）',
+    'label': '产品·有编码（标识卡/手写编码）',
+    'product': '产品·无编码（产品本体特写）',
+    'packaging': '包装（被包装覆盖或多款混放）',
+    'packing_list': '清单（白色纸质货品清单）',
     'scene': '场景（监装照/车辆/集装箱，由 supervision_tag 细分）',
-    'unknown': '0205 其他预检照片',
+    'unknown': '其他预检照片',
 }
 
 # 哪些分类值得跑 OCR（有码可能性高）。
@@ -120,16 +121,18 @@ PHOTO_USAGES = {
 #   0101 空柜（柜内侧壁）/ 0102 柜侧（柜外两侧）/ 0103 封条（铅封及装门照）
 #   0104 锁门（关门上锁）/ 0105 卡车头·车牌号 / 0106 装柜过程（柜内有货）
 #   0107 其他监装照片
+# ⚠️ 编号只用于**排序**（下拉/树按此顺序枚举），UI 文案不带编号（2026-10-17
+#   老板原话：「前端页面显示不需要展示编号，编号只是为了显示顺序的」）。
 # 🔴 value 只做展示文案；键（empty_container 等）是存储与报告口径，永不改 ——
 #   改键等于全量数据迁移，报告区块④⑦查询跟着炸。
 SUPERVISION_TAGS = {
-    'empty_container': '0101 空柜（柜内侧壁）',
-    'container_side': '0102 柜侧（柜体外部两侧）',
-    'container_seal': '0103 封条（铅封及装在柜门上）',
-    'container_lock': '0104 锁门（柜门关闭上锁）',
-    'truck_head': '0105 卡车头/车牌号',
-    'loading_process': '0106 装柜过程（柜内装载货物）',
-    'other': '0107 其他监装照片',
+    'empty_container': '空柜（柜内侧壁）',
+    'container_side': '柜侧（柜体外部两侧）',
+    'container_seal': '封条（铅封及装在柜门上）',
+    'container_lock': '锁门（柜门关闭上锁）',
+    'truck_head': '卡车头/车牌号',
+    'loading_process': '装柜过程（柜内装载货物）',
+    'other': '其他监装照片',
 }
 
 # 报告区块④的 4 个柜况槽位（顺序即报告里的呈现顺序）

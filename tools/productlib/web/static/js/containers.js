@@ -8,12 +8,12 @@ import { $, $$, api, post, esc, toast, emptyHtml, go, onTab, onEscape, fmtTaken,
 import { openModal } from './modal.js';
 
 const UNC = '_UNCATEGORIZED';
-/* 编号 = 老板分类表监装段（2026-10-17）；括号内英文 = 报告区块④对应版位 */
+/* 键序 = 老板分类表编号序（0101–0104）；文案不带编号，括号内英文 = 报告区块④对应版位 */
 const COND_LABELS = {
-  empty_container: '0101 空柜（Empty container）',
-  container_side: '0102 柜侧（Container No.）',
-  container_seal: '0103 封条（Seal No.）',
-  container_lock: '0104 锁门（Locked door）',
+  empty_container: '空柜（Empty container）',
+  container_side: '柜侧（Container No.）',
+  container_seal: '封条（Seal No.）',
+  container_lock: '锁门（Locked door）',
 };
 
 /* ── 柜下拉：导入表单 / 清单导入 / 报告页共用一份列表 ──

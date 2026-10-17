@@ -18,12 +18,9 @@
 import { $, $$, api, esc, KIND_LABELS } from './core.js';
 
 /** 用途的展示名（与 fUsage 下拉一致：空值算「未分类」）。
- *  编号 = 老板分类表（2026-10-17）：01 监装 / 02 预检 / 03 其他。 */
+ *  编号（01/02/03）只决定节点顺序，文案不带编号（2026-10-17 老板原话）。 */
 function usageLabel(u){
   if(!u || u === '_unset') return '未分类';
-  if(u === '监装') return '01 监装';
-  if(u === '预检') return '02 预检';
-  if(u === '其他') return '03 其他';
   return u;
 }
 function kindLabel(k){
@@ -71,9 +68,14 @@ export async function loadPhotoTree(o){
     return;
   }
   const val = o.value;
+  // 用途段：固定编号序（01 监装 → 02 预检 → 03 其他 → 未分类收尾）——
+  //   编号（老板分类表）只用来定顺序，不上文案。三档的计数排序没收益。
+  const USAGE_ORDER = ['监装', '预检', '其他', '_unset'];
+  const usageRank = v => { const i = USAGE_ORDER.indexOf(v); return i < 0 ? 99 : i; };
   const usageItems = Object.entries(d.usage || {})
     .map(([v, n])=>({v: v, label: usageLabel(v), n: n}))
-    .sort((a, b)=>b.n - a.n || a.label.localeCompare(b.label, 'zh'));
+    .sort((a, b)=>usageRank(a.v) - usageRank(b.v) || b.n - a.n);
+  // 分类段：项多，保持计数优先（快速看出哪类多），同数按中文序
   const kindItems = Object.entries(d.kind || {})
     .map(([v, n])=>({v: v, label: kindLabel(v), n: n}))
     .sort((a, b)=>b.n - a.n || a.label.localeCompare(b.label, 'zh'));
