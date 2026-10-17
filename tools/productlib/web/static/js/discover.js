@@ -15,8 +15,11 @@ async function loadDiscover(){
     setRevCount('#rtDc', d.items.length);
     $('#dcBar').style.display = d.items.length? 'flex':'none';
     $('#dcSelCnt').textContent = '共 '+d.items.length+' 个候选';
-    $('#dcHint').textContent = d.ignored
-      ? ('已忽略 ' + d.ignored + ' 个候选编码（忽略后不再出现）') : '';
+    // 2026-10-17 老板规则：库外编码不进本柜报告、后续柜导入清单时自动回捞
+    // （relink_due_to_checklist）—— 把这件事在页面上说清，让用户放心先跳过。
+    $('#dcHint').textContent = '这些编码不在已导入清单中，不会进本柜报告 —— '
+      + '本柜优先处理「待确认关联」；对应清单在后续柜导入时会自动关联这些照片，不急。'
+      + (d.ignored ? ('已忽略 ' + d.ignored + ' 个候选编码（忽略后不再出现）') : '');
     $('#dcEmpty').style.display = d.items.length? 'none':'block';
     $('#dcList').innerHTML = d.items.map(p=>{
       const both = p.sources.includes('vision') && p.sources.includes('ocr');
