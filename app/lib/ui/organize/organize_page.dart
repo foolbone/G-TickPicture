@@ -343,7 +343,7 @@ class _OrganizePageState extends ConsumerState<OrganizePage> {
   /// 那条同样分流；这里是"往项目里加照片"的通用入口。
   Future<void> _openCamera() async {
     final projectId = widget.projectId;
-    final (outcome, shotIds) = await openSystemCameraDirect(
+    final (outcome, shotIds, shotCount) = await openSystemCameraDirect(
       ref: ref,
       projectId: projectId,
     );
@@ -354,7 +354,7 @@ class _OrganizePageState extends ConsumerState<OrganizePage> {
         '${AppRoutes.project}/$projectId/${AppRoutes.capture}',
       );
     } else if (outcome != SystemShotOutcome.cancelled && mounted) {
-      _showShotOutcome(outcome, count: shotIds.length);
+      _showShotOutcome(outcome, count: shotIds.length, shotCount: shotCount);
     }
     if (!mounted) return;
     // 拍完回来：照片入库时分好组，流推送本身会更新；这里再 invalidate
@@ -367,8 +367,19 @@ class _OrganizePageState extends ConsumerState<OrganizePage> {
   /// 系统直拍的结局提示（照片页无 HUD，用 SnackBar；cancelled 静默不提示
   /// —— 用户反悔不是错误）。文案说清"拍了没有、没拍上怎么办"。
   /// v0.24.2 连拍会话：一次能收多张，count > 1 时文案带张数。
-  void _showShotOutcome(SystemShotOutcome outcome, {int count = 0}) {
+  /// v0.24.5：[shotCount] 是原生媒体库拿到的张数；它大于实际入库张数
+  /// 说明有照片留在系统相册里没进 App，必须明说并指下一步（现场等于
+  /// 白拍，用户不知道就等于没拍）。
+  void _showShotOutcome(
+    SystemShotOutcome outcome, {
+    int count = 0,
+    int shotCount = 0,
+  }) {
+    final partial = shotCount > count;
     final msg = switch (outcome) {
+      SystemShotOutcome.shot when partial =>
+        '相机 ${shotCount > 0 ? shotCount : count} 张 · 只存下 $count 张'
+            ' · 缺的可在照片库用「从相册导入」补收',
       SystemShotOutcome.shot =>
         count > 1 ? '已收下 $count 张照片' : '已拍照入库',
       SystemShotOutcome.noImage =>
@@ -379,9 +390,9 @@ class _OrganizePageState extends ConsumerState<OrganizePage> {
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(
         content: Text(msg),
-        duration: outcome == SystemShotOutcome.shot
+        duration: outcome == SystemShotOutcome.shot && !partial
             ? const Duration(milliseconds: 900)
-            : const Duration(seconds: 4),
+            : const Duration(seconds: 5),
       ),
     );
   }
@@ -452,7 +463,7 @@ class _OrganizePageState extends ConsumerState<OrganizePage> {
     // 内置相机模式照旧走全屏采集页带回整批。
     final messenger = ScaffoldMessenger.of(context);
     List<String>? shots;
-    final (outcome, shotIds) = await openSystemCameraDirect(
+    final (outcome, shotIds, nativeCount) = await openSystemCameraDirect(
       ref: ref,
       projectId: projectId,
     );
@@ -464,7 +475,7 @@ class _OrganizePageState extends ConsumerState<OrganizePage> {
       );
     } else {
       if (outcome != SystemShotOutcome.cancelled && mounted) {
-        _showShotOutcome(outcome, count: shotIds.length);
+        _showShotOutcome(outcome, count: shotIds.length, shotCount: nativeCount);
       }
       if (outcome == SystemShotOutcome.shot) shots = shotIds;
     }

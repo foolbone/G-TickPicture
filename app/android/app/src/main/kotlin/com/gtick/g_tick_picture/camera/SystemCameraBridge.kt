@@ -5,6 +5,7 @@ import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.net.Uri
 import android.provider.MediaStore
+import android.util.Log
 import androidx.core.content.FileProvider
 import io.flutter.plugin.common.MethodChannel
 import java.io.File
@@ -176,31 +177,80 @@ class SystemCameraBridge(private val activity: Activity) {
     }
 
     /**
-     * 查基线之后新入媒体库的图片，**带索引延迟重试**（v0.24.4）。
+     * 收会话期间新入媒体库的图片 —— **等「收不动了」再交卷**（v0.24.5）。
      *
-     * 为什么不能查一次就定生死：相机 App（尤其自家 ROM 相机）拍完照到
-     * MediaStore 可查之间有索引延迟，用户按返回的瞬间查会查到 0 张 ——
-     * 真机反馈「组内补拍没成功，但系统相册里有」就是这么漏的。
+     * v0.24.4 的判据错在哪：只在「首查为空」时重试，一查到非空就交卷。
+     * 相机 App 是**逐张**往 MediaStore 索引的 —— 用户按返回的瞬间往往
+     * 只索引了最先那一张，后两张还在路上。「非空」不等于「收齐」，
+     * 症状就是真机 10-17 复测的「拍 3 张只存 1 张」「补拍 3 张只挂 2 张」
+     * （两次少的张数不同，恰好等于首查索引到的张数）。
      *
-     * 策略：首查立即执行；为空则按 [RETRY_DELAYS_MS] 递增睡一会再查
-     * （500 → 1000 → 2000ms，共 4 次查询、最长等约 3.5s）。一旦查到
-     * 立刻返回（不白等）；真的没拍的用户，代价就是返回后多等这几秒。
+     * 现在的判据：
+     *  · **首查为空** → 短确认窗口 [EMPTY_POLL_MS]（共约 0.9s）：区分
+     *    「用户真没拍」与「索引还没来」。用尽仍空 = 真没拍。
+     *  · **首查非空** → 收集窗口 [COLLECT_POLL_MS]（共约 3.5s）：每轮
+     *    查询都是**全量** `_id > 基线`，所以只取最后一次结果即可（不累加，
+     *    累加会重复计数）。窗口结束取当时最新的那份。
+     *  · **提前收工**（优化）：最新一张的拍摄时刻距今已 ≥ [SETTLED_AGE_MS]
+     *    且连续 [STABLE_ROUNDS] 轮数量没增长 —— 说明这批照片都是老早
+     *    拍的、索引早该齐了，不必空等满窗口。
+     *
+     * 代价与取舍：按返回后最多多等约 3.5 秒（采集页 HUD 上明写「正在收
+     * 照片…」，等待是可见的）。宁可多等几秒，也不能让照片留在相册而 App
+     * 里没有 —— 后者在现场等于「白拍」，是这个坑第一版没想清楚的。
      *
      * 线程约定：**只允许在后台线程调用**（内部 sleep；UI 线程调用会 ANR）。
      */
-    private fun queryNewImagesWithRetry(baselineId: Long): List<Map<String, Any?>> {
+    private fun collectNewImages(baselineId: Long): List<Map<String, Any?>> {
         var shots = queryImagesAfter(baselineId)
-        for (delayMs in RETRY_DELAYS_MS) {
-            if (shots.isNotEmpty()) break
-            try {
-                Thread.sleep(delayMs)
-            } catch (e: InterruptedException) {
-                // 进程正在被回收 —— 把手头已查到的交出去，别硬撑
-                break
+        if (shots.isEmpty()) {
+            for (delayMs in EMPTY_POLL_MS) {
+                if (!sleepOrGiveUp(delayMs)) return shots
+                val now = queryImagesAfter(baselineId)
+                if (now.isNotEmpty()) {
+                    shots = now
+                    break
+                }
             }
-            shots = queryImagesAfter(baselineId)
+            Log.i(TAG, "session collect: nothing new after short window")
+            return shots
         }
+        var stable = 0
+        var waited = 0L
+        for (delayMs in COLLECT_POLL_MS) {
+            if (!sleepOrGiveUp(delayMs)) break
+            waited += delayMs
+            val now = queryImagesAfter(baselineId)
+            if (now.size > shots.size) {
+                Log.i(TAG, "session collect: ${shots.size} -> ${now.size} @ ${waited}ms")
+                stable = 0
+            } else {
+                stable++
+            }
+            shots = now // 全量查询，取最新的那份
+            val age = newestShotAgeMs(shots)
+            if (stable >= STABLE_ROUNDS && age != null && age >= SETTLED_AGE_MS) {
+                Log.i(TAG, "session collect settled: ${shots.size} shots @ ${waited}ms")
+                return shots
+            }
+        }
+        Log.i(TAG, "session collect done: ${shots.size} shots after ${waited}ms")
         return shots
+    }
+
+    /** 睡一觉再查；进程在被回收（Interrupted）时返回 false 让调用方立刻收工。 */
+    private fun sleepOrGiveUp(delayMs: Long): Boolean = try {
+        Thread.sleep(delayMs)
+        true
+    } catch (e: InterruptedException) {
+        false
+    }
+
+    /** 已收到的图里最新一张的拍摄时刻距今多少毫秒；无 DATE_TAKEN 返回 null。 */
+    private fun newestShotAgeMs(shots: List<Map<String, Any?>>): Long? {
+        val newest = shots.mapNotNull { it["dateTakenMs"] as? Long }.maxOrNull()
+            ?: return null
+        return System.currentTimeMillis() - newest
     }
 
     /**
@@ -237,16 +287,16 @@ class SystemCameraBridge(private val activity: Activity) {
             pendingResult = null
             val baseline = pendingBaseline
             pendingBaseline = -1L
-            // ⚠️ 媒体库索引延迟（2026-10-15 v0.24.4 真机反馈：组内补拍
-            // 「没补充成功」但系统相册里明明有）：相机 App 拍完照到
-            // MediaStore 可查之间有索引延迟（自家 ROM 几百毫秒，个别更久）。
-            // 同步查一次就定生死会查到 0 张 → Dart 侧按「一张没拍」
-            // 静默收场 → 照片漏在 App 外。改**后台线程**轮询重试
-            // （UI 线程 sleep 会 ANR），查完回 UI 线程再完成 Result。
-            // 重试后仍为空 = 用户真的一张没拍就返回了 —— 空列表交回，
+            // ⚠️ 媒体库是**逐张**索引的（2026-10-15 v0.24.4 出局、v0.24.5
+            // 重写）：用户按返回的瞬间，MediaStore 里往往只有最先那一张，
+            // 其余还在索引路上。查一次就交卷 → 「拍 3 张只存 1 张」。
+            // 现在后台线程**轮询到「收不动了」为止**（见
+            // [collectNewImages]：空→短窗口、非空→收集窗口 + 提前收工），
+            // 查完回 UI 线程完成 Result（UI 线程 sleep 会 ANR）。
+            // 收完仍为空 = 用户真的一张没拍就返回了 —— 空列表交回，
             // Dart 侧 cancelled 静默收场（反悔不是错误，不报错）。
             Thread {
-                val shots = queryNewImagesWithRetry(baseline)
+                val shots = collectNewImages(baseline)
                 activity.runOnUiThread { result.success(mapOf("shots" to shots)) }
             }.start()
         }
@@ -259,8 +309,21 @@ class SystemCameraBridge(private val activity: Activity) {
         /// 连拍会话（v0.24.2）。
         const val REQUEST_SESSION_CODE = 0x5C02
 
-        /// 会话收图的索引延迟重试间隔（ms，v0.24.4）：首查空后
-        /// 500 → 1000 → 2000 再查，共 4 次查询、最长等约 3.5s。
-        private val RETRY_DELAYS_MS = longArrayOf(500L, 1000L, 2000L)
+        /// adb logcat 过滤标签（`adb logcat -s SystemCamera` 看收图过程）。
+        private const val TAG = "SystemCamera"
+
+        /// 首查为空时的短确认窗口（ms）：区分「真没拍」与「索引还没来」。
+        private val EMPTY_POLL_MS = longArrayOf(400L, 500L)
+
+        /// 首查非空时的收集窗口（ms，**每轮间隔**）：7 轮共约 3.5s。
+        private val COLLECT_POLL_MS =
+            longArrayOf(500L, 500L, 500L, 500L, 500L, 500L, 500L)
+
+        /// 连续多少轮数量没增长，才认作「索引不再来了」。
+        private const val STABLE_ROUNDS = 3
+
+        /// 提前收工门槛：最新一张拍摄于这么久之前（ms）。见
+        /// [collectNewImages] 的「提前收工」段。
+        private const val SETTLED_AGE_MS = 3500L
     }
 }

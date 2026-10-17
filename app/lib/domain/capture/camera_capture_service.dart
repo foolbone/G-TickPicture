@@ -1412,6 +1412,13 @@ class CameraCaptureService implements CaptureService {
     // getExternalFilesDir 下），rename 是同一卷原子移动，零字节拷贝；
     // 跨卷等异常回退 copy（与 importFromGallery 同款，含文件大小校验）。
     // move=false（连拍会话）：直接 copy —— 原图在 DCIM 归相册管，不能动。
+    //
+    // ⚠️ v0.24.5：会话分支的 copy 原来**没有 try** —— DCIM 偶发读失败
+    // （MediaStore 索引刚就绪、文件句柄未释放等）时异常一路冒到调用方，
+    // 只被编排层的 catch 记一条日志就吞掉，用户既看不到提示、
+    // errorStream 也没上报，那张就凭空少了（真机复测「拍 3 张只存 1
+    // 张」的第二种可能）。现在失败一律走 write 错误上报 + 返回空，
+    // UI 会看到「收到 N 张、只存下 M 张」并指引去相册补收。
     var bytes = 0;
     if (move) {
       try {
@@ -1422,8 +1429,14 @@ class CameraCaptureService implements CaptureService {
         bytes = await File(dst).length();
       }
     } else {
-      await File(filePath).copy(dst);
-      bytes = await File(dst).length();
+      try {
+        await File(filePath).copy(dst);
+        bytes = await File(dst).length();
+      } catch (e) {
+        Log.e('Capture', 'session shot copy failed: $filePath', e);
+        _reportError(CaptureErrorKind.write, '会话照片复制失败：$filePath');
+        return '';
+      }
     }
     if (bytes <= 0) {
       _reportError(CaptureErrorKind.write, 'system shot not landed: $filePath');

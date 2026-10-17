@@ -130,10 +130,11 @@ Future<String> recoverPendingSystemShot({
 /// 相机以普通模式拉起，想拍多少拍多少，按返回一次性收图；
 /// 会话不可用（无相册读权限 / 原生不支持）时自动退回单张往返。
 ///
-/// 返回 `(null, [])` = 内置相机模式，调用方 push 全屏采集页；
+/// 返回 `(null, [], 0)` = 内置相机模式，调用方 push 全屏采集页；
 /// 否则返回系统直拍的完整结局（含 cancelled / noImage / failed，
-/// 由调用方决定提示口径），`ids` 仅 shot 时非空。
-Future<(SystemShotOutcome?, List<String>)> openSystemCameraDirect({
+/// 由调用方决定提示口径），`ids` 仅 shot 时非空，第三项是原生收图张数
+/// （见 [runSystemCameraSession] 的 shotCount 说明）。
+Future<(SystemShotOutcome?, List<String>, int)> openSystemCameraDirect({
   required WidgetRef ref,
   required String projectId,
 }) async {
@@ -143,7 +144,7 @@ Future<(SystemShotOutcome?, List<String>)> openSystemCameraDirect({
     mode = await ref.read(cameraPreferencesProvider).captureMode();
   } catch (_) {}
   if (mode == CameraCaptureMode.builtin) {
-    return (null, const <String>[]);
+    return (null, const <String>[], 0);
   }
 
   // 进程被杀的待收照片：先收（一次性服务），再开新的快门。
@@ -189,7 +190,13 @@ Future<(SystemShotOutcome?, List<String>)> openSystemCameraDirect({
 ///
 /// 返回 `(结局, 入库照片 id 列表)`：shot 时 ids 非空（≥1，含降级单张）；
 /// cancelled = 一张都没拍就返回了（静默收场）；failed = 两条路都没走通。
-Future<(SystemShotOutcome, List<String>)> runSystemCameraSession({
+///
+/// v0.24.5 追加第三项 `shotCount` = 原生媒体库增量拿到的张数。用途：
+/// 真机复测「拍 3 张只存 1 张」时，光看 ids 无法判断丢的是「原生没收
+/// 到」还是「收图入库失败」。两者不等时 UI 必须**明说**「相机 N 张、
+/// 只存下 M 张，缺的可在相册补收」—— 照片躺在系统相册而 App 里没有，
+/// 现场等于白拍，用户不知道就等于没拍。
+Future<(SystemShotOutcome, List<String>, int)> runSystemCameraSession({
   required WidgetRef ref,
   required String projectId,
   CaptureService? svc,
@@ -219,9 +226,9 @@ Future<(SystemShotOutcome, List<String>)> runSystemCameraSession({
       final shots =
           await ref.read(systemCameraServiceProvider).launchSession();
       if (shots.isEmpty) {
-        // 原生带索引重试后仍为空 = 用户真的一张没拍就返回了 ——
+        // 原生带收集窗口后仍为空 = 用户真的一张没拍就返回了 ——
         // 静默收场，不建批次（空批次会在 5 分钟窗里被续上，添乱）。
-        return (SystemShotOutcome.cancelled, const <String>[]);
+        return (SystemShotOutcome.cancelled, const <String>[], 0);
       }
       // 会话 ingest 前置开批次（v0.24.4）：并发 ingest 时，多张可能
       // 同时看到 _sessionId 为空、都去 startSession —— 两个
@@ -260,9 +267,14 @@ Future<(SystemShotOutcome, List<String>)> runSystemCameraSession({
           }),
       ]);
       final out = ids.whereType<String>().toList();
+      if (out.length != shots.length) {
+        Log.w('Capture', 'session ingest incomplete: '
+            'native=${shots.length} stored=${out.length}');
+      }
       return (
         out.isEmpty ? SystemShotOutcome.cancelled : SystemShotOutcome.shot,
         out,
+        shots.length,
       );
     } on PlatformException catch (e) {
       // 会话拉不起来（NO_CAMERA_APP / MEDIA_QUERY_FAILED / 双启）——
@@ -273,7 +285,7 @@ Future<(SystemShotOutcome, List<String>)> runSystemCameraSession({
     }
   } catch (e) {
     Log.e('Capture', 'system camera session failed', e);
-    return (SystemShotOutcome.failed, const <String>[]);
+    return (SystemShotOutcome.failed, const <String>[], 0);
   } finally {
     if (owned != null) {
       try {
@@ -289,11 +301,15 @@ Future<(SystemShotOutcome, List<String>)> runSystemCameraSession({
 }
 
 /// 单张往返包一层列表返回（降级路径共用）。
-Future<(SystemShotOutcome, List<String>)> _singleShotAsList(
+///
+/// v0.24.5：单张路径不存在「收到多张」的概念，shotCount 直接等于
+/// 入库张数（UI 的「收到 N 张 = 只存下 M 张」提示对它天然不触发）。
+Future<(SystemShotOutcome, List<String>, int)> _singleShotAsList(
   WidgetRef ref,
   String projectId,
   CaptureService svc,
 ) async {
   final (outcome, id) = await _launchAndIngest(ref, projectId, svc);
-  return (outcome, id.isEmpty ? const <String>[] : <String>[id]);
+  final ids = id.isEmpty ? const <String>[] : <String>[id];
+  return (outcome, ids, ids.length);
 }

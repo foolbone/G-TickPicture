@@ -529,7 +529,7 @@ class _CapturePageState extends ConsumerState<CapturePage>
       if (mounted) _showHud('正在收图… 已 $ingested 张');
     });
     try {
-      final (outcome, ids) = await runSystemCameraSession(
+      final (outcome, ids, shotCount) = await runSystemCameraSession(
         ref: ref,
         projectId: widget.projectId,
         svc: svc,
@@ -542,7 +542,15 @@ class _CapturePageState extends ConsumerState<CapturePage>
           // 拍糊了重拍一张就行 —— 删图入口在整理页，采集期不拦截。
           // 回看仍是内置路径的开关（那里取景与成片可能不一致，值得看）。
           if (widget.intoGroupId != null) _groupShots.addAll(ids);
-          if (ids.length > 1) {
+          if (shotCount > ids.length) {
+            // ⚠️ v0.24.5：相机里有 N 张、App 里只有 M 张 —— 照片躺在系统
+            // 相册而 App 里没有，现场等于白拍。必须明说 + 指下一步。
+            _showHudFor(
+              '相机 ${shotCount > 0 ? shotCount : ids.length} 张 · '
+              '只存下 ${ids.length} 张 · 缺的可在相册里补收',
+              const Duration(seconds: 6),
+            );
+          } else if (ids.length > 1) {
             _showHudFor('已收下 ${ids.length} 张', const Duration(seconds: 2));
           } else {
             // 单张：ingest 已完成，清掉常驻 HUD（胶片条自己会刷新）

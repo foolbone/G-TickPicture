@@ -192,7 +192,7 @@ void main() {
             path: c.path, takenAt: DateTime(2026, 10, 15, 10, 0, 3)),
       ];
 
-      final (outcome, ids) = await runSystemCameraSession(
+      final (outcome, ids, shotCount) = await runSystemCameraSession(
         ref: ref,
         projectId: projectId,
         svc: svc,
@@ -200,6 +200,7 @@ void main() {
 
       expect(outcome, SystemShotOutcome.shot);
       expect(ids, hasLength(3));
+      expect(shotCount, 3, reason: '原生收图张数要如实报出（v0.24.5）');
       // move:false —— DCIM 归相册管，「原始文件永不改名」的边界在项目外
       expect(await a.exists(), isTrue);
       expect(await b.exists(), isTrue);
@@ -238,7 +239,7 @@ void main() {
             path: b.path, takenAt: DateTime(2026, 10, 15, 10, 5, 2)),
       ];
 
-      final (outcome, ids) = await runSystemCameraSession(
+      final (outcome, ids, shotCount) = await runSystemCameraSession(
         ref: ref,
         projectId: projectId,
         svc: svc,
@@ -264,7 +265,7 @@ void main() {
   testWidgets('一张没拍就返回：cancelled 静默，且不建空批次', (tester) async {
     final ref = await warmRef(tester);
     await tester.runAsync(() async {
-      final (outcome, ids) = await runSystemCameraSession(
+      final (outcome, ids, shotCount) = await runSystemCameraSession(
         ref: ref,
         projectId: projectId,
         svc: svc,
@@ -272,6 +273,7 @@ void main() {
 
       expect(outcome, SystemShotOutcome.cancelled);
       expect(ids, isEmpty);
+      expect(shotCount, 0);
       // 空批次会被 5 分钟窗续上添乱 —— cancelled 不许建批
       final sessions = await db.select(db.captureSessions).get();
       expect(sessions, isEmpty);
@@ -292,7 +294,7 @@ void main() {
             path: b.path, takenAt: DateTime(2026, 10, 15, 10, 9, 3)),
       ];
 
-      final (outcome, ids) = await runSystemCameraSession(
+      final (outcome, ids, shotCount) = await runSystemCameraSession(
         ref: ref,
         projectId: projectId,
         svc: svc,
@@ -300,6 +302,12 @@ void main() {
 
       expect(outcome, SystemShotOutcome.shot);
       expect(ids, hasLength(2));
+      // ⚠️ v0.24.5 钉子：原生收到 3 张、只存下 2 张时，shotCount 必须
+      // 如实报 3 —— UI 据此显示「相机 3 张 · 只存下 2 张 · 缺的可在
+      // 相册里补收」。真机 10-17 反馈「拍 3 张只存 1 张」时，就是因为
+      // 这个差额对用户不可见，照片留在相册里而 App 里没有。
+      expect(shotCount, 3);
+      expect(shotCount, greaterThan(ids.length));
       final rows = await db.select(db.photos).get();
       expect(rows, hasLength(2));
       // 顺序回填：两张有效图按 shots 原顺序（takenAt 10:09:01 / 10:09:03）
@@ -342,12 +350,13 @@ void main() {
       ];
 
       final sw = Stopwatch()..start();
-      final (outcome, ids) = await runSystemCameraSession(
+      final (outcome, ids, shotCount) = await runSystemCameraSession(
         ref: got,
         projectId: projectId,
       );
       sw.stop();
       expect(outcome, SystemShotOutcome.shot);
+      expect(shotCount, 1, reason: '单张会话：原生 1 张 = 入库 1 张，差额不触发提示');
       expect(sw.elapsedMilliseconds, lessThan(2000),
           reason: 'owned 一次性服务不许等派生（拍完很久才进 App）');
 
