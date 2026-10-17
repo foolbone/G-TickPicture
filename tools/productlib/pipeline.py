@@ -213,6 +213,116 @@ def classify(con, photo, use_vision=True):
     return 'unknown', 0.0, 'no-vision', None, usage_fb, None, 0.0, ''
 
 
+# ═══════════════════════════════════════════════════════════════════
+# 标签区域裁剪（2026-10-17）：PaddleOCR det 框 → 聚出标签区 → 裁剪放大
+# ═══════════════════════════════════════════════════════════════════
+#
+# 动机（老板需求）：标签在整张照片里往往只占一小块，整图缩到 1024 发给
+# 视觉模型，标签上的小字（编码/品名/规格）容易漏读。det 框聚出文字密集
+# 的区域，裁出来放大后再给视觉模型 / 二次 OCR —— 小字变清晰。
+#
+# 口径（克制，宁缺勿滥）：
+#   · 只对 label / unknown 两类做（最依赖读码的两类；product/packaging
+#     的主体是产品本体，裁剪反而可能把产品裁掉）
+#   · 全部文本框的并集外接矩形 + 12% 边距；面积占原图 ≤45% 才算「明确
+#     标签区」—— 文字满图（清单照）不裁，整图就是文档
+#   · 区域太小（宽或高 <160px）不值得发，跳过
+#   · 聚不出来就不裁，一切按原整图路径走（可回退，零风险）
+
+LABEL_REGION_MAX_AREA = 0.45
+LABEL_REGION_PAD = 0.12
+LABEL_REGION_MIN_PX = 160
+
+
+def label_region(boxes, img_w, img_h):
+    """从 det 框聚出标签区域。boxes=[[x0,y0,x1,y1],...]（原图坐标）。
+
+    返回 (rx0, ry0, rx1, ry1) 或 None（聚不出有效区域）。
+    纯函数 —— 便于单测，不碰图像。
+    """
+    pts = [b for b in (boxes or []) if len(b) == 4]
+    if not pts:
+        return None
+    x0 = max(0, min(int(b[0]) for b in pts))
+    y0 = max(0, min(int(b[1]) for b in pts))
+    x1 = min(img_w, max(int(b[2]) for b in pts))
+    y1 = min(img_h, max(int(b[3]) for b in pts))
+    if x1 <= x0 or y1 <= y0:
+        return None
+    pw = int((x1 - x0) * LABEL_REGION_PAD)
+    ph = int((y1 - y0) * LABEL_REGION_PAD)
+    rx0, ry0 = max(0, x0 - pw), max(0, y0 - ph)
+    rx1, ry1 = min(img_w, x1 + pw), min(img_h, y1 + ph)
+    area = (rx1 - rx0) * (ry1 - ry0)
+    if area > img_w * img_h * LABEL_REGION_MAX_AREA:
+        return None
+    if (rx1 - rx0) < LABEL_REGION_MIN_PX or (ry1 - ry0) < LABEL_REGION_MIN_PX:
+        return None
+    return (rx0, ry0, rx1, ry1)
+
+
+def _label_crop_ocr(con, photo, texts, kind):
+    """标签区域二次 OCR（本地，零 API 成本）。
+
+    texts 带框坐标（run_photo 新格式）→ 聚区域 → 裁剪落临时 jpg →
+    再跑一遍 PaddleOCR（放大图上小字更清晰）→ 新文本并入返回。
+    只对 label/unknown 调用；任何异常静默降级返回原 texts ——
+    裁剪增强是锦上添花，绝不能让它把治理搞挂。
+    """
+    boxes = [t.get('box') for t in texts if t.get('box')]
+    if not boxes:
+        return texts, None
+    try:
+        from PIL import Image
+        Image.MAX_IMAGE_PIXELS = None
+        with Image.open(photo['path']) as im:
+            W, H = im.size
+            reg = label_region(boxes, W, H)
+            if reg is None:
+                return texts, None
+            crop = im.convert('RGB').crop(reg)
+            # 放大到短边 ~1280：det/rec 在大图上读小字更稳（原图区域可能只有几百 px）
+            w, h = crop.size
+            scale = max(1.0, 1280.0 / min(w, h))
+            if scale > 1.0:
+                crop = crop.resize((int(w * scale), int(h * scale)), Image.LANCZOS)
+    except Exception:
+        return texts, None
+    import tempfile
+    fd, crop_path = tempfile.mkstemp(prefix='pl_label_', suffix='.jpg')
+    os.close(fd)
+    try:
+        crop.save(crop_path, format='JPEG', quality=90)
+        sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+        import pc_ocr_probe as P
+        P.FOUR_DIR_CONF = BL.FOUR_DIR_CONF
+        r = P.run_photo(crop_path)
+        got = r.get('texts', [])
+        seen = {t.get('t', '') for t in texts}
+        merged = list(texts)
+        added = 0
+        for t in got:
+            s = t.get('t', '')
+            if s and s not in seen:          # 与整图 OCR 去重
+                merged.append({'t': s, 'c': t.get('c', 0.0)})
+                seen.add(s)
+                added += 1
+        if added:
+            con.execute('DELETE FROM ocr_tokens WHERE photo_id=?',
+                        (photo['id'],))
+            store.add_tokens(con, photo['id'],
+                             [{'t': t.get('t', ''), 'c': t.get('c', 0.0)}
+                              for t in merged])
+        return merged, crop
+    except Exception:
+        return texts, None
+    finally:
+        try:
+            os.remove(crop_path)
+        except OSError:
+            pass
+
+
 def _kind_from_ocr(hit_count, text_count, box_count):
     """用 OCR 结果反推分类（降级路径）。"""
     if hit_count > 0:
@@ -251,6 +361,7 @@ def govern_one(con, photo, index, use_vision=True, use_ocr=True):
     # 关联上不去」的根源之一：分类错一步，编码丢全程。
     # 高置信 scene 仍按 'skipped' 口径落库（统计口径不变），但 token 照存。
     ocr_texts = []
+    crop_im = None      # 标签区域裁剪图（OCR 检测聚出区域时才有；给视觉模型用）
     if use_ocr:
         cached = _OCR_CACHE.get(photo['file'])
         try:
@@ -269,6 +380,20 @@ def govern_one(con, photo, index, use_vision=True, use_ocr=True):
                 out['ocr_cached'] = False
             ocr_texts = [{'t': t.get('t', ''), 'c': t.get('c', 0.0)}
                          for t in texts]
+            # ── 标签区域二次 OCR（2026-10-17 老板需求）──
+            # det 框聚出标签区域 → 裁剪放大 → 再跑一遍本地 OCR：小字更清晰。
+            # 只对最依赖读码的 label/unknown 做；聚不出区域/旧缓存无框坐标
+            # 时原样返回，零风险。合并后的全文会重写 token（先删后加）。
+            # 裁出的区域图同时留给视觉模型（下文 describe 用区域图替代整图）。
+            crop_im = None
+            if kind in ('label', 'unknown') and texts:
+                try:
+                    merged, crop_im = _label_crop_ocr(con, photo, texts, kind)
+                    if merged != texts:
+                        ocr_texts = [{'t': t.get('t', ''), 'c': t.get('c', 0.0)}
+                                     for t in merged]
+                except Exception:
+                    crop_im = None  # 增强失败不挡治理
             # 缓存命中时不必每轮重写 token —— 已写过的跳过
             has = con.execute('SELECT 1 FROM ocr_tokens WHERE photo_id=? LIMIT 1',
                               (photo['id'],)).fetchone()
@@ -309,9 +434,16 @@ def govern_one(con, photo, index, use_vision=True, use_ocr=True):
     # scene 低置信时也会走到附近，但被下面的 kind 条件排除 —— 它没有「读码」语义。
     if use_vision and vision.enabled() and kind in ('label', 'unknown', 'product', 'packaging'):
         expect_codes = kind in ('label', 'unknown')
-        d = vision.describe(photo['path'], expect_codes=expect_codes)
+        # 🔴 标签区域图优先（2026-10-17 老板需求）：label/unknown 且 OCR 检测
+        # 聚出了标签区域时，把裁剪放大图发给视觉模型 —— 标签小字读得更准。
+        # 无区域时照旧发整图；product/packaging 的主体是产品本体，不裁。
+        _d_img = crop_im if (expect_codes and crop_im is not None) else None
+        d = vision.describe(photo['path'], expect_codes=expect_codes,
+                            image=_d_img)
         if d:
             codes, desc, has_product, vmeta = d
+            if _d_img is not None:
+                vmeta = dict(vmeta or {}, label_crop=1)   # 诊断：这次读的是裁剪区
             out['vision_codes'] = codes
             out['desc'] = desc
             out['vision_has_product'] = has_product

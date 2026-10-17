@@ -120,18 +120,29 @@ def _encode_image(path):
     """
     from PIL import Image
     with Image.open(path) as im:
-        im = im.convert('RGB')
-        w, h = im.size
-        if max(w, h) > VISION_LONG_EDGE:
-            r = VISION_LONG_EDGE / float(max(w, h))
-            im = im.resize((max(1, int(w * r)), max(1, int(h * r))), Image.LANCZOS)
-        import io
-        buf = io.BytesIO()
-        im.save(buf, format='JPEG', quality=82)
+        return _encode_pil(im)
+
+
+def _encode_pil(im):
+    """PIL 图 → 缩到长边 VISION_LONG_EDGE → JPEG base64。
+
+    2026-10-17 新增：支持直接传 PIL 图（OCR 检测裁出的标签区域），
+    不必落临时文件再读。
+    """
+    from PIL import Image
+    import io
+    im = im.convert('RGB')
+    w, h = im.size
+    if max(w, h) > VISION_LONG_EDGE:
+        r = VISION_LONG_EDGE / float(max(w, h))
+        im = im.resize((max(1, int(w * r)), max(1, int(h * r))), Image.LANCZOS)
+    buf = io.BytesIO()
+    im.save(buf, format='JPEG', quality=82)
     return base64.b64encode(buf.getvalue()).decode('ascii')
 
 
-def _call(prompt, image_path, max_tokens=400, timeout=60):
+def _call(prompt, image_path=None, max_tokens=400, timeout=60, image=None):
+    """[image] 传 PIL 图时优先生用它（标签区域裁剪图），否则读 image_path。"""
     cfg = load_config()
     if not cfg.get('api_key') or not cfg.get('model'):
         raise VisionUnavailable('未配置多模态模型')
@@ -140,6 +151,10 @@ def _call(prompt, image_path, max_tokens=400, timeout=60):
     except ImportError:
         raise VisionUnavailable('缺少 httpx')
 
+    if image is not None:
+        b64 = _encode_pil(image)
+    else:
+        b64 = _encode_image(image_path)
     base = (cfg.get('api_base') or 'https://api.openai.com/v1').rstrip('/')
     url = base + '/chat/completions'
     payload = {
@@ -148,7 +163,7 @@ def _call(prompt, image_path, max_tokens=400, timeout=60):
             'role': 'user',
             'content': [
                 {'type': 'image_url',
-                 'image_url': {'url': 'data:image/jpeg;base64,' + _encode_image(image_path)}},
+                 'image_url': {'url': 'data:image/jpeg;base64,' + b64}},
                 {'type': 'text', 'text': prompt},
             ],
         }],
@@ -366,7 +381,7 @@ def _clean_codes(raw_list):
     return [x for x in out if not (x in seen or seen.add(x))]
 
 
-def describe(image_path, expect_codes=True):
+def describe(image_path=None, expect_codes=True, image=None):
     """返回 (codes, desc, has_product, meta) 或 None。
 
     [expect_codes]=True：读码 + 描述 + 标签结构化提取（用于装箱单/标识卡/未知类）。
@@ -374,10 +389,15 @@ def describe(image_path, expect_codes=True):
         这类照上没有标签，模型会"脑补"编码，所以干脆不请求）。
     meta 是 dict，可能含 name/spec/brand/material/unit/category，只在
     expect_codes=True 且模型返回了 meta 时非空。
+    [image]：PIL 图（可选）—— 2026-10-17 起治理管道会把 PaddleOCR 检测出的
+        标签区域裁剪放大后传进来，替代整张缩略图：标签在整图里往往只占
+        一小块，模型看整图读小字容易漏；裁剪放大后读码/元信息提取更准。
+        无区域时照旧传整图路径。
     """
     prompt = DESCRIBE_PROMPT_CODES if expect_codes else DESCRIBE_PROMPT_DESC
     try:
-        raw = _call(prompt, image_path, max_tokens=400 if expect_codes else 200)
+        raw = _call(prompt, image_path, max_tokens=400 if expect_codes else 200,
+                    image=image)
     except VisionUnavailable:
         return None
     except Exception:

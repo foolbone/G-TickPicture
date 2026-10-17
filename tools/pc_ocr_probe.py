@@ -300,10 +300,12 @@ def run_photo(path, four_dir=False):
                 txt, cf = recognize(c)
                 if len(txt) * cf > len(best[0]) * best[1]:
                     best = (txt, cf)
-            texts.append({"t": best[0], "c": round(best[1], 3), "rot": "4dir"})
+            texts.append({"t": best[0], "c": round(best[1], 3), "rot": "4dir",
+                          "box": [ix0, iy0, ix1, iy1]})
         else:
             txt, cf = recognize(crop)
-            texts.append({"t": txt, "c": round(cf, 3)})
+            texts.append({"t": txt, "c": round(cf, 3),
+                          "box": [ix0, iy0, ix1, iy1]})
         t_rec += time.time() - t1
     return {"file": os.path.basename(path), "boxes": len(boxes),
             "det_s": round(t_det, 3), "rec_s": round(t_rec, 3), "texts": texts}
