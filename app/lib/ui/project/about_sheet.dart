@@ -30,6 +30,7 @@ class _AboutSheet extends ConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final version = ref.watch(appVersionProvider);
+    final sessionDiag = ref.watch(sessionDiagProvider).valueOrNull ?? '';
     final theme = Theme.of(context);
 
     return SafeArea(
@@ -89,6 +90,13 @@ class _AboutSheet extends ConsumerWidget {
             const _Row(label: '数据存放', value: '仅本机，不上传'),
             const SizedBox(height: 8),
             const _Row(label: '拍照方式', value: '系统相机（可在相机设置切换内置）'),
+            // ⚠️ 最近一次系统相机收图的诊断（v0.24.6）：「拍 3 张只存 1 张」
+            // 返工过两版，每次都在猜原因。把收图过程的关键数字显示出来，
+            // 现场复测后**截图这一行**即可定位，不必抓 logcat。
+            if (sessionDiag.isNotEmpty) ...[
+              const SizedBox(height: 8),
+              _Row(label: '收图诊断', value: sessionDiag),
+            ],
             const SizedBox(height: 16),
             Text(
               '升级方式：安装新版本覆盖安装即可，项目数据与照片都保留。',

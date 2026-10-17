@@ -168,6 +168,16 @@ final appVersionProvider = FutureProvider.autoDispose<String>(
   (ref) => AppInfo.version(),
 );
 
+/// 最近一次系统相机连拍会话的收图诊断（v0.24.6，「关于」面板展示）。
+///
+/// 「拍 3 张只存 1 张」返工过两版（0.24.4 判据错、0.24.5 猜窗口），
+/// 每次都缺「到底收了几张、每轮几张、等了多久」这些数字，只能靠现象
+/// 反推。原生侧现在把这些数字回传存进偏好，这里读出来给用户看 ——
+/// 现场复测后截图这一行就够定位。
+final sessionDiagProvider = FutureProvider.autoDispose<String>(
+  (ref) => ref.watch(cameraPreferencesProvider).sessionDiag(),
+);
+
 /// 相机采集服务。
 ///
 /// ⚠️ 用 `autoDispose` 是**刻意的**：离开采集页就必须释放相机，

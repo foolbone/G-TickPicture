@@ -223,8 +223,15 @@ Future<(SystemShotOutcome, List<String>, int)> runSystemCameraSession({
     }
 
     try {
-      final shots =
+      final (shots, diag) =
           await ref.read(systemCameraServiceProvider).launchSession();
+      // 诊断留存：现场再出现「少存」，用户截图「关于」面板即可定位，
+      // 不用抓 logcat（这是 v0.24.4/0.24.5 两次返工换来的）。
+      if (diag.isNotEmpty) {
+        try {
+          await ref.read(cameraPreferencesProvider).saveSessionDiag(diag);
+        } catch (_) {}
+      }
       if (shots.isEmpty) {
         // 原生带收集窗口后仍为空 = 用户真的一张没拍就返回了 ——
         // 静默收场，不建批次（空批次会在 5 分钟窗里被续上，添乱）。

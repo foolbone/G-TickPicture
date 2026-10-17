@@ -43,9 +43,9 @@ class _FakeSystemCamera extends SystemCameraService {
   int sessionCalls = 0;
 
   @override
-  Future<List<SystemSessionShot>> launchSession() async {
+  Future<(List<SystemSessionShot>, String)> launchSession() async {
     sessionCalls++;
-    return shots;
+    return (shots, '测试桩：媒体库 ${shots.length} 张');
   }
 }
 

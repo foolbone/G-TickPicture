@@ -78,6 +78,20 @@ class CameraPreferences {
   static const _kGrid = 'camera.grid_lines';
   static const _kReview = 'camera.review_after_shot';
   static const _kMode = 'camera.capture_mode';
+  static const _kSessionDiag = 'camera.session_diag';
+
+  /// 最近一次连拍会话收图的诊断摘要（v0.24.6）。
+  ///
+  /// 为什么存在：「拍 3 张只存 1 张」返工过两版，每次都要靠猜——
+  /// 这次把原生收图过程的「媒体库几张 / 每轮快照 / 等待多久 / 文件
+  /// 兜底补了几张」存下来，「关于」面板直接展示。现场截图即可定位，
+  /// 不用教用户抓 logcat。
+  Future<String> sessionDiag() async =>
+      (await _prefs).getString(_kSessionDiag) ?? '';
+
+  Future<void> saveSessionDiag(String value) async {
+    await (await _prefs).setString(_kSessionDiag, value);
+  }
 
   /// 拍照方式（v0.22.0）。**默认系统相机**。
   ///
