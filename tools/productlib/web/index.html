@@ -185,6 +185,7 @@
             <option value="">全部批次</option>
           </select>
           <button class="btn" id="gRun">开始治理</button>
+          <button class="btn danger" id="gStop" style="display:none" title="请求停止：当前这张跑完就收，已治理的保留，剩下的下次接着跑">停止治理</button>
           <button class="btn ghost" id="gRetry" title="只把所选范围内治理失败的照片重置为待治理并重跑，不清关联">重试失败</button>
           <button class="btn ghost" id="gReset" style="display:none" title="重置所选范围（批次或全部）后重跑">重新治理（重跑所选范围）</button>
           <!-- OCR 补跑（2026-10-15 需求4）：只跑本地小模型，零多模态开销；
@@ -338,8 +339,7 @@
           <option value="预检">预检照片</option>
           <option value="其他">其他照片</option>
           <option value="_unset">未分类</option>
-        </select>
-        <!-- 无效照片筛选（2026-10-12）：默认排除 —— 拍糊/误拍的图不该占着工作队列；
+        </select>        <!-- 无效照片筛选（2026-10-12）：默认排除 —— 拍糊/误拍的图不该占着工作队列；
              「仅看无效」是标记的查看/撤销入口 -->
         <select id="fInvalid" title="无效照片：拍糊/误拍/与作业无关，批量标记后默认不再出现在各工作队列">
           <option value="hide">排除无效</option>

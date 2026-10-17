@@ -120,8 +120,12 @@ DET_MEAN = np.array([0.485, 0.456, 0.406], dtype=np.float32)  # 按 BGR 序施�
 DET_STD = np.array([0.229, 0.224, 0.225], dtype=np.float32)
 
 # ---------------- 模型与字典 ----------------
+# 🔴 线程数上限 4（2026-10-17）：曾经 = 核数-1，治理一跑就把整机吃满
+#    （实测 8 核机器 6 核满转近 3 小时），前端每个请求（缩略图/列表）都
+#    排队变慢 —— 「整个系统都很慢」的元凶。OCR 不是独占进程，服务进程
+#    还要伺候 Web 请求，最多给 4 个推理线程。
 sess_opt = ort.SessionOptions()
-sess_opt.intra_op_num_threads = max(1, (os.cpu_count() or 4) - 1)
+sess_opt.intra_op_num_threads = max(2, min(4, (os.cpu_count() or 4) - 1))
 det_sess = ort.InferenceSession(
     os.path.join(ASSETS, "det.onnx"), sess_opt, providers=["CPUExecutionProvider"])
 rec_sess = ort.InferenceSession(

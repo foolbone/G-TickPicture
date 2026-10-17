@@ -17,7 +17,7 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 # deps 放最前：它负责 sys.path 引导
 from tools.productlib.deps import (  # noqa: F401
     DATA_DIR, ROOT, THUMB_DIR, UPLOAD_DIR, WEB_DIR,
-    _GOVERN, _LOCK, _photo_out, _run_govern, con,
+    _GOVERN, _GOVERN_STOP, _LOCK, _photo_out, _run_govern, con,
 )
 from tools.productlib import pipeline, schema, store, vision
 
@@ -67,6 +67,21 @@ def api_govern(payload: dict):
 def api_govern_status():
     with _LOCK:
         return dict(_GOVERN)
+
+
+@router.post('/api/govern/stop')
+def api_govern_stop():
+    """请求停止当前治理（2026-10-17）。
+
+    协作式：置位停止信号后，govern_all 在下一张照片前退出。
+    当前这一张（最多几秒的 OCR + 一次大模型调用）跑完就收，
+    已治理的保留，剩下的保持 pending 下次接着跑。
+    没有任务在跑时返回 ok=False（无害）。
+    """
+    if not _GOVERN.get('running'):
+        return {'ok': False, 'reason': '没有治理任务在跑'}
+    _GOVERN_STOP.set()
+    return {'ok': True, 'stopping': True}
 
 
 # ═══════════════════════════════════════════════════════════════════

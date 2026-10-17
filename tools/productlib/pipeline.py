@@ -762,7 +762,7 @@ def _err_kind(msg):
 
 
 def govern_all(con, limit=None, use_vision=True, use_ocr=True, progress=None,
-               reset=False, batch_id=None, retry_failed=False):
+               reset=False, batch_id=None, retry_failed=False, stop_event=None):
     """对 pending 照片跑治理 + 自动关联。
 
     [batch_id]：只治理该照片批次。批次是新的治理单位 —— 新导一批照片
@@ -774,6 +774,10 @@ def govern_all(con, limit=None, use_vision=True, use_ocr=True, progress=None,
     [retry_failed]=True：只把范围内 govern_state='failed' 的照片重置为
     pending 再跑，**不清自动关联**（失败的照片本来就没产生关联）。
     用途：某批治理时 OCR/视觉 API 抽风导致大量失败，单独重试这部分。
+    [stop_event]：threading.Event，置位即「请求停止」（2026-10-17 补——
+    此前治理线程没有任何停止入口，一旦误触发全量治理只能杀进程）。
+    停止是协作式的：当前这张跑完（已提交的部分保留）就退出，已治理的
+    不回滚，剩下保持 pending 下次接着跑。
     """
     index = _build_index(con)
     if len(index) == 0:
@@ -828,6 +832,12 @@ def govern_all(con, limit=None, use_vision=True, use_ocr=True, progress=None,
     # 还没提交，会保持 pending，下次治理照常跑完，**不会留下半成品**。
     COMMIT_EVERY = 25
     for i, ph in enumerate(rows, 1):
+        if stop_event is not None and stop_event.is_set():
+            # 协作式停止：已处理的（含最后不足一批的 commit 在循环尾统一做）
+            # 保留，剩下的保持 pending。补一条 progress 让前端立刻看到收尾。
+            if progress:
+                progress(done, len(rows), '（已停止）', linked)
+            break
         try:
             # 2026-10-09 性能：删掉了原先这里的一句
             #     UPDATE photos SET govern_state='running'
@@ -874,6 +884,7 @@ def govern_all(con, limit=None, use_vision=True, use_ocr=True, progress=None,
         'skipped': skipped, 'linked': linked, 'cleared_auto': cleared,
         'ocr_from_cache': hits_cache, 'ocr_cache_size': cached_n,
         'seconds': round(time.time() - t0, 1),
+        'stopped': bool(stop_event is not None and stop_event.is_set()),
         # 失败诊断（2026-10-06）：不给它就只能对着「失败 N 张」干瞪眼
         'errors': [{'kind': k, 'count': n}
                    for k, n in sorted(err_kinds.items(), key=lambda x: -x[1])][:8],

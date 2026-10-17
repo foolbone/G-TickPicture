@@ -105,6 +105,10 @@ class VisionUnavailable(Exception):
     pass
 
 
+# 大模型 API 的共享连接池（_call 首次用到时创建；None = 还没建）
+_HTTP_CLIENT = None
+
+
 # ═══════════════════════════════════════════════════════════════════
 # 底层调用
 # ═══════════════════════════════════════════════════════════════════
@@ -157,10 +161,16 @@ def _call(prompt, image_path, max_tokens=400, timeout=60):
     }
     headers = {'Authorization': 'Bearer ' + cfg['api_key'],
                'Content-Type': 'application/json'}
-    r = httpx.post(url, json=payload, headers=headers, timeout=timeout)
+    # 🔴 复用连接（2026-10-17）：曾经每次 httpx.post 都新建连接 + TLS 握手，
+    #    py-spy 实测治理期间 create_ssl_context/do_handshake 占了可观样本，
+    #    还拖慢每张图的响应。模块级单例 Client，线程安全（官方支持多线程共享）。
+    global _HTTP_CLIENT
+    if _HTTP_CLIENT is None:
+        _HTTP_CLIENT = httpx.Client(timeout=timeout)
+    r = _HTTP_CLIENT.post(url, json=payload, headers=headers, timeout=timeout)
     if r.status_code == 400 and 'enable_thinking' in r.text:
         payload.pop('enable_thinking')
-        r = httpx.post(url, json=payload, headers=headers, timeout=timeout)
+        r = _HTTP_CLIENT.post(url, json=payload, headers=headers, timeout=timeout)
     if r.status_code >= 400:
         raise VisionUnavailable('HTTP %d: %s' % (r.status_code, r.text[:200]))
     data = r.json()

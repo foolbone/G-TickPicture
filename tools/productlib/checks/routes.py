@@ -29,6 +29,7 @@ BEFORE = [
     ('GET', '/img/{pid}'),
     ('POST', '/api/govern'),
     ('GET', '/api/govern/status'),
+    ('POST', '/api/govern/stop'),
     ('POST', '/api/govern/ocr-backfill'),
     ('GET', '/api/govern/ocr-backfill/status'),
     ('GET', '/api/workbench'),

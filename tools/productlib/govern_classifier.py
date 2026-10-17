@@ -22,7 +22,9 @@ _usage_loaded = False
 
 
 def _model_dir():
-    return os.path.join(os.path.dirname(os.path.abspath(__file__)), 'models')
+    # 走 paths.models_dir()：冻结打包版落在 _MEIPASS/models（别拿 __file__ 拼，
+    # 冻结后源码目录结构不存在 —— 2026-10-17 打包链路补丁）。
+    return paths.models_dir()
 
 
 def _load_usage():
@@ -40,8 +42,12 @@ def _load_usage():
             return False
         try:
             import onnxruntime as ort
+            # 🔴 限 2 线程（2026-10-17）：session 默认用全部核，治理期间与
+            #    OCR 推理叠起来整机满转。224×224 的小图分类 2 线程足够快。
+            so = ort.SessionOptions()
+            so.intra_op_num_threads = 2
             _usage_session = ort.InferenceSession(
-                onnx_path, providers=['CPUExecutionProvider'])
+                onnx_path, so, providers=['CPUExecutionProvider'])
             with open(labels_path, 'r', encoding='utf-8') as f:
                 _usage_labels = json.load(f)['classes']
             return True

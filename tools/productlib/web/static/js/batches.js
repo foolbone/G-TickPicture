@@ -178,11 +178,16 @@ async function pollGovern(){
   const s = await api('/api/govern/status');
   const pct = s.total? Math.round(s.done/s.total*100) : 0;
   $('#gBar').style.width = pct+'%';
+  // 运行中把「开始」换成「停止」（2026-10-17）—— 治理会吃满 CPU，
+  // 用户必须能随时叫停，而不是只能等或杀进程。
+  $('#gRun').style.display = s.running ? 'none' : '';
+  $('#gStop').style.display = s.running ? '' : 'none';
   $('#gText').textContent = s.running
     ? ('治理中 '+s.done+'/'+s.total+'（'+pct+'%）· 已自动关联 '+s.linked+' 条 · 当前：'+s.file)
     : (s.error ? ('失败：'+s.error)
       : (s.result ? ('完成：治理 '+s.result.done+' 张，自动关联 '+s.result.linked+
-          ' 条，跳过 '+s.result.skipped+' 张，耗时 '+s.result.seconds+' 秒')
+          ' 条，跳过 '+s.result.skipped+' 张，耗时 '+s.result.seconds+' 秒'
+          +(s.result.stopped?'（已按停止请求收尾）':''))
         : '未开始'));
   if(!s.running){
     clearInterval(gTimer); gTimer=null;
@@ -191,7 +196,9 @@ async function pollGovern(){
     window.dispatchEvent(new Event('wizard:refresh'));
     if(s.error) toast('治理失败：'+s.error,'err');
     else if(s.result){
-      if(s.result.done === 0){
+      if(s.result.stopped){
+        toast('治理已停止：已治理的保留，剩下的下次接着跑','ok');
+      }else if(s.result.done === 0){
         $('#gText').textContent = '没有待治理的照片 —— 全部已治理过。'
           + '刚配好多模态或改了规则，想按新配置重算请点「重新治理」。';
         toast('没有待治理的照片（全部已治理过）。想按新配置重算请点「重新治理」');
@@ -204,6 +211,15 @@ async function pollGovern(){
     }
   }
 }
+
+$('#gStop').onclick = async ()=>{
+  try{
+    const r = await post('/api/govern/stop');
+    if(!r.ok) return toast(r.reason||'无法停止','err');
+    $('#gText').textContent = '正在停止（当前这张跑完就收）…';
+    toast('已请求停止，等当前这张跑完就收');
+  }catch(e){ toast('停止失败：'+e.message,'err'); }
+};
 
 /* 失败诊断面板：按原因归类计数 + 给出每类的下一步动作。 */
 function showGovErrors(r){

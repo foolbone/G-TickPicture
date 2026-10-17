@@ -52,12 +52,16 @@ def con():
 _GOVERN = {'running': False, 'done': 0, 'total': 0, 'linked': 0,
            'file': '', 'result': None, 'started': None, 'error': None}
 _LOCK = threading.Lock()
+# 治理停止信号（2026-10-17）：进程内单例。start 时 clear，stop 端点 set，
+# govern_all 每张照片前检查 —— 协作式停止，当前这张跑完就收。
+_GOVERN_STOP = threading.Event()
 
 
 def _run_govern(limit, use_vision, use_ocr, reset=False, batch_id=None,
                 retry_failed=False):
     c = None
     try:
+        _GOVERN_STOP.clear()
         c = store.connect()
 
         def prog(done, total, fname, linked):
@@ -66,13 +70,15 @@ def _run_govern(limit, use_vision, use_ocr, reset=False, batch_id=None,
 
         res = pipeline.govern_all(c, limit=limit, use_vision=use_vision,
                                   use_ocr=use_ocr, progress=prog, reset=reset,
-                                  batch_id=batch_id, retry_failed=retry_failed)
+                                  batch_id=batch_id, retry_failed=retry_failed,
+                                  stop_event=_GOVERN_STOP)
         with _LOCK:
             _GOVERN.update(running=False, result=res)
     except Exception as e:  # noqa: BLE001
         with _LOCK:
             _GOVERN.update(running=False, error=str(e)[:500])
     finally:
+        _GOVERN_STOP.set()          # 兜底：线程退出后残留信号不留给下一轮
         if c:
             try:
                 c.close()
