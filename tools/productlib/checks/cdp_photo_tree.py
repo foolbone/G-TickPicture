@@ -438,6 +438,23 @@ async def main():
         await drain()
         opened = await js("document.querySelector('#drawer').classList.contains('on')")
         chk('12c 抽屉已打开', opened is True, opened)
+        # 🔴 2026-10-17 老板规则：只有产品图才有关联入口。网格第一张是
+        # 监装照（TR_00-02 = scene）→ 抽屉里不该有手输关联框。
+        no_input = await js("!document.querySelector('#dwCode')"
+                            " && !document.querySelector('#dwLink')")
+        chk('12d 监装照（scene）抽屉：无手输关联入口', no_input is True, no_input)
+        # 分类改判为产品图 → 整体重绘 + regovern，等手输框出现（联动）
+        await js("""(()=>{const s=document.querySelector('#dwKind');
+            s.value='product'; s.dispatchEvent(new Event('change'));})()""")
+        has_input = False
+        for _ in range(24):
+            await asyncio.sleep(0.5); await drain()
+            has_input = await js("!!document.querySelector('#dwCode')")
+            if has_input is True:
+                break
+        chk('12e 改判产品图 → 关联入口联动出现', has_input is True, has_input)
+        await asyncio.sleep(2.0)      # regovern 回填可能再重绘一次，避开竞态
+        await drain()
         await js("""(()=>{const i=document.querySelector('#dwCode');
             if(!i) return; i.value='TREE-A1';
             document.querySelector('#dwLink').click();})()""")
@@ -507,6 +524,37 @@ async def main():
         chk('17 关闭箱号模式：恢复五档列表', tabs_back is True and grid_back is True
             and btn_off is True,
             'tabs=%s grid=%s btn=%s' % (tabs_back, grid_back, btn_off))
+
+        # ════ 抽屉关联区联动（2026-10-17 老板规则：只有产品图才出现
+        # 关联产品的相关内容，与「分类」下拉联动）════
+        # scene 照（监装）开抽屉 → 无「已关联产品」标题、无建议关联，有说明行；
+        # 分类改判为 product → 关联区出现（整体重绘联动）。
+        _scene = http_json('/api/photos?container_id=%s&kind=scene&limit=1' % cid) or {}
+        _scene_pid = ((_scene.get('items') or [{}])[0]).get('id')
+        chk('18a 取到一张 scene 照', bool(_scene_pid), _scene_pid)
+        await js("""(pid=>{const card=document.querySelector(
+            '#shots .shot[data-id="'+pid+'"]'); if(card) card.click();})(%s)"""
+                 % json.dumps(_scene_pid))
+        await asyncio.sleep(1.2); await drain()
+        no_link_sec = await js("!document.querySelector('#dwBody .linkrow')"
+                               " && !document.querySelector('#dwCands')")
+        hint_shown = await js("(document.querySelector('#dwBody')||{textContent:''})"
+                              ".textContent.includes('只有产品图')")
+        chk('18 非产品图抽屉：无关联区、有说明', no_link_sec is True and hint_shown is True,
+            'nolink=%s hint=%s' % (no_link_sec, hint_shown))
+        await js("""(()=>{const s=document.querySelector('#dwKind');
+            s.value='product'; s.dispatchEvent(new Event('change'));})()""")
+        link_back = 'none'
+        for _ in range(20):           # 改判→保存→重绘，轮询等关联区出现
+            await asyncio.sleep(0.5); await drain()
+            link_back = await js("!!(document.querySelector('#dwBody h4')"
+                                 " && document.querySelector('#dwBody h4')"
+                                 ".textContent.includes('已关联产品'))")
+            if link_back is True:
+                break
+        chk('19 分类改判为产品图 → 关联区联动出现', link_back is True, link_back)
+        await js("document.querySelector('#dwClose') && document.querySelector('#dwClose').click()")
+        await asyncio.sleep(0.5); await drain()
 
         bad = [e for e in excs if 'favicon' not in json.dumps(e, ensure_ascii=False)]
         chk('13 全程无 JS 异常', not bad,

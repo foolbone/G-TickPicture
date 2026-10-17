@@ -223,19 +223,27 @@ async function openDrawer(pid){
     right += '</span></div>';
   }
 
-  // ② 已关联产品：「这张照片现在算谁的」—— 紧跟操作区
-  right += '<div class="dsec"><h4>已关联产品（'+links.length+'）</h4>';
-  if(links.length){
-    right += links.map(l=>'<div class="linkrow"><span class="c">'+esc(l.code_norm)+'</span>'+
-      '<span class="muted">'+esc(l.name||'')+'</span>'+
-      '<span class="src">'+esc(l.source)+' · '+(l.created_by||'')+'</span>'+
-      '<span class="un" data-un="'+esc(l.code_norm)+'">解除</span></div>').join('');
-  } else if(isDoc){
-    right += '<div class="faint">物料清单是参考文档，不与单个产品关联 —— 设计如此。</div>';
+  // ② 已关联产品：「这张照片现在算谁的」—— 紧跟操作区。
+  // 🔴 2026-10-17 老板规则「只有产品需要关联」：只有产品图（label 有编码 /
+  //    product 无编码）才出现关联产品的相关内容（已关联/建议关联/手输/标准图），
+  //    与上方「分类」下拉联动 —— 改判分类后 openDrawer 整体重绘，显隐自动跟随。
+  //    已有历史关联的非产品照仍显示已关联列表（要留解除入口，不能藏成幽灵关联）。
+  const isProduct = (kind==='label' || kind==='product');
+  if(isProduct || links.length){
+    right += '<div class="dsec"><h4>已关联产品（'+links.length+'）</h4>';
+    if(links.length){
+      right += links.map(l=>'<div class="linkrow"><span class="c">'+esc(l.code_norm)+'</span>'+
+        '<span class="muted">'+esc(l.name||'')+'</span>'+
+        '<span class="src">'+esc(l.source)+' · '+(l.created_by||'')+'</span>'+
+        '<span class="un" data-un="'+esc(l.code_norm)+'">解除</span></div>').join('');
+    } else {
+      right += '<div class="faint">尚未关联。可用下方「建议关联」或手输编码。</div>';
+    }
+    right += '</div>';
   } else {
-    right += '<div class="faint">尚未关联。产品图（有编码/无编码）才进待关联队列；这里可用「建议关联」或手输编码。</div>';
+    right += '<div class="dsec"><div class="faint">只有产品图（有编码 / 无编码）才需要关联产品 —— '+
+             '上方分类改判为产品图后，这里会出现关联入口。</div></div>';
   }
-  right += '</div>';
 
   // ②' 可能的全景图（2026-10-15 需求4）：懒加载占位 —— 有关联产品才请求。
   //    引擎与产品审核页同一份（product_panorama_candidates）：由已关联的
@@ -244,18 +252,20 @@ async function openDrawer(pid){
     '<h4>可能的全景图<span class="sub">与当前照片是同一件货吗？确认后归入同一产品</span></h4>'+
     '<div id="dwPano" class="dw-pano"><span class="faint">读取中…</span></div></div>';
 
-  // 建议关联：**已关联产品的照片不再显示**（老板 10-04 要求）。
-  // 已经确认归属的照片，候选列表只会带来干扰和误点；
-  // 要改关联就先在上方「已关联产品」里解除，候选自然回来。
-  if(links.length === 0){
+  // 建议关联：**只有产品图 + 已关联产品的照片不显示**。
+  //  非产品照（包装/清单/场景/其他）不出现 —— 老板 2026-10-17 规则，
+  //  与「已关联产品」区块的显隐口径一致。
+  if(isProduct && links.length === 0){
     right += '<div class="dsec"><h4>建议关联<span class="sub">只给高置信度的编码命中</span></h4>'+
       '<div id="dwCands">读取中…</div>'+
       '<div class="row" style="margin-top:8px"><input type="text" id="dwCode" placeholder="手输编码后回车关联" style="flex:1">'+
       '<button class="btn sm" id="dwLink">关联</button></div></div>';
   }
 
-  // ③ 标准图：裁剪后入产品库，导出时优先采用
-  const stdAllowed = (kind!=='scene' && kind!=='packing_list');
+  // ③ 标准图：裁剪后入产品库，导出时优先采用 —— 只有产品图才有意义
+  //   （2026-10-17：与「只有产品需要关联」同口径；曾经的 scene/清单排除
+  //   被白名单取代 —— 包装/其他预检也不该做标准图）。
+  const stdAllowed = isProduct;
   const firstProd = links.length ? links[0].code_norm : '';
   if(stdAllowed){
     right += '<div class="dsec dw-std">';
