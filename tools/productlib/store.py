@@ -48,8 +48,18 @@ STANDARD_DIR = paths.standard_dir()      # 标准图资产目录
 #    · stats（首页仪表盘 + 工作台总数）/ unlinked_photos（工作台列表）
 #    注意：supervision_pending_of（③监装细分待办）是监装照片的**正当**
 #    流程，与关联队列无关，不走这一条。
+#
+# 🔴 2026-10-17 老板规则（重要）：「只有产品需要关联」——只有产品图片
+#   （label=0201 有编码 / product=0202 无编码）进入待关联。
+#   白名单口径（schema.LINKABLE_KINDS）：包装/清单/其他预检/场景/未识别
+#   一律不进。叠加 10-16 规则「监装不进关联队列」：usage='监装' 继续排除
+#   —— 正常数据流监装照 kind=scene 不会撞白名单，但人工误改 kind 的脏
+#   数据仍要被监装规则挡住（两条规则同时生效，宁可少进不误进）。
+#   显示名「待关联」（原「未关联」）。
 _UNLINKED_SQL = ("p.id NOT IN (SELECT photo_id FROM links) AND p.is_dup=0"
-                 " AND IFNULL(p.photo_usage,'')<>'监装'")
+                 " AND IFNULL(p.photo_kind,'') IN (%s)"
+                 % ','.join("'%s'" % k for k in schema.LINKABLE_KINDS)
+                 + " AND IFNULL(p.photo_usage,'')<>'监装'")
 
 
 def now_iso():
@@ -1817,25 +1827,23 @@ def recalc_product_counts(con):
 # ═══════════════════════════════════════════════════════════════════
 
 def _cand_filter_sql(alias=''):
-    """候选照片的通用过滤条件：排除重复件 + 不参与自动关联的类型。
+    """候选照片的通用过滤条件：**只有产品图**能当候选（2026-10-17 老板规则）。
 
     列表的「N 待关」计数与详情的候选区**必须共用这一条**。口径不一致的
-    表现很坑人：表格写着「1 待关」，点开详情却一张都没有 —— 真因是那些
-    照片是装箱单（packing_list），列表 SQL 没排除，进详情又被
-    NO_LINK_KINDS 滤掉了。装箱单上印着整箱所有编码，拿它去关联会把
-    一件货连到几十个产品上，所以两边都不算它。
+    表现很坑人：表格写着「1 待关」，点开详情却一张都没有。
 
-    2026-10-16：photo_usage='监装' 的照片同样不算候选 —— 监装不关联
-    产品（老板需求），且「待确认 ⊆ 未关联」的不变量要求两边同口径。
+    白名单口径（与 _UNLINKED_SQL 同源）：只有 label=0201（有编码）/
+    product=0202（无编码）进候选。曾经是黑名单（排除装箱单/场景照，
+    NULL 放行）—— 那会让「其他预检/未识别」的照片也带着读出的编码来
+    扰人工；老板规则是「只有产品需要关联」，直接收成白名单，未识别的
+    治理归为产品图后自然进队。加上无效照片（2026-10-12）排除：拍糊的
+    图读出来的编码本来就不该信。
     """
-    kinds = list(schema.NO_LINK_KINDS) + ['scene']
     a = (alias + '.') if alias else ''
-    # 无效照片（2026-10-12）不进任何候选/待确认队列 —— 拍糊的图读出来的
-    # 编码本来就不该信，标记无效后连「待确认」都别再烦人。
     return ('%sis_dup=0 AND IFNULL(%sis_invalid,0)=0 '
-            'AND (%sphoto_kind IS NULL OR %sphoto_kind NOT IN (%s)) '
+            'AND IFNULL(%sphoto_kind,\'\') IN (\'label\',\'product\') '
             'AND IFNULL(%sphoto_usage,\'\')<>\'监装\''
-            % (a, a, a, a, ','.join("'%s'" % k for k in kinds), a))
+            % (a, a, a, a))
 
 
 # ═══════════════════════════════════════════════════════════════════
@@ -2503,18 +2511,10 @@ def stats(con):
         'SELECT COUNT(*) FROM products WHERE photo_count>0').fetchone()[0]
     d['pending'] = con.execute(
         "SELECT COUNT(*) FROM photos WHERE govern_state='pending'").fetchone()[0]
-    # 未关联计数排除 NO_LINK_KINDS（物料清单/场景照本就不该关联，
-    # 计入会虚高"待认领"，误导人工工作量）+ 监装照片（2026-10-16：
-    # 监装不关联产品，同口径见 _UNLINKED_SQL）。
-    if schema.NO_LINK_KINDS:
-        nk = ','.join('?' * len(schema.NO_LINK_KINDS))
-        d['unlinked'] = con.execute(
-            'SELECT COUNT(*) FROM photos p WHERE ' + _UNLINKED_SQL
-            + ' AND photo_kind NOT IN (%s)' % nk,
-            list(schema.NO_LINK_KINDS)).fetchone()[0]
-    else:
-        d['unlinked'] = con.execute(
-            'SELECT COUNT(*) FROM photos p WHERE ' + _UNLINKED_SQL).fetchone()[0]
+    # 待关联计数（2026-10-17 老板规则）：只有产品图（label/product）进队列，
+    # 白名单口径见 _UNLINKED_SQL —— 旧的 NO_LINK_KINDS 排除已被白名单覆盖。
+    d['unlinked'] = con.execute(
+        'SELECT COUNT(*) FROM photos p WHERE ' + _UNLINKED_SQL).fetchone()[0]
     d['by_kind'] = {r['photo_kind'] or 'unknown': r['n'] for r in con.execute(
         'SELECT photo_kind, COUNT(*) n FROM photos GROUP BY photo_kind')}
     d['by_source'] = {r['source']: r['n'] for r in con.execute(
@@ -3192,14 +3192,10 @@ def merge_suggestions(con, max_photos=24):
     """
     idx = BL.CodeIndex([(r['code'], r['name'], r['spec'])
                         for r in con.execute('SELECT code,name,spec FROM products')])
-    kinds = list(schema.NO_LINK_KINDS) + ['scene']
-    not_in = ' AND (photo_kind IS NULL OR photo_kind NOT IN (%s))' % ','.join('?' * len(kinds))
+    # 白名单口径（2026-10-17 老板规则「只有产品需要关联」）与 _UNLINKED_SQL 同源
     rows = con.execute(
-        'SELECT * FROM photos WHERE id NOT IN (SELECT photo_id FROM links)'
-        ' AND is_dup=0' + not_in
-        # 监装照片不进合并建议（2026-10-16：监装不关联产品，同 _UNLINKED_SQL）
-        + " AND IFNULL(photo_usage,'')<>'监装'"
-        + ' ORDER BY taken_at', kinds).fetchall()
+        'SELECT * FROM photos p WHERE ' + _UNLINKED_SQL
+        + ' ORDER BY taken_at').fetchall()
 
     sugg = {}
 
@@ -3329,15 +3325,15 @@ def _cand_stamp(con):
     a = con.execute(
         'SELECT COUNT(*), COALESCE(SUM(LENGTH(COALESCE(vision_codes,""))),0),'
         ' COALESCE(SUM(IFNULL(is_invalid,0)),0) FROM photos').fetchone()
-    # 过滤载荷维度：重复件 / 排除分类（NO_LINK_KINDS+scene）/ 用途非空 / 监装
-    _nlk = list(schema.NO_LINK_KINDS) + ['scene']
-    kinds_sql = ','.join("'%s'" % k for k in _nlk)
+    # 过滤载荷维度：重复件 / 关联白名单（LINKABLE_KINDS，2026-10-17 老板规则
+    # 「只有产品需要关联」—— 白名单集合变化必须使缓存失效）/ 用途非空 / 监装
+    _lk = ','.join("'%s'" % k for k in schema.LINKABLE_KINDS)
     b = con.execute(
         'SELECT COALESCE(SUM(IFNULL(is_dup,0)),0),'
         ' COALESCE(SUM(CASE WHEN photo_kind IN (%s) THEN 1 ELSE 0 END),0),'
         ' COALESCE(SUM(CASE WHEN photo_usage IS NOT NULL THEN 1 ELSE 0 END),0),'
         " COALESCE(SUM(CASE WHEN photo_usage='监装' THEN 1 ELSE 0 END),0)"
-        ' FROM photos' % kinds_sql).fetchone()
+        ' FROM photos' % _lk).fetchone()
     tok = con.execute(
         "SELECT COUNT(*), COALESCE(SUM(LENGTH(COALESCE(raw_text,''))),0)"
         ' FROM ocr_tokens').fetchone()
@@ -3769,16 +3765,17 @@ def photo_where_sql(state='', kind='', batch='', usage='', unlinked=0,
 def photo_flag_counts(con, container_id='', batch_id='', state='', kind='',
                       usage='', q='', unlinked=0, invalid='hide', pending=0,
                       todo=''):
-    """五档分组计数（全部 / 已关联 / 未关联 / 待确认关联 / 新产品确认）。
+    """五档分组计数（全部 / 已关联 / 待关联 / 待确认关联 / 新产品确认）。
 
     [container_id/batch_id] 给了就只数该范围（向导③按柜、照片页按筛选）。
     [state/kind/usage/q/unlinked/invalid] 完整筛选上下文（2026-10-14）：
       左侧树选了用途/分类后，徽章与「共 N 张」必须跟着收窄 —— 与列表
       **同一个 photo_where_sql**，不给这几个参数统计就永远显示全范围。
 
-    ⚠️ 「未关联」口径（2026-10-16 起）：无 links、非重复照片、且**用途不是
-    监装**（监装不关联产品，见 _UNLINKED_SQL）。所以「待确认 + 新产品」
-    之和 ≤ 未关联 —— 差值是重复照片、场景照与没读出码的照片。
+    ⚠️ 「待关联」口径（2026-10-17 老板规则「只有产品需要关联」）：无 links、
+    非重复、且**分类是产品图**（label/product，白名单 _UNLINKED_SQL）。
+    所以「待确认 + 新产品」之和 ≤ 待关联 —— 差值是重复照片与
+    包装/清单/其他预检/场景/未识别这些非产品照。
     计数与 /api/photos 的筛选**同一个 WHERE 拼装函数**（photo_where_sql），
     否则徽章数字与列表条数会漂。
     [pending] 1 = 整个计数按「监装细分待确认」集合收窄（③待办视图的

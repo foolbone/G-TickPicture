@@ -289,12 +289,13 @@ def govern_one(con, photo, index, use_vision=True, use_ocr=True):
             return out
 
     # ── OCR 编码匹配（只认精确匹配才自动写；模糊码进人工工作台）──
-    # 物料清单/场景照（NO_LINK_KINDS）不写关联：它们不是产品照，
-    # 把整页/整辆车关联到某个单一产品是错的。OCR 仍然跑（存 token 供展示）。
+    # 只有产品图（LINKABLE_KINDS=label/product）写关联（2026-10-17 老板规则
+    # 「只有产品需要关联」，白名单取代旧黑名单）。
+    # OCR 仍然对其他类跑（存 token 供展示）。
     hit_codes = set()
     for t in ocr_texts:
         r = _match_token(index, t.get('t'), t.get('c'))
-        if r and kind not in schema.NO_LINK_KINDS:
+        if r and kind in schema.LINKABLE_KINDS:
             code, score, mode = r
             if code not in hit_codes:
                 hit_codes.add(code)
@@ -387,7 +388,7 @@ def regovern_one(con, photo, kind, index):
     hit_codes = set()
     for t in ocr_texts:
         r = _match_token(index, t.get('t'), t.get('c'))
-        if r and kind not in schema.NO_LINK_KINDS:
+        if r and kind in schema.LINKABLE_KINDS:
             code, score, mode = r
             if code not in hit_codes:
                 hit_codes.add(code)
@@ -410,13 +411,13 @@ def regovern_one(con, photo, kind, index):
                     code, _n, score, mode = m
                     if (mode == 'exact' and score >= 0.5
                             and code not in hit_codes
-                            and kind not in schema.NO_LINK_KINDS):
+                            and kind in schema.LINKABLE_KINDS):
                         hit_codes.add(code)
                         out['hits'].append((code, score, mode,
                                             'VISION:%s「%s」' % (mode, c)))
 
-    # ── 自动关联（NO_LINK_KINDS 绝不写；阈值/否决逻辑都在 apply_auto_links）──
-    if kind not in schema.NO_LINK_KINDS and out['hits']:
+    # ── 自动关联（只有产品图写；阈值/否决逻辑都在 apply_auto_links）──
+    if kind in schema.LINKABLE_KINDS and out['hits']:
         out['links_added'] = apply_auto_links(con, pid, out['hits'])
 
     # ── 写回。人工改判的 kind 原样写回（set_govern 会覆写 photo_kind）；
@@ -477,13 +478,13 @@ def ocr_backfill(con, container_id='', batch_id='', progress=None):
         hit_codes = set()
         for t in texts:
             m = _match_token(index, t.get('t'), t.get('c'))
-            if m and kind not in schema.NO_LINK_KINDS:
+            if m and kind in schema.LINKABLE_KINDS:
                 code, score, mode = m
                 if code not in hit_codes:
                     hit_codes.add(code)
                     hits.append((code, score, mode,
                                  'OCR:%s「%s」' % (mode, (t.get('t') or '')[:40])))
-        if hits and kind not in schema.NO_LINK_KINDS:
+        if hits and kind in schema.LINKABLE_KINDS:
             linked += apply_auto_links(con, photo['id'], hits)
         done += 1
         if progress:

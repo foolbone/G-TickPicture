@@ -51,6 +51,11 @@ make_img(os.path.join(imgdir, 'a1.jpg'), seed=0)
 make_img(os.path.join(imgdir, 'b1.jpg'), seed=80)
 store.add_photos(con, imgdir, batch_name='F1批次', container_id=cid)
 pids = [r['id'] for r in con.execute('SELECT id FROM photos ORDER BY file')]
+# 2026-10-17 老板规则「只有产品需要关联」：待关联队列只收产品图
+# （label/product）。这里模拟治理已完成、两张都识别为标识卡 —— 本测试
+# 主旨是 linked/unlinked 两档筛选互斥，与治理无关。
+con.execute("UPDATE photos SET photo_kind='label' WHERE id IN (%s)"
+            % ','.join('?' * len(pids)), pids)
 store.upsert_products(con, [{'code': 'FIXCODE01', 'name': '阀门', 'spec': ''}])
 store.link(con, 'FIXCODE01', pids[0], 'manual', created_by='tester')
 

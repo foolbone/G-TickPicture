@@ -150,20 +150,25 @@ import sqlite3  # noqa: E402
 _db = os.path.join(DBHOME, 'productlib.db')
 con = sqlite3.connect(_db)
 con.execute("UPDATE photos SET govern_state='done'")
+# 2026-10-17 老板规则「只有产品需要关联」：待关联只收产品图（label/product）。
+# 模拟治理完成的 kind 分布：监装 3 张=scene，其余 5 张=label（产品图）——
+# 0c/0d/5d/5e 的「待关联=5」数字因此不变。
+con.execute("UPDATE photos SET photo_kind='scene' WHERE photo_usage='监装'")
+con.execute("UPDATE photos SET photo_kind='label' WHERE IFNULL(photo_usage,'')<>'监装'")
 con.execute("UPDATE photos SET carton_no='CTN-A' WHERE photo_usage='监装'")
 con.execute("UPDATE photos SET carton_no='CTN-B' WHERE photo_usage='预检'")
 con.commit(); con.close()
 
-# ── 未关联口径（2026-10-16 老板需求：监装照片不需要关联）────────────
-# 8 张无关联照片里 3 张是监装 → 徽章与列表都只能是 5（API 层先钉死，
-# UI 层断言在下面 5d/5e）
+# ── 待关联口径（2026-10-17 老板规则：只有产品图进待关联；2026-10-16：
+#    监装照片不进）—— 8 张里 3 监装(scene) 不进、5 张产品图(label) 进 → 5
+# （API 层先钉死，UI 层断言在下面 5d/5e）
 _ls = http_json('/api/photos/linkstate?container_id=%s' % cid) or {}
-chk('0c 未关联徽章排除监装（8 张无关联 - 3 监装 = 5）',
+chk('0c 待关联徽章=5（8 张 - 3 监装场景照；只有产品图进队列）',
     _ls.get('unlinked') == N_PHOTOS - 3, _ls.get('unlinked'))
-chk('0c2 全部徽章仍是 8（监装照片本身没被藏）',
+chk('0c2 全部徽章仍是 8（非产品照本身没被藏）',
     _ls.get('all') == N_PHOTOS, _ls.get('all'))
 _ul = http_json('/api/photos?container_id=%s&flag=unlinked&limit=50' % cid) or {}
-chk('0d 未关联列表排除监装', (_ul.get('total') or 0) == N_PHOTOS - 3,
+chk('0d 待关联列表排除非产品照', (_ul.get('total') or 0) == N_PHOTOS - 3,
     _ul.get('total'))
 
 edge = subprocess.Popen(
@@ -309,18 +314,18 @@ async def main():
               .textContent==='监装'); if(b) b.click();})()""")
         await asyncio.sleep(2.5)
 
-        # 5d/5e. 未关联口径（2026-10-16 老板需求：监装照片不需要关联）——
+        # 5d/5e. 待关联口径（2026-10-17 老板规则：只有产品图进队列）——
         #   8 张无关联照片里 3 张是监装 → 徽章与列表都只能是 5。
         #   API 层已由 0c/0d 钉死，这里验前端真实渲染。
         tab_unl = await js("""(()=>{const b=document.querySelector(
             '#shotTabs [data-ptab="unlinked"] .n'); return b?b.textContent:'?';})()""")
-        chk('5d 未关联徽章排除监装（8-3=5）', str(tab_unl) == '5', tab_unl)
+        chk('5d 待关联徽章=5（只有产品图进队列）', str(tab_unl) == '5', tab_unl)
         await js("""(()=>{const b=document.querySelector(
             '#shotTabs [data-ptab="unlinked"]'); if(b) b.click();})()""")
         await asyncio.sleep(2.5)
         await drain()
         n_unl = await js("document.querySelectorAll('#shots .shot').length")
-        chk('5e 未关联列表排除监装（5 张）', n_unl == 5, n_unl)
+        chk('5e 待关联列表=5 张', n_unl == 5, n_unl)
         # 切回全部档，别把档位状态留给后面的③断言
         await js("""(()=>{const b=document.querySelector(
             '#shotTabs [data-ptab=""]'); if(b) b.click();})()""")

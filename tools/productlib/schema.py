@@ -94,6 +94,16 @@ SKIP_KINDS = ('scene',)
 # 挡住自动关联，否则「分类错成 scene 的标识卡」读到的编码会被整页关联。
 NO_LINK_KINDS = ('packing_list', 'scene')
 
+# 🔴 哪些分类**能**关联产品（2026-10-17 老板规则，重要）：
+#   「只有产品需要关联」——只有产品图片（0201 有编码 label / 0202 无编码
+#   product）进入待关联队列与一切关联流程（自动关联/候选/新产品确认）。
+#   包装、清单、其他预检、场景照一律不进。这是**白名单**口径，取代旧
+#   「黑名单排除」思路 —— 未识别（photo_kind 为 NULL）的照片也不进，
+#   治理识别为产品图、或人工改判后才进。
+#   消费方：store._UNLINKED_SQL（待关联列表/徽章/树/箱号分组/工作台）、
+#   store._cand_filter_sql（待确认候选）、pipeline 写关联的三处。
+LINKABLE_KINDS = ('label', 'product')
+
 # 照片用途分类（人工标注，用于筛选/统计，不影响治理）
 PHOTO_USAGES = {
     '监装': '01 监装（货车/集装箱/装载过程，细分类见 supervision_tag）',

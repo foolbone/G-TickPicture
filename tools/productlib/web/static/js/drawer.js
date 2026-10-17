@@ -233,7 +233,7 @@ async function openDrawer(pid){
   } else if(isDoc){
     right += '<div class="faint">物料清单是参考文档，不与单个产品关联 —— 设计如此。</div>';
   } else {
-    right += '<div class="faint">尚未关联。若是产品/标识卡照，可在下方「建议关联」或手输编码。</div>';
+    right += '<div class="faint">尚未关联。产品图（有编码/无编码）才进待关联队列；这里可用「建议关联」或手输编码。</div>';
   }
   right += '</div>';
 
@@ -646,7 +646,7 @@ async function doDrawerLink(pid, code){
   try{
     await post('/api/links',{photo_id:pid, code:code, by:'web'});
     toast('已关联 '+code,'ok');
-    const dc = $('#dwCode'); if(dc) dc.value='';   // 手输框只在「未关联」时渲染，必须判空
+    const dc = $('#dwCode'); if(dc) dc.value='';   // 手输框只在「待关联」时渲染，必须判空
     _drawerCache.delete(pid);          // 关联关系变了，缓存详情作废，重开必须重取
     openDrawer(pid); loadStats();
     // ② 关联后自动刷新背后的列表（五档徽章与列表同源，数字自动一致）

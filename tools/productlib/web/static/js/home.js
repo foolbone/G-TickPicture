@@ -22,7 +22,7 @@ async function loadStats(){
     ['有照片的产品', s.with_photos+' / '+s.products, cov>=50?'ok':'warn'],
     ['照片', s.photos, ''],
     ['待治理', s.pending, s.pending>0?'warn':'ok'],
-    ['未关联', s.unlinked, s.unlinked>0?'warn':'ok'],
+    ['待关联', s.unlinked, s.unlinked>0?'warn':'ok'],
     ['关联', s.links, ''],
   ].map(([l,n,c])=>'<div class="card '+c+'"><div class="n">'+n+'</div><div class="l">'+l+'</div></div>').join('');
 

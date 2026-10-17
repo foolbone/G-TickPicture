@@ -621,7 +621,7 @@ function detailPhotos(){
       '<div class="ptree" id="wPhTree"></div>' +
       '<div class="pmain">' +
       // ── 工具条分区（2026-10-15 老板反馈：10 个控件挤一行）──
-      // ① 查询区：缩小范围的控件（状态 / 关键词 / 未关联 / 待办 + 查询/重置）；
+      // ① 查询区：缩小范围的控件（状态 / 关键词 / 待关联 / 待办 + 查询/重置）；
       // ② 工具区：对结果做事的按钮（按箱号分组 / 批量选择 / 更多▾）；
       // ③ 低频工具（清理、重复图片）收进「更多 ▾」—— 干完一次就走的
       //    工具不该常驻占地；下拉点外面自动关（document 监听见文件末尾）。
@@ -633,7 +633,7 @@ function detailPhotos(){
             '<option value="failed">失败</option></select>' +
           '<input type="text" id="wShQ" placeholder="搜编码 / 文件名 / 描述" style="min-width:200px" ' +
             'title="同时搜：文件名、大模型描述、大模型读出的编码、已关联的产品编码">' +
-          '<label class="faint"><input type="checkbox" id="wShUnlinked"> 只看未关联</label>' +
+          '<label class="faint"><input type="checkbox" id="wShUnlinked"> 只看待关联</label>' +
           // 关联待办进查询条件（2026-10-15 老板需求）：③四档化后待确认关联
           // 在这里筛 —— 与树/状态/关键词自由组合
           '<select id="wShCand" title="关联待办：照片里读出了编码、等人工确认的那部分">' +
@@ -654,7 +654,7 @@ function detailPhotos(){
               ' title="低频工具：清单/包装清理、重复图片检测">更多'+W_ICO.more+'</button>' +
             '<span class="tdrop-m">' +
               '<button class="titem" id="wCleanInvalid"' +
-                ' title="识别未关联的清单/包装照，确认后批量标为无效">'+W_ICO.clean+'清单/包装清理</button>' +
+                ' title="识别没关联过的清单/包装照，确认后批量标为无效">'+W_ICO.clean+'清单/包装清理</button>' +
               '<button class="titem" id="wDupBtn"' +
                 ' title="自动找出拍重了的相似照片，确认后只留一张">'+W_ICO.dup+'重复图片</button>' +
             '</span>' +
@@ -669,7 +669,7 @@ function detailPhotos(){
           '<option value="">全部用途</option><option value="预检">预检</option>' +
           '<option value="监装">监装</option><option value="_unset">未分类</option></select>' +
       '</div>' +
-      // 五档分组选项卡（10-07 第二轮）：全部 / 已关联 / 未关联 / 待确认关联 / 新产品确认。
+      // 五档分组选项卡（10-07 第二轮）：全部 / 已关联 / 待关联 / 待确认关联 / 新产品确认。
       // 常驻、不藏在复选框后面 —— 这两档是**要去干活**的入口（确认关联 / 确认新产品），
       // 藏起来等于没有。徽章数字是后端 COUNT，与下面列表条数同一份 WHERE。
       '<div class="ptabs" id="wShTabs"></div>' +
@@ -754,7 +754,7 @@ function _showSupBar(on){
 }
 
 /* ── 清单/包装照清理（2026-10-15 需求2）：系统识别 + 用户确认批量无效 ──
-   老板口径：清单/包装照用户都当无效图。系统按分类把未关联的这两类
+   老板口径：清单/包装照用户都当无效图。系统按分类把没关联过的这两类
    找出来，人确认后一键标无效 —— 只写标记不删文件，无效图片档可撤销。
    ⚠️ 函数声明 + 进③渲染后再绑 onclick —— ③的 DOM 是进视图才有的，
    模块加载时绑 = null.onclick，整个 wizard.js 初始化都会被打断。 */
@@ -766,7 +766,7 @@ async function _openCleanInvalid(){
   try{ d = await api('/api/photos/auto-invalid?container_id=' + cid); }
   catch(e){ busy(false); return toast('读取失败：' + e.message, 'err'); }
   busy(false);
-  if(!d.total) return toast('没有识别到未关联的清单/包装照', 'ok');
+  if(!d.total) return toast('没有识别到待清理的清单/包装照', 'ok');
   const prevN = (d.preview || []).length;
   const cells = (d.preview || []).map(p=>
     '<div class="dupcell"><img loading="lazy" src="'+p.thumb+'" title="'+esc(p.file)+'">'+
@@ -775,7 +775,7 @@ async function _openCleanInvalid(){
     title: '清理清单/包装照',
     width: 760,
     bodyHtml:
-      '<p>识别到 <b>'+d.total+'</b> 张未关联的<b>清单 / 包装</b>照'+
+      '<p>识别到 <b>'+d.total+'</b> 张没关联过的<b>清单 / 包装</b>照'+
       (d.linked_n ? '（另有 '+d.linked_n+' 张已关联过，不在名单）' : '')+
       '。确认后批量标记为<b>无效</b> —— 只做标记不删文件，'+
       '在「无效图片」档可随时撤销。</p>'+
