@@ -234,9 +234,12 @@ async def main():
             await ev("PL.setShotView('full')")
             await wait(1.2)
         # 向导③的选项卡只在**向导真的渲染了**时才在 DOM 里。
-        # 空库（没有任何柜）时向导整页不渲染 —— 那是设计，不是漏包。
+        # 空库（没有任何柜）时向导条可能渲染但③照片区不出 —— 那是设计，不是漏包。
+        # 先问后端有没有柜：没有柜就跳过（与 D 段同款兜底，空库假红 2026-10-17）。
+        has_container = await ev("""(async()=>{try{const r=await fetch('/api/containers');
+            const j=await r.json(); return ((j.items||j||[]).length>0);}catch(e){return false;}})()""")
         wiz_live = await ev("!!document.querySelector('#wizBar .wstep')")
-        if wiz_live:
+        if wiz_live and has_container:
             await ev("""(()=>{const s=document.querySelector(
                 '#wizBar .wstep[data-step=photos]'); if(s) s.click();})()""")
             await wait(3.0)
@@ -245,7 +248,7 @@ async def main():
                     .map(b=>b.dataset.ptab))()""")
                 == ['', 'linked', 'unlinked', 'cand', 'newprod'])
         else:
-            warn('空库：向导不渲染，跳过向导③选项卡断言（不是漏包）')
+            warn('空库：向导不渲染或没有柜，跳过向导③选项卡断言（不是漏包）')
         chk('包内没有已废弃的「按关联分组」复选框',
             await ev("!!document.querySelector('#wShGroupLink')") is False)
 

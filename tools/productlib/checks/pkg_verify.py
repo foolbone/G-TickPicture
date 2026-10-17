@@ -2,8 +2,9 @@
 """打包版实测（pl-v0.10.0 发版铁律：源码全绿 != 打包版能跑）。
 
 隔离 PL_HOME + 端口 8795 起 exe，验证：
-  · /api/ping version=0.12.0 mode=frozen
-  · 本轮新端点 photos/kind（③批量改判分类，0.11.0 时不存在，404 即旧代码）
+  · /api/ping version=0.13.0 mode=frozen
+  · 本轮新端点 /api/govern/stop（0.12.0 时不存在，404 即旧代码）
+  · 版本 0.13.0：待关联口径 + 标签区域裁剪 + 治理停止入口
   · 导 xlsx 清单 + 出报告 → docx pgSz=11909x16834（A4）
 """
 import json
@@ -16,7 +17,7 @@ import tempfile
 import time
 import urllib.request
 
-EXE = r'D:\G-TickPicture\dist\20261016_063615\集刻产品库\集刻产品库.exe'
+EXE = r'D:\G-TickPicture\dist\20261017_231757\集刻产品库\集刻产品库.exe'
 PORT = 8795
 DBHOME = os.environ.get('PL_PKG_DB') or os.path.join(tempfile.gettempdir(), 'pl_pkgA_db')
 REPO = r'D:\G-TickPicture'
@@ -99,7 +100,7 @@ def post_file(path, fields, files, timeout=900):
 try:
     ping = http_json('/api/ping')
     chk('1 打包版起来了 /api/ping', ping is not None, ping)
-    chk('2 version=0.12.0', (ping or {}).get('version') == '0.12.0',
+    chk('2 version=0.13.0', (ping or {}).get('version') == '0.13.0',
         (ping or {}).get('version'))
     chk('3 mode=frozen（PyInstaller 模式）', (ping or {}).get('mode') == 'frozen',
         (ping or {}).get('mode'))
@@ -162,6 +163,13 @@ try:
     # linkstate 收窄参数（树选监装后徽章跟着收窄）
     # ⚠️ 查询串里的中文必须 quote：urllib 不自动编码 query，原样发送直接炸
     from urllib.parse import quote
+    # 本轮新端点：/api/govern/stop（0.12.0 时不存在，404 即旧代码）——
+    # 无任务时应返回 ok=false 带原因（不是 404/500）
+    code, sr = post_json('/api/govern/stop', {}, timeout=30)
+    chk('7e 新端点 govern/stop（治理停止入口）',
+        code == 200 and (sr or {}).get('ok') is False
+        and bool((sr or {}).get('reason')),
+        '%s %s' % (code, json.dumps(sr, ensure_ascii=False)[:120]))
     ls = http_json('/api/photos/linkstate?container_id=%s&usage=%s'
                    % (cid, quote('监装'))) or {}
     chk('7b linkstate 接收筛选参数', 'all' in ls and ls.get('all', 0) >= 1, ls)
