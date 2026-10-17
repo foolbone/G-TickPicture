@@ -17,9 +17,13 @@
 // showPending=true 时渲染，选中即按待办集合筛选（pending=1）。
 import { $, $$, api, esc, KIND_LABELS } from './core.js';
 
-/** 用途的展示名（与 fUsage 下拉一致：空值算「未分类」）。 */
+/** 用途的展示名（与 fUsage 下拉一致：空值算「未分类」）。
+ *  编号 = 老板分类表（2026-10-17）：01 监装 / 02 预检 / 03 其他。 */
 function usageLabel(u){
   if(!u || u === '_unset') return '未分类';
+  if(u === '监装') return '01 监装';
+  if(u === '预检') return '02 预检';
+  if(u === '其他') return '03 其他';
   return u;
 }
 function kindLabel(k){

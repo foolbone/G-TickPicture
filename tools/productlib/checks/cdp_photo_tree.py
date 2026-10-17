@@ -243,16 +243,16 @@ async def main():
                 out[b.querySelector('.ptree-l').textContent]=
                   b.querySelector('.ptree-n').textContent;});
             return JSON.stringify(out);})()""")
-        chk('2 用途计数（监装3/预检2/未分类3）',
-            json.loads(usage_counts or '{}') == {'监装': '3', '预检': '2', '未分类': '3'},
+        chk('2 用途计数（01监装3/02预检2/未分类3）',
+            json.loads(usage_counts or '{}') == {'01 监装': '3', '02 预检': '2', '未分类': '3'},
             usage_counts)
 
-        # 点「监装」→ 筛选
+        # 点「监装」→ 筛选（树上节点文案 2026-10-17 编号化为「01 监装」）
         # ⚠️ 轮询等列表刷完再断言：2026-10-16 实测固定睡眠在 loaded 机器上
         #    会读到旧列表（n=8 但下拉已是监装）—— 睡死改轮询，同 photo_invalid 修法。
         await js("""(()=>{const b=[...document.querySelectorAll(
             '#phTree .ptree-i')].find(x=>x.querySelector('.ptree-l')
-              .textContent==='监装'); if(b) b.click();})()""")
+              .textContent==='01 监装'); if(b) b.click();})()""")
         n_sup, hid = None, None
         for _ in range(40):
             await asyncio.sleep(0.5)
@@ -277,7 +277,7 @@ async def main():
         # 再点一次 → 取消（同样轮询等列表刷完，别读旧列表）
         await js("""(()=>{const b=[...document.querySelectorAll(
             '#phTree .ptree-i')].find(x=>x.querySelector('.ptree-l')
-              .textContent==='监装'); if(b) b.click();})()""")
+              .textContent==='01 监装'); if(b) b.click();})()""")
         n_all = None
         for _ in range(40):
             await asyncio.sleep(0.5)
@@ -295,7 +295,7 @@ async def main():
         await drain()
         await js("""(()=>{const b=[...document.querySelectorAll(
             '#phTree .ptree-i')].find(x=>x.querySelector('.ptree-l')
-              .textContent==='监装'); if(b) b.click();})()""")
+              .textContent==='01 监装'); if(b) b.click();})()""")
         await asyncio.sleep(3.0)
         await drain()
         ftot = await js("(document.querySelector('#fTotal')||{}).textContent||''")
@@ -306,7 +306,7 @@ async def main():
         # 取消树筛选，恢复原状再进③
         await js("""(()=>{const b=[...document.querySelectorAll(
             '#phTree .ptree-i')].find(x=>x.querySelector('.ptree-l')
-              .textContent==='监装'); if(b) b.click();})()""")
+              .textContent==='01 监装'); if(b) b.click();})()""")
         await asyncio.sleep(2.5)
 
         # 5d/5e. 未关联口径（2026-10-16 老板需求：监装照片不需要关联）——

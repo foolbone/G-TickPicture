@@ -42,6 +42,12 @@ PL_DIR = os.path.join(TOOLS_DIR, 'productlib')
 # ── 前端资源：源码 tools/productlib/web → 包内 web ────────────────
 datas = [
     (os.path.join(PL_DIR, 'web'), 'web'),
+    # ── 本地小模型（2026-10-17 补）──────────────────────────────
+    # usage_cls.onnx + usage_labels.json = govern_classifier 用途二分类。
+    # 🔴 不收 = 打包版小模型静默失效、每张监装照都降级打大模型 API。
+    #    paths.models_dir() 冻结分支按 _MEIPASS/models 找，键名必须是 'models'。
+    #    usage_cls.pth（训练中间权重）刻意不进 datas —— onnx 已含全部推理所需。
+    (os.path.join(PL_DIR, 'models'), 'models'),
 ]
 
 # ── PP-OCR 模型（2026-10-06 补）────────────────────────────────

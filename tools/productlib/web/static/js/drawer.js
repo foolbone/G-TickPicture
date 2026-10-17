@@ -140,8 +140,8 @@ async function openDrawer(pid){
   const links = p.links||[];
   const linkedSet = new Set(links.map(l=>l.code_norm));
   const isDoc = (kind==='packing_list');
-  const kindLabel = isDoc ? '物料清单（参考文档 · 不关联产品）'
-                 : (kind==='scene' ? '场景照（车辆/车牌等 · 无标签）' : kind);
+  const kindLabel = isDoc ? '0204 清单（参考文档 · 不关联产品）'
+                 : (kind==='scene' ? '场景照（监装照 · 细分见「监装细分」）' : kind);
 
   let right = '';
   // 无效标记（2026-10-15 需求1）：详情页直接标，不用回列表勾选。
@@ -165,20 +165,22 @@ async function openDrawer(pid){
            '<select id="dwKind" style="padding:2px 6px;font-size:13px"'+
            ' title="模型识别不一定准 —— 这里可以改判">'+kindOpts+'</select>'+
            ' <span class="faint" id="dwKindMsg">'+esc(confTxt)+'</span></div>';
-  // ① 用途分类：高频操作放最上面（2026-10-13）
+  // ① 用途分类：高频操作放最上面（2026-10-13）。
+  //   「其他」= 老板分类表的 03（不属于监装/预检），后端 PHOTO_USAGES 已收。
   const usage = p.photo_usage || '';
   right += '<div class="kv"><span class="k">用途</span>'+
           '<select id="dwUsage" style="padding:2px 6px;font-size:13px">'+
           '<option value="">未分类</option>'+
-          '<option value="监装"'+(usage==='监装'?' selected':'')+'>监装照片</option>'+
-          '<option value="预检"'+(usage==='预检'?' selected':'')+'>预检照片</option>'+
+          '<option value="监装"'+(usage==='监装'?' selected':'')+'>01 监装照片</option>'+
+          '<option value="预检"'+(usage==='预检'?' selected':'')+'>02 预检照片</option>'+
+          '<option value="其他"'+(usage==='其他'?' selected':'')+'>03 其他照片</option>'+
           '</select> <span class="faint" id="dwUsageMsg"></span></div>';
-  // 监装细分（v3）：只服务报告区块④⑦ —— 空柜/柜侧/封条/锁门/卡车头/装柜过程/其他。
+  // 监装细分（v3；2026-10-17 编号化 0101–0107）：只服务报告区块④⑦。
   // 仅在用途=监装时可见（预检照没有这些角色）；空 = 未标注。
   const SUPTAGS = {
-    empty_container:'空柜', container_side:'柜侧', container_seal:'封条',
-    container_lock:'锁门', truck_head:'卡车头/车牌',
-    loading_process:'装柜过程', other:'其他监装照',
+    empty_container:'0101 空柜', container_side:'0102 柜侧', container_seal:'0103 封条',
+    container_lock:'0104 锁门', truck_head:'0105 卡车头/车牌号',
+    loading_process:'0106 装柜过程', other:'0107 其他监装照片',
   };
   const suptag = p.supervision_tag || '';
   right += '<div class="kv" id="dwSuptagRow" style="display:'+(usage==='监装'?'':'none')+'">'+

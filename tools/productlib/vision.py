@@ -198,44 +198,44 @@ def _parse_json(text):
 
 CLASSIFY_PROMPT = """判断这张仓库/货物照片属于哪一类，并判断拍摄用途和监装细分，只输出 JSON，不要解释。
 
-类别只能是以下之一：
-- packing_list：装箱单、唛头、报关清单等**打印的文字表格页**（一张纸上密密麻麻的编码/数字表格）
-- label：贴在产品或包装上的**物料标识卡 / 标签牌**（可能手写，通常只有一个料号）
-- product：**产品本体**的特写（能看清是什么东西）
-- packaging：外包装、木箱、托盘、缠绕膜等（看不清内部产品）
-- scene：场景照 —— 车辆、集装箱外观、人物、空场地、道路、车牌/车头特写等，**画面里没有具体产品**
+分类体系（三级）：
 
-用途（这张照片是在什么环节拍的）：
-- 监装：集装箱监装现场 —— 装箱过程、封条、箱号、车辆/卡车、叉车、装货作业、人物操作、仓库大门/月台等
-- 预检：仓库货品预检 —— 产品本体、标签/标识卡、外包装、物料清单、产品细节特写等
-- 不确定：画面信息不足以判断环节
+用途（最粗粒度）：
+- 监装：产品装载到集装箱/货车的全过程照片 —— 货车、集装箱、柜内货物、封条、锁门
+- 预检：以货物产品、包装、清单为主的照片 —— 仓库里拍的产品/标签/包装
+- 其他：不属于以上两类
 
-监装细分（**只有用途=监装时才有**，用途=预检或不确定时 sup_tag 必须为 null）：
-- empty_container：空柜 —— 集装箱**内部空着**，能看到内壁/地板/顶部，没有货
-- container_side：柜侧 —— 集装箱**外侧壁面**，通常能看到侧壁上的公司名/箱号字样
-- container_seal：封条 —— 封条/铅封的**特写**，能看清封条号数字
-- container_lock：锁门 —— 锁杆/锁扣/锁具的**特写**，金属锁具
-- truck_head：卡车头 / 车牌 —— 车头正面或车牌特写
-- loading_process：装柜过程 —— 柜内**已经有货或正在装货**，能看到货物/工人/叉车
-- other：其他监装照 —— 确实是监装现场，但不属于以上任何一种
+预检细分（usage=预检时，kind 只能是以下之一）：
+- label：产品（有编码）—— 标识卡清晰、或手写编码可读，画面中有可识别的产品料号
+- product：产品（无编码）—— 有产品本体特写，但标识卡小/模糊/没有
+- packaging：包装 —— 被纸箱/缠绕膜/木箱覆盖，看不到具体产品，或同时有多款产品混放
+- packing_list：清单 —— 白色纸质货品清单/装箱单（整页表格）
+- unknown：其他预检照片 —— 属于预检但不属于以上四类
+
+监装细分（usage=监装时，kind 固定为 scene，由 sup_tag 细分）：
+- sup_tag=empty_container：空柜 —— 集装箱内部空着，能看到内壁/地板
+- sup_tag=container_side：柜侧 —— 集装箱外部两侧壁面
+- sup_tag=container_seal：封条 —— 集装箱铅封/封条及安装在门上的照片
+- sup_tag=container_lock：锁门 —— 集装箱门关闭上锁的照片
+- sup_tag=truck_head：卡车头/车牌号 —— 货车头部带车牌
+- sup_tag=loading_process：装柜过程 —— 集装箱内正在装载货物
+- sup_tag=other：其他监装照片
 
 输出格式：
-{"kind":"上面的类别之一","confidence":0到1之间的小数,"reason":"一句话说明","usage":"监装/预检/不确定","sup_tag":"监装细分之一或null","sup_tag_confidence":0到1之间的小数,"sup_tag_reason":"一句话说明依据"}
+{"kind":"label/product/packaging/packing_list/scene/unknown","confidence":0到1的小数,"reason":"一句话说明","usage":"监装/预检/其他","sup_tag":"监装细分之一或null","sup_tag_confidence":0到1的小数,"sup_tag_reason":"一句话说明依据"}
 
 注意：
-- 画面主体是集装箱/卡车/人/车牌，即使角落有个小产品，也算 scene，用途通常是监装
-- **车牌、车头、行驶证、驾照这类"带字母数字的金属/纸质牌"不是产品，整张以它们为主体的照片归 scene**
-- 打印的整页文字表格 = packing_list，不是 label
-- 单张卡片上写着一个料号 = label
-- 物料清单（packing_list）虽然是产品编码的载体，但它是不该关联产品的"参考文档"，与 label 区分开
-- 用途判断依据：画面中是否有集装箱/车辆/装货作业（监装）vs 是否有产品/标签/包装特写（预检）
-
-细分易混对照（**这几组最容易判错，逐条照此判**）：
-- 空柜 vs 装柜过程：看柜内**有没有货**。空的就是 empty_container，有货/在装就是 loading_process
-- 空柜 vs 柜侧：看镜头**朝里还是朝外**。拍到内壁/地板是空柜，拍到外壁字样是柜侧
-- 封条 vs 锁门：封条是**纸质/塑料封条带 + 一串号码**，锁门是**金属锁杆/凸轮锁扣**。有号码字样的是封条
-- 卡车头 vs 柜侧：拍的是**车**（车头、车牌、驾驶室）就是 truck_head；拍的是**集装箱箱体**才是 container_side
-- 判不准就归 other 并把 sup_tag_confidence 给低分。**宁可给 other 让人改，也不要高置信度猜错** —— 猜错的图会被直接印进正式报告"""
+- 画面主体是集装箱/卡车/人/车牌 → usage=监装，kind=scene
+- 画面主体是产品/标签/包装/清单 → usage=预检，kind 按上面细分
+- label vs product：关键看**有没有可读的编码**。有清晰标识卡/手写码 = label；只有产品本体没码 = product
+- 整页打印表格 = packing_list；单张卡片写一个料号 = label
+- 监装细分易混对照（**这几组最容易判错，逐条照此判**）：
+  - 空柜 vs 装柜过程：看柜内**有没有货**。空的就是 empty_container，有货/在装就是 loading_process
+  - 空柜 vs 柜侧：看镜头**朝里还是朝外**。拍到内壁/地板是 empty_container，拍到外壁字样是 container_side
+  - 封条 vs 锁门：封条是**纸质/塑料封条带 + 一串号码**，锁门是**金属锁杆/凸轮锁扣**。有号码字样的是 container_seal
+  - 卡车头 vs 柜侧：拍的是**车**（车头、车牌、驾驶室）就是 truck_head；拍的是**集装箱箱体**才是 container_side
+- 判不准就归 unknown（预检）或 other（监装），confidence 给低分，别高置信猜错
+- sup_tag 只在 usage=监装 时给，其他情况必须为 null"""
 
 
 def classify(image_path):
@@ -272,7 +272,7 @@ def classify(image_path):
     except (TypeError, ValueError):
         conf = 0.0
     usage_raw = str(d.get('usage') or '').strip()
-    usage = usage_raw if usage_raw in ('监装', '预检') else None
+    usage = usage_raw if usage_raw in ('监装', '预检', '其他') else None
 
     sup_raw = str(d.get('sup_tag') or '').strip()
     sup_reason = str(d.get('sup_tag_reason') or '')[:200]

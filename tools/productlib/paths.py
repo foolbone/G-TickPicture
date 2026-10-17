@@ -81,6 +81,19 @@ def static_dir():
     return os.path.join(web_dir(), 'static')
 
 
+def models_dir():
+    """本地小模型目录（govern_classifier 的 ONNX）。
+
+    与 web_dir 同款双分支：
+      开发：tools/productlib/models
+      冻结：打包 spec 把 models/ 收到 _MEIPASS/models（2026-10-17 补——
+            曾经没收，打包版小模型静默失效、全部降级大模型）。
+    """
+    if IS_FROZEN:
+        return os.path.join(resource_root(), 'models')
+    return os.path.join(_repo_root(), 'tools', 'productlib', 'models')
+
+
 def upload_dir():
     return os.path.join(data_dir(), 'uploads')
 

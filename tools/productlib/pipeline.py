@@ -39,7 +39,7 @@ import time
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import build_library as BL  # noqa: E402
 
-from . import schema, store, vision  # noqa: E402
+from . import schema, store, vision, govern_classifier  # noqa: E402
 
 DATA_DIR = os.path.join(
     os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
@@ -171,7 +171,19 @@ def save_vision_cache():
 
 
 def classify(con, photo, use_vision=True):
-    """给一张照片定类。返回 (kind, conf, reason, model, usage, sup_tag, sup_conf, sup_reason)。"""
+    """给一张照片定类。返回 (kind, conf, reason, model, usage, sup_tag, sup_conf, sup_reason)。
+
+    小模型（ONNX）优先：高置信监装照直接本地分流，省大模型 API。
+    """
+    # ── 小模型二分类（本地 ONNX，零成本）──
+    sm = govern_classifier.classify_usage(photo['path'])
+    if sm:
+        usage_sm, conf_sm = sm
+        # 高置信监装 → 直接本地定类为 scene，跳过整个大模型调用
+        if usage_sm == '监装' and conf_sm >= 0.85:
+            return ('scene', conf_sm, '小模型监装分流', 'onnx_usage',
+                    '监装', None, 0.0, '')
+
     if use_vision and vision.enabled():
         model = vision.load_config().get('model', 'vision')
         path = photo['path']
@@ -181,16 +193,24 @@ def classify(con, photo, use_vision=True):
         if hit:
             # 缓存里存的是 JSON list，还原成调用方要的 8 元组
             kind, conf, reason, usage, sup_tag, sup_conf, sup_reason = hit
+            # 如果小模型有高置信 usage 且与大模型一致，信任小模型结果
+            if sm and sm[0] == usage and sm[1] >= 0.80:
+                usage = sm[0]
             return (kind, conf, reason, model,
                     usage, sup_tag, sup_conf, sup_reason)
         r = vision.classify(path)
         if r:
             _VISION_CACHE[vkey] = list(r)
             kind, conf, reason, usage, sup_tag, sup_conf, sup_reason = r
+            # 小模型高置信时覆盖 usage（本地模型更稳）
+            if sm and sm[1] >= 0.80:
+                usage = sm[0]
             return (kind, conf, reason, model,
                     usage, sup_tag, sup_conf, sup_reason)
     # 降级：本地无分类能力，先返回 unknown（由 OCR 结果反推，见 govern_one）
-    return 'unknown', 0.0, 'no-vision', None, None, None, 0.0, ''
+    # 小模型有结果时也带上 usage
+    usage_fb = sm[0] if sm else None
+    return 'unknown', 0.0, 'no-vision', None, usage_fb, None, 0.0, ''
 
 
 def _kind_from_ocr(hit_count, text_count, box_count):

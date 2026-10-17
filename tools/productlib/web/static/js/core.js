@@ -1,6 +1,9 @@
 // core.js —— 由 index.html 内联脚本拆分而来，逻辑未改
-const KIND_LABELS = {label:'标识卡', product:'产品', packaging:'包装',
-                     packing_list:'清单', scene:'场景', unknown:'照片'};
+// 分类文案（2026-10-17 编号化 = 老板分类表的预检段 0201–0205）。
+// scene 是监装照在 photo_kind 上的占位（细分在监装下拉，见 drawer.js SUPTAGS）。
+const KIND_LABELS = {label:'0201 产品·有编码', product:'0202 产品',
+                     packaging:'0203 包装', packing_list:'0204 清单',
+                     scene:'场景（监装照）', unknown:'0205 其他预检'};
 const $ = s => document.querySelector(s);
 const $$ = s => Array.from(document.querySelectorAll(s));
 

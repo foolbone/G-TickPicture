@@ -73,3 +73,12 @@ doc/PIDU9352234/
 # ── 6. 系统垃圾 ──────────────────────────────────────────────
 .DS_Store
 Thumbs.db
+
+# ── 7. 用途分类小模型（2026-10-17）───────────────────────────
+# models/ 只入库 usage_cls.onnx + usage_labels.json（运行时依赖）；
+# pth 是训练中间权重（onnx 已含全部推理所需），入库只会让仓库膨胀。
+tools/productlib/models/usage_cls.pth
+# training/ 只入库 *.py 脚本；数据集（7.5G 图片）与中间产物永不入库。
+tools/productlib/training/dataset/
+tools/productlib/training/dataset_usage/
+tools/productlib/training/audit_contactsheets/

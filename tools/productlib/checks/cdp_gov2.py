@@ -299,7 +299,7 @@ async def main():
             if '重新识别' in (t or ''):
                 got_reg = t
                 break
-        chk('6 改判后自动重治（toast 提示）', '已按「标识卡」重新识别' in (got_reg or ''),
+        chk('6 改判后自动重治（toast 提示）', '已按「0201 产品·有编码」重新识别' in (got_reg or ''),
             got_reg)
         kind_db = (http_json('/api/photos/%s' % pid_a) or {}).get('photo_kind')
         chk('7 改判落库 kind=label', kind_db == 'label', kind_db)
