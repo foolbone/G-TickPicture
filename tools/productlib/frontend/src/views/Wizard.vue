@@ -7,31 +7,36 @@
 
     <el-card shadow="never">
       <template #header>
-        <!-- 一行放齐：返回 + 柜选择器 + 就绪度 + 步骤条（与旧版 wiz-head+wstepbar
-             同层）。原来分上下两行，向导每进一次都把内容整体下推一屏。 -->
+        <!-- 一行放齐：返回 + 步骤条 + 柜选择器 + 就绪度。
+             老板 2026-10-19：「柜列表和步骤导航放一列，柜选择下拉和就绪值放到
+             步骤导航后面，所有内容处于一行」—— 所以顺序是
+             返回 → 步骤 → 柜下拉 → 就绪，且 nowrap 不折行。
+             步骤摘要（如「1072 张 · 治理 1072/1072」）在窄屏可省略号收缩，
+             免得整行被顶出去；步骤名与编号永远完整。 -->
         <div class="wiz-head">
           <!-- 双视图模式下由柜页显示；独立 /app/wizard 路由时隐藏 -->
           <el-button v-if="showBack" size="small" text @click="$emit('back-to-list')">
             ← 柜列表
           </el-button>
           <el-button v-else size="small" text @click="$router.push('/containers')">← 柜列表</el-button>
+          <span class="head-div"></span>
+          <!-- 步骤条：状态派生自后端 progress，不落localStorage 记账 -->
+          <div class="wstepbar">
+            <template v-for="key in STEPS" :key="key">
+              <div class="wstep" :class="stepCls(key)" @click="goto(key)"
+                   :title="META[key].name + '：' + stepState(key).summary">
+                <span class="wn">{{ META[key].n }}</span>
+                <span class="wt">{{ META[key].name }}</span>
+                <span class="ws">{{ stepState(key).summary }}</span>
+              </div>
+            </template>
+          </div>
+          <span class="head-div"></span>
           <el-select :model-value="cid" placeholder="选择柜…" filterable size="small"
                      class="wiz-cid" @change="onSwitchCid">
             <el-option v-for="c in opts.containers" :key="c.id" :value="c.id" :label="c.container_no" />
           </el-select>
           <span class="pill">{{ pct }}</span>
-          <span class="head-div"></span>
-          <!-- 步骤条：状态派生自后端 progress，不落localStorage 记账 -->
-          <div class="wstepbar">
-            <template v-for="(key, i) in STEPS" :key="key">
-              <div class="wstep" :class="stepCls(key)" @click="goto(key)">
-                <span class="wn">{{ META[key].n }}</span>
-                <span class="wt">{{ META[key].name }}</span>
-                <span class="ws">{{ stepState(key).summary }}</span>
-              </div>
-              <div v-if="i < STEPS.length - 1" class="wsep"></div>
-            </template>
-          </div>
         </div>
       </template>
 
@@ -398,26 +403,35 @@ defineEmits(['back-to-list'])
 <style scoped>
 .wizard-page { max-width: 1400px; margin: 0 auto; }
 .anchor-warn { margin-bottom: 10px; }
-/* 顶部一行：返回 + 柜选择 + 就绪度 + 步骤条。
-   原来 .wiz-head 与 .wstepbar 是上下两块，向导每换一步内容整体下移一屏；
-   现在同层 flex，窄屏才折行。 */
-.wiz-head { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
-.wiz-cid { width: 200px; flex: none; }
-.head-div { width: 1px; align-self: stretch; margin: 2px 2px; background: var(--pl-line); }
+/* 顶部一行：返回 → 步骤条 → 柜选择 → 就绪度，**不折行**（老板 2026-10-19）。
+   原来 flex-wrap:wrap，柜选择器 + 就绪度挤在左边把步骤条顶到第二行，
+   一进向导就把内容整体下推一屏。 */
+.wiz-head {
+  display: flex; align-items: center; gap: 6px;
+  flex-wrap: nowrap; min-width: 0;
+}
+.wiz-cid { width: 150px; flex: none; }
+.head-div { width: 1px; flex: none; align-self: stretch; margin: 2px 0; background: var(--pl-line); }
 /* 就绪度胶囊：旧版是 20px 全圆角的浅灰底小胶囊，不是半圆角 */
 .pill {
   font-size: 12px; background: var(--pl-line-2); color: var(--pl-muted);
-  border-radius: 20px; padding: 4px 12px; white-space: nowrap;
+  border-radius: 20px; padding: 4px 12px; white-space: nowrap; flex: none;
 }
-/* 步骤条 ── 与旧版 app.css .wstepbar 同款：胶囊 pill，编号+名称+摘要同一行，
-   整条只占约 30px。新版原来做成方块+圆编号+分隔线，又高又散，看着像一排按钮。 */
-.wstepbar { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+/* 一行装 5 步 + 返回 + 下拉 + 就绪，宽度必须真挤得下。
+   实测最坏情况（EMCU9914616 / 1003 行 / 1072 张 · 治理 1072/1072 /
+   未选（可跳过）/ 已生成 7 份）需要 393px，而当时只给了 311px —— 全被截。
+   挤法：去掉步骤之间的短横分隔（胶囊自带边框，本来也分得清）、
+   padding 10→6、胶囊内 gap 5→4、下拉 200→150、整行 gap 8→6。
+   仍然只会牺牲**摘要**（编号与步骤名 flex:none 永不压缩），
+   且每个胶囊挂了 title，截断时悬停可看全文。 */
+.wstepbar { display: flex; align-items: center; gap: 4px; flex: 1 1 auto; min-width: 0; }
 .wstep {
-  display: flex; align-items: center; gap: 6px; padding: 4px 10px;
+  display: flex; align-items: center; gap: 4px; padding: 3px 6px;
   border-radius: 999px; cursor: pointer;
   border: 1px solid var(--pl-line); background: var(--pl-panel-2);
   font-size: 12px; white-space: nowrap; user-select: none;
   transition: border-color .15s, background .15s;
+  flex: 0 1 auto; min-width: 0;
 }
 .wstep:hover { border-color: var(--pl-brand); }
 /* 完成态是淡绿整颗（不是只把编号染绿）—— 一眼扫出「哪几步做完了」 */
@@ -431,13 +445,16 @@ defineEmits(['back-to-list'])
 .wstep.cur .wt { color: var(--pl-brand); }
 .wstep.blocked { opacity: .5; }
 .wn {
-  width: 18px; height: 18px; border-radius: 50%; display: inline-flex;
-  align-items: center; justify-content: center; font-size: 11px;
+  width: 16px; height: 16px; border-radius: 50%; display: inline-flex;
+  align-items: center; justify-content: center; font-size: 10px;
   background: var(--pl-line-2); color: var(--pl-muted); font-weight: 700;
+  flex: none;
 }
-.wt { font-weight: 600; }
-.ws { color: var(--pl-faint); }
-.wsep { flex: 0 0 9px; height: 1px; background: var(--pl-line); align-self: center; }
+.wt { font-weight: 600; flex: none; }
+.ws {
+  color: var(--pl-faint); min-width: 0;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
 
 .wcard { padding: 4px 2px; }
 .wcard.err { border: 1px solid var(--pl-err); border-radius: 8px; padding: 14px; }

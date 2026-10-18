@@ -181,6 +181,38 @@ async def main():
               gridH: grid?Math.round(grid.getBoundingClientRect().height):null});})()""")
         print('顶部几何:', geo, flush=True)
 
+        # 最坏情况：把摘要替换成老板真实数据那种最长的文本，量会不会被截。
+        # 测试库照片数少，摘要天然偏短 —— 不模拟就会「假绿」。
+        print('最坏情况(长摘要):', await js("""(()=>{
+            const ws=[...document.querySelectorAll('.wstep .ws')];
+            const worst=['EMCU9914616','1003 行','1072 张 · 治理 1072/1072',
+                         '未选（可跳过）','已生成 7 份'];
+            ws.forEach((e,i)=>{ if(worst[i]) e.textContent=worst[i]; });
+            const cut=[];
+            ws.forEach(e=>{ if(e.scrollWidth>e.clientWidth+1)
+                cut.push(e.textContent+' 需'+e.scrollWidth+' 给'+e.clientWidth); });
+            const hd=document.querySelector('.wiz-head');
+            const sb=hd.querySelector('.wstepbar');
+            return JSON.stringify({
+              cut:cut, sbW:Math.round(sb.getBoundingClientRect().width),
+              headH:Math.round(hd.getBoundingClientRect().height),
+              barOverflow: sb.scrollWidth>sb.clientWidth+1,
+              headOverflow: hd.scrollWidth>hd.clientWidth+1});})()"""), flush=True)
+
+        print('头部一行:', await js("""(()=>{const hd=document.querySelector('.wiz-head');
+            if(!hd) return 'no head';
+            const q=s=>hd.querySelector(s);
+            const r=e=>e&&e.getBoundingClientRect();
+            const bk=r(q('button')), sb=r(q('.wstepbar')),
+                  sel=r(q('.wiz-cid')), pl=r(q('.pill'));
+            const cut=[]; document.querySelectorAll('.wstep .ws').forEach(e=>{
+              if(e.scrollWidth>e.clientWidth+1) cut.push((e.innerText||'').trim());});
+            return JSON.stringify({
+              headH: Math.round(hd.getBoundingClientRect().height),
+              order: bk.right<=sb.left+2 && sb.right<=sel.left+2 && sel.right<=pl.left+2,
+              sbW: Math.round(sb.width), cut: cut,
+              steps: [...document.querySelectorAll('.wstep')].map(e=>e.innerText.replace(/\\n/g,' '))});})()"""), flush=True)
+
         hs = await js("""(()=>[...document.querySelectorAll(
             '.wclbar .el-select, .wclbar .el-input, .wclbar .el-button,'
             + '.wclbar .el-radio-group, .wclbar .el-checkbox')]

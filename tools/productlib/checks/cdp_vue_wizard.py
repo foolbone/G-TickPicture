@@ -298,6 +298,60 @@ async def main():
                      "if(!sb||!p) return 'missing';"
                      "return Math.round(Math.abs(sb.getBoundingClientRect().top"
                      " - p.getBoundingClientRect().top));})()"))
+        # 老板 2026-10-19：返回 / 步骤条 / 柜下拉 / 就绪值必须**同一行**，
+        # 且顺序是「返回 → 步骤 → 下拉 → 就绪」（下拉和就绪挪到步骤后面）。
+        geo = await js("""(()=>{const hd=document.querySelector('.wiz-head');
+            if(!hd) return 'no .wiz-head';
+            const bk=hd.querySelector('button');
+            const sb=hd.querySelector('.wstepbar');
+            const sel=hd.querySelector('.wiz-cid');
+            const pl=hd.querySelector('.pill');
+            if(!bk||!sb||!sel||!pl) return 'missing parts';
+            const r=e=>e.getBoundingClientRect();
+            const tops=[r(bk).top,r(sb).top,r(sel).top,r(pl).top]
+              .map(t=>Math.round(t));
+            return JSON.stringify({tops:tops,
+              sameRow: Math.max(...tops)-Math.min(...tops) < 12,
+              order: r(bk).right <= r(sb).left + 2
+                 && r(sb).right <= r(sel).left + 2
+                 && r(sel).right <= r(pl).left + 2,
+              headH: Math.round(r(hd).height),
+              selW: Math.round(r(sel).width),
+              sbW: Math.round(r(sb).width)});})()""")
+        g = json.loads(geo) if isinstance(geo, str) and geo.startswith('{') else {}
+        chk('7d 返回/步骤/下拉/就绪 四块同一行（不折行）',
+            g.get('sameRow') is True, geo)
+        chk('7e 顺序：返回 → 步骤 → 柜下拉 → 就绪',
+            g.get('order') is True, geo)
+        chk('7f 整行高度收敛（单行约 32px，不是两行 70+）',
+            isinstance(g.get('headH'), int) and g['headH'] <= 46, geo)
+        # 塞进一行不能靠把字压没。⚠️ 测试库照片只有几张，摘要天然偏短 ——
+        # 直接量真实文本会「假绿」（第一次就是这么漏的），必须**喂最坏情况**：
+        # 现场真实数据是 1000+ 张照片、1000+ 行清单、11 位柜号。
+        worst = await js("""(()=>{
+            const ws=[...document.querySelectorAll('.wstep .ws')];
+            const w=['EMCU9914616','1003 行','1072 张 · 治理 1072/1072',
+                     '未选（可跳过）','已生成 7 份'];
+            ws.forEach((e,i)=>{ if(w[i]) e.textContent=w[i]; });
+            const cut=[];
+            ws.forEach(e=>{ if(e.scrollWidth>e.clientWidth+1)
+                cut.push(e.textContent+' 需'+e.scrollWidth+' 给'+e.clientWidth); });
+            const hd=document.querySelector('.wiz-head');
+            const sb=hd.querySelector('.wstepbar');
+            return JSON.stringify({cut:cut,
+              headOverflow: hd.scrollWidth>hd.clientWidth+1,
+              headH: Math.round(hd.getBoundingClientRect().height)});})()""")
+        wj = json.loads(worst) if isinstance(worst, str) and worst.startswith('{') else {}
+        chk('7g 最坏情况(1000+张/行)下摘要仍完整、整行不溢出',
+            wj.get('cut') == [] and wj.get('headOverflow') is False
+            and (wj.get('headH') or 99) <= 46, worst)
+        # 编号与步骤名永不压缩（flex:none），整颗胶囊也不许被裁
+        cl = await js("""(()=>{const out=[];
+            document.querySelectorAll('.wstep').forEach(e=>{
+              if(e.scrollWidth > e.clientWidth + 1)
+                out.push((e.innerText||'').trim().slice(0,20));});
+            return JSON.stringify(out);})()""")
+        chk('7h 步骤胶囊无内容裁切', cl == '[]', cl)
         # 改「封条号」输入框（第 2 个：0 是只读柜号）
         async def set_input(idx, val):
             await js("""(()=>{const els=document.querySelectorAll('.wdetail input');
