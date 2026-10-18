@@ -138,6 +138,28 @@ body {
   background: var(--pl-brand-soft); color: var(--pl-brand-ink); font-weight: 600;
 }
 .app-menu .el-menu-item.is-active .el-icon { color: var(--pl-brand); }
+/* ⚠️ 折叠态要压三层，缺一层就偏（每层都实测过，别凭感觉改）：
+   ① el-menu--collapse 默认 width:64px，比侧栏宽 → 撑出滚动条；
+   ② 菜单项默认 margin 0 4px，折叠态下左右留白让图标不居中；
+   ③ 折叠态 EP 把内容包进 .el-menu-tooltip__trigger，必须让它 flex:1 铺满 li，
+      不然它只按图标宽度收缩、自己的 center 等于左对齐；
+   ④ ⚠️ 最隐蔽：EP 给 **li 和 trigger 都加了 padding-right:20px**
+      （实测 pad=0px/20px，是右不是左！），内容盒被压成 43-20=23px 贴到左边，
+      图标永远差居中 10px。只重置 padding-left 没用，四边都要清。 */
+.app-menu.el-menu--collapse { width: 100%; }
+.app-menu.el-menu--collapse .el-menu-item {
+  margin: 2px 6px; padding: 0 !important;
+  display: flex; align-items: center; justify-content: center;
+}
+.app-menu.el-menu--collapse .el-menu-item .el-menu-tooltip__trigger {
+  flex: 1; padding: 0;
+  display: flex; align-items: center; justify-content: center;
+}
+.app-menu.el-menu--collapse .el-menu-item .el-menu-tooltip__trigger > :not(.el-icon) {
+  display: none !important;
+}
+.app-menu.el-menu--collapse .el-menu-item .el-icon { margin-right: 0; font-size: 18px; }
+.app-logo.folded { font-size: 17px; }
 
 /* ── 卡片：旧版面板是「细边 + 微阴影 + 10px 圆角」，
      EP 默认卡片只有边框，看着像一堆表格框。── */
