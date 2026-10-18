@@ -285,6 +285,48 @@ chk('F43 合并建议（merge_suggestions）不含监装照片',
     'p_sup_code' not in {it['photo_id'] for s in store.merge_suggestions(con)
                          for k in ('exact', 'fuzzy') for it in s.get(k, [])})
 
+# ⑧ 本次忽略（2026-10-18 老板需求：新产品确认可标记本次忽略）
+# ══════════════════════════════════════════════════════════════════
+_base8 = store.photo_flag_counts(con)
+_st8 = store.stats(con)
+chk('F44 忽略前：待关联里有 p_pre_plain', 'p_pre_plain' in list_ids(unlinked=1),
+    sorted(list_ids(unlinked=1)))
+store.set_photo_ignored(con, ['p_pre_plain'], 1, by='tester')
+c8 = store.photo_flag_counts(con)
+chk('F45 忽略后：待关联计数 -1（退出队列）',
+    c8['unlinked'] == _base8['unlinked'] - 1,
+    '%s -> %s' % (_base8['unlinked'], c8['unlinked']))
+chk('F46 忽略后：待关联列表不含它', 'p_pre_plain' not in list_ids(unlinked=1),
+    sorted(list_ids(unlinked=1)))
+chk('F47 已忽略档计数 = 1', c8['ignored'] == 1, c8['ignored'])
+chk('F48 已忽略列表：photo_ignored=1 可查',
+    [r['id'] for r in con.execute(
+        'SELECT id FROM photos WHERE photo_ignored=1')] == ['p_pre_plain'],
+    [r['id'] for r in con.execute('SELECT id FROM photos WHERE photo_ignored=1')])
+chk('F49 stats 待关联数同步 -1（同源）',
+    store.stats(con)['unlinked'] == _st8['unlinked'] - 1,
+    '%s -> %s' % (_st8['unlinked'], store.stats(con)['unlinked']))
+# 恢复：回队列
+store.set_photo_ignored(con, ['p_pre_plain'], 0, by='tester')
+c8b = store.photo_flag_counts(con)
+chk('F50 恢复后：待关联计数回来',
+    c8b['unlinked'] == _base8['unlinked'] and c8b['ignored'] == 0,
+    'unlinked=%s ignored=%s' % (c8b['unlinked'], c8b['ignored']))
+chk('F51 幂等：重复忽略第 2 次返回 0 变更',
+    store.set_photo_ignored(con, ['p_pre_plain'], 1, by='tester') == 1
+    and store.set_photo_ignored(con, ['p_pre_plain'], 1, by='tester') == 0)
+store.set_photo_ignored(con, ['p_pre_plain'], 0, by='tester')
+# 忽略的照片也不进新产品/待确认候选
+chk('F52 忽略前：新产品集合含 p_b_new', 'p_b_new' in store.newprod_photo_map(con),
+    sorted(store.newprod_photo_map(con)))
+store.set_photo_ignored(con, ['p_b_new'], 1, by='tester')
+chk('F52b 忽略后：新产品确认集合不含被忽略的',
+    'p_b_new' not in set(store.newprod_photo_map(con)),
+    sorted(store.newprod_photo_map(con)))
+store.set_photo_ignored(con, ['p_b_new'], 0, by='tester')
+chk('F53 恢复后：新产品集合回来',
+    'p_b_new' in store.newprod_photo_map(con),
+    sorted(store.newprod_photo_map(con)))
 con.close()
 shutil.rmtree(tmp, ignore_errors=True)
 print('\n%d 项检查，%d 失败' % (CNT[0], len(FAILS)))

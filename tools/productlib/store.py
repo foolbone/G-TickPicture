@@ -59,7 +59,9 @@ STANDARD_DIR = paths.standard_dir()      # 标准图资产目录
 _UNLINKED_SQL = ("p.id NOT IN (SELECT photo_id FROM links) AND p.is_dup=0"
                  " AND IFNULL(p.photo_kind,'') IN (%s)"
                  % ','.join("'%s'" % k for k in schema.LINKABLE_KINDS)
-                 + " AND IFNULL(p.photo_usage,'')<>'监装'")
+                 + " AND IFNULL(p.photo_usage,'')<>'监装'"
+                 # 本次忽略（2026-10-18）：忽略的照片退出待关联队列
+                   " AND IFNULL(p.photo_ignored,0)=0")
 
 
 def now_iso():
@@ -197,9 +199,19 @@ def _migrate(con):
     if not _has_index(con, 'idx_photos_carton'):
         con.execute('CREATE INDEX IF NOT EXISTS idx_photos_carton ON photos(carton_no)')
         con.commit()
-    if 'supervision_tag' not in pcols:
-        # 监装照片细分类（报告区块④⑦用，人工标注）
+    if 'supervision_tag' not in pcols:        # 监装照片细分类（报告区块④⑦用，人工标注）
         con.execute('ALTER TABLE photos ADD COLUMN supervision_tag TEXT')
+        con.commit()
+    # ⚠️ 三列分开判断（不能一个 if 包三条 ALTER）：中途中断会留下
+    # 「第一列已加、后两列没有」的半迁移态，合并判断会永远跳过它们。
+    if 'photo_ignored' not in pcols:
+        con.execute('ALTER TABLE photos ADD COLUMN photo_ignored INTEGER DEFAULT 0')
+        con.commit()
+    if 'ignored_at' not in pcols:
+        con.execute('ALTER TABLE photos ADD COLUMN ignored_at TEXT')
+        con.commit()
+    if 'ignored_by' not in pcols:
+        con.execute('ALTER TABLE photos ADD COLUMN ignored_by TEXT')
         con.commit()
     if not _has_index(con, 'idx_photos_suptag'):
         con.execute('CREATE INDEX IF NOT EXISTS idx_photos_suptag ON photos(supervision_tag)')
@@ -1842,8 +1854,9 @@ def _cand_filter_sql(alias=''):
     a = (alias + '.') if alias else ''
     return ('%sis_dup=0 AND IFNULL(%sis_invalid,0)=0 '
             'AND IFNULL(%sphoto_kind,\'\') IN (\'label\',\'product\') '
-            'AND IFNULL(%sphoto_usage,\'\')<>\'监装\''
-            % (a, a, a, a))
+            'AND IFNULL(%sphoto_usage,\'\')<>\'监装\' '
+            'AND IFNULL(%sphoto_ignored,0)=0'
+            % (a, a, a, a, a))
 
 
 # ═══════════════════════════════════════════════════════════════════
@@ -2186,6 +2199,39 @@ def set_batch_usage(con, batch_id, usage, by='user'):
     cur = con.execute('UPDATE photos SET photo_usage=? WHERE batch_id=?', (usage, batch_id))
     con.commit()
     return cur.rowcount
+
+
+def set_photo_ignored(con, photo_ids, ignored=1, by='user'):
+    """批量标记/恢复「本次忽略」（2026-10-18 老板需求）。
+
+    忽略 = 这张照片本次不关联（新产品先不入库），退出待关联/候选/新产品
+    确认等一切关联队列；数据保留，「已忽略」选项卡可查看与恢复。
+    与 is_invalid（照片本身坏）是两回事 —— 忽略的照片后续柜的清单导入
+    仍可能被 relink 自动捞回关联（忽略只管本次的待办队列）。
+    幂等：重复标记同一状态返回 0（SQLite 的 rowcount 对同值 UPDATE 也返回
+    匹配行数，所以先 SELECT 出真正需要变更的行再 UPDATE）。
+    """
+    ids = [str(i) for i in (photo_ids or []) if i]
+    if not ids:
+        return 0
+    ignored = 1 if ignored else 0
+    ts = now_iso()
+    n = 0
+    for i in range(0, len(ids), 400):
+        chunk = ids[i:i + 400]
+        cur_ids = [r[0] for r in con.execute(
+            'SELECT id FROM photos WHERE id IN (%s)'
+            ' AND IFNULL(photo_ignored,0)<>?' % ','.join('?' * len(chunk)),
+            chunk + [ignored])]
+        if not cur_ids:
+            continue
+        cur = con.execute(
+            'UPDATE photos SET photo_ignored=?, ignored_at=?, ignored_by=?'
+            ' WHERE id IN (%s)' % ','.join('?' * len(cur_ids)),
+            [ignored, ts if ignored else None, by if ignored else None] + cur_ids)
+        n += cur.rowcount
+    con.commit()
+    return n
 
 
 def set_photo_kinds(con, photo_ids, kind, by='user'):
@@ -2921,17 +2967,34 @@ def photos_by_carton(con, container_id='', state='', kind='', usage='', q='',
 #   · 本模块：照片读出但库内没有的编码 → 确认为新产品（入库 + 顺手关联）
 # ═══════════════════════════════════════════════════════════════════
 
-# 编码形态：与 vision._CODE_RE 同一条规则（1-9 开头、8~14 位数字、末尾 0~3 字母）。
+# 编码形态（2026-10-18 老板实测放宽）：与 vision._CODE_RE 同一条规则。
+# 旧规则 `^[1-9]\d{7,14}[A-Za-z]{0,3}$` 只认纯数字或「数字+≤3 字母后缀」——
+# 真实产品库 400 个编码里 399 个是「数字+字母」混合形态（101039030015C、
+# 101039030081D01），合格证上的 2030BG0000098 也是 —— 旧正则把主流形态全
+# 当噪声滤掉，「新产品确认」和 OCR 候选大量漏报（老板截图实测）。
+# 新规则：数字开头、8~18 位、数字字母任意混合（与库内形态一致）。
 # 独立定义以避免 store → vision 依赖；改规则时两处同步。
-_LOOKS_CODE_RE = re.compile(r'^[1-9]\d{7,14}[A-Za-z]{0,3}$')
-_PREFIX_RE = re.compile(r'^(编码|物料|料号|编号|物品编码|ITEM|NO\.?|PART|PARTS)[:：\-]?\s*',
-                        re.IGNORECASE)
+_LOOKS_CODE_RE = re.compile(r'^[1-9][0-9A-Z]{7,17}$')
+# 标签前缀（2026-10-18 补 PN）：OCR 常把标签上的「PN:203160000002」整串读出，
+# 不剥前缀就连 prefix 匹配都过不了、更别说 exact 自动关联（老板实测）。
+_PREFIX_RE = re.compile(r'^(编码|物料|料号|编号|物品编码|ITEM|NO\.?|PART|PARTS|PN|P/N|P\.N\.?|CODE|SN)'
+                        r'[:：-]?\s*', re.IGNORECASE)
+
+
+def strip_code_prefix(s):
+    """剥掉标签前缀（PN:/NO./编码: 等）—— 匹配入口也要剥，不只是判形态。
+
+    _match_token 直接拿原始 token 去 index.best：带 PN 前缀的串最多落到
+    prefix 模式，而自动关联只认 exact → 明明库里有这个码却关联不上
+    （2026-10-18 老板实测：OCR 读出 PN:203160000002，库里就有 203160000002）。
+    """
+    s = str(s or '').strip().upper()
+    return _PREFIX_RE.sub('', s)
 
 
 def looks_like_code(s):
     """返回 (是否像产品编码, 清洗后的串)。清洗规则与 vision._clean_codes 一致。"""
-    s = str(s or '').strip().upper()
-    s = _PREFIX_RE.sub('', s)
+    s = strip_code_prefix(s)
     s = s.replace(' ', '').replace('　', '').replace('，', '').replace(',', '')
     return bool(_LOOKS_CODE_RE.match(s)), s
 
@@ -2975,6 +3038,7 @@ def discovered_products(con, ocr_min_conf=0.85, min_conf=0.60, max_photos=12, ba
              " WHERE vision_codes IS NOT NULL"
              " AND vision_codes NOT IN ('', '[]')"
              " AND is_dup=0"
+             " AND IFNULL(photo_ignored,0)=0"
              " AND id NOT IN (SELECT photo_id FROM links)"
              # 监装照片不参与新产品确认（2026-10-16：监装不需要关联）
              " AND IFNULL(photo_usage,'')<>'监装'")
@@ -3008,7 +3072,7 @@ def discovered_products(con, ocr_min_conf=0.85, min_conf=0.60, max_photos=12, ba
              ' FROM ocr_tokens t JOIN photos p ON p.id = t.photo_id'
              ' WHERE p.id NOT IN (SELECT photo_id FROM links)'
              " AND IFNULL(p.photo_usage,'')<>'监装'"
-             ' AND p.is_dup=0')
+             ' AND p.is_dup=0 AND IFNULL(p.photo_ignored,0)=0')
     args_b = []
     if batch_id:
         sql_b += " AND p.batch_id=?"
@@ -3342,6 +3406,10 @@ def _cand_stamp(con):
             tok[0], tok[1],
             con.execute('SELECT COUNT(*) FROM products').fetchone()[0],
             con.execute('SELECT COUNT(*) FROM cand_reject').fetchone()[0],
+            # 2026-10-18：photo_ignored 计数 —— 本次忽略只改这一列，
+            # 不进戳的话已忽略照片在候选里阴魂不散 60 秒
+            con.execute('SELECT COUNT(*) FROM photos'
+                        ' WHERE IFNULL(photo_ignored,0)=1').fetchone()[0],
             b[0], b[1], b[2], b[3])
 
 
@@ -3657,12 +3725,15 @@ def _np_stamp(con):
     discover_ignore 插一行，不动 photos / ocr_tokens / products ——
     不计入戳的话，忽略后 60 秒内这里还会把它的照片算进「新产品确认」，
     老板点了忽略却没反应（与 cand_reject 同源，10-05 踩过）。
+    2026-10-18 同理补 `photo_ignored=1` 的行数：本次忽略也只改这一列。
     """
     return (con.execute('SELECT COUNT(*) FROM discover_ignore').fetchone()[0],
             con.execute('SELECT COUNT(*) FROM products').fetchone()[0],
             con.execute('SELECT COUNT(*) FROM links').fetchone()[0],
             con.execute('SELECT COUNT(*) FROM photos').fetchone()[0],
-            con.execute('SELECT COUNT(*) FROM ocr_tokens').fetchone()[0])
+            con.execute('SELECT COUNT(*) FROM ocr_tokens').fetchone()[0],
+            con.execute('SELECT COUNT(*) FROM photos'
+                        ' WHERE IFNULL(photo_ignored,0)=1').fetchone()[0])
 
 
 def newprod_photo_map(con, force=False):
@@ -3692,7 +3763,8 @@ def newprod_photo_map(con, force=False):
 
 
 def photo_where_sql(state='', kind='', batch='', usage='', unlinked=0,
-                     linked=0, q='', container_id='', invalid='hide'):
+                     linked=0, q='', container_id='', invalid='hide',
+                     ignored='hide'):
     """照片筛选的 WHERE 片段 —— **列表与分组计数共用这一份**。
 
     🔴 为什么要抽出来（铁律 23 的具体形态）：选项卡徽章上的「共 N 张」和
@@ -3703,6 +3775,13 @@ def photo_where_sql(state='', kind='', batch='', usage='', unlinked=0,
       'hide'（默认）排除无效照片 —— 工作队列不该被拍糊/误拍的图污染；
       'only'        只看无效（管理/撤销入口）；
       'all'         含无效的全部（审计用）。
+
+    [ignored] 本次忽略口径（2026-10-18 老板需求，与 invalid 同款三态）：
+      'hide'（默认）排除已忽略 —— 忽略的照片退出一切关联队列；
+      'only'        只看已忽略（「已忽略」选项卡，可恢复）；
+      'all'         含忽略的全部（审计用）。
+      ⚠️ 与 _UNLINKED_SQL / _cand_filter_sql 的 IFNULL(photo_ignored,0)=0
+      是同一口径的两处表达：那里管「队列」，这里管「列表」。
 
     返回 (join_frag, where_frag, args)，拼在 `FROM photos p` 之后。
     """
@@ -3722,6 +3801,10 @@ def photo_where_sql(state='', kind='', batch='', usage='', unlinked=0,
         add('IFNULL(p.is_invalid,0)=0')
     elif invalid == 'only':
         add('IFNULL(p.is_invalid,0)=1')
+    if ignored == 'hide':
+        add('IFNULL(p.photo_ignored,0)=0')
+    elif ignored == 'only':
+        add('IFNULL(p.photo_ignored,0)=1')
     if state:
         add('p.govern_state=?', [state])
     if kind:
@@ -3800,6 +3883,7 @@ def photo_flag_counts(con, container_id='', batch_id='', state='', kind='',
         ids = sorted(ids)
         if not ids:
             return {'all': 0, 'linked': 0, 'unlinked': 0, 'invalid': 0,
+                    'ignored': 0,
                     'cand': 0, 'newprod': 0, 'cand_ids': [], 'newprod_ids': []}
         parts, ea = [], []
         for i in range(0, len(ids), 400):
@@ -3829,12 +3913,14 @@ def photo_flag_counts(con, container_id='', batch_id='', state='', kind='',
     if pending:
         if not container_id:
             return {'all': 0, 'linked': 0, 'unlinked': 0, 'invalid': 0,
+                    'ignored': 0,
                     'cand': 0, 'newprod': 0, 'cand_ids': [], 'newprod_ids': []}
         # 与③待办同一集合（supervision_pending_of 已含 invalid=0 口径）
         pend_ids = [r['photo_id']
                     for r in supervision_pending_of(con, container_id)['items']]
         if not pend_ids:
             return {'all': 0, 'linked': 0, 'unlinked': 0, 'invalid': 0,
+                    'ignored': 0,
                     'cand': 0, 'newprod': 0, 'cand_ids': [], 'newprod_ids': []}
         parts, ea = [], []
         for i in range(0, len(pend_ids), 400):
@@ -3848,7 +3934,7 @@ def photo_flag_counts(con, container_id='', batch_id='', state='', kind='',
         cand_ids = sorted(set(pend_ids) & set(cand_photo_ids(con)))
         np_ids = sorted(set(pend_ids) & set(newprod_photo_map(con)))
         return {'all': all_n, 'linked': linked, 'unlinked': unlinked,
-                'invalid': 0,
+                'invalid': 0, 'ignored': 0,
                 'cand': len(cand_ids), 'newprod': len(np_ids),
                 'cand_ids': cand_ids, 'newprod_ids': np_ids}
 
@@ -3901,8 +3987,19 @@ def photo_flag_counts(con, container_id='', batch_id='', state='', kind='',
     invalid_n = con.execute(
         'SELECT COUNT(*) FROM photos p' + join_v + where_v,
         list(args_v)).fetchone()[0]
+    # 已忽略档（2026-10-18）：invalid 翻成 only 的同款做法，ignored='only'
+    join_i, where_i, args_i = photo_where_sql(
+        state=state, kind=kind, batch=batch_id, usage=usage, q=q,
+        unlinked=unlinked_arg, container_id=container_id, invalid='all',
+        ignored='only')
+    if todo in ('cand', 'newprod'):
+        where_i += (' WHERE ' if not where_i.strip() else ' AND ') + suffix
+        args_i = list(args_i) + ea
+    ignored_n = con.execute(
+        'SELECT COUNT(*) FROM photos p' + join_i + where_i,
+        list(args_i)).fetchone()[0]
     return {'all': all_n, 'linked': linked, 'unlinked': unlinked,
-            'invalid': invalid_n,
+            'invalid': invalid_n, 'ignored': ignored_n,
             'cand': cand_n, 'newprod': np_n,
             'cand_ids': cand_ids, 'newprod_ids': np_ids}
 

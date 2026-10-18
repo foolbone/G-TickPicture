@@ -76,6 +76,23 @@ export function selBindBar(ids, onDone){
   if(inv) inv.onclick = ()=>_apply(ids, true, onDone);
   const val = b('valid');
   if(val) val.onclick = ()=>_apply(ids, false, onDone);
+  // 本次忽略（2026-10-18）：新产品暂不入库、退出关联队列；恢复 = 回队列
+  const ig = b('ignore');
+  if(ig) ig.onclick = ()=>_applyIgnore(ids, true, onDone);
+  const uig = b('unignore');
+  if(uig) uig.onclick = ()=>_applyIgnore(ids, false, onDone);
+}
+
+async function _applyIgnore(ids, flag, onDone){
+  if(!_set.size) return toast('先勾选照片', 'err');
+  const doing = [..._set];
+  try{
+    const r = await post('/api/photos/ignore',
+      {photo_ids: doing, ignored: flag, by: 'web'});
+    toast((flag ? '已忽略 ' : '已恢复 ') + r.updated + ' 张照片', 'ok');
+    _set.clear(); selUpdBar(ids);
+    if(onDone) onDone(flag, r.updated);
+  }catch(e){ toast('操作失败：' + e.message, 'err'); }
 }
 
 async function _apply(ids, flag, onDone){

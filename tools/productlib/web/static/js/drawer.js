@@ -151,8 +151,12 @@ async function openDrawer(pid){
   right += '<div class="row" style="justify-content:flex-end;align-items:center;'+
     'gap:6px;margin-bottom:6px">'+
     (p.is_invalid ? '<span class="tag err">已无效 —— 默认退出各工作队列</span>' : '')+
+    (p.photo_ignored ? '<span class="tag warn">已忽略 —— 退出关联队列</span>' : '')+
     '<button class="btn sm ghost" id="dwRegov"'+
       ' title="按当前分类重跑本地 OCR 与编码匹配（不花多模态额度）">重新识别</button>'+
+    '<button class="btn sm '+(p.photo_ignored?'':'ghost')+'" id="dwIgnore"'+
+      ' title="本次忽略：新产品暂不入库、退出关联队列；可在「已忽略」档恢复">'+
+      (p.photo_ignored?'恢复忽略':'本次忽略')+'</button>'+
     '<button class="btn sm '+(p.is_invalid?'ghost':'')+'" id="dwInvalid">'+
     (p.is_invalid?'取消无效标记':'标记为无效')+'</button></div>';
   // ⓪ 照片分类（清单/产品/场景…）：模型识别不一定准，人工可改（2026-10-15 老板需求）。
@@ -401,6 +405,21 @@ async function openDrawer(pid){
       p.is_invalid = to ? 1 : 0;
       _drawerCache.set(pid, p);
       toast(to ? '已标记为无效' : '已取消无效标记', 'ok');
+      window.dispatchEvent(new Event('photos:changed'));
+      await openDrawer(pid);          // 重绘按钮/角标状态
+    }catch(e){ toast('操作失败：' + e.message, 'err'); }
+  };
+
+  // 本次忽略/恢复（2026-10-18 需求4）：新产品暂不入库、退出关联队列
+  const igBtn = $('#dwIgnore');
+  if(igBtn) igBtn.onclick = async ()=>{
+    const to = !p.photo_ignored;
+    try{
+      await post('/api/photos/ignore', {photo_ids:[pid], ignored: to});
+      p.photo_ignored = to ? 1 : 0;
+      _drawerCache.set(pid, p);
+      toast(to ? '已忽略：退出关联队列，可在「已忽略」档恢复'
+               : '已恢复：重新进入关联队列', 'ok');
       window.dispatchEvent(new Event('photos:changed'));
       await openDrawer(pid);          // 重绘按钮/角标状态
     }catch(e){ toast('操作失败：' + e.message, 'err'); }

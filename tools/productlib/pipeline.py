@@ -323,6 +323,38 @@ def _label_crop_ocr(con, photo, texts, kind):
             pass
 
 
+def _vision_tile_codes(path, tiles=2):
+    """读码兜底：把原图 tiles×tiles 切块，每块单独问视觉模型读码。
+
+    2026-10-18 老板实测：标签/合格证贴在货上只占画面一小块，整图缩到
+    VISION_LONG_EDGE=1024 后标签上的字只剩几十像素，整图读码漏读。
+    切块后每块独立缩到 1024 —— 标签所在块的字被放大约 tiles 倍，
+    可读性显著提升。只对「OCR + 整图视觉都没码」的照片调用（成本控制）。
+    返回 list[list[str]]（每块的 codes），模型不可用/异常返回 []。
+    """
+    try:
+        from PIL import Image, ImageOps
+        Image.MAX_IMAGE_PIXELS = None
+        with Image.open(path) as im0:
+            im0 = ImageOps.exif_transpose(im0)
+            im = im0.convert('RGB')
+            W, H = im.size
+            if W < vision.VISION_LONG_EDGE // 2 or H < vision.VISION_LONG_EDGE // 2:
+                return []          # 原图本来就小，切了更糊
+            out = []
+            for ty in range(tiles):
+                for tx in range(tiles):
+                    box = (W * tx // tiles, H * ty // tiles,
+                           W * (tx + 1) // tiles, H * (ty + 1) // tiles)
+                    tile = im.crop(box)
+                    d = vision.describe(None, expect_codes=True, image=tile)
+                    if d and d[0]:
+                        out.append(list(d[0]))
+            return out
+    except Exception:
+        return []
+
+
 def _kind_from_ocr(hit_count, text_count, box_count):
     """用 OCR 结果反推分类（降级路径）。"""
     if hit_count > 0:
@@ -458,6 +490,27 @@ def govern_one(con, photo, index, use_vision=True, use_ocr=True):
                         out['hits'].append((code, score, mode,
                                             'VISION:%s「%s」' % (mode, c)))
                     # 非 exact：不自动写，_candidates_for 会把它作为人工候选呈现
+
+    # ── 读码兜底：切块重读（2026-10-18 老板实测：合格证/标签贴在产品照上
+    #    只占画面一小块，整图缩到 1024 后标签字只剩几十像素，整图读码
+    #    漏读）── 触发条件克制：label/unknown（最依赖读码的两类）且
+    #    OCR + 首次视觉都没给出任何码时才做，2×2 切块各读一次。
+    #    成本：仅无码照片多花 4 次调用；有码的一张不切。
+    if (use_vision and vision.enabled() and expect_codes
+            and not out['hits'] and not out.get('vision_codes')):
+        for tile_codes in _vision_tile_codes(photo['path']):
+            for c in tile_codes:
+                m = index.best(c, 0.95)
+                if m:
+                    code, _n, score, mode = m
+                    if mode == 'exact' and score >= 0.5 and code not in hit_codes:
+                        hit_codes.add(code)
+                        out['hits'].append((code, score, mode,
+                                            'VISION-TILE:%s「%s」' % (mode, c)))
+            # 非 exact 的瓦片码也留档（供 _candidates_for 做人工候选）
+            if tile_codes:
+                prev = out.get('vision_codes') or []
+                out['vision_codes'] = list(dict.fromkeys(prev + list(tile_codes)))
 
     # ── 降级时：用 OCR 结果反推分类 ──
     if kind == 'unknown' or conf == 0.0:
@@ -699,8 +752,11 @@ def _match_token(index, txt, conf):
 
     口径与 govern_one 的 OCR 段完全一致 —— 抽出来就是为了让
     「首次治理」和「事后补关联」走同一套判定，不各写一份。
+    2026-10-18：先剥标签前缀（PN:/NO./编码: 等）再匹配 —— OCR 把
+    「PN:203160000002」整串读出时不剥前缀只能落到 prefix 模式，
+    而自动关联只认 exact，明明库里有这个码也关联不上（老板实测）。
     """
-    txt = (txt or '').strip()
+    txt = store.strip_code_prefix(txt)
     if len(txt) < BL.MATCH_MIN_TOKEN_LEN:
         return None
     c = float(conf or 0.0)

@@ -225,7 +225,7 @@ async def main():
             secs = await ev("""(()=>[...document.querySelectorAll('#shotTabs [data-ptab]')]
                 .map(b=>b.dataset.ptab))()""")
             chk('「关联」视图渲染五档选项卡（空库徽章为 0，不是缺一段）',
-                secs == ['', 'linked', 'unlinked', 'cand', 'newprod'], secs)
+                secs == ['', 'linked', 'unlinked', 'ignored', 'invalid'], secs)
             nums = await ev("""(()=>[...document.querySelectorAll('#shotTabs [data-ptab] .n')]
                 .map(n=>n.textContent.trim()))()""")
             chk('五档徽章都有数字（空库全 0）',
@@ -246,7 +246,7 @@ async def main():
             chk('向导③本柜照片有五档选项卡',
                 await ev("""(()=>[...document.querySelectorAll('#wShTabs [data-ptab]')]
                     .map(b=>b.dataset.ptab))()""")
-                == ['', 'linked', 'unlinked', 'cand', 'newprod'])
+                == ['', 'linked', 'unlinked', 'ignored', 'invalid'])
         else:
             warn('空库：向导不渲染或没有柜，跳过向导③选项卡断言（不是漏包）')
         chk('包内没有已废弃的「按关联分组」复选框',

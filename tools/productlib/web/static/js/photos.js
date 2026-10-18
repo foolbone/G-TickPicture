@@ -69,7 +69,7 @@ function bindShots(sel){
    实现抽到 selbatch.js（柜作业③复用同一份，2026-10-14）。 */
 const SEL_IDS = {btn:'#selBtn', bar:'#selBar', n:'#selN', invalid:'#selInvalid',
                  valid:'#selValid', all:'#selAll', exit:'#selExit', tip:'#selTip',
-                 clear:'#selClear',
+                 clear:'#selClear', ignore:'#selIgnore', unignore:'#selUnignore',
                  boxSel:'#shots', onMode: ()=>bindShots('#shots')};
 selSetIds(SEL_IDS);
 // 批量改判的分类选项：与抽屉下拉同一份 KIND_LABELS（core.js 一处定义）
@@ -113,6 +113,7 @@ $('#selAllFiltered').onclick = async ()=>{
   const qs = new URLSearchParams(Object.assign({}, _tabBaseQs(),
     {flag: _tabs.tab, limit: 5000, offset: 0}));
   if(_tabs.tab === 'invalid') qs.set('invalid', 'only');
+  if(_tabs.tab === 'ignored') qs.set('ignored', 'only');
   busy(true);
   let d;
   try{ d = await api('/api/photos?' + qs); }
@@ -388,11 +389,10 @@ export const PHOTO_TABS = [
   {key: 'linked',  label: '已关联'},
   {key: 'unlinked',label: '待关联',
    hint: '产品图片（有编码/无编码）还没关联到任何产品；包装/清单/场景等非产品照不进此列'},
-  {key: 'cand',    label: '待确认关联',
-   hint: '产品图里读出了像产品库里某个编码，但还没关联 —— 需要你判断要不要关联'},
-  {key: 'newprod', label: '新产品确认',
-   hint: '产品图里读出的编码产品库里没有 —— 不进本柜报告，可以先放一放；'
-        +'对应清单在后续柜导入时会自动关联这些照片。要现在入库就去「新产品确认」工作台'},
+  {key: 'ignored', label: '已忽略',
+   hint: '本次忽略的照片 —— 新产品暂不入库、退出关联队列；可在这里恢复，或等后续柜清单导入自动关联'},
+  {key: 'invalid', label: '无效图片',
+   hint: '已标记无效的照片 —— 默认退出各工作队列，可在这里查看与撤销'},
 ];
 const LK_PAGE = 60;
 /* 柜作业③专用四档（2026-10-15 需求5）：全部/已关联/待关联/无效图片。
@@ -403,6 +403,8 @@ export const PHOTO_TABS_WIZ = [
   {key: 'linked',  label: '已关联'},
   {key: 'unlinked',label: '待关联',
    hint: '产品图片（有编码/无编码）还没关联到任何产品；包装/清单/场景等非产品照不进此列'},
+  {key: 'ignored', label: '已忽略',
+   hint: '本次忽略的照片 —— 新产品暂不入库、退出关联队列；可在这里恢复'},
   {key: 'invalid', label: '无效图片',
    hint: '已标记无效的照片 —— 默认退出各工作队列，可在这里查看与撤销'},
 ];
@@ -464,6 +466,8 @@ export async function loadPhotoTabs(o){
     {flag: st.tab, mark: 1, limit: LK_PAGE, offset: st.off}));
   // 无效图片档：把「排除无效」翻成「只看无效」—— 列表与徽章同一口径
   if(st.tab === 'invalid') qs.set('invalid', 'only');
+  // 已忽略档（2026-10-18）：同款三态翻转
+  if(st.tab === 'ignored') qs.set('ignored', 'only');
   if(o.reset) box.innerHTML = '<span class="faint">读取中…</span>';
   let d;
   try{ d = await api('/api/photos?' + qs); }

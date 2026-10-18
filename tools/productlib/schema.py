@@ -396,6 +396,13 @@ CREATE TABLE IF NOT EXISTS photos (
     is_invalid    INTEGER DEFAULT 0,
     invalid_at    TEXT,
     invalid_by    TEXT,
+    -- 本次忽略（2026-10-18 老板需求）：新产品确认时「本次忽略」按照片标记 ——
+    -- 忽略后退出待关联/候选/新产品确认等一切关联队列（「已忽略」选项卡可
+    -- 查看与恢复）。与 is_invalid 的区别：无效 = 照片本身坏；忽略 = 照片
+    -- 没问题但本次不关联（新产品先不入库，数据保留，后续柜可能复用）。
+    photo_ignored INTEGER DEFAULT 0,
+    ignored_at    TEXT,
+    ignored_by    TEXT,
     -- 相似重复检测指纹（2026-10-15 需求3）：dHash 64-bit 的 16 位 hex。
     -- 导入时算（JPEG draft 快速降采样 ~10ms/张），存量库由 dups 端点按需补算。
     -- NULL = 还没算过（不算失败也算没算，补算时重试）。

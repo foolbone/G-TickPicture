@@ -201,6 +201,7 @@ def api_photos(state: str = '', kind: str = '', unlinked: int = 0,
                batch: str = '', q: str = '', usage: str = '',
                container_id: str = '', limit: int = 60, offset: int = 0,
                flag: str = '', mark: int = 0, invalid: str = 'hide',
+               ignored: str = 'hide',
                pending: int = 0, todo: str = ''):
     """[linked] 1 = 只要已关联的（10-07 老板：照片要能按「已关联/未关联」分组看）。
 
@@ -239,6 +240,10 @@ def api_photos(state: str = '', kind: str = '', unlinked: int = 0,
             # 无效图片档（2026-10-15 需求5）：翻成「只看无效」。
             # 与徽章 photo_flag_counts 的 invalid 档同一口径（photo_where_sql）。
             invalid = 'only'
+        elif flag == 'ignored':
+            # 已忽略档（2026-10-18 老板需求）：本次忽略的照片（新产品确认时
+            # 标记的），退出一切关联队列后的查看/恢复入口。
+            ignored = 'only'
         if pending:
             if not container_id:
                 return {'total': 0, 'items': [], 'pending': 1}
@@ -274,7 +279,7 @@ def api_photos(state: str = '', kind: str = '', unlinked: int = 0,
         join, frag, args = store.photo_where_sql(
             state=state, kind=kind, batch=batch, usage=usage,
             unlinked=unlinked, linked=linked, q=q, container_id=container_id,
-            invalid=invalid)
+            invalid=invalid, ignored=ignored)
         if extra_ids:
             # id 集合可能上千，IN 参数分批（SQLite 变量上限 999）——
             # 用 OR 串起来而不是分批查询，避免「总数与列表条数不一致」。
@@ -532,6 +537,33 @@ def api_set_photos_invalid(payload: dict):
                                      by=payload.get('by', 'web'))
         return {'ok': True, 'updated': n,
                 'invalid': bool(payload.get('invalid'))}
+    finally:
+        c.close()
+
+
+@router.post('/api/photos/ignore')
+@retry_write
+def api_set_photos_ignored(payload: dict):
+    """批量标记/恢复「本次忽略」（2026-10-18 老板需求）。
+
+    body: {photo_ids: [...], ignored: true|false, by: 'web'}
+
+    忽略 = 这张照片本次不关联（新产品先不入库）—— 退出待关联/候选/
+    新产品确认等一切关联队列；「已忽略」选项卡可查看与恢复。
+    与无效的区别：照片本身没问题，只是本次不处理；数据保留，
+    后续柜清单导入同一编码时 relink 仍可能自动关联上。
+    """
+    ids = payload.get('photo_ids') or []
+    if not ids:
+        raise HTTPException(400, 'photo_ids 不能为空')
+    if len(ids) > 500:
+        raise HTTPException(400, '一次最多 500 张（先分批）')
+    c = con()
+    try:
+        n = store.set_photo_ignored(c, ids, bool(payload.get('ignored')),
+                                    by=payload.get('by', 'web'))
+        return {'ok': True, 'updated': n,
+                'ignored': bool(payload.get('ignored'))}
     finally:
         c.close()
 

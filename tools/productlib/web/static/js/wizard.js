@@ -600,6 +600,7 @@ let _wTree = {usage:'', kind:'', pending:false};   // ③ 左侧树选中态
 const W_SEL_IDS = {btn:'#wSelBtn', bar:'#wSelBar', n:'#wSelN',
                    invalid:'#wSelInvalid', valid:'#wSelValid', all:'#wSelAll',
                    clear:'#wSelClear',
+                   ignore:'#wSelIgnore', unignore:'#wSelUnignore',
                    exit:'#wSelExit', boxSel:'#wizShots',
                    onMode: ()=>bindShots('#wizShots')};
 /* 工具条小图标（2026-10-15）：一排同样的 ghost 文字按钮分不出「筛选」和
@@ -693,6 +694,9 @@ function detailPhotos(){
         '<span class="faint">已选 <b id="wSelN">0</b> 张</span>' +
         '<button class="btn sm" id="wSelInvalid">标记无效</button>' +
         '<button class="btn sm ghost" id="wSelValid">取消无效</button>' +
+        // 本次忽略（2026-10-18）：新产品暂不入库、退出关联队列，可恢复
+        '<button class="btn sm" id="wSelIgnore">本次忽略</button>' +
+        '<button class="btn sm ghost" id="wSelUnignore">恢复忽略</button>' +
         // 批量改判分类（2026-10-15，与照片库选择条同款）：模型识别不一定准，
         // ③ 是几百张照片的主战场 —— 改判入口不能只在照片库有，勾一批 → 选
         // 分类 → 应用（POST /api/photos/kind，只写标记不动文件）。
@@ -1609,6 +1613,7 @@ function bindStep(key){
       const qs = new URLSearchParams(Object.assign({}, _wBaseQs(cid),
         {flag: _wTabs.tab, limit: 5000, offset: 0}));
       if(_wTabs.tab === 'invalid') qs.set('invalid', 'only');
+      if(_wTabs.tab === 'ignored') qs.set('ignored', 'only');
       busy(true);
       let d;
       try{ d = await api('/api/photos?' + qs); }

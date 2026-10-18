@@ -105,6 +105,8 @@ ADDED = {
     ('GET', '/api/photo-flags'): 'photos.js / wizard.js（卡片「待确认 / 新产品」角标，异步补）',
     ('POST', '/api/photos/regroup'): 'photos.js（按时序重算分组）',
     ('POST', '/api/photos/invalid'): 'photos.js（批量标记/撤销无效照片，2026-10-12）',
+    ('POST', '/api/photos/ignore'):
+        'photos.js / drawer.js / wizard.js（批量标记/恢复本次忽略，2026-10-18）',
     ('POST', '/api/photos/kind'): 'drawer.js / photos.js（人工改照片分类，2026-10-15）',
     ('POST', '/api/photos/{pid}/regovern'):
         'drawer.js（改判即重治：按人工分类重跑读码链路，2026-10-15）',

@@ -42,7 +42,11 @@ async function loadDiscover(){
           (p.raw!==p.code ? '<span class="faint">归一 '+esc(p.code)+'</span>' : '')+
           '<span class="spacer"></span>'+
           '<button class="btn sm" data-dc-confirm="'+esc(p.code)+'">确认入库</button>'+
-          '<button class="btn ghost sm" data-dc-ignore="'+esc(p.code)+'">忽略</button>'+
+          '<button class="btn ghost sm" data-dc-ignore="'+esc(p.code)+'"'+
+            ' title="永久忽略这个编码（之后任何照片读出它都不再出现）">忽略编码</button>'+
+          '<button class="btn ghost sm" data-dc-skip="'+esc(p.code)+'"'+
+            ' title="本次忽略：这些照片退出关联队列，新产品先不入库；'+
+            '可在照片库「已忽略」档恢复，后续柜导入同一编码时会自动关联">本次忽略</button>'+
         '</div>'+
         '<div class="row dc-thumbs">'+thumbs+'</div>'+
         '<div class="dc-edit" style="display:none"></div>'+
@@ -116,6 +120,20 @@ $('#dcList').addEventListener('click', e=>{
         .then(()=>loadDiscover())
         .catch(err=>toast('忽略失败：'+err.message,'err'));
     }
+    return;
+  }
+  // 本次忽略（2026-10-18 需求4）：把该候选的来源照片全部标记忽略 ——
+  // 退出待关联/候选/新产品队列；照片库「已忽略」档可恢复。
+  if(t.dataset.dcSkip){
+    const item = _dcItems.find(x=>x.code===t.dataset.dcSkip);
+    const ids = (item && item.photo_ids) || [];
+    if(!ids.length) return toast('这个候选没有来源照片', 'err');
+    if(!confirm('本次忽略 '+t.dataset.dcSkip+' 的 '+ids.length+' 张照片？\n\n'+
+        '这些照片会退出关联队列（新产品先不入库），可在照片库「已忽略」档恢复；'+
+        '后续柜导入同一编码时会自动关联上。')) return;
+    post('/api/photos/ignore',{photo_ids: ids, ignored: true, by: 'web'})
+      .then(r=>{ toast('已忽略 '+r.updated+' 张照片', 'ok'); loadDiscover(); loadStats(); })
+      .catch(err=>toast('忽略失败：'+err.message,'err'));
     return;
   }
   if(t.dataset.dcSave){
