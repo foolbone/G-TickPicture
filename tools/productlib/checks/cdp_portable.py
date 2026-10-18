@@ -79,7 +79,11 @@ async def main():
     if not http_json('/json/version'):
         print('[FAIL] 调试端口未就绪')
         return False
-    page = next((t for t in http_json('/json/list') if t.get('type') == 'page'), None)
+    # 🔴 /json/list 第一个 page 可能是 Edge 内部页（sync-confirmation-dialog 等）
+    #    —— 必须按 URL 挑目标页，取第一个 type=page 会连到错误页面全盘假红。
+    pages = [t for t in (http_json('/json/list') or []) if t.get('type') == 'page']
+    page = next((t for t in pages if (t.get('url') or '').startswith(URL)), None) \
+        or next((t for t in pages if '127.0.0.1' in (t.get('url') or '')), None)
     if not page:
         print('[FAIL] 找不到 page')
         return False

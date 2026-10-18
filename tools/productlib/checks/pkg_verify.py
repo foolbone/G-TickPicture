@@ -2,9 +2,10 @@
 """打包版实测（pl-v0.10.0 发版铁律：源码全绿 != 打包版能跑）。
 
 隔离 PL_HOME + 端口 8795 起 exe，验证：
-  · /api/ping version=0.13.0 mode=frozen
+  · /api/ping version=0.14.0 mode=frozen
   · 本轮新端点 /api/govern/stop（0.12.0 时不存在，404 即旧代码）
-  · 版本 0.13.0：待关联口径 + 标签区域裁剪 + 治理停止入口
+  · 版本 0.14.0：识别漏读根治 + 本次忽略 + 四档
+  · 本轮新端点 POST /api/photos/ignore（0.13.0 时不存在，404 即旧代码）
   · 导 xlsx 清单 + 出报告 → docx pgSz=11909x16834（A4）
 """
 import json
@@ -17,7 +18,7 @@ import tempfile
 import time
 import urllib.request
 
-EXE = r'D:\G-TickPicture\dist\20261017_231757\集刻产品库\集刻产品库.exe'
+EXE = r'D:\G-TickPicture\dist\20261018_110906\集刻产品库\集刻产品库.exe'
 PORT = 8795
 DBHOME = os.environ.get('PL_PKG_DB') or os.path.join(tempfile.gettempdir(), 'pl_pkgA_db')
 REPO = r'D:\G-TickPicture'
@@ -100,7 +101,7 @@ def post_file(path, fields, files, timeout=900):
 try:
     ping = http_json('/api/ping')
     chk('1 打包版起来了 /api/ping', ping is not None, ping)
-    chk('2 version=0.13.0', (ping or {}).get('version') == '0.13.0',
+    chk('2 version=0.14.0', (ping or {}).get('version') == '0.14.0',
         (ping or {}).get('version'))
     chk('3 mode=frozen（PyInstaller 模式）', (ping or {}).get('mode') == 'frozen',
         (ping or {}).get('mode'))
@@ -170,6 +171,13 @@ try:
         code == 200 and (sr or {}).get('ok') is False
         and bool((sr or {}).get('reason')),
         '%s %s' % (code, json.dumps(sr, ensure_ascii=False)[:120]))
+    # 0.14.0 新端点：/api/photos/ignore（本次忽略）——无此 id 应 ok 且 updated=0
+    code, ir = post_json('/api/photos/ignore', {'photo_ids': ['__no_such__'],
+                                                'ignored': True}, timeout=30)
+    chk('7f 新端点 photos/ignore（本次忽略）',
+        code == 200 and (ir or {}).get('ok') is True
+        and (ir or {}).get('updated') == 0,
+        '%s %s' % (code, json.dumps(ir, ensure_ascii=False)[:120]))
     ls = http_json('/api/photos/linkstate?container_id=%s&usage=%s'
                    % (cid, quote('监装'))) or {}
     chk('7b linkstate 接收筛选参数', 'all' in ls and ls.get('all', 0) >= 1, ls)
