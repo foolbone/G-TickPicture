@@ -1773,6 +1773,8 @@ window.addEventListener('wizard:goto', e=>{
   if(d.cid) setCid(d.cid);
   showWizView(true);
   _active = k || defaultActive();
+  // 2026-10-18 刷新保持柜作业：记住当前柜 + 步骤
+  try{ localStorage.setItem('plWiz', '1'); localStorage.setItem('plStep', _active); }catch(e){}
   loadContainerOptions();
   loadProgress(false);
   window.scrollTo(0, 0);
@@ -1785,6 +1787,7 @@ window.addEventListener('wizard:goto', e=>{
 function backToContainers(){
   if(!confirmLeave()) return;
   showWizView(false);
+  try{ localStorage.setItem('plWiz', '0'); }catch(e){}   // 回列表：刷新恢复列表视图
   try{ loadContainers(($('#cQ') && $('#cQ').value.trim()) || ''); }catch(e){}
   window.scrollTo(0, 0);
 }

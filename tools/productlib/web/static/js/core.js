@@ -93,6 +93,8 @@ export function go(t){
   $$('nav button').forEach(b=>b.classList.toggle('on', b.dataset.tab===t));
   $$('section').forEach(s=>s.classList.toggle('on', s.id==='tab-'+t));
   window.scrollTo(0,0);
+  // 2026-10-18 老板需求：刷新后保持当前页面（此前刷新必回首页）
+  try{ localStorage.setItem('plTab', t); }catch(e){}
   (TAB_LOADERS[t] || []).forEach(fn=>{ try{ fn(); }catch(e){ console.error(e); } });
 }
 // 调试/自动化用：模块作用域外的脚本（控制台、e2e）也能切页 / 进柜作业
@@ -134,6 +136,8 @@ function revTab(key){
     const w = $('#rt-'+k);
     if(w) w.style.display = (k===key)? '':'none';
   });
+  // 与主 tab 同款：刷新保持（2026-10-18）
+  try{ localStorage.setItem('plRevTab', key); }catch(e){}
 }
 $$('#revTabs .rt').forEach(el=>el.onclick=()=>revTab(el.dataset.rt));
 function setRevCount(id, n){

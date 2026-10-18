@@ -6,7 +6,7 @@
 //   2. 做一次性的启动动作（首屏数据、偏好恢复、全局快捷键）。
 //
 // ⚠️ 新增页面模块时，必须在这里补一行 import './xxx.js';
-import { $, $$, go } from './core.js';
+import { $, $$, go, getCid, enterWizard, revTab } from './core.js';
 import { openModal } from './modal.js';
 
 /* ── 装载业务模块（顺序无关，依赖由各模块内部 import 决定） ── */
@@ -68,4 +68,20 @@ document.addEventListener('keydown', e=>{
 // 默认落在「柜」—— 2026-10-08 起柜作业并进柜页，进来先选/建柜，再进它的柜作业。
 // 柜号由顶栏全局锚点贯穿全流程（getCid / setCid / onCidChange），
 // 柜作业状态派生自 /api/containers/{cid}/progress，不落 localStorage 记账。
-go('containers');
+//
+// 2026-10-18 老板需求：刷新后保持当前页面（此前刷新必回首页）——
+//   plTab 存主 tab；在「柜」页且 plWiz=1 时恢复柜作业视图与步骤。
+//   cid 已由 getCid 的 localStorage['plCid'] 天然恢复。
+const _tab = (()=>{ try{ return localStorage.getItem('plTab') || ''; }catch(e){ return ''; } })();
+go(_tab || 'containers');
+try{
+  const _wiz = localStorage.getItem('plWiz') === '1'
+           && _tab === 'containers';
+  if(_wiz && getCid()){
+    // 等一帧：各模块的 onTab 注册与 wizard:goto 监听器都要就位
+    setTimeout(()=>enterWizard(getCid(),
+      localStorage.getItem('plStep') || ''), 0);
+  }
+  const _rev = localStorage.getItem('plRevTab');
+  if(_rev) setTimeout(()=>revTab(_rev), 0);
+}catch(e){}

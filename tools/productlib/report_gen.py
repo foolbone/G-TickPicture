@@ -65,7 +65,11 @@ CELL_H_MAX_IN = 4.2         # 单格最大高：极端竖图（9:16）按高钳�
 # 旧逻辑高随宽高比自由伸缩，一竖一横同排，行高差一倍，参差难看。
 # 现在所有网格照片（④⑥⑦）统一渲染高度：竖图按高收窄、横图按宽铺满、
 # 超宽全景钳到格宽 —— 行行齐平，只有图注行数可能差一行。
-GRID_PHOTO_H_IN = 2.35
+GRID_PHOTO_H_IN = 2.2
+# 🔴 2026-10-18 老板实测断层第二层修复：2.35→2.2。真实渲染（Word COM 转 PDF
+#    实测柜 67ee5dd4bf8a）发现「标题 0.4 + 3 行×2.97 + 表后空段 ≈ 9.5」贴着
+#    版心 9.69 的临界，Word 累积舍入把③第 3 行挤走 —— ⑥首页 6 张变 5 张、
+#    下页 5 张（老板截图 2+5 同款）。留 0.6"+ 余量后每页稳定 6 张。
 # ── 照片分页（10-07 老板：一页固定 6 张，新章节另起一页）────────────
 # 2 列 × 3 行 = 6 张/页。之所以**显式切页**而不是让 Word 自己流：
 # 表格跨页时 Word 会按行高硬切，一页可能塞 4 张也可能挤 7 张，
@@ -75,6 +79,10 @@ GRID_PHOTO_H_IN = 2.35
 GRID_COLS = 2
 PHOTOS_PER_PAGE = 6                       # 每页照片数
 GRID_ROWS_PER_PAGE = PHOTOS_PER_PAGE // GRID_COLS   # 3
+# 图注限长（2026-10-18 断层修复）：超长品名/多箱号会把行高撑爆、
+# Word 挤页断层。见 _caption_check。
+CAP_NAME_MAX = 46                          # 品名最多字符（含省略号）
+CAP_CARTON_MAX = 2                         # 箱号最多列几个，其余 +N more
 # 章节标题带占高：space_before 10pt + 11pt 行高 + space_after 6pt ≈ 0.40"
 SECTION_TITLE_H_IN = 0.40
 # ── 统一图框（10-05 第二轮：老板「有的横着有的竖着」）────────────────
@@ -497,9 +505,32 @@ def _grid_table(doc, items, caption_of, missing_text, cols):
             else:
                 _cell_text(cell, '')
     for row in table.rows:   # 图框恒定 + 图注行数固定 → 行行齐平
+        # 🔴 EXACT 而非 AT_LEAST（2026-10-18 老板实测断层第三层）：
+        # atLeast 允许行增高，Word 在临界高度会把**行内单个 cell** 劈到
+        # 下下页、中间还插一个空页（现场报告 MRSU2065286 实测：⑦表第 3 行
+        # 右格单独跑路，页面 5+空+5）。EXACT 钉死行高：放不下整行平移，
+        # 行不拆、不增高、不插空页。caption 已被 CAP_* 限长保证单行，
+        # 2.2 + 0.33 < 2.82 不会截断文字。
         row.height = Inches(PHOTO_ROW_H_IN)
-        row.height_rule = WD_ROW_HEIGHT_RULE.AT_LEAST
+        row.height_rule = WD_ROW_HEIGHT_RULE.EXACTLY
+        _no_row_split(row)
     return n
+
+
+def _no_row_split(row):
+    """表格行**禁止跨页拆分**（w:cantSplit）。
+
+    🔴 2026-10-18 老板实测断层（一页 2 张、一页 5 张）的第二根因：
+    Word 默认允许一行从中间断开 —— 「2 列 × 3 行」的表里某行会被
+    拦腰拆成「这张在这页、那张在下页」，页面出现 2+5 / 5+5 的畸形分布，
+    而每页 6 张的显式切表完全正确（document.xml 里每表就是 6 张）。
+    cantSplit = 整行不拆：放不下就整行去下一页，配合显式切表回到 6 张/页。
+    """
+    from docx.oxml.ns import qn
+    from docx.oxml import OxmlElement
+    trPr = row._tr.get_or_add_trPr()
+    if trPr.find(qn('w:cantSplit')) is None:
+        trPr.append(OxmlElement('w:cantSplit'))
 
 
 def _grid_photos(doc, items, caption_of, missing_text, cols=GRID_COLS,
@@ -681,7 +712,8 @@ def build_loading_report(data, out_path, template=None, long_edge=PHOTO_LONG_EDG
             n_cond_missing += 1
     for row in t4b.rows:   # 2×2 行行齐平
         row.height = Inches(PHOTO_ROW_H_IN)
-        row.height_rule = WD_ROW_HEIGHT_RULE.AT_LEAST
+        row.height_rule = WD_ROW_HEIGHT_RULE.EXACTLY
+        _no_row_split(row)
     doc.add_paragraph()
 
     # ── ⑤ Packing list ────────────────────────────────────────
@@ -791,16 +823,32 @@ def _caption_check(item):
         Hose ROCKMASTER 1SC 1SN10 DKOL90-18-06-D
         *Package: Cage-M3009*
     ⛔ 不用文件名/时间戳当图注 —— 报告员靠图注判断"这张拍的是哪件货"。
+
+    🔴 2026-10-18 老板实测断层修复：品名/箱号**必须限长**。
+      真实数据里品名 40~60 字符（"Disconnect ECU power 2 minutes after
+      shutdown only"）、一个编码分装多箱时箱号 join 能到 5+ 个 —— 图注
+      从 3 行涨到 6+ 行，行高超出 PHOTO_ROW_H_IN 的 0.62" 预算，Word
+      把整行挤到下一页：页面出现「一页 2 张、一页 5 张」的断层。
+      品名截断到 CAP_NAME_MAX（省略号收尾）；箱号最多列 CAP_CARTON_MAX
+      个，其余收成「+N more」—— 报告员要看全量去清单区块⑤。
     """
     lines = []
     if item.get('code'):
         lines.append({'text': 'Part No. %s' % item['code'], 'size': 8,
                       'bold': True})
     if item.get('name'):
-        lines.append({'text': str(item['name']), 'size': 7.5})
-    if item.get('carton'):
-        lines.append({'text': 'Package: %s' % item['carton'], 'size': 7,
-                      'color': GRAY_TEXT})
+        name = str(item['name']).strip()
+        if len(name) > CAP_NAME_MAX:
+            name = name[:CAP_NAME_MAX - 1].rstrip() + '…'
+        lines.append({'text': name, 'size': 7.5})
+    cartons = [str(c).strip() for c in (item.get('cartons') or []) if str(c).strip()]
+    if not cartons and item.get('carton'):
+        cartons = [str(item['carton']).strip()]
+    if cartons:
+        shown = ' / '.join(cartons[:CAP_CARTON_MAX])
+        more = len(cartons) - CAP_CARTON_MAX
+        pkg = 'Package: %s%s' % (shown, ('  +%d more' % more) if more > 0 else '')
+        lines.append({'text': pkg, 'size': 7, 'color': GRAY_TEXT})
     return lines
 
 

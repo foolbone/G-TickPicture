@@ -150,6 +150,32 @@ chk('P12 对照组：不切页时无分页符（P7 的 7 个不是凭空来的�
     len([e for e in root2.iter(W + 'br') if e.get(W + 'type') == 'page']) == 0)
 chk('P13 每组都返回了实际嵌入张数', n2 == N_CHECK, n2)
 
+# ── 断层回归（2026-10-18 老板实测：一页 2 张、一页 5 张）────────────
+# 根因：真实品名 40~60 字符、一个编码分装多箱时箱号 join 5+ 个 —— 图注
+# 从 3 行涨到 6+ 行，行高撑爆 PHOTO_ROW_H_IN 的 0.62" 预算，Word 把
+# 整行挤到下页。断言：caption 生成器对超长输入**限长/收起**。
+cap_long = report_gen._caption_check({
+    'code': '1050604012B4C1',
+    'name': 'Disconnect ECU power 2 minutes after shutdown only for safety',
+    'cartons': ['Cage-M013', 'Cage-M028', 'Cage-M020', 'Cage-M117',
+                'Cage-M228', 'Cage-M331'],
+    'carton': 'Cage-M013 / Cage-M028 / Cage-M020 / Cage-M117 / Cage-M228 / Cage-M331'})
+chk('P14 超长品名被截断（≤ CAP_NAME_MAX）',
+    all(len(l['text']) <= report_gen.CAP_NAME_MAX for l in cap_long[1:2]),
+    [l['text'] for l in cap_long][1:2])
+chk('P15 品名行带省略号（不是硬切）', cap_long[1]['text'].endswith('…'),
+    cap_long[1]['text'][-3:])
+chk('P16 多箱号收起为「前 2 个 + N more」',
+    cap_long[2]['text'] == 'Package: Cage-M013 / Cage-M028  +4 more',
+    cap_long[2]['text'])
+chk('P17 caption 恒为 3 段（件号/描述/箱号，行高预算的前提）',
+    len(cap_long) == 3, len(cap_long))
+chk('P18 版心仍装得下「标题 + 3 行照片」', report_gen.page_budget_ok())
+# 旧字段 carton（str）兜底不炸
+cap_old = report_gen._caption_check({'code': 'X', 'carton': 'Cage-M001'})
+chk('P19 旧格式 carton 字符串兜底', cap_old[-1]['text'] == 'Package: Cage-M001',
+    cap_old[-1]['text'])
+
 shutil.rmtree(tmp, ignore_errors=True)
 print('\n%d 项检查，%d 失败' % (CNT[0], len(FAILS)))
 if FAILS:
