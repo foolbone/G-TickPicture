@@ -59,8 +59,9 @@ def api_vision_test():
         raise HTTPException(400, '库里没有可测试的照片')
     t0 = time.time()
     try:
-        cls = vision.classify(r['path'])
-        dsc = vision.describe(r['path'])
+        _full = store.resolve_photo_path(c, r['id'], r['path'])
+        cls = vision.classify(_full)
+        dsc = vision.describe(_full)
         return {'ok': True, 'seconds': round(time.time() - t0, 1),
                 'classify': cls, 'describe': dsc,
                 'file': os.path.basename(r['path'])}

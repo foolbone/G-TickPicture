@@ -658,6 +658,10 @@ def ocr_backfill(con, container_id='', batch_id='', progress=None):
         'ORDER BY p.batch_id, p.import_seq, p.rowid',
         (container_id or '', container_id or '',
          batch_id or '', batch_id or '')).fetchall()
+    # 便携化（2026-10-18）：相对 path 必须解析成绝对再用（同 govern_all）
+    rows = [dict(r) for r in rows]
+    for r in rows:
+        r['path'] = store.resolve_photo_path(con, r['id'], r['path'])
     total = len(rows)
     if progress:
         progress(0, total, '', 0)
@@ -1039,6 +1043,12 @@ def govern_all(con, limit=None, use_vision=True, use_ocr=True, progress=None,
     rows = con.execute(sql, args).fetchall()
     if limit:
         rows = rows[:limit]
+    # 🔴 便携化（2026-10-18）：path 可能是相对库根的形态 —— 治理线程里
+    # 必须 resolve 成绝对路径再用，否则 open('origin/...') 按进程 cwd 解析
+    # 必炸 FileNotFound（现场 130 张失败的根因）。Row 不可变 → 转 dict。
+    rows = [dict(r) for r in rows]
+    for r in rows:
+        r['path'] = store.resolve_photo_path(con, r['id'], r['path'])
 
     cached_n = load_ocr_cache()
     t0 = time.time()

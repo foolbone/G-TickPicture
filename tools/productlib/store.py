@@ -2509,7 +2509,7 @@ def backfill_phash(con, container_id, limit=600):
         (container_id, limit)).fetchall()
     done = 0
     for r in rows:
-        h = dhash_of(r['path'])
+        h = dhash_of(resolve_photo_path(con, r['id'], r['path']))
         if h:
             con.execute('UPDATE photos SET phash=? WHERE id=?', (h, r['id']))
             done += 1
