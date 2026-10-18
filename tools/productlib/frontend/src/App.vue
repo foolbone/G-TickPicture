@@ -9,6 +9,9 @@
         <el-menu-item index="/containers">
           <el-icon><Box /></el-icon><span>柜</span>
         </el-menu-item>
+        <el-menu-item index="/wizard">
+          <el-icon><Tickets /></el-icon><span>柜作业</span>
+        </el-menu-item>
         <el-menu-item index="/home" disabled>
           <el-icon><HomeFilled /></el-icon><span>首页（待迁移）</span>
         </el-menu-item>

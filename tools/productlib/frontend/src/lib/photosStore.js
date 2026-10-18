@@ -9,24 +9,32 @@
  * ⚠️ 数字同源铁律照旧：徽章（linkstate）与列表（photos）传的是**同一份 filters**，
  *    徽章与「共 N 张」不允许各算各的。
  */
-import { reactive } from 'vue'
+import { reactive, ref } from 'vue'
 import { api } from '../api.js'
 
 /* ── 全局柜锚点（旧版 core.js getCid/setCid）──
- * 只落 localStorage['plCid']，全站唯一真相源。柜作业/报告共用。 */
+ * 只落 localStorage['plCid']，全站唯一真相源。柜作业/报告共用。
+ *
+ * ⚠️ **必须是 ref，不能是普通模块变量**：视图里到处是
+ *    `computed(() => anchor.cid)`，若 _cid 是普通变量，computed 没有任何
+ *    响应式依赖 → 首次求值后永久缓存，setCid 之后界面**永远不更新**
+ *    （实测：建柜成功、后端 progress 也拉到了，页面却还停在「先建一个柜」空态）。
+ *    订阅者回调只负责副作用（重拉数据），重渲染得靠这个 ref。 */
 const CID_KEY = 'plCid'
-let _cid = ''
-try { _cid = localStorage.getItem(CID_KEY) || '' } catch { _cid = '' }
+let _init = ''
+try { _init = localStorage.getItem(CID_KEY) || '' } catch { _init = '' }
+const _cid = ref(_init)
 const cidSubs = new Set()
 export const anchor = {
-  get cid() { return _cid },
+  get cid() { return _cid.value },
   setCid(id) {
-    _cid = id || ''
+    const v = id || ''
+    _cid.value = v
     try {
-      if (_cid) localStorage.setItem(CID_KEY, _cid)
+      if (v) localStorage.setItem(CID_KEY, v)
       else localStorage.removeItem(CID_KEY)
     } catch { /* 隐私模式 */ }
-    cidSubs.forEach((fn) => { try { fn(_cid) } catch { /* 单个订阅者坏掉不阻塞 */ } })
+    cidSubs.forEach((fn) => { try { fn(v) } catch { /* 单个订阅者坏掉不阻塞 */ } })
   },
   onChange(fn) {
     cidSubs.add(fn)

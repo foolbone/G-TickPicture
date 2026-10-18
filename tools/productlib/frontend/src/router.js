@@ -2,6 +2,7 @@ import { createRouter, createWebHistory } from 'vue-router'
 import Containers from './views/Containers.vue'
 import Photos from './views/Photos.vue'
 import Home from './views/Home.vue'
+import Wizard from './views/Wizard.vue'
 
 // history 模式 + /app/ base（vite base 同步）—— 服务端对 /app/* 非
 // 静态路径回退 index.html（见 routes/app.py）。
@@ -11,6 +12,7 @@ export const router = createRouter({
     { path: '/', redirect: '/photos' },
     { path: '/photos', name: 'photos', component: Photos, meta: { title: '照片库' } },
     { path: '/containers', name: 'containers', component: Containers, meta: { title: '柜' } },
+    { path: '/wizard', name: 'wizard', component: Wizard, meta: { title: '柜作业' } },
     { path: '/home', name: 'home', component: Home, meta: { title: '首页' } },
     // 后续迁移的页面在此追加：wizard / products / review / batches / report / settings
     { path: '/:pathMatch(.*)*', redirect: '/photos' },

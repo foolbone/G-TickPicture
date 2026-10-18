@@ -1,0 +1,442 @@
+# -*- coding: utf-8 -*-
+"""CDP 实跑：Vue 3 版柜作业 /app/wizard（vue3-frontend 分支）。
+
+本轮迁移了 ①建柜 ②清单 ⑤报告（③照片 / ④选图 仍给旧版入口），逐条钉死：
+  · 首屏落地 + 菜单高亮 + 五步步骤条
+  · 空态（无柜）→ 建柜 → 自动成为当前柜并拉到 progress
+  · 步骤状态**派生自后端**：②清单 0 行 → ②未完成；有清单 → ②完成
+  · ①柜信息编辑：改字段 → 脏计数 → 保存 → 落库（后端核对）
+  · 未保存改动时切步骤要弹离开确认（脏计数不是摆设）
+  · ②清单：导 Excel → 表格出行 → 改品名/核对 → 保存分流（产品库 + rows/check）
+  · ⑤生成报告：清单与照片齐了才能生成 → 生成成功出结果卡 + 历史列表
+  · 刷新直落 /app/wizard（history 路由）、深链 ?step=checklist
+  · 全程无 JS 异常
+
+⚠️ 隔离实例 8804 / CDP 9364，不碰 8765。evaluate 顶层 const 跨调用残留，
+   表达式一律包 IIFE（老坑）。
+跑法：python tools/productlib/checks/cdp_vue_wizard.py
+"""
+import asyncio
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.request
+
+import websockets
+
+EDGE = r'C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe'
+PORT = int(os.environ.get('PL_PORT', '8804'))
+CDP_PORT = int(os.environ.get('PL_CDP', '9364'))
+HOME = os.path.join(tempfile.gettempdir(), 'pl_cdp_vuewiz_edge')
+DBHOME = os.path.join(tempfile.gettempdir(), 'pl_cdp_vuewiz_db')
+BASE = 'http://127.0.0.1:%d' % PORT
+URL = BASE + '/app/wizard'
+PY = os.environ.get('PL_PY') or sys.executable
+REPO = os.path.dirname(os.path.dirname(os.path.dirname(
+    os.path.dirname(os.path.abspath(__file__)))))
+
+fails = []
+
+
+def chk(name, cond, info=''):
+    print(('[ OK ] ' if cond else '[FAIL] ') + name
+          + ((' | ' + str(info)) if info else ''), flush=True)
+    if not cond:
+        fails.append(name)
+
+
+def http_json(path, port=PORT, retries=40, timeout=8):
+    for _ in range(retries):
+        try:
+            with urllib.request.urlopen('http://127.0.0.1:%d%s' % (port, path),
+                                        timeout=timeout) as r:
+                return json.loads(r.read().decode('utf-8'))
+        except Exception:  # noqa: BLE001
+            time.sleep(0.5)
+    return None
+
+
+def _req(method, path, obj=None, timeout=120):
+    data = json.dumps(obj).encode('utf8') if obj is not None else None
+    req = urllib.request.Request(BASE + path, data=data, method=method,
+                                 headers={'Content-Type': 'application/json'})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return r.status, json.loads(r.read().decode('utf-8'))
+    except urllib.error.HTTPError as e:
+        return e.code, {'raw': e.read().decode('utf8', 'replace')[:300]}
+
+
+def post_file(path, fields, files, timeout=600):
+    b = '----plwiz' + str(int(time.time()))
+    buf = b''
+    for k, v in fields.items():
+        buf += ('--%s\r\nContent-Disposition: form-data; name="%s"\r\n\r\n%s\r\n'
+                % (b, k, v)).encode('utf8')
+    for k, fp, fn in files:
+        with open(fp, 'rb') as f:
+            data = f.read()
+        buf += ('--%s\r\nContent-Disposition: form-data; name="%s"; filename="%s"\r\n'
+                'Content-Type: application/octet-stream\r\n\r\n' % (b, k, fn)).encode('utf8')
+        buf += data + b'\r\n'
+    buf += ('--%s--\r\n' % b).encode('utf8')
+    req = urllib.request.Request(BASE + path, data=buf,
+                                 headers={'Content-Type':
+                                          'multipart/form-data; boundary=%s' % b})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return r.status, json.loads(r.read().decode('utf-8'))
+    except urllib.error.HTTPError as e:
+        return e.code, {'raw': e.read().decode('utf8', 'replace')[:300]}
+
+
+shutil.rmtree(HOME, ignore_errors=True)
+shutil.rmtree(DBHOME, ignore_errors=True)
+os.makedirs(HOME, exist_ok=True)
+os.makedirs(DBHOME, exist_ok=True)
+
+srv = subprocess.Popen(
+    [PY, '-m', 'tools.productlib.server', '--port', str(PORT)],
+    env={**os.environ, 'PL_HOME': DBHOME}, cwd=REPO,
+    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+for _ in range(60):
+    try:
+        with urllib.request.urlopen(BASE + '/api/ping', timeout=2) as r:
+            json.loads(r.read()); break
+    except Exception:  # noqa: BLE001
+        time.sleep(0.5)
+else:
+    print('[FAIL] 隔离实例没起来')
+    sys.exit(1)
+
+# ── 造一个 Excel 清单（真文件，走和现场一样的导入路径）──
+import openpyxl  # noqa: E402
+
+tmpd = os.path.join(tempfile.gettempdir(), 'pl_vue_wizard')
+shutil.rmtree(tmpd, ignore_errors=True)
+os.makedirs(tmpd)
+xlsx = os.path.join(tmpd, '清单模板.xlsx')
+wb = openpyxl.Workbook()
+ws0 = wb.active
+ws0.title = 'Sheet1'
+ws0.append(['code', 'name', 'spec', 'package_no', 'order_qty'])
+for i in range(1, 4):
+    ws0.append(['WIZ%03d' % i, '测试品%d' % i, '10*10*10', 'PK%03d' % i, i])
+wb.save(xlsx)
+
+# ── 照片（⑤要图）──
+from PIL import Image  # noqa: E402
+
+photos = []
+for i in range(3):
+    p = os.path.join(tmpd, 'WZ_%02d.jpg' % i)
+    Image.new('RGB', (1200, 900), (200 - i * 30, 90, 60)).save(p)
+    photos.append(('files', p, os.path.basename(p)))
+
+edge = subprocess.Popen(
+    [EDGE, '--headless=new', '--disable-gpu', '--no-sandbox',
+     '--no-proxy-server',
+     '--remote-debugging-port=%d' % CDP_PORT, '--user-data-dir=' + HOME,
+     '--window-size=1500,1000', URL],
+    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+async def main():
+    if not http_json('/json/version', port=CDP_PORT, retries=40, timeout=3):
+        print('[FAIL] 调试端口未就绪'); return False
+    page = next((t for t in (http_json('/json/list', port=CDP_PORT) or [])
+                 if t.get('type') == 'page'
+                 and '/app/' in (t.get('url') or '')), None)
+    if not page:
+        print('[FAIL] 找不到 /app/ 的 page'); return False
+
+    async with websockets.connect(page['webSocketDebuggerUrl'], max_size=None) as ws:
+        _id = [0]
+
+        async def cmd(method, params=None):
+            _id[0] += 1
+            await ws.send(json.dumps({'id': _id[0], 'method': method,
+                                      'params': params or {}}))
+            while True:
+                m = json.loads(await ws.recv())
+                if m.get('id') == _id[0]:
+                    return m.get('result', {})
+
+        excs = []
+
+        async def drain():
+            try:
+                while True:
+                    m = json.loads(await asyncio.wait_for(ws.recv(), 0.3))
+                    if m.get('method') == 'Runtime.exceptionThrown':
+                        excs.append(m['params'])
+            except asyncio.TimeoutError:
+                pass
+
+        await cmd('Runtime.enable')
+        await cmd('Page.enable')
+        await cmd('Page.navigate', {'url': URL})
+        await asyncio.sleep(6.0)
+        await drain()
+
+        async def js(expr):
+            r = await cmd('Runtime.evaluate', {'expression': expr,
+                                               'returnByValue': True,
+                                               'awaitPromise': True})
+            ex = r.get('exceptionDetails')
+            if ex:
+                return 'EXC: ' + str((ex.get('exception') or {}).get('description')
+                                     or ex.get('text'))[:200]
+            return (r.get('result') or {}).get('value')
+
+        async def wait(fn, val, tries=30):
+            for _ in range(tries):
+                await asyncio.sleep(0.4)
+                v = await js(fn)
+                if v == val:
+                    return v
+            return await js(fn)
+
+        async def click_text(sel, label):
+            await js("""(()=>{const b=[...document.querySelectorAll(%s)]
+                .find(x=>x.innerText.trim().startsWith(%s));
+                if(b) b.click();})()"""
+                     % (json.dumps(sel), json.dumps(label)))
+
+        # ════ ① 首屏：无柜空态 ════
+        chk('1 标题带「柜作业」', '柜作业' in str(await js('document.title')),
+            await js('document.title'))
+        chk('1b 菜单「柜作业」高亮',
+            await js("!!document.querySelector('.el-menu-item.is-active')&&"
+                     "document.querySelector('.el-menu-item.is-active')"
+                     ".innerText.includes('柜作业')") is True)
+        chk('1c 五步步骤条',
+            await js("document.querySelectorAll('.wstep').length") == 5,
+            await js("document.querySelectorAll('.wstep').length"))
+        steps_txt = await js("JSON.stringify([...document.querySelectorAll('.wstep .wt')]"
+                             ".map(e=>e.textContent))")
+        chk('1d 五步文案',
+            json.loads(steps_txt or '[]') == ['建柜', '导入清单', '照片', '选图', '生成报告'],
+            steps_txt)
+        chk('2 无柜空态（先建柜）',
+            await js("!!document.querySelector('.el-empty')") is True)
+
+        # ════ ② 建柜 ════
+        await click_text('button', '＋ 新建柜')
+        await asyncio.sleep(1.5)
+        chk('3 建柜弹窗打开',
+            await js("!!document.querySelector('.el-dialog')") is True)
+        # 柜号填 WIZ01（第一个 input 是柜号）
+        await js("""(()=>{const d=document.querySelector('.el-dialog');
+            const inp=d.querySelectorAll('input')[0];
+            const s=Object.getOwnPropertyDescriptor(
+              window.HTMLInputElement.prototype,'value').set;
+            s.call(inp,'WIZ01');
+            inp.dispatchEvent(new Event('input',{bubbles:true}));})()""")
+        await asyncio.sleep(0.6)
+        await click_text('.el-dialog__footer button', '创建')
+        created = await wait("!!document.querySelector('.wstep')&&"
+                             "!document.querySelector('.el-empty')", True)
+        chk('4 建柜成功 → 自动成为当前柜（不再空态）', created is True)
+
+        # 锚点应落到 WIZ01；progress 能拉到
+        prog = http_json('/api/containers')
+        wid = next((c['id'] for c in prog.get('items', [])
+                    if c['container_no'] == 'WIZ01'), None)
+        chk('4b 后端有 WIZ01', bool(wid), wid)
+        st = http_json('/api/containers/%s/progress' % wid) or {}
+        chk('5 ① 已完成（柜建好即完成第一步）',
+            (st.get('steps', {}).get('container', {}) or {}).get('done') is True,
+            json.dumps(st.get('steps', {}).get('container'), ensure_ascii=False))
+        chk('5b ② 未完成（还没导清单）',
+            (st.get('steps', {}).get('checklist', {}) or {}).get('done') is False)
+        chk('6 步骤条第①步是 done 态',
+            await js("!!document.querySelector('.wstep.done')") is True)
+        summaries = await js("JSON.stringify([...document.querySelectorAll('.wstep .ws')]"
+                             ".map(e=>e.textContent))")
+        chk('6b 五步摘要都非空（派生自后端 progress）',
+            all(s for s in json.loads(summaries or '[]')), summaries)
+
+        # ════ ③ ①柜信息编辑 ════
+        chk('7 当前步是①（柜信息表单可见）',
+            await js("!!document.querySelector('.wd-h')&&"
+                     "document.querySelector('.wd-h').textContent.includes('柜信息')") is True)
+        # 改「封条号」输入框（第 2 个：0 是只读柜号）
+        async def set_input(idx, val):
+            await js("""(()=>{const els=document.querySelectorAll('.wdetail input');
+                const el=els[%d]; if(!el) return;
+                const s=Object.getOwnPropertyDescriptor(
+                  window.HTMLInputElement.prototype,'value').set;
+                s.call(el,%s);
+                el.dispatchEvent(new Event('input',{bubbles:true}));})()"""
+                     % (idx, json.dumps(val)))
+            await asyncio.sleep(0.5)
+
+        await set_input(1, 'SEAL-VUE-1')
+        chk('8 改字段 → 脏计数=1',
+            await js("document.querySelector('.wd-act').innerText.includes('1 处未保存')") is True,
+            await js("document.querySelector('.wd-act').innerText"))
+        await click_text('.wd-act button', '保存修改')
+        await asyncio.sleep(2.0)
+        await drain()
+        code, cd = _req('GET', '/api/containers/%s' % wid)
+        chk('8b 柜信息落库（seal_no=SEAL-VUE-1）',
+            (cd or {}).get('seal_no') == 'SEAL-VUE-1', (cd or {}).get('seal_no'))
+        chk('8c 保存后脏计数归零',
+            await js("!document.querySelector('.wd-act').innerText.includes('未保存')") is True)
+
+        # 未保存改动 → 点第②步应弹离开确认
+        await set_input(2, '客户甲')
+        dirty_1 = await js("document.querySelector('.wd-act').innerText")
+        chk('8d 改客户 → 脏计数又变 1', '1 处未保存' in str(dirty_1), dirty_1)
+        await js("document.querySelectorAll('.wstep')[1].click()")
+        conf = await wait("!!document.querySelector('.el-message-box')", True, tries=12)
+        chk('9 未保存改动切步骤 → 弹离开确认', conf is True)
+        if conf is True:
+            await click_text('.el-message-box__btns button', '继续编辑')
+            await asyncio.sleep(1.0)
+            chk('9b 选「继续编辑」→ 留在①',
+                await js("!!document.querySelector('.wd-h')") is True)
+            # 弹窗已关，要重新触发一次切步才能验「确定离开」这条分支
+            await js("document.querySelectorAll('.wstep')[1].click()")
+            conf2 = await wait("!!document.querySelector('.el-message-box')", True, tries=12)
+            chk('9b2 再次切步骤仍会拦（拦截不是一次性的）', conf2 is True)
+            await click_text('.el-message-box__btns button', '确定离开')
+        await asyncio.sleep(1.2)
+        chk('9c 确认离开 → 落到②（导入清单）',
+            await js("!!document.querySelector('.cl-bar')||"
+                     "document.body.innerText.includes('还没有清单批次')") is True,
+            await js("document.querySelector('.wcard-h').innerText"))
+
+        # ════ ④ ②清单 ════
+        code, r = post_file('/api/products/import', {'container_id': wid},
+                           [('file', xlsx, os.path.basename(xlsx))])
+        chk('10 导入清单 3 行',
+            code == 200 and (r or {}).get('parsed') == 3,
+            '%s %s' % (code, json.dumps(r, ensure_ascii=False)[:160]))
+        # 前端自己导入一次，走真实的 API + 刷新链路（同一份端点，验证 UI 通路）
+        await cmd('Page.navigate', {'url': URL})
+        await asyncio.sleep(6.0)
+        await drain()
+        await js("location.href='"+BASE+"/app/wizard?step=checklist'")
+        await asyncio.sleep(5.0)
+        await drain()
+        rows = await wait("document.querySelectorAll('.cl-table .el-table__row').length", 3)
+        chk('11 深链 ?step=checklist 直落②，表格 3 行', rows == 3, rows)
+        chk('11b 步骤条第②步已 done（清单有行了）',
+            await js("document.querySelectorAll('.wstep.done').length>=2") is True)
+
+        # 改第一行的品名 + 核对
+        async def set_cell(col, val):
+            await js("""(()=>{const cells=document.querySelectorAll('.cl-table .el-table__row');
+                if(!cells[0]) return;
+                const el=cells[0].querySelectorAll('input')[%d];
+                if(!el) return;
+                const s=Object.getOwnPropertyDescriptor(
+                  window.HTMLInputElement.prototype,'value').set;
+                s.call(el,%s);
+                el.dispatchEvent(new Event('input',{bubbles:true}));})()"""
+                 % (col, json.dumps(val)))
+            await asyncio.sleep(0.5)
+
+        await set_cell(0, 'Vue改名品')   # 品名
+        await set_cell(3, 'PASS')        # 核对
+        chk('12 改两格 → 脏计数=2',
+            '2 处未保存' in str(await js("document.querySelector('.cl-bar').innerText")),
+            await js("document.querySelector('.cl-bar').innerText"))
+        await click_text('.cl-bar button', '保存修改')
+        await asyncio.sleep(2.5)
+        await drain()
+        cl = http_json('/api/containers/%s/checklist' % wid) or {}
+        first = (cl.get('items') or [{}])[0]
+        chk('12b 核对结论落库（check_result=PASS）',
+            first.get('check_result') == 'PASS', first.get('check_result'))
+        pr = http_json('/api/products/WIZ001') or {}
+        chk('12c 品名落库且落在**产品库**（分流写对了）',
+            pr.get('name') == 'Vue改名品', pr.get('name'))
+        chk('12d 保存后脏计数归零',
+            '未保存' not in str(await js("document.querySelector('.cl-bar').innerText")))
+
+        # ════ ⑤ 照片 + ⑤报告 ════
+        code, r = post_file('/api/photos/upload', {'container_id': wid}, photos)
+        chk('13 上传 3 张照片',
+            code == 200 and (r or {}).get('added') == 3,
+            '%s %s' % (code, json.dumps(r, ensure_ascii=False)[:120]))
+        await cmd('Page.navigate', {'url': URL + '?step=report'})
+        await asyncio.sleep(6.0)
+        await drain()
+        chk('14 深链⑤：生成按钮可用（清单+照片齐了）',
+            await js("""(()=>{const b=[...document.querySelectorAll('.wactions button')]
+                .find(x=>x.innerText.trim()==='生成 docx');
+                return !!b && !b.disabled;})()""") is True,
+            await js("document.querySelector('.wactions').innerText"))
+        chk('14b 本柜历史报告区已渲染',
+            await js("document.body.innerText.includes('本柜历史报告')") is True)
+        await click_text('.wactions button', '生成 docx')
+        gen = await wait("!!document.querySelector('.gen-result')", True, tries=90)
+        chk('15 生成报告 → 结果卡出现', gen is True,
+            await js("document.querySelector('.gen-result')?.innerText"))
+        chk('15b 结果卡有下载 docx 链接',
+            await js("!!document.querySelector('.gen-result a[href*=\"loading-file\"]')") is True,
+            await js("(document.querySelector('.gen-result a')||{}).href"))
+        lst = http_json('/api/report/loading-list') or {}
+        nrp = len([x for x in lst.get('items', [])
+                   if x.get('container_no') == 'WIZ01'])
+        chk('15c 报告档案里有这一份', nrp >= 1, nrp)
+
+        # ⑥③④ 旧版入口
+        await js("location.href='"+BASE+"/app/wizard?step=photos'")
+        await asyncio.sleep(4.5)
+        await drain()
+        chk('16 ③给旧版入口（同库同接口，来回切无缝隙）',
+            await js("""[...document.querySelectorAll('.wactions button')]
+                .some(b=>b.innerText.includes('导入照片'))""") is True)
+        # 点「到旧版③打开」→ 应写下旧版的三个恢复键（plTab/plWiz/plStep），
+        # 旧版 main.js 启动时据此 enterWizard(cid, plStep) 直达该步。
+        await click_text('.wdetail button', '到旧版③打开')
+        await asyncio.sleep(2.0)
+        chk('16b 写给旧版的跳转键齐了（plTab=containers / plWiz=1 / plStep=photos）',
+            await js("""(()=>localStorage.getItem('plTab')==='containers'
+                &&localStorage.getItem('plWiz')==='1'
+                &&localStorage.getItem('plStep')==='photos')()""") is True,
+            await js("JSON.stringify({tab:localStorage.getItem('plTab'),"
+                     "wiz:localStorage.getItem('plWiz'),"
+                     "step:localStorage.getItem('plStep')})"))
+
+        # ════ ⑥ 刷新保持 ════
+        await cmd('Page.navigate', {'url': URL})
+        await asyncio.sleep(5.5)
+        await drain()
+        chk('17 刷新后仍落在 /app/wizard',
+            await js("location.pathname") == '/app/wizard',
+            await js("location.pathname"))
+        chk('17b 刷新后步骤条仍在（不是空态）',
+            await js("document.querySelectorAll('.wstep').length") == 5)
+
+        bad = [e for e in excs if 'favicon' not in json.dumps(e, ensure_ascii=False)]
+        chk('18 全程无 JS 异常', not bad,
+            (json.dumps(bad[:2], ensure_ascii=False)[:300] if bad else ''))
+    return not bad
+
+
+try:
+    res = asyncio.run(main())
+except Exception as e:  # noqa: BLE001
+    print('[FAIL] 脚本异常：%s' % e)
+    res = False
+finally:
+    try:
+        edge.terminate()
+    except Exception:  # noqa: BLE001
+        pass
+    if srv:
+        srv.terminate()
+
+print()
+print('PASS' if (res and not fails) else ('FAIL %d 项' % len(fails)))
+sys.exit(0 if (res and not fails) else 1)
