@@ -1,0 +1,13 @@
+/* 全局轻样式 —— 布局交给 Element Plus 组件，这里只做页面骨架 */
+html, body, #app { height: 100%; margin: 0; }
+body { font-family: var(--el-font-family); }
+
+.app-layout { height: 100%; }
+.app-aside { border-right: 1px solid var(--el-border-color-light); }
+.app-logo {
+  height: 56px; display: flex; align-items: center; justify-content: center;
+  font-weight: 600; font-size: 15px; color: var(--el-color-primary);
+  border-bottom: 1px solid var(--el-border-color-light);
+}
+.app-main { background: var(--el-fill-color-lighter); padding: 16px; overflow: auto; }
+.page-card { max-width: 1400px; margin: 0 auto; }

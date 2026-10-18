@@ -39,3 +39,6 @@ api_router.include_router(merge.router)
 api_router.include_router(report.router)
 api_router.include_router(standard.router)
 api_router.include_router(settings.router)
+# Vue 3 新前端（/app/ 前缀，2026-10-18 改造分支）—— 字面量路径，放最后无妨
+from tools.productlib.routes import app as app_frontend  # noqa: E402
+api_router.include_router(app_frontend.router)

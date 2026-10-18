@@ -82,3 +82,8 @@ tools/productlib/models/usage_cls.pth
 tools/productlib/training/dataset/
 tools/productlib/training/dataset_usage/
 tools/productlib/training/audit_contactsheets/
+
+# ── 8. Vue 3 前端（2026-10-18 改造分支）─────────────────────
+# 源码 tools/productlib/frontend/ 入库；node_modules 永不入库；
+# 构建产物 web-app-dist/ 入库（打包/现场不需要 Node）。
+tools/productlib/frontend/node_modules/

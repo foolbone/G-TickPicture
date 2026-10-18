@@ -42,6 +42,12 @@ PL_DIR = os.path.join(TOOLS_DIR, 'productlib')
 # ── 前端资源：源码 tools/productlib/web → 包内 web ────────────────
 datas = [
     (os.path.join(PL_DIR, 'web'), 'web'),
+    # ── Vue 3 新前端构建产物（2026-10-18 改造分支）─────────────
+    # routes/app.py 按同层 web-app-dist/ 服务 /app/ 前缀。
+    # 🔴 源码在 frontend/（需 Node 构建）；产物入库后打包无需 Node。
+    #    产物不存在时（未构建）跳过，不阻断打包。
+    *([(os.path.join(PL_DIR, 'web-app-dist'), 'web-app-dist')]
+      if os.path.isdir(os.path.join(PL_DIR, 'web-app-dist')) else []),
     # ── 本地小模型（2026-10-17 补）──────────────────────────────
     # usage_cls.onnx + usage_labels.json = govern_classifier 用途二分类。
     # 🔴 不收 = 打包版小模型静默失效、每张监装照都降级打大模型 API。

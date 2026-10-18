@@ -1,0 +1,20 @@
+import { createRouter, createWebHistory } from 'vue-router'
+import Containers from './views/Containers.vue'
+import Home from './views/Home.vue'
+
+// history 模式 + /app/ base（vite base 同步）—— 服务端对 /app/* 非
+// 静态路径回退 index.html（见 routes/app.py）。
+export const router = createRouter({
+  history: createWebHistory('/app/'),
+  routes: [
+    { path: '/', redirect: '/containers' },
+    { path: '/containers', name: 'containers', component: Containers, meta: { title: '柜' } },
+    { path: '/home', name: 'home', component: Home, meta: { title: '首页' } },
+    // 后续迁移的页面在此追加：photos / wizard / products / review / batches / report / settings
+    { path: '/:pathMatch(.*)*', redirect: '/containers' },
+  ],
+})
+
+router.afterEach((to) => {
+  document.title = (to.meta.title ? to.meta.title + ' · ' : '') + '集刻 · 产品库'
+})
