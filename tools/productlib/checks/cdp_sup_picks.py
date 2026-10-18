@@ -147,31 +147,33 @@ from PIL import Image  # noqa: E402
 tmpd = os.path.join(tempfile.gettempdir(), 'pl_suppicks_photos')
 os.makedirs(tmpd, exist_ok=True)
 tag = time.strftime('%m%d%H%M%S')
+# 2026-10-18：empty_container 给两张（测细类多选），共 7 张
 files = []
-for i in range(5):
+for i in range(7):
     p = os.path.join(tmpd, 'SU_%s_%02d.jpg' % (tag, i))
     Image.new('RGB', (1200, 900), (40 * i, 80, 220 - 20 * i)).save(p)
     files.append(('files', p, os.path.basename(p)))
 code, r = post_file('/api/photos/upload', {'container_id': cid}, files)
-chk('0 上传 5 张照片', code == 200 and (r or {}).get('added', 0) == 5,
+chk('0 上传 7 张照片', code == 200 and (r or {}).get('added', 0) == 7,
     (r or {}).get('added'))
 
 ph = http_json('/api/photos?container_id=%s&limit=50' % cid) or {}
 items = ph.get('items') or []
-chk('0 照片可查', len(items) == 5, len(items))
-# 0-3 = 柜况四类，4 = 卡车头
-TAGS = ['empty_container', 'container_side', 'container_seal',
-        'container_lock', 'truck_head']
+chk('0 照片可查', len(items) == 7, len(items))
+# 0-1 = empty_container 两张（多选用例），2-4 = 柜况其余三类，5-6 = 卡车头
+TAGS = ['empty_container', 'empty_container', 'container_side',
+        'container_seal', 'container_lock', 'truck_head', 'truck_head']
 for it, tg in zip(items, TAGS):
     patch_json('/api/photos/%s/usage' % it['id'], {'usage': '监装', 'by': 'cdp'})
     post_json('/api/photos/supervision-tag', {'photo_ids': [it['id']],
                                               'tag': tg, 'by': 'cdp'})
 sup = http_json('/api/containers/%s/supervision-photos' % cid) or {}
-chk('0b 新端点分组 = 7 组、共 5 张', len(sup.get('groups') or []) == 7
-    and sup.get('total') == 5, sup.get('total'))
+chk('0b 新端点分组 = 7 组、共 7 张', len(sup.get('groups') or []) == 7
+    and sup.get('total') == 7, sup.get('total'))
 cond_items = next((g['items'] for g in sup.get('groups') or []
                    if g['tag'] == 'empty_container'), [])
-chk('0c empty_container 组有 1 张候选', len(cond_items) == 1, len(cond_items))
+chk('0c empty_container 组有 2 张候选（多选用例）', len(cond_items) == 2,
+    len(cond_items))
 
 edge = subprocess.Popen(
     [EDGE, '--headless=new', '--disable-gpu', '--no-sandbox',
@@ -247,7 +249,7 @@ async def main():
             any('空柜' in (x or '') for x in (labels or []))
             and any('卡车头' in (x or '') for x in (labels or [])), labels)
         n_shots = await js("document.querySelectorAll('#wSupBox .wcai-shot').length")
-        chk('4 监装缩略图 5 张（与端点 total 一致）', n_shots == 5, n_shots)
+        chk('4 监装缩略图 7 张（与端点 total 一致）', n_shots == 7, n_shots)
         auto_mark = await js(
             "[...document.querySelectorAll('#wSupBox .wcai-item')][0]"
             ".querySelector('.wcai-shot .rec') ?"
@@ -270,12 +272,25 @@ async def main():
         chk('6 点选落盘（conds 有值 + trucks 有值）',
             len(st.get('conds') or {}) == 1 and len(st.get('trucks') or []) == 1,
             stored[:120])
+        # ── 细类多选（2026-10-18 老板规则：不限一张）──
+        await js("[...document.querySelectorAll('#wSupBox [data-kind=\"cond\"]')][1].click()")
+        await asyncio.sleep(0.8)
+        await drain()
+        stored_m = await js("localStorage.getItem('wizPicksSup:' + %r) || ''" % cid)
+        stm = {}
+        try:
+            stm = json.loads(stored_m or '{}')
+        except Exception:  # noqa: BLE001
+            pass
+        chk('6m 同组再点一张：conds 该 tag 收 2 张（多选生效）',
+            len((stm.get('conds') or {}).get('empty_container') or []) == 2,
+            stored_m[:160])
         picks_n = await js(
             "[...document.querySelectorAll('#wizBar .wstep')]"
             ".find(e=>e.textContent.includes('选图')) ?"
             " [...document.querySelectorAll('#wizBar .wstep')]"
             ".find(e=>e.textContent.includes('选图')).textContent : ''")
-        chk('7 步骤条「已选 2 张」跟着变', '已选 2' in (picks_n or ''), picks_n)
+        chk('7 步骤条「已选 3 张」跟着变', '已选 3' in (picks_n or ''), picks_n)
 
         # ── 恢复自动 ──
         await js("window.confirm = ()=>true")

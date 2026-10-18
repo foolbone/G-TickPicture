@@ -335,18 +335,25 @@ _ec = [r['id'] for r in con.execute(
 chk('SP6 empty_container 现在有两张候选', len(_ec) == 2, _ec)
 d_c = store.loading_report_data(con, c1['id'])
 chk('SP7 自动 = 每类最新一张（④ 不动就用它）',
-    d_c['conditions']['empty_container'] == _photo_path(_ec[0]),
+    d_c['conditions']['empty_container'] == [_photo_path(_ec[0])],
     '%s vs %s' % (os.path.basename(str(d_c['conditions']['empty_container'])),
                   os.path.basename(_photo_path(_ec[0]))))
 d_c2 = store.loading_report_data(
     con, c1['id'], picks={'conds': {'empty_container': str(_ec[1])}})
-chk('SP8 conds 指定另一张：④ 换成人工选的那张',
-    d_c2['conditions']['empty_container'] == _photo_path(_ec[1]),
+chk('SP8 conds 指定另一张：④ 换成人工选的那张（单值兼容）',
+    d_c2['conditions']['empty_container'] == [_photo_path(_ec[1])],
     os.path.basename(str(d_c2['conditions']['empty_container'])))
+# 2026-10-18 老板规则：细类不限一张 —— list 多选
+d_c2m = store.loading_report_data(
+    con, c1['id'], picks={'conds': {'empty_container': [str(_ec[0]), str(_ec[1])]}})
+chk('SP8m conds 多选：④ 该格出多张（按点选顺序）',
+    d_c2m['conditions']['empty_container']
+    == [_photo_path(_ec[0]), _photo_path(_ec[1])],
+    [os.path.basename(str(p)) for p in d_c2m['conditions']['empty_container']])
 d_c3 = store.loading_report_data(
     con, c1['id'], picks={'conds': {'empty_container': str(_s5)}})
 chk('SP9 conds 塞 truck_head 的照片进 empty_container 槽：拒绝（tag 不符）',
-    d_c3['conditions']['empty_container'] == _photo_path(_ec[0]),
+    d_c3['conditions']['empty_container'] == [_photo_path(_ec[0])],
     '槽位图注会印进报告，tag 不符绝不静默换图')
 d_c4 = store.loading_report_data(
     con, c1['id'], picks={'codes': {_c0['code']: _c0['photo_id']},
@@ -354,7 +361,7 @@ d_c4 = store.loading_report_data(
 chk('SP10 codes + conds 同传：⑥ 照常覆盖、④ 也生效',
     any(c['code'] == _c0['code'] and c['photo_id'] == _c0['photo_id']
         for c in d_c4['checks'])
-    and d_c4['conditions']['empty_container'] == _photo_path(_ec[1]))
+    and d_c4['conditions']['empty_container'] == [_photo_path(_ec[1])])
 
 # supervision_photos_of：④选图「监装照片」区块的数据源（分组口径后端下发）
 sp = store.supervision_photos_of(con, c1['id'])

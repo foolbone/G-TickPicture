@@ -83,6 +83,9 @@ GRID_ROWS_PER_PAGE = PHOTOS_PER_PAGE // GRID_COLS   # 3
 # Word 挤页断层。见 _caption_check。
 CAP_NAME_MAX = 46                          # 品名最多字符（含省略号）
 CAP_CARTON_MAX = 2                         # 箱号最多列几个，其余 +N more
+# ④柜况多选时的格内竖排：每张最低显示高 + caption 预留（2026-10-18）
+COND_MULTI_MIN_H_IN = 1.1
+COND_CAPTION_H_IN = 0.35
 # 章节标题带占高：space_before 10pt + 11pt 行高 + space_after 6pt ≈ 0.40"
 SECTION_TITLE_H_IN = 0.40
 # ── 统一图框（10-05 第二轮：老板「有的横着有的竖着」）────────────────
@@ -407,7 +410,7 @@ def _as_caption_lines(caption):
 
 
 def _add_photo(cell, path, caption=None, missing_text='Not provided',
-               size=8, cap_size=7.5, box_h=None, frame=False):
+               size=8, cap_size=7.5, box_h=None, frame=False, new_para=False):
     """单元格里放一张照片 + 可选图注。照片缺失时写 missing_text（不抛异常）。
 
     报告**不因为缺图而阻断**（与「交付不设检查」同一拍板）：缺就是缺，
@@ -416,6 +419,8 @@ def _add_photo(cell, path, caption=None, missing_text='Not provided',
     [box_h]  传 GRID_PHOTO_H_IN = 网格统一显示高
     [frame]  True = 先合成统一图框（横竖归一，见 `_prep_photo`）
     [caption] str（单行）或 [{'text','size','bold','color'}, ...]（多行）
+    [new_para] True = 新起一段落放图（同格多张时用；False 会并排在同一行，
+        2026-10-18 柜况多选实测 bug）
     """
     if not path or not os.path.exists(path):
         _cell_text(cell, missing_text, size=size, align=WD_ALIGN_PARAGRAPH.CENTER,
@@ -430,7 +435,7 @@ def _add_photo(cell, path, caption=None, missing_text='Not provided',
     pw, ph = (_fit_uniform(w, h, box_h) if box_h
               else _fit_box(w, h))
     cell.vertical_alignment = WD_CELL_VERTICAL_ALIGNMENT.CENTER
-    p = cell.paragraphs[0]
+    p = cell.add_paragraph() if new_para else cell.paragraphs[0]
     p.alignment = WD_ALIGN_PARAGRAPH.CENTER
     p.paragraph_format.space_before = Pt(0)
     p.paragraph_format.space_after = Pt(0)
@@ -696,6 +701,8 @@ def build_loading_report(data, out_path, template=None, long_edge=PHOTO_LONG_EDG
             _shade_cell(t4.rows[ri].cells[ci], SUBHEAD_FILL)
     doc.add_paragraph()
     # 柜况 4 图（2×2）：统一图框，缺失 → Not provided（不阻断）
+    # 2026-10-18 老板规则：监装细类不限一张 —— cond[tag] 是 [path,...]，
+    # 多张时格内竖排均分格高（caption 一段放格底，保持行高可预算）。
     t4b = doc.add_table(rows=2, cols=2)
     _set_no_borders(t4b)
     _set_cell_margins(t4b, top=60, bottom=80, left=90, right=90)
@@ -706,8 +713,24 @@ def build_loading_report(data, out_path, template=None, long_edge=PHOTO_LONG_EDG
         cap = [{'text': CONDITION_CAPTIONS.get(tag, tag), 'size': 8, 'bold': True}]
         if tag == 'container_seal' and meta.get('seal_no'):
             cap.append({'text': meta['seal_no'], 'size': 7.5, 'color': GRAY_TEXT})
-        ok = _add_photo(cell, cond.get(tag), cap, tpl['not_provided'],
-                        box_h=GRID_PHOTO_H_IN, frame=True)
+        paths = cond.get(tag) or []
+        if not isinstance(paths, list):
+            paths = [paths] if paths else []
+        if len(paths) <= 1:
+            ok = _add_photo(cell, paths[0] if paths else None, cap,
+                            tpl['not_provided'],
+                            box_h=GRID_PHOTO_H_IN, frame=True)
+        else:
+            # 多张：每张分到 1/n 的格高（含 caption 预算后至少 1.1"），
+            # 第二张起必须新段落（new_para）—— 否则同格并排（实测 bug）
+            per_h = max(COND_MULTI_MIN_H_IN,
+                        (GRID_PHOTO_H_IN - COND_CAPTION_H_IN) / len(paths))
+            ok = True
+            for pi, pth in enumerate(paths):
+                if not _add_photo(cell, pth, [] if pi < len(paths) - 1 else cap,
+                                  tpl['not_provided'],
+                                  box_h=per_h, frame=True, new_para=(pi > 0)):
+                    ok = False
         if not ok:
             n_cond_missing += 1
     for row in t4b.rows:   # 2×2 行行齐平

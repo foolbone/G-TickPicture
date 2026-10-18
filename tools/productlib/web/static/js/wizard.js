@@ -68,13 +68,15 @@ function loadPicks(){
   if(raw){ try{ Object.assign(_wPicks, JSON.parse(raw) || {}); }catch(e){} }
 }
 
-/* ④ 监装照片（报告④柜况每类一张 / ⑦卡车多选）。与编码采用分开存 ——
+/* ④ 监装照片（报告④柜况每类可多张 / ⑦卡车多选）。与编码采用分开存 ——
    两类决定互相独立，而且必须能区分「没动过」（= 后端自动取，不传
    trucks/conds 键）和「选了又全取消」（= ⑦ 明确留空）。所以落盘的是
-   一个独立 key：key 存在 = 人工动过监装照。 */
+   一个独立 key：key 存在 = 人工动过监装照。
+   2026-10-18 老板规则：柜况细类**不限一张**，_wConds[tag] = [photo_id,...]；
+   旧数据（单 photo_id）loadSup 时归一成 list。 */
 let _supGroups = null;            // /supervision-photos 的分组缓存（渲染用）
 let _wTrucks = [];                // ⑦ 选中的 photo_id（按点选顺序）
-let _wConds = {};                 // ④ tag -> photo_id（每类一张）
+let _wConds = {};                 // ④ tag -> [photo_id,...]（每类可多张）
 const SUP_KEY = cid => 'wizPicksSup:' + cid;
 function supTouched(){
   try{ return !!localStorage.getItem(SUP_KEY(getCid())); }catch(e){ return false; }
@@ -89,12 +91,20 @@ function loadSup(){
   try{ raw = localStorage.getItem(SUP_KEY(getCid())); }catch(e){}
   if(raw){ try{ const d = JSON.parse(raw) || {};
     if(Array.isArray(d.trucks)) _wTrucks = d.trucks.map(String);
-    if(d.conds && typeof d.conds === 'object') _wConds = d.conds;
+    if(d.conds && typeof d.conds === 'object'){
+      for(const k of Object.keys(d.conds)){
+        const v = d.conds[k];
+        _wConds[k] = Array.isArray(v) ? v.map(String) : (v ? [String(v)] : []);
+      }
+    }
   }catch(e){} }
 }
 function resetSup(){
   _wTrucks = []; _wConds = {};
   try{ localStorage.removeItem(SUP_KEY(getCid())); }catch(e){}
+}
+function condCount(){             // ④ 已选图片总数（多选后按张数计）
+  return Object.values(_wConds).reduce((a, v)=>a + (Array.isArray(v) ? v.length : 0), 0);
 }
 
 /* ── 每步状态：把后端 5 个 steps 重新映射到 UI 的 5 步 ── */
@@ -111,7 +121,7 @@ function stepState(key){
   }
   if(key === 'picks'){
     if(P.checklist.row_total === 0) return { done:false, summary:'先完成②', blocked:true };
-    const n = pickCount() + _wTrucks.length + Object.keys(_wConds).length;
+    const n = pickCount() + _wTrucks.length + condCount();
     return { done: n > 0, summary: n ? ('已选 ' + n + ' 张') : '未选（可跳过）' };
   }
   if(key === 'report') return { done:P.report.done, summary:P.report.summary };
@@ -1152,7 +1162,7 @@ function detailPicks(){
          以前全在报告里自动取，界面上根本看不见。现在给全量候选：柜况每类
          点一张（第一张标「自动」= 不点也是它），卡车点选进⑦。 */
       '<div class="wdh" style="margin-top:4px">监装照片' +
-        '<span class="faint">柜况④每类挑一张 · 卡车⑦点选进报告；不动 = 自动取</span>' +
+        '<span class="faint">柜况④每类可挑多张 · 卡车⑦点选进报告；不动 = 自动取</span>' +
         '<span class="spacer"></span>' +
         '<button class="btn ghost sm" id="wSupReset"' + (supTouched() ? '' : ' disabled') +
         ' title="清掉人工指定，报告④⑦回到自动取图">恢复自动</button></div>' +
@@ -1198,14 +1208,15 @@ async function loadSupPhotos(cid){
   renderSup();
 }
 function _supShot(p, kind, tag, label){
-  const picked = kind === 'cond' ? (String(_wConds[tag] || '') === String(p.photo_id))
-                                 : _wTrucks.includes(String(p.photo_id));
+  const picked = kind === 'cond'
+    ? (_wConds[tag] || []).includes(String(p.photo_id))
+    : _wTrucks.includes(String(p.photo_id));
   // cond 组第一张 = taken_at 最新的 = 后端不点时的自动值 → 标「自动」
   const mark = picked ? '<span class="rec mine">✓' + (kind === 'cond' ? '④' : '⑦') + '</span>'
                       : (p.auto ? '<span class="rec">自动</span>' : '');
   return '<div class="wcai-shot' + (picked ? ' pick' : '') + '" data-sup="' + p.photo_id +
     '" data-kind="' + kind + '" data-tag="' + esc(tag) +
-    '" title="' + (kind === 'cond' ? '设为报告④「' + label + '」这张' : '加入/移出报告⑦') + '">' +
+    '" title="' + (kind === 'cond' ? '加入/移出报告④「' + label + '」（可多张）' : '加入/移出报告⑦') + '">' +
     '<img loading="lazy" src="/thumb/' + p.photo_id + '">' +
     '<span class="wcai-zoom" data-supzoom="' + p.photo_id +
     '" data-cap="' + esc(label) + '" data-taken="' + esc(p.taken_at || '') +
@@ -1227,7 +1238,7 @@ function renderSup(errText){
   }
   box.innerHTML = _supGroups.groups.filter(g => g.items.length).map(g =>
     '<div class="wcai-item"><b class="code">' + esc(g.label) + '</b> · ' +
-    (g.kind === 'cond' ? '报告④（每类一张）' : '报告⑦') +
+    (g.kind === 'cond' ? '报告④（每类可多张）' : '报告⑦') +
     ' · ' + g.items.length + ' 张' +
     '<div class="wcai-shots">' + g.items.map((p, i) =>
       _supShot({ photo_id: p.photo_id, taken_at: p.taken_at,
@@ -1236,8 +1247,10 @@ function renderSup(errText){
   box.querySelectorAll('[data-sup]').forEach(el=>el.onclick = ()=>{
     const pid = String(el.dataset.sup), kind = el.dataset.kind, tag = el.dataset.tag;
     if(kind === 'cond'){
-      if(String(_wConds[tag] || '') === pid) delete _wConds[tag];
-      else _wConds[tag] = pid;
+      const arr = _wConds[tag] || [];
+      const i = arr.indexOf(pid);
+      if(i >= 0) arr.splice(i, 1); else arr.push(pid);   // 多选 toggle
+      _wConds[tag] = arr;
     }else{
       const i = _wTrucks.indexOf(pid);
       if(i >= 0) _wTrucks.splice(i, 1); else _wTrucks.push(pid);
@@ -1253,7 +1266,7 @@ function renderSup(errText){
 function bindSupReset(){
   const rs = $('#wSupReset');
   if(rs) rs.onclick = ()=>{
-    if(supTouched() && !window.confirm('清掉监装照片的人工指定？\n\n报告④回到每类最新一张，⑦回到全部监装照。')) return;
+    if(supTouched() && !window.confirm('清掉监装照片的人工指定？\n\n报告④回到每类最新一张（多选清空），⑦回到全部监装照。')) return;
     resetSup(); renderSup(); renderBar();
     toast('监装照片已恢复自动取图', 'ok');
   };

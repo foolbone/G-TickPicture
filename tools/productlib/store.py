@@ -5045,7 +5045,7 @@ def loading_report_data(con, container_id, reverse_checks=True, picks=None):
       rows      区块⑤ 按清单**原行**（不合并同码）
       checks    区块⑥ 已关联到本柜清单编码的预检照片（图注 code-name-carton）
       trucks    区块⑦ 监装照片（卡车头/装柜过程/其他）
-      conditions 区块④ 四张柜况代表图（tag 最新一张），已有标准图则用标准图
+      conditions 区块④ 柜况代表图（tag 最新一张；2026-10-18 起 picks 每类可多选）
       images    后端内部用的 {photo_id: 绝对路径}（含标准图替换）
 
     [reverse_checks] ⑥ 是否倒序（样例是从清单尾部往回排；老板可能要求正序）
@@ -5207,28 +5207,39 @@ def loading_report_data(con, container_id, reverse_checks=True, picks=None):
                            'path': _report_image_path(con, r['id'], images)})
 
     # ── 区块④：柜况代表图 ─────────────────────────────────────
-    # 人工指定（picks.conds = {tag: photo_id}）覆盖「tag 最新一张」的自动值；
-    # 校验这张照片真的属于本柜且 supervision_tag 就是这个 tag —— 槽位标签
-    # 会直接印进报告（④ 的图注是固定文案），挂错图比留空严重。
+    # 人工指定（picks.conds = {tag: photo_id|[photo_id,...]}）覆盖「tag 最新
+    # 一张」的自动值；2026-10-18 老板规则：监装细类**不限一张，可多选**
+    # （与 code_picks 同款双态）。逐个校验每张照片真的属于本柜且
+    # supervision_tag 就是这个 tag —— 槽位标签会直接印进报告（④ 的图注是
+    # 固定文案），挂错图比留空严重。
+    # conditions[tag] = [path, ...]（多选；自动路径只有一张）。
     conditions = {}
     for tag, row in (d.get('condition_photos') or {}).items():
         if not row:
-            conditions[tag] = None
+            conditions[tag] = []
             continue
         images[row['id']] = row['path']
-        conditions[tag] = _report_image_path(con, row['id'], images)
-    for tag, pid in (cond_picks or {}).items():
-        if tag not in schema.CONTAINER_CONDITION_TAGS or not pid:
+        conditions[tag] = [_report_image_path(con, row['id'], images)]
+    for tag, val in (cond_picks or {}).items():
+        if tag not in schema.CONTAINER_CONDITION_TAGS:
             continue
-        row = con.execute(
-            'SELECT p.id, p.path FROM photos p'
-            ' JOIN batches b ON b.id=p.batch_id'
-            ' WHERE p.id=? AND b.container_id=? AND p.is_dup=0'
-            "   AND IFNULL(p.supervision_tag,'other')=?",
-            (pid, container_id, tag)).fetchone()
-        if row:
-            images[row['id']] = row['path']
-            conditions[tag] = _report_image_path(con, row['id'], images)
+        want = [val] if isinstance(val, str) else list(val or [])
+        want = [str(x) for x in want if x]
+        if not want:
+            continue
+        paths = []
+        for pid in want:
+            row = con.execute(
+                'SELECT p.id, p.path FROM photos p'
+                ' JOIN batches b ON b.id=p.batch_id'
+                ' WHERE p.id=? AND b.container_id=? AND p.is_dup=0'
+                "   AND IFNULL(p.supervision_tag,'other')=?",
+                (pid, container_id, tag)).fetchone()
+            if row:
+                images[row['id']] = row['path']
+                paths.append(_report_image_path(con, row['id'], images))
+        if paths:
+            conditions[tag] = paths
 
     # ── 汇总 ─────────────────────────────────────────────────
     def _tot(key):
