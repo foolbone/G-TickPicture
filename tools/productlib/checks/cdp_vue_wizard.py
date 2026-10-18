@@ -433,6 +433,69 @@ async def main():
             await js("""[...document.querySelectorAll('button')]
                 .some(b=>b.innerText.includes('到旧版'))""") is False)
 
+        # ════ ③ 老板三条现场反馈的回归（sticky / 控件对齐 / 按钮分层）════
+        # ⚠️ 先补足照片把网格撑高：只有 3 张时页面根本滚不动，
+        #    sticky 断言会**假绿**（2026-10-18 就是这么把第③步漏掉的 ——
+        #    当时只在照片库页量了，没在这儿量）。
+        more = []
+        for i in range(60):
+            p = os.path.join(tmpd, 'WZ_M%02d.jpg' % i)
+            Image.new('RGB', (800, 600), (40 + i * 3, 100, 150)).save(p)
+            more.append(('files', p, os.path.basename(p)))
+        code, r = post_file('/api/photos/upload', {'container_id': wid}, more)
+        chk('16c 补 60 张照片（让网格可滚，否则 sticky 断言假绿）',
+            code == 200 and (r or {}).get('added') >= 50,
+            '%s %s' % (code, json.dumps(r, ensure_ascii=False)[:90]))
+        await cmd('Page.navigate', {'url': BASE + '/app/wizard?step=photos'})
+        await asyncio.sleep(6.0)
+        await drain()
+        n_card = await js("document.querySelectorAll('.shot-grid > *').length")
+        chk('16d ③网格出图（可滚）', isinstance(n_card, int) and n_card >= 20, n_card)
+        # 判据：连滚两段，第二次 top 必须**纹丝不动**。
+        # 第一段是「吸附过程」（树被吸到 top:16），本来就会动。
+        await js("(document.querySelector('.app-scroll')||document.body).scrollTop=300")
+        await asyncio.sleep(1.0)
+        t1 = await js("Math.round(document.querySelector('.ptree-wrap')"
+                      ".getBoundingClientRect().top)")
+        await js("(document.querySelector('.app-scroll')||document.body).scrollTop=1000")
+        await asyncio.sleep(1.0)
+        t2 = await js("Math.round(document.querySelector('.ptree-wrap')"
+                      ".getBoundingClientRect().top)")
+        chk('16e ③左树随页面滚动冻住（再滚一段 top 不变）', t1 == t2,
+            '%s -> %s' % (t1, t2))
+        await js("(document.querySelector('.app-scroll')||document.body).scrollTop=0")
+        await asyncio.sleep(0.8)
+        # 控件高度 / 字号必须同基线（EP 默认 select小型24 / input32 / button24 / 字号12~14 混排）
+        hs = await js("""(()=>[...document.querySelectorAll(
+            '.wclbar .el-select, .wclbar .el-input, .wclbar .el-button,'
+            + '.wclbar .el-checkbox')]
+            .map(e=>({h:Math.round(e.getBoundingClientRect().height),
+                      fs:getComputedStyle(e).fontSize,
+                      t:(e.innerText||'').trim().slice(0,8)})))()""")
+        hset = sorted({x['h'] for x in (hs or [])})
+        fset = sorted({x['fs'] for x in (hs or [])})
+        bad_h = [x for x in (hs or []) if x['h'] != 32]
+        chk('16f ③工具条控件高度统一（都是32px）',
+            hset == [32], '%s 异常=%s' % (hset, bad_h))
+        chk('16g ③工具条字号统一（不再 12/14 混排）',
+            len(fset) == 1, '%s' % fset)
+        # 按钮分层：实心执行 / 描边次要 / 灰底开关 / 纯文字辅助，四档可辨
+        bs = await js("""(()=>Object.fromEntries(
+            [...document.querySelectorAll('.wclbar button')]
+            .map(b=>[(b.innerText||'').trim().slice(0,8),
+                     getComputedStyle(b).backgroundColor])))()""")
+        bs = bs or {}
+        chk('16h ③主按钮「查询」实心（执行）',
+            bs.get('查询') == 'rgb(37, 99, 235)', str(bs.get('查询')))
+        chk('16i ③「重置」描边白底（次要，不与主按钮同款）',
+            bs.get('重置') == 'rgb(255, 255, 255)', str(bs.get('重置')))
+        chk('16j ③开关型「按箱号分组/批量选择」灰底（与动作按钮区分）',
+            bs.get('按箱号分组') == 'rgb(238, 241, 245)'
+            and bs.get('批量选择') == 'rgb(238, 241, 245)',
+            '%s / %s' % (bs.get('按箱号分组'), bs.get('批量选择')))
+        chk('16k ③「更多」纯文字（辅助）',
+            str(bs.get('更多 ▾')) == 'rgba(0, 0, 0, 0)', str(bs.get('更多 ▾')))
+
         # ════ ⑥ 刷新保持 ════
         await cmd('Page.navigate', {'url': URL})
         await asyncio.sleep(5.5)

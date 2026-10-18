@@ -48,10 +48,12 @@
           </span>
           <span class="spacer"></span>
           <span class="tgrp tgrp-tool">
-            <el-button size="small" :type="cartonMode ? 'primary' : ''" @click="toggleCarton">
+            <el-button size="small" class="tgl-btn"
+                       :type="cartonMode ? 'primary' : ''" @click="toggleCarton">
               按箱号分组
             </el-button>
-            <el-button size="small" :type="s.on ? 'primary' : ''" @click="s.on = !s.on">
+            <el-button size="small" class="tgl-btn"
+                       :type="s.on ? 'primary' : ''" @click="s.on = !s.on">
               {{ s.on ? '退出选择' : '批量选择' }}
             </el-button>
             <el-dropdown @command="onMore">

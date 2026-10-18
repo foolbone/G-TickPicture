@@ -100,7 +100,8 @@
                   </el-dropdown-menu>
                 </template>
               </el-dropdown>
-              <el-button size="small" :type="sel.on ? 'primary' : 'default'" @click="toggleSelMode">
+              <el-button size="small" class="tgl-btn"
+                         :type="sel.on ? 'primary' : 'default'" @click="toggleSelMode">
                 {{ sel.on ? '退出选择' : '批量选择' }}</el-button>
               <el-radio-group v-model="view" size="small">
                 <el-radio-button label="compact">紧凑</el-radio-button>
