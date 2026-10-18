@@ -359,9 +359,17 @@ async def main():
                 ('导入照片', '跑治理', '人工标注', '产品库', '检索与报告')))
         chk('13b 设计原则那句保留（错关联比没关联危险）',
             '错关联比没关联危险' in str(body))
-        chk('14 侧栏首页入口已启用（不再是「待迁移」）',
-            '首页' in str(body) and '待迁移' not in str(body),
-            [x for x in str(body).split('\n') if '首页' in x][:2])
+        # 概览不占一级项（对齐旧版：首页 section 本来就不在导航里），
+        # 它挂在品牌区上 —— 断言品牌链接指向 /app/home 且可点。
+        chk('14 概览入口在品牌区（可点，不占一级导航项）',
+            await js("!!document.querySelector(\"a.app-logo\")") is True
+            and await js("document.querySelector('a.app-logo').getAttribute('href')")
+            == '/app/home',
+            await js("(()=>{const e=document.querySelector('a.app-logo');"
+                     "return e?e.innerText.trim()+' -> '+e.getAttribute('href'):'无';})()"))
+        chk('14b 侧栏无「待迁移」的置灰项',
+            '待迁移' not in str(body),
+            [x for x in str(body).split('\n') if '待迁移' in x][:2])
 
         # ════ ⑤ 刷新保持 ════
         await cmd('Page.navigate', {'url': URL})

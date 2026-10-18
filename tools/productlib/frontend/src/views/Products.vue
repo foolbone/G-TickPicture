@@ -41,6 +41,14 @@
           <span class="spacer"></span>
           <span class="faint">{{ pageText }}</span>
         </div>
+
+        <!-- 筛选标签行：三个下拉都是「选一个」，不看选中值根本不知道现在筛着什么 -->
+        <div v-if="fchips.length" class="chips">
+          <span class="faint">已按</span>
+          <el-tag v-for="c in fchips" :key="c.k" closable size="small" type="info"
+                  @close="dropChip(c.k)">{{ c.t }}</el-tag>
+          <el-button size="small" text @click="clearChips">全清</el-button>
+        </div>
       </template>
 
       <div v-loading="loading.list">
@@ -172,6 +180,30 @@ const firstCn = (row) => {
 const rowCls = ({ row }) => (row.code_norm === sel.code ? 'sel-row' : '')
 
 function search() { load(true) }
+
+/* ── 筛选标签行：条件常显可撤 ──
+ * `sort` 有默认值（缺口优先），不是「没选」→ 不进标签行；
+ * 否则一进页面就显示「已按 缺口优先」，等于没筛也说筛了。 */
+const HAS_LABELS = {
+  yes: '有照片', no: '无照片', nostd: '无标准图',
+  cand: '有待确认照片', cand_code: '有读码候选', cand_group: '有同组候选',
+}
+const fchips = computed(() => {
+  const out = []
+  if (filters.q.trim()) out.push({ k: 'q', t: '关键词：' + filters.q.trim() })
+  if (filters.container) out.push({ k: 'container', t: '柜号：' + filters.container })
+  if (filters.has) out.push({ k: 'has', t: HAS_LABELS[filters.has] || filters.has })
+  return out
+})
+function dropChip(k) {
+  filters[k] = ''
+  search()
+}
+function clearChips() {
+  filters.q = ''; filters.container = ''; filters.has = ''
+  search()
+}
+
 function onRow(row) { sel.code = row.code_norm }
 
 async function gotoPage(d) {
@@ -249,6 +281,8 @@ onMounted(async () => {
 .phead .spacer { flex: 1; }
 .toolbar { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin-top: 8px; }
 .toolbar .spacer { flex: 1; }
+.chips { display: flex; align-items: center; gap: 6px; flex-wrap: wrap;
+  margin-top: 8px; padding-top: 8px; border-top: 1px dashed var(--el-border-color-lighter); }
 .code { font-family: ui-monospace, Menlo, Consolas, monospace; }
 .faint { color: var(--el-text-color-secondary); font-size: 12px; }
 .dim { opacity: .45; }

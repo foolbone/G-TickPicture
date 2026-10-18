@@ -8,7 +8,11 @@
     <el-card shadow="never">
       <template #header>
         <div class="wiz-head">
-          <el-button size="small" text @click="$router.push('/containers')">← 柜列表</el-button>
+          <!-- 双视图模式下由柜页显示；独立 /app/wizard 路由时隐藏 -->
+          <el-button v-if="showBack" size="small" text @click="$emit('back-to-list')">
+            ← 柜列表
+          </el-button>
+          <el-button v-else size="small" text @click="$router.push('/containers')">← 柜列表</el-button>
           <el-select :model-value="cid" placeholder="选择柜…" filterable size="small"
                      style="width:220px" @change="onSwitchCid">
             <el-option v-for="c in opts.containers" :key="c.id" :value="c.id" :label="c.container_no" />
@@ -186,7 +190,7 @@
  *
  * ⚠️ 离开拦截：①柜信息 与 ②清单 是可编辑的，有未保存改动时切步骤要拦一下
  *   （旧版遍历 DOM 数改动，Vue 下改成子组件 expose dirtyCount —— 两套真源会漂）。 */
-import { ref, reactive, computed, watch, onMounted, nextTick } from 'vue'
+import { ref, reactive, computed, watch, onMounted, nextTick, defineExpose } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { api, post } from '../api.js'
 import {
@@ -362,17 +366,6 @@ async function createContainer() {
   }
 }
 
-/* 回旧版对照的钥匙（保留备查，当前 UI 无调用点）：
-   同 origin，localStorage（plCid / plTab / plWiz / plStep）天然共享 ——
-   写好这三个键再开旧版「柜」页，旧版 main.js 启动时会 enterWizard(cid, plStep)
-   直达该步（只认步**键名**，不是索引）。
-   function openOld(stepKey) {
-     localStorage.setItem('plTab', 'containers')
-     localStorage.setItem('plWiz', '1')
-     localStorage.setItem('plStep', stepKey)
-     window.open('/#containers', '_blank')
-   } */
-
 async function doGen() { if (stepReport.value) await stepReport.value.gen() }
 function relookup() {
   if (stepPicks.value) stepPicks.value.reload()
@@ -389,6 +382,12 @@ function onPicked() { loadProgress(false) }
 bus.on('photos:changed', () => { loadProgress(false) })
 
 watch(cid, () => { loadRecent() })
+
+/* 柜页把柜作业做成同页第二视图（对齐旧版 ctListView/ctWizView）——
+   切回列表前要问一次「有未保存改动吗」，复用页内那份 dirtyCount 口径。 */
+defineExpose({ confirmLeave, dirtyCount })
+defineProps({ showBack: { type: Boolean, default: false } })
+defineEmits(['back-to-list'])
 </script>
 
 <style scoped>

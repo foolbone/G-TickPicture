@@ -1,13 +1,173 @@
-/* 全局轻样式 —— 布局交给 Element Plus 组件，这里只做页面骨架 */
-html, body, #app { height: 100%; margin: 0; }
-body { font-family: var(--el-font-family); }
+/* ══════════════════════════════════════════════════════════════
+ * 全站视觉基调 —— 沿用旧版 web/static/app.css 的设计系统
+ * ══════════════════════════════════════════════════════════════
+ * 为什么不用 Element Plus 默认主题：默认主题是「纯白卡片 + 默认蓝 +
+ * 冷灰底」，而旧版多年现场用下来的是一套自建色板（暖灰底 #f4f6f9、
+ * 微阴影卡片、10px 圆角、克制的品牌蓝）。迁移如果只换组件不换色板，
+ * 新版就会「功能对、看着不对」—— 现场一眼觉得是另一个系统。
+ *
+ * 做法：把旧版的 CSS 变量**重映射到 Element Plus 的变量名**，
+ * 所有 el-* 组件自动继承，全站只此一处真源（不逐页覆写样式）。
+ */
 
+:root {
+  /* ── 旧版色板（原样搬过来，值一个不改）── */
+  --pl-bg: #f4f6f9;
+  --pl-panel: #ffffff;
+  --pl-panel-2: #fafbfc;
+  --pl-line: #e6e9ee;
+  --pl-line-2: #eef1f5;
+  --pl-text: #1f2733;
+  --pl-muted: #647084;
+  --pl-faint: #95a0b1;
+  --pl-brand: #2563eb;
+  --pl-brand-ink: #1d4ed8;
+  --pl-brand-soft: #eaf1ff;
+  --pl-ok: #16a34a;
+  --pl-ok-soft: #e9f8ee;
+  --pl-warn: #b45309;
+  --pl-warn-soft: #fef6e7;
+  --pl-err: #dc2626;
+  --pl-err-soft: #fdecec;
+  --pl-radius: 10px;
+  --pl-radius-sm: 7px;
+  /* 旧版的微阴影：几乎看不见，但卡片从底色里「浮」出来一点 */
+  --pl-shadow: 0 1px 3px rgba(16, 24, 40, .06), 0 1px 2px rgba(16, 24, 40, .04);
+  --pl-shadow-lg: 0 8px 28px rgba(16, 24, 40, .14);
+  /* 照片分类配色：一眼扫出「标识卡还是产品照」，不靠读字 */
+  --k-label: #15803d;         --k-label-soft: #dcfce7;
+  --k-product: #1d4ed8;       --k-product-soft: #dbeafe;
+  --k-packaging: #b45309;     --k-packaging-soft: #fef3c7;
+  --k-packing_list: #7e22ce;  --k-packing_list-soft: #f3e8ff;
+  --k-scene: #0f766e;         --k-scene-soft: #ccfbf1;
+  --k-unknown: #647084;       --k-unknown-soft: #eef1f5;
+
+  /* ── Element Plus 变量重映射（继承旧版色板）── */
+  --el-color-primary: var(--pl-brand);
+  --el-color-primary-light-3: #4d82ef;
+  --el-color-primary-light-5: #7ba3f3;
+  --el-color-primary-light-7: #dbe7fd;
+  --el-color-primary-light-8: var(--pl-brand-soft);
+  --el-color-primary-light-9: #f2f7ff;
+  --el-color-primary-dark-2: var(--pl-brand-ink);
+
+  --el-color-success: var(--pl-ok);
+  --el-color-success-light-9: var(--pl-ok-soft);
+  --el-color-warning: var(--pl-warn);
+  --el-color-warning-light-9: var(--pl-warn-soft);
+  --el-color-danger: var(--pl-err);
+  --el-color-danger-light-9: var(--pl-err-soft);
+  --el-color-error: var(--pl-err);
+  --el-color-error-light-9: var(--pl-err-soft);
+
+  --el-text-color-primary: var(--pl-text);
+  --el-text-color-regular: #3d4757;
+  --el-text-color-secondary: var(--pl-muted);
+  --el-text-color-placeholder: var(--pl-faint);
+
+  --el-border-color: var(--pl-line);
+  --el-border-color-light: var(--pl-line);
+  --el-border-color-lighter: var(--pl-line-2);
+  --el-border-color-extra-light: var(--pl-line-2);
+
+  --el-fill-color: var(--pl-panel-2);
+  --el-fill-color-light: var(--pl-line-2);
+  --el-fill-color-lighter: var(--pl-bg);
+  --el-fill-color-blank: var(--pl-panel);
+
+  /* 圆角：旧版 10px 大卡 / 7px 控件，比 EP 默认 4px 更「软」 */
+  --el-border-radius-base: var(--pl-radius-sm);
+  --el-border-radius-small: 6px;
+  --el-border-radius-round: 20px;
+  --el-font-size-base: 14px;
+  --el-font-size-small: 12px;
+  --el-font-size-extra-small: 12px;
+  --el-component-size: 34px;
+  --el-component-size-small: 30px;
+}
+
+html, body, #app { height: 100%; margin: 0; }
+body {
+  font-family: -apple-system, "Segoe UI", "Microsoft YaHei", var(--el-font-family, sans-serif);
+  font-size: 14px;
+  color: var(--pl-text);
+  background: var(--pl-bg);
+}
+
+/* ── 骨架 ── */
 .app-layout { height: 100%; }
-.app-aside { border-right: 1px solid var(--el-border-color-light); }
+.app-aside {
+  background: var(--pl-panel);
+  border-right: 1px solid var(--pl-line);
+  display: flex; flex-direction: column;
+}
 .app-logo {
   height: 56px; display: flex; align-items: center; justify-content: center;
-  font-weight: 600; font-size: 15px; color: var(--el-color-primary);
-  border-bottom: 1px solid var(--el-border-color-light);
+  font-weight: 600; font-size: 15px; color: var(--pl-text);
+  text-decoration: none; letter-spacing: .3px;
+  border-bottom: 1px solid var(--pl-line);
+  flex: 0 0 auto;
 }
-.app-main { background: var(--el-fill-color-lighter); padding: 16px; overflow: auto; }
+.app-logo:hover { background: var(--pl-panel-2); color: var(--pl-brand); }
+.app-main { background: var(--pl-bg); padding: 16px; overflow: auto; }
 .page-card { max-width: 1400px; margin: 0 auto; }
+/* 页面内多张卡片之间的呼吸间距（旧版 main 是 16px 上下留白） */
+.page-card > .el-card + .el-card { margin-top: 16px; }
+
+/* ── 侧栏菜单：旧版的选中态是「淡蓝底 + 蓝字 + 半粗」，不是 EP 的左竖条 ── */
+.app-menu { border-right: 0; flex: 0 0 auto; }
+.app-menu:not(.el-menu--collapse) { width: 100%; }
+.app-menu .el-menu-item {
+  height: 40px; line-height: 40px; font-size: 14px;
+  margin: 2px 10px; border-radius: var(--pl-radius-sm);
+  color: var(--pl-muted);
+}
+.app-menu .el-menu-item:hover { background: var(--pl-line-2); color: var(--pl-text); }
+.app-menu .el-menu-item.is-active {
+  background: var(--pl-brand-soft); color: var(--pl-brand-ink); font-weight: 600;
+}
+.app-menu .el-menu-item.is-active .el-icon { color: var(--pl-brand); }
+
+/* ── 卡片：旧版面板是「细边 + 微阴影 + 10px 圆角」，
+     EP 默认卡片只有边框，看着像一堆表格框。── */
+.el-card {
+  border-radius: var(--pl-radius);
+  border-color: var(--pl-line);
+  box-shadow: var(--pl-shadow);
+}
+.el-card__header {
+  padding: 12px 16px;
+  border-bottom-color: var(--pl-line-2);
+  font-weight: 600;
+}
+
+/* ── 表格：旧版表头是浅灰底 + 12px 中灰字，比 EP 默认的粗黑表头安静 ── */
+.el-table th.el-table__cell { background: var(--pl-panel-2) !important; }
+.el-table th.el-table__cell > .cell { font-weight: 500; color: var(--pl-muted); font-size: 12px; }
+.el-table td.el-table__cell, .el-table th.el-table__cell.is-leaf { border-bottom-color: var(--pl-line-2); }
+.el-table__body tr:hover > td.el-table__cell { background: var(--pl-panel-2) !important; }
+
+/* ── 按钮：默认态比 EP 轻，主按钮才实心（旧版审美：一页一个实心按钮就够）── */
+.el-button { font-weight: 500; }
+.el-button--primary { box-shadow: 0 1px 2px rgba(37, 99, 235, .18); }
+
+/* ── 通用小工具类（各页 scoped 样式里已在用，统一补齐语义色）── */
+.faint { color: var(--pl-muted); font-size: 12px; }
+.dim { opacity: .45; }
+.mono { font-family: ui-monospace, Menlo, Consolas, monospace; }
+.spacer { flex: 1; }
+.none { padding: 8px; }
+
+/* 分类标签：同一分类在任何页面都是同一个颜色（与旧版 app.css 同值） */
+.k-label { color: var(--k-label); }
+.k-product { color: var(--k-product); }
+.k-packaging { color: var(--k-packaging); }
+.k-packing_list { color: var(--k-packing_list); }
+.k-scene { color: var(--k-scene); }
+.k-unknown { color: var(--k-unknown); }
+.bg-k-label { background: var(--k-label-soft); }
+.bg-k-product { background: var(--k-product-soft); }
+.bg-k-packaging { background: var(--k-packaging-soft); }
+.bg-k-packing_list { background: var(--k-packing_list-soft); }
+.bg-k-scene { background: var(--k-scene-soft); }
+.bg-k-unknown { background: var(--k-unknown-soft); }

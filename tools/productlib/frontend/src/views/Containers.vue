@@ -1,50 +1,90 @@
 <template>
-  <div class="page-card">
-    <el-card shadow="never">
-      <template #header>
-        <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap">
-          <span style="font-weight:600">柜列表</span>
-          <el-input v-model="q" placeholder="搜柜号 / 封条号" clearable
-                    style="width:220px" @keyup.enter="load" @clear="load" />
-          <el-date-picker v-model="dateFrom" type="date" placeholder="作业日期从"
-                          value-format="YYYY-MM-DD" style="width:150px" @change="load" />
-          <span style="color:var(--el-text-color-secondary)">至</span>
-          <el-date-picker v-model="dateTo" type="date" placeholder="作业日期到"
-                          value-format="YYYY-MM-DD" style="width:150px" @change="load" />
-          <el-button :icon="'Refresh'" @click="load">刷新</el-button>
-          <el-button type="primary" @click="newVisible = true">
-            <el-icon><Plus /></el-icon>&nbsp;建柜
-          </el-button>
-        </div>
-      </template>
-
-      <el-table :data="items" v-loading="busy" stripe
-                :default-sort="{ prop: 'container_no', order: 'ascending' }">
-        <el-table-column prop="container_no" label="柜号" min-width="150">
-          <template #default="{ row }">
-            <span v-if="row.is_uncategorized" style="color:var(--el-text-color-secondary)">（未分柜）</span>
-            <b v-else>{{ row.container_no }}</b>
-          </template>
-        </el-table-column>
-        <el-table-column prop="seal_no" label="封条号" min-width="110" />
-        <el-table-column prop="checklist_rows" label="清单行" width="90" align="right" />
-        <el-table-column prop="photos" label="照片" width="80" align="right" />
-        <el-table-column prop="supervision" label="监装" width="80" align="right" />
-        <el-table-column label="操作" width="200" fixed="right">
-          <template #default="{ row }">
-            <el-button size="small" type="primary" plain
-                       @click="openWizard(row)">柜作业 →</el-button>
-            <el-button size="small" @click="openOld(row)">详情</el-button>
-          </template>
-        </el-table-column>
-        <template #empty>
-          <el-empty description="还没有柜 —— 点右上「建柜」开始" />
+  <div class="page-card ct-page">
+    <!-- ① 柜列表视图 -->
+    <template v-if="!wizView">
+      <el-card shadow="never">
+        <template #header>
+          <div class="phead">
+            <h2>柜<span class="sub">从柜进入「柜作业」—— 建柜 → 清单 → 照片 → 选图 → 报告，五步走完一柜</span></h2>
+            <span class="spacer"></span>
+            <el-button size="small" @click="load">刷新</el-button>
+            <el-button size="small" type="primary" @click="newVisible = true">
+              <el-icon><Plus /></el-icon><span>新建柜</span>
+            </el-button>
+          </div>
         </template>
-      </el-table>
-    </el-card>
 
-    <el-dialog v-model="newVisible" title="建柜" width="420px">
-      <el-form label-width="80px">
+        <!-- 筛选条：只改显示，不动数据；有独立底色与分隔线 -->
+        <div class="toolbar">
+          <el-input v-model="q" placeholder="搜柜号 / 封条号" clearable
+                    style="width:200px" @keyup.enter="load" @clear="load" />
+          <span class="faint">作业日期</span>
+          <el-date-picker v-model="dateFrom" type="date" placeholder="从"
+                          value-format="YYYY-MM-DD" style="width:140px" @change="load" />
+          <span class="faint">至</span>
+          <el-date-picker v-model="dateTo" type="date" placeholder="到"
+                          value-format="YYYY-MM-DD" style="width:140px" @change="load" />
+          <el-button v-if="hasFilter" size="small" text @click="clearFilter">清筛选</el-button>
+          <span class="spacer"></span>
+          <span class="faint">{{ countText }}</span>
+        </div>
+
+        <!-- 筛选结果标签行：条件可单独摘掉（点 × 只清那一个） -->
+        <div v-if="chips.length" class="chips">
+          <span class="faint">已按</span>
+          <el-tag v-for="c in chips" :key="c.k" closable size="small" type="info"
+                  @close="dropChip(c.k)">{{ c.t }}</el-tag>
+        </div>
+
+        <div v-loading="busy">
+          <el-table :data="items" stripe
+                    :default-sort="{ prop: 'container_no', order: 'ascending' }">
+            <el-table-column prop="container_no" label="柜号" min-width="150">
+              <template #default="{ row }">
+                <a v-if="!row.is_uncategorized" class="clink" @click="enterWizard(row)">
+                  {{ row.container_no }}
+                </a>
+                <span v-else class="faint">（未分柜）</span>
+              </template>
+            </el-table-column>
+            <el-table-column prop="seal_no" label="封条号" min-width="110">
+              <template #default="{ row }">
+                <span :class="{ faint: !row.seal_no }">{{ row.seal_no || '未填' }}</span>
+              </template>
+            </el-table-column>
+            <el-table-column prop="checklist_rows" label="清单行" width="90" align="right">
+              <template #default="{ row }">
+                <span :class="{ faint: !row.checklist_rows }">{{ row.checklist_rows || 0 }}</span>
+              </template>
+            </el-table-column>
+            <el-table-column prop="photos" label="照片" width="80" align="right">
+              <template #default="{ row }">{{ row.photos || 0 }}</template>
+            </el-table-column>
+            <el-table-column prop="supervision" label="监装" width="80" align="right">
+              <template #default="{ row }">{{ row.supervision || 0 }}</template>
+            </el-table-column>
+            <el-table-column label="操作" width="150" fixed="right">
+              <template #default="{ row }">
+                <el-button v-if="!row.is_uncategorized" size="small" type="primary" plain
+                           @click="enterWizard(row)">柜作业 →</el-button>
+                <span v-else class="faint">—</span>
+              </template>
+            </el-table-column>
+            <template #empty>
+              <el-empty :description="hasFilter ? '没有匹配的柜' : '还没有柜 —— 点右上「新建柜」开始'" />
+            </template>
+          </el-table>
+        </div>
+      </el-card>
+    </template>
+
+    <!-- ② 柜作业视图（同页第二视图，对齐旧版 ctWizView） -->
+    <Wizard v-else ref="wizRef" :show-back="true" @back-to-list="exitWizard" />
+
+    <!-- 建柜弹窗：挂在**两个视图之外**，在作业视图下也能建柜
+         （旧版顶栏「＋ 新建柜」在作业视图里同样可用）。 -->
+    <el-dialog v-model="newVisible" title="新建柜" width="420px">
+      <el-form label-width="72px">
         <el-form-item label="柜号">
           <el-input v-model="newNo" placeholder="集装箱号，如 EMCU9914616" />
         </el-form-item>
@@ -58,8 +98,19 @@
 </template>
 
 <script setup>
-import { ref, onMounted } from 'vue'
+/* Containers.vue —— 柜页：柜列表 + 柜作业**同页双视图**
+ *
+ * ⚠️ 信息架构对齐旧版（2026-10-08 老板要求「作业向导并进柜」）：
+ * 五步（建柜→清单→照片→选图→报告）本来就都是一个柜的活，
+ * 单独在导航占一项等于让人先猜「我该进哪个 tab 才能干活」。
+ * 所以「柜作业」不是侧栏一级项，点柜号即进作业视图。
+ */
+import { ref, computed, onMounted } from 'vue'
+import { Plus } from '@element-plus/icons-vue'
+import { ElMessage } from 'element-plus'
 import { api, post } from '../api.js'
+import { anchor } from '../lib/photosStore.js'
+import Wizard from './Wizard.vue'
 
 const items = ref([])
 const busy = ref(false)
@@ -69,6 +120,34 @@ const dateTo = ref('')
 const newVisible = ref(false)
 const newNo = ref('')
 const creating = ref(false)
+const wizView = ref(false)
+const wizRef = ref(null)
+
+const hasFilter = computed(() => !!(q.value.trim() || dateFrom.value || dateTo.value))
+const countText = computed(() => {
+  if (!hasFilter.value) return '共 ' + items.value.length + ' 个柜'
+  return '匹配 ' + items.value.length + ' 个柜'
+})
+
+/* 筛选标签行：把「当前按什么筛」显式摊开，每个都能单独摘掉。
+   旧版筛选是「点了才生效且看不见条件」，这里改成常显可撤。 */
+const chips = computed(() => {
+  const out = []
+  if (q.value.trim()) out.push({ k: 'q', t: '关键词：' + q.value.trim() })
+  if (dateFrom.value) out.push({ k: 'from', t: '从 ' + dateFrom.value })
+  if (dateTo.value) out.push({ k: 'to', t: '至 ' + dateTo.value })
+  return out
+})
+function dropChip(k) {
+  if (k === 'q') q.value = ''
+  if (k === 'from') dateFrom.value = ''
+  if (k === 'to') dateTo.value = ''
+  load()
+}
+function clearFilter() {
+  q.value = ''; dateFrom.value = ''; dateTo.value = ''
+  load()
+}
 
 async function load() {
   busy.value = true
@@ -89,22 +168,56 @@ async function createContainer() {
   if (!newNo.value.trim()) return
   creating.value = true
   try {
-    await post('/api/containers', { container_no: newNo.value.trim() })
+    const r = await post('/api/containers', { container_no: newNo.value.trim() })
     newVisible.value = false
+    const no = newNo.value.trim()
     newNo.value = ''
     await load()
+    ElMessage.success('已建柜 ' + no)
+    /* 建完直接进作业 —— 旧版也是这个手势（ctNewGo 按钮），
+       让人手动再点一次柜号是白走一趟。 */
+    const c = items.value.find((x) => x.container_no === no)
+    if (c) enterWizard(c)
   } finally {
     creating.value = false
   }
 }
 
-/* 柜作业五步向导体量大，本阶段先跳旧版页面（同库同接口，无缝衔接） */
-function openWizard(row) {
-  window.open('/#containers?cid=' + row.id, '_blank')
+/** 进柜作业：先设锚点（Wizard 靠 anchor.cid 认柜），再切视图。 */
+function enterWizard(row) {
+  if (row.is_uncategorized) return
+  anchor.setCid(row.id)
+  wizView.value = true
 }
-function openOld(row) {
-  window.open('/#containers', '_blank')
+
+/** 切回列表：作业页有未保存改动时先问一次（口径复用 Wizard 的 dirtyCount）。 */
+async function exitWizard() {
+  if (wizRef.value) {
+    const ok = await wizRef.value.confirmLeave()
+    if (!ok) return
+  }
+  wizView.value = false
+  await load()
 }
+
+/* 别的页面（照片库/批次/向导）改了柜锚点后回到本页 —— 刷新一次列表，
+   让「照片/监装」两列跟上后端 recount。 */
+anchor.onChange(() => { if (!wizView.value) load() })
 
 onMounted(load)
 </script>
+
+<style scoped>
+.ct-page { max-width: 1400px; margin: 0 auto; }
+.phead { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.phead h2 { margin: 0; font-size: 17px; }
+.phead .sub { margin-left: 10px; font-size: 12px; font-weight: normal;
+  color: var(--el-text-color-secondary); }
+.phead .spacer, .toolbar .spacer { flex: 1; }
+.toolbar { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin-bottom: 10px;
+  padding-bottom: 10px; border-bottom: 1px solid var(--el-border-color-lighter); }
+.chips { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin-bottom: 10px; }
+.clink { color: var(--el-color-primary); cursor: pointer; font-weight: 600; }
+.clink:hover { text-decoration: underline; }
+.faint { color: var(--el-text-color-secondary); font-size: 12px; }
+</style>

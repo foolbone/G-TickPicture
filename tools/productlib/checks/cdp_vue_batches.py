@@ -377,6 +377,12 @@ async def main():
         chk('10b 那行柜号确实是 VBT2', 'VBT2' in str(n_cid),
             str(n_cid).replace('\n', ' ')[:80])
         # 清掉柜筛选
+        # ⚠️ el-select 的 clear 图标**只有 hover 才渲染**（Element Plus 用
+        #    hover 态控制），不先 mouseenter 的话 selector 恒空 —— 真实用户
+        #    也是先移过去才点得到，别让脚本假装能凭空点到。
+        await js("""(()=>{const s=document.querySelectorAll('.bat-page .el-select')[0];
+            s.dispatchEvent(new MouseEvent('mouseenter',{bubbles:true})); return true;})()""")
+        await asyncio.sleep(0.6)
         await js("""(()=>{const c=document.querySelectorAll(
             '.bat-page .el-select')[0].querySelector('.el-select__clear'); if(c) c.click();})()""")
         await asyncio.sleep(1.8)
@@ -446,8 +452,9 @@ async def main():
             if(b) b.click();})()""")
         await asyncio.sleep(2.5)
         await drain()
-        chk('14b 确认后跳到向导③（治理面板在那儿）',
-            '/app/wizard' in str(await js('location.pathname')),
+        # 柜作业已并进柜页双视图 → 治理启动后去 /app/containers 进作业
+        chk('14b 确认后跳柜页（柜作业在那里，治理面板在③）',
+            '/app/containers' in str(await js('location.pathname')),
             await js('location.pathname'))
         gs = http_json('/api/govern/status') or {}
         chk('14c 治理任务确实按该批次启动了',

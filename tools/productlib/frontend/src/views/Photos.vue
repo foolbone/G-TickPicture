@@ -4,6 +4,11 @@
     <el-card shadow="never" class="head-card">
       <div class="phead">
         <h2>照片库<span class="sub">按柜 / 批次浏览与打标；导入与治理在「柜作业③」</span></h2>
+        <!-- 照片/批次两个视图（批次不占顶层导航，对齐旧版 #tab-batches 一页两段） -->
+        <el-radio-group v-model="pv" size="small" class="pvgroup">
+          <el-radio-button label="photos">照片</el-radio-button>
+          <el-radio-button label="batches">批次</el-radio-button>
+        </el-radio-group>
         <span class="spacer"></span>
         <el-button size="small" @click="importVisible = true">＋ 导入照片</el-button>
         <el-button size="small" text @click="introOpen = !introOpen">
@@ -19,6 +24,13 @@
       </div>
     </el-card>
 
+    <!-- 批次视图：与照片视图同页切换（表体是 BatchTable，与 /app/batches 共用一份） -->
+    <el-card v-if="pv === 'batches'" shadow="never">
+      <BatchTable ref="btRef" :container-id="filters.container_id"
+                  @view="onBatchView" @governed="onBatchGoverned" />
+    </el-card>
+
+    <template v-else>
     <!-- 左树右图：树与网格必须在同一 flex 容器里 -->
     <div class="prow">
       <el-card shadow="never" class="tree-card">
@@ -57,11 +69,31 @@
                 <el-option label="待确认关联" value="cand" />
                 <el-option label="新产品确认" value="newprod" />
               </el-select>
+              <!-- 上面那个「新产品确认」只是筛出**待办照片**；真正确认入库在
+                   独立审核页。没有这个按钮，用户会在两个「新产品确认」之间猜。 -->
+              <el-button size="small" text @click="router.push('/review')">
+                去审核入库 →
+              </el-button>
               <el-input v-model="filters.q" placeholder="搜编码 / 描述 / 文件名" clearable
                         style="width:220px" @keyup.enter="reload" @clear="reload" />
               <el-button @click="reload">筛选</el-button>
               <span class="spacer"></span>
               <span class="faint">{{ totalText }}</span>
+              <!-- 保存/复用筛选：筛一组条件要戳七八个控件，
+                   反复来回调同一组（比如「本柜待关联」）是常事 -->
+              <el-dropdown trigger="click" @command="onSavedCmd">
+                <el-button size="small">筛选方案 ▾</el-button>
+                <template #dropdown>
+                  <el-dropdown-menu>
+                    <el-dropdown-item command="save">保存当前筛选…</el-dropdown-item>
+                    <el-dropdown-item command="clear" divided>清空全部筛选</el-dropdown-item>
+                    <el-dropdown-item v-for="(s, i) in savedList" :key="i"
+                                      :command="'use:' + i" :divided="i === 0">
+                      {{ s.name }}
+                    </el-dropdown-item>
+                  </el-dropdown-menu>
+                </template>
+              </el-dropdown>
               <el-button size="small" :type="sel.on ? 'primary' : 'default'" @click="toggleSelMode">
                 {{ sel.on ? '退出选择' : '批量选择' }}</el-button>
               <el-radio-group v-model="view" size="small">
@@ -70,6 +102,14 @@
                 <el-radio-button label="group">分组</el-radio-button>
                 <el-radio-button label="link">关联</el-radio-button>
               </el-radio-group>
+            </div>
+            <!-- 筛选标签行：把「当前按什么筛」常显摊开，每个可单独摘掉。
+                 筛了七八个下拉时，只看控件是看不出当前值的（占位符只是「全部柜」）。 -->
+            <div v-if="fchips.length" class="chips">
+              <span class="faint">已按</span>
+              <el-tag v-for="c in fchips" :key="c.k" closable size="small" type="info"
+                      @close="dropFChip(c.k)">{{ c.t }}</el-tag>
+              <el-button size="small" text @click="clearAllFilters">全清</el-button>
             </div>
             <!-- 关联视图才用五档选项卡（其余三档是排版差异）；徽章数字取自后端 COUNT -->
             <el-tabs v-if="view === 'link'" v-model="tab" class="ptabs"
@@ -149,6 +189,7 @@
         </div>
       </div>
     </div>
+    </template>
 
     <!-- 批量选择操作条：只在选择模式出现 -->
     <div v-if="sel.on" class="selbar">
@@ -196,7 +237,8 @@
  * ⚠️ 五档的「待确认 / 新产品」角标不在列表请求里（冷缓存 6.6s），
  *    渲染后异步补 /api/photo-flags；没到之前不显示（不显示 ≠ 没有）。 */
 import { ref, computed, onMounted, watch, nextTick } from 'vue'
-import { ElMessage } from 'element-plus'
+import { useRouter } from 'vue-router'
+import { ElMessage, ElMessageBox } from 'element-plus'
 import { api, post } from '../api.js'
 import {
   filters, opts, sel, bus, anchor,
@@ -207,6 +249,7 @@ import PhotoCard from '../components/PhotoCard.vue'
 import PhotoTree from '../components/PhotoTree.vue'
 import PhotoDrawer from '../components/PhotoDrawer.vue'
 import ImportPhotosDialog from '../components/ImportPhotosDialog.vue'
+import BatchTable from '../components/BatchTable.vue'
 
 /* 五档（照片库口径）。⚠️ 待确认/新产品是「待关联」的子集，加起来 ≠ 全部，正常。 */
 const TABS = [
@@ -219,6 +262,7 @@ const TABS = [
 const PAGE = 60
 const GROUP_PAGE = 30
 
+const router = useRouter()
 const items = ref([])
 const groups = ref([])
 const totalCount = ref(0)
@@ -227,6 +271,9 @@ const flags = ref({})
 const counts = ref({})
 const view = ref('full')
 const tab = ref('')
+/* 照片 / 批次 两个同页视图（批次不占顶层导航，对齐旧版 #tab-batches 一页两段） */
+const pv = ref('photos')
+const btRef = ref(null)
 const openGroups = ref([])
 const drawerPid = ref('')
 const drawerList = ref([])
@@ -259,6 +306,127 @@ const totalText = computed(() => {
 })
 const selN = computed(() => { sel.version; return selSize() })
 const selOn = computed(() => sel.on)
+
+/* ── 筛选可解释性 + 筛选方案 ──
+ *
+ * 筛选条上有七八个控件，筛完只看控件**看不出当前是什么条件**
+ * （下拉占位符一律是「全部柜/全部批次」）。所以把条件摊成一行标签，
+ * 每个可单独摘掉 —— 摘一个只清那一个并立刻重拉，不用手动从头重设。
+ *
+ * ⚠️ `invalid` 三态有默认值（hide），不是「没选」→ 清它要显式回默认值，
+ *    不能当成空值跳过，否则「全清」之后列表还带着旧口径。
+ */
+const FKEYS = ['container_id', 'batch', 'state', 'kind', 'usage', 'todo', 'q']
+const F_LABELS = {
+  container_id: '柜', batch: '批次', state: '治理状态', kind: '分类',
+  usage: '用途', todo: '待办', q: '关键词',
+}
+const INVALID_LABELS = { hide: '排除无效', only: '仅看无效', all: '含无效全部' }
+/* 下拉值 → 标签文案（筛选标签行要显示人话，不是 pending/done） */
+const STATE_LABELS = {
+  state: { pending: '待治理', done: '已治理', skipped: '已跳过', failed: '失败' },
+  todo: { cand: '待确认关联', newprod: '新产品确认' },
+}
+/* 默认值：不进标签行，否则「打开页面就是排除无效」会显示成一条已按条件 */
+const DEFAULTS = { invalid: 'hide', unlinked: 0 }
+
+const fchips = computed(() => {
+  const out = []
+  for (const k of FKEYS) {
+    const v = filters[k]
+    if (v === '' || v == null) continue
+    let t = String(v)
+    if (k === 'container_id') {
+      const c = opts.containers.find((x) => x.id === v)
+      t = '柜 ' + (c ? c.container_no : v)
+    } else if (k === 'batch') {
+      const b = opts.batches.find((x) => x.id === v)
+      t = '批次 ' + (b ? (b.name || b.id) : v)
+    } else if (k === 'kind') {
+      t = F_LABELS[k] + ' ' + kindName(v)
+    } else if (k === 'state' || k === 'todo') {
+      t = F_LABELS[k] + ' ' + STATE_LABELS[k][v]
+    } else {
+      t = F_LABELS[k] + '：' + t
+    }
+    out.push({ k, t })
+  }
+  if (filters.unlinked) out.push({ k: 'unlinked', t: '只看待关联' })
+  if (filters.invalid && filters.invalid !== DEFAULTS.invalid) {
+    out.push({ k: 'invalid', t: INVALID_LABELS[filters.invalid] || filters.invalid })
+  }
+  return out
+})
+
+function dropFChip(k) {
+  if (k === 'unlinked') filters.unlinked = 0
+  else if (k === 'invalid') filters.invalid = DEFAULTS.invalid
+  else filters[k] = ''
+  tab.value = ''            // 关联视图的档位属于 filters 的一部分，跟着重置
+  items.value = []
+  groups.value = []
+  load(true)
+}
+function clearAllFilters() {
+  for (const k of FKEYS) filters[k] = ''
+  filters.unlinked = 0
+  filters.invalid = DEFAULTS.invalid
+  tab.value = ''
+  items.value = []
+  groups.value = []
+  load(true)
+}
+
+/* 筛选方案：存 localStorage（不上后端 —— 个人视图偏好，不是业务数据）。
+   最多 8 条，存满了从头覆盖（先进先出），避免无上限堆积。 */
+const SAVED_KEY = 'plPhotoFilters'
+const savedList = ref([])
+try { savedList.value = JSON.parse(localStorage.getItem(SAVED_KEY) || '[]') } catch { savedList.value = [] }
+
+function snapshot() {
+  const o = {}
+  for (const k of FKEYS) o[k] = filters[k] || ''
+  o.unlinked = filters.unlinked || 0
+  o.invalid = filters.invalid || DEFAULTS.invalid
+  return o
+}
+function persistSaved() {
+  try { localStorage.setItem(SAVED_KEY, JSON.stringify(savedList.value)) } catch { /* 隐私模式 */ }
+}
+
+async function onSavedCmd(cmd) {
+  if (cmd === 'clear') { clearAllFilters(); return }
+  if (cmd === 'save') {
+    if (!fchips.value.length) { ElMessage.info('当前没有筛选条件可保存'); return }
+    try {
+      const { value } = await ElMessageBox.prompt('给这组筛选起个名字', '保存筛选方案', {
+        confirmButtonText: '保存', cancelButtonText: '取消',
+        inputValidator: (v) => (v && v.trim() ? true : '名字不能为空'),
+      })
+      const name = value.trim()
+      if (savedList.value.some((s) => s.name === name)) {
+        ElMessage.warning('已经有叫「' + name + '」的方案了')
+        return
+      }
+      savedList.value = [{ name, f: snapshot() }, ...savedList.value].slice(0, 8)
+      persistSaved()
+      ElMessage.success('已保存「' + name + '」')
+    } catch { /* 用户取消 */ }
+    return
+  }
+  if (cmd.startsWith('use:')) {
+    const s = savedList.value[Number(cmd.slice(4))]
+    if (!s) return
+    for (const k of FKEYS) filters[k] = s.f[k] || ''
+    filters.unlinked = s.f.unlinked || 0
+    filters.invalid = s.f.invalid || DEFAULTS.invalid
+    tab.value = ''
+    items.value = []
+    groups.value = []
+    load(true)
+    ElMessage.success('已套用「' + s.name + '」')
+  }
+}
 
 /** 公共筛选参数（视图/选项卡无关，一份）。 */
 function baseQs() {
@@ -348,6 +516,22 @@ function loadMore() {
   load(false)
 }
 function onTabChange() { off.value = 0; items.value = []; groups.value = []; load(true) }
+
+/* 批次治理启动 → 跳柜作业③：进度条要留在用户眼前，
+   进度藏在看不见的地方，主观上等于卡死。 */
+function onBatchGoverned() { router.push('/containers') }
+
+/* 批次表点「查看」→ 回照片视图。批次筛选已由 BatchTable 写进 photosStore，
+   这里除了切视图还得重拉：filters 变了但列表不会自己动，不重拉屏幕上还是上一批照片。 */
+function onBatchView() {
+  pv.value = 'photos'
+  view.value = 'full'
+  tab.value = ''
+  off.value = 0
+  items.value = []
+  groups.value = []
+  load(true)
+}
 
 /** 相邻间隔：网格按 taken_at 排序，用上一张的时间。 */
 function prevTaken(id) {
@@ -468,6 +652,9 @@ onMounted(async () => {
 .tree-card { flex: 0 0 210px; }
 .pmain { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 10px; }
 .toolbar { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.chips { display: flex; align-items: center; gap: 6px; flex-wrap: wrap;
+  margin: 8px 0 0; padding-top: 8px; border-top: 1px dashed var(--el-border-color-lighter); }
+.pvgroup { margin-left: 14px; }
 .toolbar .spacer { flex: 1; }
 .faint { color: var(--el-text-color-secondary); font-size: 12px; }
 .grid-body { min-height: 200px; }

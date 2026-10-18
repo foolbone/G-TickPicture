@@ -31,6 +31,13 @@
         <span class="faint">{{ totalText }}</span>
       </div>
 
+      <div v-if="fchips.length" class="chips">
+        <span class="faint">已按</span>
+        <el-tag v-for="c in fchips" :key="c.k" closable size="small" type="info"
+                @close="dropChip(c.k)">{{ c.t }}</el-tag>
+        <el-button size="small" text @click="reset">全清</el-button>
+      </div>
+
       <div v-loading="loading">
         <el-table :data="items" size="small">
           <el-table-column label="报告文件" min-width="260">
@@ -122,6 +129,18 @@ async function load() {
 function render() { /* 筛选是 computed，改值即重算；这里留个语义锚点 */ }
 function reset() { cid.value = ''; q.value = '' }
 
+/* 筛选条件常显：两个 clearable 控件筛完看不出当前是什么 */
+const fchips = computed(() => {
+  const out = []
+  if (cid.value) out.push({ k: 'cid', t: '柜号：' + cid.value })
+  if (q.value.trim()) out.push({ k: 'q', t: '文件名：' + q.value.trim() })
+  return out
+})
+function dropChip(k) {
+  if (k === 'cid') cid.value = ''
+  if (k === 'q') q.value = ''
+}
+
 async function delOne(f) {
   try {
     await ElMessageBox.confirm('删除已生成的报告？\n\n' + f.name
@@ -151,6 +170,8 @@ onMounted(load)
 .cards .card .n { font-size: 20px; font-weight: 600; }
 .cards .card .l { font-size: 12px; color: var(--el-text-color-secondary); margin-top: 2px; }
 .toolbar { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin-bottom: 10px; }
+.chips { display: flex; align-items: center; gap: 6px; flex-wrap: wrap;
+  margin-bottom: 10px; padding-bottom: 10px; border-bottom: 1px dashed var(--el-border-color-lighter); }
 .nm { font-family: ui-monospace, Menlo, Consolas, monospace; }
 .faint { color: var(--el-text-color-secondary); font-size: 12px; }
 .none { padding: 18px; text-align: center; }

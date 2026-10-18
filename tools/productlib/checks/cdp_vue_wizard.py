@@ -211,10 +211,18 @@ async def main():
         # ════ ① 首屏：无柜空态 ════
         chk('1 标题带「柜作业」', '柜作业' in str(await js('document.title')),
             await js('document.title'))
-        chk('1b 菜单「柜作业」高亮',
-            await js("!!document.querySelector('.el-menu-item.is-active')&&"
-                     "document.querySelector('.el-menu-item.is-active')"
-                     ".innerText.includes('柜作业')") is True)
+        # 「柜作业」按 2026-10-08 老板要求并进「柜」页做第二视图，不再占
+        # 侧栏一级项 —— 这里断言它作为**次级入口**高亮，而不是一级菜单项。
+        chk('1b 次级入口「柜作业」高亮（它已并进柜页，不是一级项）',
+            await js("!!document.querySelector('.app-sub .sub-i.on')&&"
+                     "document.querySelector('.app-sub .sub-i.on')"
+                     ".innerText.includes('柜作业')") is True,
+            await js("(()=>{const e=document.querySelector('.app-sub .sub-i.on');"
+                     "return e?e.innerText.trim():'无高亮';})()"))
+        chk('1b2 侧栏一级项只剩 5 个（对齐旧版导航）',
+            await js("document.querySelectorAll('.el-menu-item').length") == 5,
+            await js("JSON.stringify([...document.querySelectorAll('.el-menu-item')]"
+                     ".map(e=>e.innerText.trim()))"))
         chk('1c 五步步骤条',
             await js("document.querySelectorAll('.wstep').length") == 5,
             await js("document.querySelectorAll('.wstep').length"))

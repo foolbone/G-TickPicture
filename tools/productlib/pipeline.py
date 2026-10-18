@@ -566,6 +566,10 @@ def regovern_one(con, photo, kind, index):
            'tokens_n': 0, 'ocr_ok': True}
     pid = photo['id']
 
+    # ⚠️ ocr_texts 必须预置：下面 except 分支降级时不会赋值，
+    #    没有这个初值后面 len(ocr_texts) 就是 UnboundLocalError，
+    #    报「cannot access local variable 'ocr_texts'」—— 用户只看到「重新识别失败」。
+    ocr_texts = []
     # ── OCR：库里已有 token 直接复用（重治是高频小操作，别反复跑识别）──
     # 全量口径（2026-10-15 需求4）：scene 也跑 —— token 铺底不挑分类。
     have = con.execute(
