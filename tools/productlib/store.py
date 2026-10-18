@@ -1795,17 +1795,28 @@ def unlink(con, code_norm, photo_id):
     return cur.rowcount
 
 
-def clear_auto_links(con, batch_id=None):
+def clear_auto_links(con, batch_id=None, pending_only=False):
     """删除自动关联（auto_ocr / auto_vision），保留人工关联。
 
     [batch_id]：只清该照片批次的自动关联。按批次重新治理时**必须**传 ——
     否则会把其它批次的 auto links 也清掉，而那些照片不在本次重算范围，
     关联丢了就没人补回来。人工关联是老板点的，任何情况都不碰。
+    [pending_only]=True（2026-10-18「跳过已关联」配套）：只清**当前 pending**
+    照片的自动关联 —— 重新治理选择跳过已关联照片时，被跳过照片的
+    自动关联必须保留（它们不在重跑集合里，清了没人补回来）。
+    必须在 reset UPDATE **之后**调用：此时 pending 集合恰为「本次要重跑的」。
     """
+    extra = ''
+    args = []
     if batch_id:
+        extra += ' AND batch_id=?'
+        args.append(batch_id)
+    if pending_only:
+        extra += " AND govern_state='pending'"
+    if pending_only or batch_id:
         cur = con.execute(
             "DELETE FROM links WHERE source LIKE 'auto_%' AND photo_id IN"
-            ' (SELECT id FROM photos WHERE batch_id=?)', (batch_id,))
+            ' (SELECT id FROM photos WHERE is_dup=0' + extra + ')', args)
     else:
         cur = con.execute("DELETE FROM links WHERE source LIKE 'auto_%'")
     con.commit()

@@ -951,7 +951,8 @@ def _err_kind(msg):
 
 
 def govern_all(con, limit=None, use_vision=True, use_ocr=True, progress=None,
-               reset=False, batch_id=None, retry_failed=False, stop_event=None):
+               reset=False, batch_id=None, retry_failed=False, stop_event=None,
+               skip_linked=False):
     """对 pending 照片跑治理 + 自动关联。
 
     [batch_id]：只治理该照片批次。批次是新的治理单位 —— 新导一批照片
@@ -967,6 +968,10 @@ def govern_all(con, limit=None, use_vision=True, use_ocr=True, progress=None,
     此前治理线程没有任何停止入口，一旦误触发全量治理只能杀进程）。
     停止是协作式的：当前这张跑完（已提交的部分保留）就退出，已治理的
     不回滚，剩下保持 pending 下次接着跑。
+    [skip_linked]=True（2026-10-18 老板需求，仅 reset 路径生效）：重新治理
+    时**跳过已关联的照片** —— 不重置为 pending、不清它们的自动关联、
+    不重跑。用途：改了识别规则想重算，但不想动已经关联好的照片
+    （重跑有把好关联算丢的风险，且多模态调用是真金白银）。
     """
     index = _build_index(con)
     if len(index) == 0:
@@ -974,16 +979,20 @@ def govern_all(con, limit=None, use_vision=True, use_ocr=True, progress=None,
 
     cleared = 0
     if reset:
+        _skip = ' AND id NOT IN (SELECT photo_id FROM links)' if skip_linked else ''
         if batch_id:
             con.execute("UPDATE photos SET govern_state='pending', govern_error=NULL"
-                        ' WHERE is_dup=0 AND batch_id=?', (batch_id,))
+                        ' WHERE is_dup=0 AND batch_id=?' + _skip, (batch_id,))
         else:
             con.execute("UPDATE photos SET govern_state='pending', govern_error=NULL"
-                        ' WHERE is_dup=0')
+                        ' WHERE is_dup=0' + _skip)
         # 重新治理 = 规则可能变了，先把旧规则产生的自动关联清掉重算，
         # 只保留人工关联（老板点的，不动）。
         # ⚠️ 必须带同样的 batch 范围 —— 范围外的 auto links 清了没人重算。
-        cleared = store.clear_auto_links(con, batch_id=batch_id)
+        # skip_linked 时只清 pending 的（被跳过照片的 auto link 保留）——
+        # 必须在 UPDATE 之后调：此刻 pending 恰为「本次要重跑的」。
+        cleared = store.clear_auto_links(con, batch_id=batch_id,
+                                         pending_only=skip_linked)
         con.commit()
     elif retry_failed:
         # 只重试失败：不清关联，不碰 pending/done/skipped
@@ -1001,6 +1010,10 @@ def govern_all(con, limit=None, use_vision=True, use_ocr=True, progress=None,
     if batch_id:
         sql += ' AND batch_id=?'
         args.append(batch_id)
+    if skip_linked:
+        # 双保险：pending 里万一混进已关联照片（如治理后人工补挂又置 pending），
+        # skip_linked 口径下同样跳过 —— 已关联 = 有归属，不动。
+        sql += ' AND id NOT IN (SELECT photo_id FROM links)'
     sql += ' ORDER BY taken_at'
     rows = con.execute(sql, args).fetchall()
     if limit:

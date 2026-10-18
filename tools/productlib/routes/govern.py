@@ -31,10 +31,12 @@ router = APIRouter()
 def api_govern(payload: dict):
     """启动后台治理。轮询 /api/govern/status 看进度。
 
-    body: {limit, use_vision, use_ocr, reset, batch_id, retry_failed}
+    body: {limit, use_vision, use_ocr, reset, batch_id, retry_failed, skip_linked}
     [batch_id]：只治理该批次（新批次导入后的常规用法）。
     [reset]=True：把范围内照片重置为待治理再跑（配好多模态后想重新分类时用）。
     [retry_failed]=True：只把范围内失败的照片重置为待治理再跑，不清关联。
+    [skip_linked]=True（2026-10-18 老板需求，reset 时有效）：跳过已关联的
+    照片 —— 不重置、不清其自动关联、不重跑。
     """
     with _LOCK:
         if _GOVERN['running']:
@@ -47,10 +49,11 @@ def api_govern(payload: dict):
     use_ocr = bool(payload.get('use_ocr', True))
     reset = bool(payload.get('reset', False))
     retry_failed = bool(payload.get('retry_failed', False))
+    skip_linked = bool(payload.get('skip_linked', False))
     batch_id = (payload.get('batch_id') or '').strip() or None
     t = threading.Thread(target=_run_govern,
                          args=(limit, use_vision, use_ocr, reset, batch_id,
-                               retry_failed),
+                               retry_failed, skip_linked),
                          daemon=True)
     try:
         t.start()

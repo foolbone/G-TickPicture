@@ -169,6 +169,36 @@ else:
     print('[ OK ] 净增口径：scanned=%d written=%d 实际净增=%d（一致）'
           % (r3['scanned'], r3['written'], n_after - n_before))
 
+# ═══ skip_linked：重新治理可选跳过已关联（2026-10-18 老板需求）═══
+# 场景：a 有预置 auto 关联（上面塞的 103011013377C），b/c 未关联。
+# govern_one 降级跑（use_ocr/use_vision 全 False，不花 API、不跑 OCR），
+# 只验证 reset 范围与 clear_auto_links 范围这两处 skip_linked 口径。
+from PIL import Image  # noqa: E402
+for _pid in (pid_a, pid_b, pid_c):
+    _p = os.path.join(tmp, _pid + '.jpg')
+    Image.new('RGB', (800, 600), (120, 120, 120)).save(_p)
+    con.execute('UPDATE photos SET path=?, file=? WHERE id=?',
+                (_p, _pid + '.jpg', _pid))
+con.commit()
+
+r_skip = pipeline.govern_all(con, reset=True, use_ocr=False, use_vision=False,
+                             skip_linked=True)
+assert r_skip['total'] == 2, \
+    'skip_linked：只重跑未关联的 b/c（total=%s，a 必须被跳过）' % r_skip['total']
+_st_a = con.execute('SELECT govern_state FROM photos WHERE id=?',
+                    (pid_a,)).fetchone()[0]
+assert _st_a == 'done', 'a 已关联必须保持 done（不重置），实际 %r' % _st_a
+_la = con.execute('SELECT COUNT(*) FROM links WHERE photo_id=?',
+                  (pid_a,)).fetchone()[0]
+assert _la == 1, 'a 的 auto 关联必须保留（跳过即不清），实际 %d' % _la
+print('[ OK ] skip_linked：已关联跳过（a 保持 done + auto 关联保留），'
+      '未关联重跑（total=%d）' % r_skip['total'])
+
+r_all = pipeline.govern_all(con, reset=True, use_ocr=False, use_vision=False)
+assert r_all['total'] == 4, \
+    '不跳过：a/b/c 加场景照全被重置重跑（total=%s）' % r_all['total']
+print('[ OK ] 不跳过（旧行为）：已关联的 a 也重置重跑（total=%d）' % r_all['total'])
+
 con.close()
 shutil.rmtree(tmp, ignore_errors=True)
 print('ALL_PASS')

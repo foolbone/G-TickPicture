@@ -58,7 +58,7 @@ _GOVERN_STOP = threading.Event()
 
 
 def _run_govern(limit, use_vision, use_ocr, reset=False, batch_id=None,
-                retry_failed=False):
+                retry_failed=False, skip_linked=False):
     c = None
     try:
         _GOVERN_STOP.clear()
@@ -71,7 +71,8 @@ def _run_govern(limit, use_vision, use_ocr, reset=False, batch_id=None,
         res = pipeline.govern_all(c, limit=limit, use_vision=use_vision,
                                   use_ocr=use_ocr, progress=prog, reset=reset,
                                   batch_id=batch_id, retry_failed=retry_failed,
-                                  stop_event=_GOVERN_STOP)
+                                  stop_event=_GOVERN_STOP,
+                                  skip_linked=skip_linked)
         with _LOCK:
             _GOVERN.update(running=False, result=res)
     except Exception as e:  # noqa: BLE001

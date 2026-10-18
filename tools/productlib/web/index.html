@@ -194,6 +194,7 @@
             title="给治理过但没有 OCR 文本的照片补跑本地 OCR，并按当前产品库重新匹配关联（不花多模态额度）">OCR 补跑</button>
           <label class="faint"><input type="checkbox" id="gVision" checked> 用多模态（未配 key 自动降级）</label>
           <label class="faint"><input type="checkbox" id="gOcr" checked> 跑 OCR</label>
+          <label class="faint" title="重新治理时已关联的照片不重跑：不重置、不清其自动关联（人工关联任何情况都不动）"><input type="checkbox" id="gSkipLinked" checked> 跳过已关联的</label>
           <input type="text" id="gLimit" placeholder="只跑前 N 张（留空=全部）" style="width:170px">
         </div>
         <div class="row">

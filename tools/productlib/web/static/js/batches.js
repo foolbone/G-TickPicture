@@ -102,13 +102,18 @@ $('#gReset').onclick = async ()=>{
   const cost = (await api('/api/stats')).vision_enabled
     ? ('多模态已启用：每张约 2 次调用、10 秒上下，全量约 ' + Math.max(1, Math.round(n*10/60)) + ' 分钟，按你的 API 计费。')
     : '当前未配多模态，将按降级规则重跑（很快）。';
+  const skipLinked = !!($('#gSkipLinked') && $('#gSkipLinked').checked);
   if(!confirm('把' + scopeName + '（' + n + ' 张）重置为待治理并重新跑？\n'
       + '· OCR 结果有缓存，这部分秒级\n'
       + '· ' + cost + '\n'
-      + '· 范围内的自动关联会清掉重算；人工关联不受影响')) return;
+      + (skipLinked
+        ? '· 已关联的照片会跳过（关联保持不动）；其余的自动关联清掉重算\n'
+        : '· 范围内的自动关联会清掉重算')
+      + '；人工关联不受影响')) return;
   try{
     const r = await post('/api/govern',{reset:true, batch_id:bid,
-      use_vision:$('#gVision').checked, use_ocr:$('#gOcr').checked});
+      use_vision:$('#gVision').checked, use_ocr:$('#gOcr').checked,
+      skip_linked:skipLinked});
     if(!r.started) return toast(r.reason,'err');
     gTimer = setInterval(pollGovern, 1000);
     setGovFold(true);
@@ -336,14 +341,19 @@ async function govBatch(bid, reset, retry_failed){
   const b = _batchItems.find(x=>x.id===bid);
   const n = b? (reset? b.unique : (retry_failed? b.failed : b.pending)) : 0;
   if(!n) return toast(reset? '该批次没有照片' : (retry_failed? '该批次没有失败的照片' : '该批次没有待治理照片'));
+  const skipLinked = !!($('#gSkipLinked') && $('#gSkipLinked').checked);
   if(reset && !confirm('把批次「'+(b.name||bid)+'」的 '+n+' 张照片重置为待治理并重跑？\n'
-      + '该批次的自动关联会清掉重算；人工关联不受影响。')) return;
+      + (skipLinked
+        ? '已关联的照片会跳过（关联保持不动）；其余的自动关联清掉重算。\n'
+        : '该批次的自动关联会清掉重算。\n')
+      + '人工关联不受影响。')) return;
   if(retry_failed && !confirm('重试批次「'+(b.name||bid)+'」的 '+n+' 张失败照片？\n'
       + '只重跑失败的，已完成/已跳过的不动；不会清掉任何关联。')) return;
   try{
     const r = await post('/api/govern',{batch_id:bid, reset:!!reset,
       retry_failed:!!retry_failed,
-      use_vision:$('#gVision').checked, use_ocr:$('#gOcr').checked});
+      use_vision:$('#gVision').checked, use_ocr:$('#gOcr').checked,
+      skip_linked: skipLinked});
     if(!r.started) return toast(r.reason,'err');
     $('#gBatch').value = bid;
     gTimer = setInterval(pollGovern, 1000);
