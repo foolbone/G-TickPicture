@@ -393,20 +393,13 @@ async def main():
         await js("location.href='"+BASE+"/app/wizard?step=photos'")
         await asyncio.sleep(4.5)
         await drain()
-        chk('16 ③给旧版入口（同库同接口，来回切无缝隙）',
+        chk('16 ③已迁到 Vue 版（导入照片按钮在位）',
             await js("""[...document.querySelectorAll('.wactions button')]
                 .some(b=>b.innerText.includes('导入照片'))""") is True)
-        # 点「到旧版③打开」→ 应写下旧版的三个恢复键（plTab/plWiz/plStep），
-        # 旧版 main.js 启动时据此 enterWizard(cid, plStep) 直达该步。
-        await click_text('.wdetail button', '到旧版③打开')
-        await asyncio.sleep(2.0)
-        chk('16b 写给旧版的跳转键齐了（plTab=containers / plWiz=1 / plStep=photos）',
-            await js("""(()=>localStorage.getItem('plTab')==='containers'
-                &&localStorage.getItem('plWiz')==='1'
-                &&localStorage.getItem('plStep')==='photos')()""") is True,
-            await js("JSON.stringify({tab:localStorage.getItem('plTab'),"
-                     "wiz:localStorage.getItem('plWiz'),"
-                     "step:localStorage.getItem('plStep')})"))
+        # ③④ 迁完后 UI 上不再有「到旧版N打开」按钮（唯一还挂着的入口已无调用点）
+        chk('16b ③页不再有旧版入口按钮',
+            await js("""[...document.querySelectorAll('button')]
+                .some(b=>b.innerText.includes('到旧版'))""") is False)
 
         # ════ ⑥ 刷新保持 ════
         await cmd('Page.navigate', {'url': URL})

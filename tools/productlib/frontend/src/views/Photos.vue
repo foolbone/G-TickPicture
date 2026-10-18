@@ -171,30 +171,9 @@
     <PhotoDrawer v-if="drawerPid" :pid="drawerPid" :list="drawerList"
                  @close="drawerPid = ''" @step="drawerStep" @goto="openDrawer" />
 
-    <!-- 导入照片 -->
-    <el-dialog v-model="importVisible" title="导入照片" width="580px">
-      <p class="faint">
-        将导入到<b>当前所选柜</b>。支持标准采集格式 <code>.../预检/{箱号}/照片.jpg</code>；
-        <b>柜号以这里选的柜为准</b>，目录名不影响归属，程序不会自动建柜。
-      </p>
-      <el-form label-width="80px">
-        <el-form-item label="柜">
-          <el-select v-model="importCid" placeholder="先选柜" style="width:100%" filterable>
-            <el-option v-for="c in opts.containers" :key="c.id" :label="c.container_no" :value="c.id" />
-          </el-select>
-        </el-form-item>
-        <el-form-item label="目录">
-          <el-input v-model="importFolder" placeholder="本机照片目录，如 D:/预检图片" />
-        </el-form-item>
-        <el-form-item label="或上传">
-          <input type="file" multiple accept="image/*" @change="onPickFiles" />
-        </el-form-item>
-      </el-form>
-      <template #footer>
-        <el-button @click="importVisible = false">取消</el-button>
-        <el-button type="primary" :loading="importing" @click="doImport">导入</el-button>
-      </template>
-    </el-dialog>
+    <!-- 导入照片（与柜作业③共用一份实现） -->
+    <ImportPhotosDialog v-model="importVisible" :cid="filters.container_id || anchor.cid"
+                        @done="onImported" />
   </div>
 </template>
 
@@ -227,6 +206,7 @@ import { qs, KIND_LABELS, KIND_KEYS, kindName, kindCls, fmtTaken, fmtGap, diffSe
 import PhotoCard from '../components/PhotoCard.vue'
 import PhotoTree from '../components/PhotoTree.vue'
 import PhotoDrawer from '../components/PhotoDrawer.vue'
+import ImportPhotosDialog from '../components/ImportPhotosDialog.vue'
 
 /* 五档（照片库口径）。⚠️ 待确认/新产品是「待关联」的子集，加起来 ≠ 全部，正常。 */
 const TABS = [
@@ -252,10 +232,6 @@ const drawerPid = ref('')
 const drawerList = ref([])
 const introOpen = ref(false)
 const importVisible = ref(false)
-const importing = ref(false)
-const importCid = ref(anchor.cid)
-const importFolder = ref('')
-const pickedFiles = ref([])
 const bulkKind = ref('')
 const seq = ref(0)
 const off = ref(0)
@@ -462,45 +438,11 @@ async function applyKind() {
   } catch (e) { ElMessage.error('改判失败：' + e.message) }
 }
 
-/* ── 导入照片 ── */
-function onPickFiles(e) { pickedFiles.value = Array.from(e.target.files || []) }
-async function doImport() {
-  const cid = importCid.value || anchor.cid
-  if (!cid) { ElMessage.warning('请先选择柜'); return }
-  const folder = importFolder.value.trim()
-  if (!folder && !pickedFiles.value.length) { ElMessage.warning('请填目录，或选择要上传的文件'); return }
-  importing.value = true
-  try {
-    if (folder) {
-      const r = await post('/api/photos/import-auto', { folder, container_id: cid })
-      if (r.mode === 'standard') {
-        const where = r.container_no ? '已挂到柜【' + r.container_no + '】' : ''
-        const mis = (r.dir_mismatch || []).length
-          ? '。注意：照片目录名 ' + r.dir_mismatch.join('、') + ' 与所选柜号不同，柜号以你选的那个为准' : ''
-        ElMessage.success('标准采集格式：新增 ' + r.added + ' 张，跳过 ' + r.skipped + '。' + where + mis)
-      } else if (r.all_duplicate) {
-        ElMessage.warning('全部 ' + r.skipped + ' 张照片均已存在，未创建新批次')
-      } else {
-        ElMessage.success('导入完成：新增 ' + r.added + ' 张，重复跳过 ' + r.skipped)
-      }
-    } else {
-      const fd = new FormData()
-      pickedFiles.value.forEach((f) => fd.append('files', f))
-      fd.append('container_id', cid)
-      const r = await api('/api/photos/upload', { method: 'POST', body: fd })
-      ElMessage.success('上传完成：落盘 ' + r.saved + '，新增 ' + r.added + '，重复跳过 ' + r.skipped)
-    }
-    importVisible.value = false
-    importFolder.value = ''
-    pickedFiles.value = []
-    await loadAllOptions()
-    reload()
-    bus.emit('stats:changed')
-  } catch (e) {
-    ElMessage.error('导入失败：' + e.message)
-  } finally {
-    importing.value = false
-  }
+/* ── 导入照片（实现已抽到 ImportPhotosDialog.vue，与柜作业③共用一份）──
+async function onImported() {
+  await loadAllOptions()
+  reload()
+  bus.emit('stats:changed')
 }
 
 /* 抽屉里改判/关联/忽略后：列表 + 树 + 徽章统一重算（数字同源）。

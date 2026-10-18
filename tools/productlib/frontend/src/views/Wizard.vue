@@ -96,16 +96,10 @@
           <StepChecklist v-else-if="active === 'checklist'" ref="stepChecklist"
                          :detail="detail" :cid="cid"
                          @dirty-change="clDirty = $event" @saved="reload" />
-          <div v-else-if="active === 'photos'" class="faint">
-            本步（导入照片 / 跑治理 / 照片浏览）仍在旧版页面，下一步迁移。
-            <el-button size="small" type="primary" style="margin-left:8px"
-                       @click="openOld('photos')">到旧版③打开 →</el-button>
-          </div>
-          <div v-else-if="active === 'picks'" class="faint">
-            本步（选图 / 检索 / 监装候选取图）仍在旧版页面，下一步迁移。
-            <el-button size="small" type="primary" style="margin-left:8px"
-                       @click="openOld('picks')">到旧版④打开 →</el-button>
-          </div>
+          <StepPhotos v-else-if="active === 'photos'" ref="stepPhotos" :cid="cid"
+                      @changed="onPhotosChanged" />
+          <StepPicks v-else-if="active === 'picks'" ref="stepPicks" :cid="cid"
+                     :stats="pickStats" @picked="onPicked" />
           <StepReport v-else ref="stepReport" :cid="cid" :container-no="detail.container_no"
                       @generated="reload" />
         </div>
@@ -129,12 +123,12 @@
             <div class="revlink"><a href="#" @click.prevent="$router.push('/products')">查看资产 → 产品库</a></div>
           </template>
           <template v-else-if="active === 'photos'">
-            <el-button type="primary" @click="oldImportPhotos">＋ 导入照片</el-button>
-            <div class="revlink"><a href="#" @click.prevent="openOld('photos')">查看资产 → 照片库</a></div>
+            <el-button type="primary" @click="impPhVisible = true">＋ 导入照片</el-button>
+            <div class="revlink"><a href="#" @click.prevent="$router.push('/photos')">查看资产 → 照片库</a></div>
           </template>
           <template v-else-if="active === 'picks'">
             <el-button v-if="S.checklist.row_total === 0" disabled type="primary">先完成②导入清单</el-button>
-            <el-button v-else type="primary" @click="openOld('picks')">开始检索</el-button>
+            <el-button v-else @click="relookup">重新检索</el-button>
             <div class="revlink"><a href="#" @click.prevent="$router.push('/products')">查看资产 → 产品库</a></div>
           </template>
           <template v-else-if="active === 'report'">
@@ -187,6 +181,9 @@
         <el-button type="primary" :loading="impClBusy" @click="doImportCl">导入</el-button>
       </template>
     </el-dialog>
+
+    <!-- 导入照片（与照片库页共用一份实现） -->
+    <ImportPhotosDialog v-model="impPhVisible" :cid="cid" @done="reload" />
   </div>
 </template>
 
@@ -214,7 +211,10 @@ import {
 } from '../lib/wizardStore.js'
 import StepContainer from '../components/wizard/StepContainer.vue'
 import StepChecklist from '../components/wizard/StepChecklist.vue'
+import StepPhotos from '../components/wizard/StepPhotos.vue'
+import StepPicks from '../components/wizard/StepPicks.vue'
 import StepReport from '../components/wizard/StepReport.vue'
+import ImportPhotosDialog from '../components/ImportPhotosDialog.vue'
 
 const META_LABELS = { seal_no: '封条号', inspector: 'Inspector', client_name: '客户', location: 'Location' }
 const PREFILL = [['client_name', '客户'], ['inspector', 'Inspector'], ['location', 'Location']]
@@ -223,6 +223,8 @@ const PREFILL = [['client_name', '客户'], ['inspector', 'Inspector'], ['locati
 
 const stepContainer = ref(null)
 const stepChecklist = ref(null)
+const stepPhotos = ref(null)
+const stepPicks = ref(null)
 const stepReport = ref(null)
 const clDirty = ref(0)
 const recent = ref([])
@@ -231,6 +233,7 @@ const switching = ref(false)
 const newVisible = ref(false)
 const creating = ref(false)
 const impClVisible = ref(false)
+const impPhVisible = ref(false)
 const impClBusy = ref(false)
 const clFile = ref(null)
 const nc = reactive({
@@ -401,23 +404,30 @@ async function doImportCl() {
   }
 }
 
-/* ③④ 暂留旧版：同 origin，localStorage（plCid / plTab / plWiz / plStep）天然共享，
-   写好这三个键再开旧版「柜」页，旧版 main.js 启动时会 enterWizard(cid, plStep) 直达该步。
-   ⚠️ 旧版只认 plStep 的**步键名**（photos / picks），不是索引。 */
-function openOld(stepKey) {
-  try {
-    localStorage.setItem('plTab', 'containers')
-    localStorage.setItem('plWiz', '1')
-    localStorage.setItem('plStep', stepKey)   // 步**键名**，不是索引 —— 索引会随步骤增减漂
-  } catch { /* 隐私模式 */ }
-  window.open('/#containers', '_blank')
-}
-function oldImportPhotos() { openOld('photos') }
+/* 回旧版对照的钥匙（保留备查，当前 UI 无调用点）：
+   同 origin，localStorage（plCid / plTab / plWiz / plStep）天然共享 ——
+   写好这三个键再开旧版「柜」页，旧版 main.js 启动时会 enterWizard(cid, plStep)
+   直达该步（只认步**键名**，不是索引）。
+   function openOld(stepKey) {
+     localStorage.setItem('plTab', 'containers')
+     localStorage.setItem('plWiz', '1')
+     localStorage.setItem('plStep', stepKey)
+     window.open('/#containers', '_blank')
+   } */
 
 async function doGen() { if (stepReport.value) await stepReport.value.gen() }
+function relookup() {
+  if (stepPicks.value) stepPicks.value.reload()
+}
 
-/* 抽屉里关联 / 改判分类后广播 photos:changed —— 本页只刷步骤条摘要（③ 还没迁，
-   真正要刷的列表在旧版那边），不跳步（advance 语义会把③推到④）。 */
+/* ③里改了照片（标记无效 / 改判分类 / 导入）→ 步骤条摘要要跟着变，
+   但**不跳步**：advance 语义会把③推到④（治理还没跑就带走老板）。 */
+function onPhotosChanged() { loadProgress(false) }
+
+/* ④采用/取消选图 → 只刷步骤条「已选 N 张」摘要。 */
+function onPicked() { loadProgress(false) }
+
+/* 抽屉里关联 / 改判分类后广播 photos:changed —— 刷进度摘要，不跳步。 */
 bus.on('photos:changed', () => { loadProgress(false) })
 
 watch(cid, () => { loadRecent() })

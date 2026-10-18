@@ -57,49 +57,64 @@ export const bus = {
   },
 }
 
-/* ── 筛选状态（真源）：工具栏下拉 + 左侧树改的都是它 ── */
-export const filters = reactive({
-  container_id: '',
-  batch: '',
-  state: '',
-  usage: '',
-  kind: '',
-  invalid: 'hide',   // hide / only / all
-  unlinked: 0,
-  todo: '',
-  q: '',
-})
+/* ── 筛选状态（真源）：工具栏下拉 + 左侧树改的都是它 ──
+ * 工厂 + 单例两份：照片库页用导出的 filters 单例；柜作业③要用**自己一份**
+ * （那边固定一个柜、还多一维「待确认细分」，共用会把照片库的筛选弄脏）。
+ * 所以做成工厂，两处各自持一份，形状相同。 */
+export function makeFilters(extra) {
+  return reactive(Object.assign({
+    container_id: '',
+    batch: '',
+    state: '',
+    usage: '',
+    kind: '',
+    invalid: 'hide',   // hide / only / all
+    unlinked: 0,
+    todo: '',
+    q: '',
+    pending: 0,        // ③柜作业专用：待确认细分（后端 pending=1）
+  }, extra || {}))
+}
+export const filters = makeFilters()
 
 export function resetFilters() {
   Object.assign(filters, {
     container_id: '', batch: '', state: '', usage: '', kind: '',
-    invalid: 'hide', unlinked: 0, todo: '', q: '',
+    invalid: 'hide', unlinked: 0, todo: '', q: '', pending: 0,
   })
 }
 
-/* ── 勾选集合（选择模式）── */
-export const sel = reactive({ on: false, ids: new Set() })
-export const selIds = () => [...sel.ids]
-export const selSize = () => sel.ids.size
-export const selHas = (id) => sel.ids.has(id)
-export function selToggle(id) {
-  if (sel.ids.has(id)) sel.ids.delete(id)
-  else sel.ids.add(id)
+/* ── 勾选集合（选择模式）──
+ * 同上：工厂 + 单例。st 参数缺省 = 照片库那份。 */
+export function makeSel() {
+  return reactive({ on: false, ids: new Set(), version: 0 })
+}
+export const sel = makeSel()
+export const selIds = (st) => [...(st || sel).ids]
+export const selSize = (st) => (st || sel).ids.size
+export const selHas = (id, st) => (st || sel).ids.has(id)
+export function selToggle(id, st) {
+  const s = st || sel
+  if (s.ids.has(id)) s.ids.delete(id)
+  else s.ids.add(id)
   /* Set 原地 mutate 不触发 reactive 依赖 → 手动通知计数（Vue3 里
    * reactive(new Set) 确实能追到 add/delete，但为稳妥统一 bump 一下版本号） */
-  sel.version = (sel.version || 0) + 1
+  s.version = (s.version || 0) + 1
 }
-export function selAddIds(ids) {
-  ;(ids || []).forEach((id) => { if (id) sel.ids.add(id) })
-  sel.version = (sel.version || 0) + 1
+export function selAddIds(ids, st) {
+  const s = st || sel
+  ;(ids || []).forEach((id) => { if (id) s.ids.add(id) })
+  s.version = (s.version || 0) + 1
 }
-export function selClear() {
-  sel.ids.clear()
-  sel.version = (sel.version || 0) + 1
+export function selClear(st) {
+  const s = st || sel
+  s.ids.clear()
+  s.version = (s.version || 0) + 1
 }
-export function selSetMode(on) {
-  sel.on = !!on
-  if (!sel.on) selClear()
+export function selSetMode(on, st) {
+  const s = st || sel
+  s.on = !!on
+  if (!s.on) selClear(s)
 }
 
 /* ── 下拉数据（分类/批次/柜/治理信息）── */
