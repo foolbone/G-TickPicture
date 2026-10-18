@@ -46,7 +46,9 @@
       </div>
     </el-aside>
     <el-main class="app-main">
-      <router-view />
+      <div class="app-scroll">
+        <router-view />
+      </div>
     </el-main>
   </el-container>
 </template>

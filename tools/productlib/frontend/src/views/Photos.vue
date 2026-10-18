@@ -70,19 +70,25 @@
                 <el-option label="新产品确认" value="newprod" />
               </el-select>
               <!-- 上面那个「新产品确认」只是筛出**待办照片**；真正确认入库在
-                   独立审核页。没有这个按钮，用户会在两个「新产品确认」之间猜。 -->
+                   独立审核页。没有这个按钮，用户会在两个「新产品确认」之间猜。
+                   text 型= 纯跳转，不与同行的筛选动作抢主按钮。 -->
               <el-button size="small" text @click="router.push('/review')">
                 去审核入库 →
               </el-button>
               <el-input v-model="filters.q" placeholder="搜编码 / 描述 / 文件名" clearable
                         style="width:220px" @keyup.enter="reload" @clear="reload" />
-              <el-button @click="reload">筛选</el-button>
+              <!-- 按钮分层：整页只留一个实心主按钮（筛选 = 执行），
+重置是描边的次要动作，跳转类是纯文字链接。
+                   原来全是灰按钮，扫一眼分不出哪个会改数据、哪个只是跳走。 -->
+              <el-button type="primary" @click="reload">筛选</el-button>
+              <el-button @click="clearAllFilters">重置</el-button>
               <span class="spacer"></span>
               <span class="faint">{{ totalText }}</span>
               <!-- 保存/复用筛选：筛一组条件要戳七八个控件，
-                   反复来回调同一组（比如「本柜待关联」）是常事 -->
+                   反复来回调同一组（比如「本柜待关联」）是常事。
+                   text 型 = 辅助功能，不与左侧实心「筛选」抢主操作。 -->
               <el-dropdown trigger="click" @command="onSavedCmd">
-                <el-button size="small">筛选方案 ▾</el-button>
+                <el-button size="small" text>筛选方案 ▾</el-button>
                 <template #dropdown>
                   <el-dropdown-menu>
                     <el-dropdown-item command="save">保存当前筛选…</el-dropdown-item>
@@ -649,13 +655,19 @@ onMounted(async () => {
 .phead .spacer { flex: 1; }
 .intro { margin-top: 8px; font-size: 12px; line-height: 1.7; }
 /* 左树：带边框的白卡 + sticky（与向导第③步、也即旧版 .ptree 同款）。
-   裸列没有边界，与右侧网格糊在一起显得排版很乱。 */
+   裸列没有边界，与右侧网格糊在一起显得排版很乱。
+   🔴 sticky 生效条件：① 元素自身**不能**带 overflow（内部切断 sticky 上下文）；
+     ② 不能 align-self:stretch 撑满（撑满就没有位移空间，反而完全不粘）；树高 143px、
+     网格上千px 时，sticky 行程= min(网格高-树高, 滚动量) 足够粘住。 */
 .prow { display: flex; gap: 14px; align-items: flex-start; }
 .tree-card {
-  flex: 0 0 200px; position: sticky; top: 8px;
+  flex: 0 0 200px; position: sticky; top: 16px; align-self: start;
   background: var(--pl-panel); border: 1px solid var(--pl-line);
   border-radius: 8px; padding: 8px 6px;
-  min-height: 320px; max-height: calc(100vh - 20px); overflow: auto;
+  overflow: visible;
+}
+.tree-card :deep(.el-card__body) {
+  padding: 0; max-height: calc(100vh - 64px); overflow: auto;
 }
 .pmain { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 10px; }
 /* 工具条与下方选项卡之间一条实线，控件不再悬在半空 */

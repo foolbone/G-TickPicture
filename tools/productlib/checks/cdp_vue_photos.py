@@ -250,6 +250,39 @@ async def main():
             json.loads(usage_counts or '{}') == {'监装': '3', '预检': '2', '未分类': '3'},
             usage_counts)
 
+        # ── 左侧树必须随页面滚动冻住（老板 22:22 第1 条）──
+        # 判据不能是「滚一次后 top 变没变」—— 第一次滚会把树吸到 .prow 顶部，
+        # 本来就会动。正确判据是**再滚一段后top 纹丝不动**。
+        # 三个坑：① 卡片自己带 overflow 会切断 sticky；② top 要等于滚动容器 padding；
+        #        ③ align-self:stretch 会撑满容器反而不粘。三者任一错都会滑走。
+        await js("(document.querySelector('.app-scroll')||"
+                 "document.querySelector('.app-main')).scrollTop = 0")
+        await asyncio.sleep(0.6)
+        await js("(document.querySelector('.app-scroll')||"
+                 "document.querySelector('.app-main')).scrollTop = 400")
+        await asyncio.sleep(0.8)
+        t1 = await js("Math.round(document.querySelector('.tree-card')"
+                      ".getBoundingClientRect().top)")
+        await js("(document.querySelector('.app-scroll')||"
+                 "document.querySelector('.app-main')).scrollTop = 800")
+        await asyncio.sleep(0.8)
+        t2 = await js("Math.round(document.querySelector('.tree-card')"
+                      ".getBoundingClientRect().top)")
+        chk('3b 左树随页面滚动冻住（再滚一段 top 不变）', t1 == t2, '%s -> %s' % (t1, t2))
+        # 控件高度对齐（同一条工具条不许有多种高度：EP 默认 input32/34/按钮24/分段22）
+        hs = await js("""(()=>[...document.querySelectorAll(
+            '.toolbar .el-select, .toolbar .el-input, .toolbar .el-button')]
+            .map(e=>({h:Math.round(e.getBoundingClientRect().height),
+                      cls:e.className.slice(0,60),
+                      t:(e.innerText||'').trim().slice(0,8)})))()""")
+        heights = sorted({x['h'] for x in (hs or [])})
+        off = [x for x in (hs or []) if x['h'] != 32]
+        chk('3c 工具条控件高度统一（都是 32px）',
+            len(heights) == 1 and heights[0] == 32, '%s 异常项=%s' % (heights, off))
+        await js("(document.querySelector('.app-scroll')||"
+                 "document.querySelector('.app-main')).scrollTop = 0")
+        await asyncio.sleep(0.5)
+
         await js("""(()=>{const b=[...document.querySelectorAll('.ptree-i')].find(
             x=>x.querySelector('.ptree-l').textContent==='监装'); if(b) b.click();})()""")
         n_sup = await wait("document.querySelectorAll('.shot').length", 3)

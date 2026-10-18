@@ -82,8 +82,12 @@
   --el-font-size-base: 14px;
   --el-font-size-small: 12px;
   --el-font-size-extra-small: 12px;
-  --el-component-size: 34px;
-  --el-component-size-small: 30px;
+  /* ⚠️ 控件高度必须锁死一个值：EP 默认 input 32 / input--suffix 34 / small 按钮 24
+     / radio-group 22，四种高度混在一条工具条上就是「控件没对齐」（老板 22:22 提的第2 条）。
+     统一到 32px，页面里所有 el-select / el-input / el-button 才在一条基线上。*/
+  --el-component-size: 32px;
+  --el-component-size-small: 32px;   /* small 也给32 —— 同一条工具条里不许出现两种高度 */
+  --el-component-size-large: 36px;
 }
 
 html, body, #app { height: 100%; margin: 0; }
@@ -109,7 +113,14 @@ body {
   flex: 0 0 auto;
 }
 .app-logo:hover { background: var(--pl-panel-2); color: var(--pl-brand); }
-.app-main { background: var(--pl-bg); padding: 16px; overflow: auto; }
+/* ⚠️ 滚动容器必须放在**内容层** .app-scroll 上，不能是 .app-main。
+   .app-main 是 el-container 的 flex 子项、被 height:100% 锁死 viewport 高，
+   sticky 子元素在这个「固定高度的滚动框」里不会随内容滚进而停住
+   （实测滚 460px 左树仍上移 86px）。
+   把 overflow 挪到无高度约束的 .app-scroll，sticky 才有正常的滚动上下文。
+   padding 也放这里 —— 滚动容器带 padding 会让 sticky top 差一截。 */
+.app-main { background: var(--pl-bg); overflow: hidden; }
+.app-scroll { height: 100%; overflow: auto; padding: 16px; }
 .page-card { max-width: 1400px; margin: 0 auto; }
 /* 页面内多张卡片之间的呼吸间距（旧版 main 是 16px 上下留白） */
 .page-card > .el-card + .el-card { margin-top: 16px; }
@@ -150,6 +161,26 @@ body {
 /* ── 按钮：默认态比 EP 轻，主按钮才实心（旧版审美：一页一个实心按钮就够）── */
 .el-button { font-weight: 500; }
 .el-button--primary { box-shadow: 0 1px 2px rgba(37, 99, 235, .18); }
+
+/* ── 分段控件（视图切换compact/详情/分组/关联）必须与同行下拉同高 ──
+   radio-group 默认 22px、其 inner 更矮，和 32px 的 el-select 并排放会明显错位。*/
+.el-radio-group { display: inline-flex; }
+.el-radio-group .el-radio-button__inner {
+  height: 32px; line-height: 30px; padding: 0 14px; font-size: 13px;
+  display: inline-flex; align-items: center;
+}
+.el-dropdown .el-button { height: 32px; }
+/* 工具条里的复选框与下拉对齐 */
+.toolbar .el-checkbox { height: 32px; margin-right: 0; }
+/* ── 控件高度锁死32px（老板 22:22 第2 条：控件没对齐）──
+   Element Plus 默认给出四种高度：el-input 32 / el-input--suffix 34 /
+   el-button--small 24 / el-radio-button__inner 22 —— 同一条工具条上并排放
+   就是肉眼可见的错位。全部拉到 32px 同一基线。 */
+.el-button.is-text,
+.el-button.el-button--small.is-text,
+.el-button.el-button--small {
+  height: var(--el-component-size); padding: 0 12px;
+}
 
 /* ── 通用小工具类（各页 scoped 样式里已在用，统一补齐语义色）── */
 .faint { color: var(--pl-muted); font-size: 12px; }

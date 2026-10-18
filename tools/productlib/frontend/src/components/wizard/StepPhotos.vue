@@ -40,8 +40,11 @@
               <el-option label="待确认关联" value="cand" />
               <el-option label="新产品确认" value="newprod" />
             </el-select>
-            <el-button size="small" @click="reload">查询</el-button>
-            <el-button size="small" text @click="resetFiltersLocal">重置</el-button>
+            <!-- 按钮分层：整条工具条只留一个实心主按钮（查询 = 执行），
+                 重置描边，「按箱号分组/批量选择」是**开关态**（选中即primary），
+                 「更多」纯文字。原先全是同款灰按钮，扫一眼分不出作用。 -->
+            <el-button type="primary" size="small" @click="reload">查询</el-button>
+            <el-button size="small" @click="resetFiltersLocal">重置</el-button>
           </span>
           <span class="spacer"></span>
           <span class="tgrp tgrp-tool">
@@ -52,7 +55,7 @@
               {{ s.on ? '退出选择' : '批量选择' }}
             </el-button>
             <el-dropdown @command="onMore">
-              <el-button size="small">更多 ▾</el-button>
+              <el-button size="small" text>更多 ▾</el-button>
               <template #dropdown>
                 <el-dropdown-menu>
                   <el-dropdown-item command="clean">清单 / 包装清理</el-dropdown-item>
@@ -675,13 +678,17 @@ onMounted(async () => {
 /* 左右两栏：树是**带边框的白卡**、sticky 跟随滚动（原来是一条裸的 210px 列，
    与右侧网格糊在一起，「排版很乱」的主因就是这里 —— 没有边界就分不清区域）。 */
 .prow { display: flex; gap: 14px; align-items: flex-start; }
-/* min-height 是因为：本柜还没照片时树只有几行，卡片塌成一条，
-   右侧大片空白看着像缺了东西 —— 树本来就是导航骨架，该一直占住一列。 */
+/* 🔴 sticky 元素**自己**不能带 overflow:auto —— 那样 sticky 在自己身上不生效，
+   往下滚树就跟着往上滑走（不是「差一点冻住」，是完全没冻）。
+   高度约束与内部滚动交给里面的 PhotoTree（见下一行）。 */
 .ptree-wrap {
-  flex: 0 0 200px; position: sticky; top: 8px;
+  flex: 0 0 200px; position: sticky; top: 16px; align-self: start;
   background: var(--pl-panel); border: 1px solid var(--pl-line);
   border-radius: 8px; padding: 8px 6px;
-  min-height: 320px; max-height: calc(100vh - 20px); overflow: auto;
+  overflow: visible;
+}
+.ptree-wrap > :deep(*) {
+  max-height: calc(100vh - 64px); overflow: auto;
 }
 .pmain { flex: 1; min-width: 0; }
 /* 工具条：与选项卡/网格之间给一条明确的分隔，控件不再悬空 */
