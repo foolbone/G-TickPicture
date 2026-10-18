@@ -24,6 +24,9 @@
         <el-menu-item index="/review">
           <el-icon><Select /></el-icon><span>新产品确认</span>
         </el-menu-item>
+        <el-menu-item index="/settings">
+          <el-icon><Setting /></el-icon><span>设置</span>
+        </el-menu-item>
         <el-menu-item index="/home" disabled>
           <el-icon><HomeFilled /></el-icon><span>首页（待迁移）</span>
         </el-menu-item>
@@ -42,7 +45,7 @@
 <script setup>
 import { computed } from 'vue'
 import {
-  Picture, Box, Tickets, Goods, Select, Files, Document, HomeFilled,
+  Picture, Box, Tickets, Goods, Select, Files, Document, Setting, HomeFilled,
 } from '@element-plus/icons-vue'
 import { useRoute } from 'vue-router'
 const route = useRoute()
