@@ -179,8 +179,13 @@ async function resume() {
   try {
     const s = await api('/api/govern/status')
     status.value = s
-if (s && (s.running || tasks.some((t) => t.running))) { fold.value = false; poll(); return }
-  const ts = (s && s.tasks) || []
+    const ts = (s && s.tasks) || []
+    /* 进来时正在跑 → 展开面板让进度可见（进度条藏起来主观上等于卡死） */
+    if ((s && s.running) || ts.some((t) => t.running)) {
+      fold.value = false
+      poll()
+      return
+    }
     const last = ts.length ? ts[ts.length - 1] : null
     if (last && last.result && last.result.failed) {
       errBox.value = buildErrBox(last.result)
