@@ -3,6 +3,9 @@
     <el-aside width="200px" class="app-aside">
       <div class="app-logo">集刻 · 产品库</div>
       <el-menu :default-active="active" router>
+        <el-menu-item index="/photos">
+          <el-icon><Picture /></el-icon><span>照片库</span>
+        </el-menu-item>
         <el-menu-item index="/containers">
           <el-icon><Box /></el-icon><span>柜</span>
         </el-menu-item>

@@ -1,5 +1,6 @@
 import { createRouter, createWebHistory } from 'vue-router'
 import Containers from './views/Containers.vue'
+import Photos from './views/Photos.vue'
 import Home from './views/Home.vue'
 
 // history 模式 + /app/ base（vite base 同步）—— 服务端对 /app/* 非
@@ -7,11 +8,12 @@ import Home from './views/Home.vue'
 export const router = createRouter({
   history: createWebHistory('/app/'),
   routes: [
-    { path: '/', redirect: '/containers' },
+    { path: '/', redirect: '/photos' },
+    { path: '/photos', name: 'photos', component: Photos, meta: { title: '照片库' } },
     { path: '/containers', name: 'containers', component: Containers, meta: { title: '柜' } },
     { path: '/home', name: 'home', component: Home, meta: { title: '首页' } },
-    // 后续迁移的页面在此追加：photos / wizard / products / review / batches / report / settings
-    { path: '/:pathMatch(.*)*', redirect: '/containers' },
+    // 后续迁移的页面在此追加：wizard / products / review / batches / report / settings
+    { path: '/:pathMatch(.*)*', redirect: '/photos' },
   ],
 })
 
