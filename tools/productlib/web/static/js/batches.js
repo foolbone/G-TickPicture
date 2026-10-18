@@ -77,7 +77,24 @@ function resumeGovern(){
   if(gTimer) return;
   api('/api/govern/status').then(s=>{
     // 进来时治理正在跑 → 展开面板，让进度可见
-    if(s && s.running){ setGovFold(true); gTimer = setInterval(pollGovern, 1000); pollGovern(); }
+    if(s && s.running){ setGovFold(true); gTimer = setInterval(pollGovern, 1000); pollGovern(); return; }
+    // 没在跑但最近一次任务有失败 → 恢复失败诊断面板（2026-10-18 老板反馈
+    // 「治理失败，看不到原因」：面板只在完成瞬间渲染一次，刷新就没了）。
+    // status.tasks 里有完整的 result（含 errors 归类），直接重渲染。
+    const tasks = (s && s.tasks) || [];
+    const last = tasks.length ? tasks[tasks.length - 1] : null;
+    if(last && last.result && last.result.failed){
+      showGovErrors(last.result);
+      setGovFold(true);
+    }else if(last && last.error){
+      const box = $('#gErrBox');
+      if(box){
+        box.style.display = 'block';
+        box.innerHTML = '<div class="gerr-h err">最近一次治理整体失败：'
+          + esc(last.error) + '</div>';
+      }
+      setGovFold(true);
+    }
   }).catch(()=>{});
 }
 $('#gRun').onclick = async ()=>{
@@ -198,6 +215,10 @@ async function pollGovern(){
   // 用户必须能随时叫停，而不是只能等或杀进程。停止请求不带批次 = 停全部。
   $('#gRun').style.display = anyRunning ? 'none' : '';
   $('#gStop').style.display = anyRunning ? '' : 'none';
+  if(anyRunning){                       // 运行中隐藏上一轮的失败面板（完成时按新结果重渲染）
+    const _eb = $('#gErrBox');
+    if(_eb && _eb.style.display !== 'none') _eb.style.display = 'none';
+  }
   const lines = tasks
     .filter(t=>t.running || t.result || t.error)
     .slice(-6)
@@ -287,6 +308,18 @@ function showGovErrors(r){
       return '<li><b>'+esc(e.kind.replace(/^其它：/,''))+'</b> × '+e.count+
         (act? '<div class="gerr-act">→ '+esc(act)+'</div>' : '')+'</li>';
     }).join('')+'</ul>'+
+    // 样例照片（后端 error_samples：[原因, 文件名, 错误详情]）—— 只给计数
+    // 等于让用户自己猜是哪几张（2026-10-18 老板反馈「看不到原因」）。
+    ((r.error_samples||[]).length
+      ? '<details class="gerr-samples"><summary>看失败的样例照片（'+r.error_samples.length+'）</summary>'
+        +'<ul class="gerr-list">'+r.error_samples.map(sp=>{
+          const kind = sp[0], file = sp[1], msg = sp[2];
+          const act = ACT[kind] || '';
+          return '<li><b>'+esc(String(file||'').split('/').pop())+'</b>'
+            +'<div class="gerr-act">'+esc(String(msg||'').replace(/^其它：/,''))+'</div>'
+            +(act? '<div class="gerr-act">→ '+esc(act)+'</div>' : '')+'</li>';
+        }).join('')+'</ul></details>'
+      : '')+
     (r.vision_on===false
       ? '<div class="gerr-act">提示：当前<b>未启用</b>视觉模型 —— 手写码/模糊件读不出来就是这个原因。</div>'
       : '')+
