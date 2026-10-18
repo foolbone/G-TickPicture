@@ -342,6 +342,7 @@ def _vision_tile_codes(path, tiles=2):
     """
     try:
         from PIL import Image, ImageOps
+        from concurrent.futures import ThreadPoolExecutor
         Image.MAX_IMAGE_PIXELS = None
         with Image.open(path) as im0:
             im0 = ImageOps.exif_transpose(im0)
@@ -349,16 +350,23 @@ def _vision_tile_codes(path, tiles=2):
             W, H = im.size
             if W < vision.VISION_LONG_EDGE // 2 or H < vision.VISION_LONG_EDGE // 2:
                 return []          # 原图本来就小，切了更糊
-            out = []
+            boxes = []
             for ty in range(tiles):
                 for tx in range(tiles):
-                    box = (W * tx // tiles, H * ty // tiles,
-                           W * (tx + 1) // tiles, H * (ty + 1) // tiles)
-                    tile = im.crop(box)
-                    d = vision.describe(None, expect_codes=True, image=tile)
-                    if d and d[0]:
-                        out.append(list(d[0]))
-            return out
+                    boxes.append((W * tx // tiles, H * ty // tiles,
+                                  W * (tx + 1) // tiles, H * (ty + 1) // tiles))
+            # 4 块并发问模型（2026-10-18 提速）：每块是一次完整的 API 调用
+            #（缩图+上传+等回复 5~10s），串行要 4 倍时间——纯 IO 等待，
+            # 并发零额外成本。API 限速时 describe 自带重试兜底。
+            def _ask(box):
+                try:
+                    d = vision.describe(None, expect_codes=True,
+                                        image=im.crop(box))
+                    return list(d[0]) if (d and d[0]) else []
+                except Exception:  # noqa: BLE001
+                    return []
+            with ThreadPoolExecutor(max_workers=len(boxes)) as pool:
+                return [r for r in pool.map(_ask, boxes) if r]
     except Exception:
         return []
 
@@ -505,7 +513,11 @@ def govern_one(con, photo, index, use_vision=True, use_ocr=True):
     #    漏读）── 触发条件克制：label/unknown（最依赖读码的两类）且
     #    OCR + 首次视觉都没给出任何码时才做，2×2 切块各读一次。
     #    成本：仅无码照片多花 4 次调用；有码的一张不切。
-    if (use_vision and vision.enabled() and expect_codes
+    #    ⚠️ 条件不能引用 expect_codes（它在上面视觉 if 块内定义，scene/
+    #    packing_list 不进那块会 NameError —— 2026-10-18 现场治理 32 张
+    #    失败的根因），直接判 kind：
+    if (use_vision and vision.enabled()
+            and kind in ('label', 'unknown')
             and not out['hits'] and not out.get('vision_codes')):
         for tile_codes in _vision_tile_codes(photo['path']):
             for c in tile_codes:
