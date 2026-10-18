@@ -35,7 +35,7 @@
  * ⚠️ 柜号以对话框里选的柜为准 —— 目录名叫什么不影响归属，程序不会拿目录名当柜号。 */
 import { ref, watch } from 'vue'
 import { ElMessage } from 'element-plus'
-import { api, post } from '../api.js'
+import { api, post, upload } from '../api.js'
 import { opts, loadContainerOptions } from '../lib/photosStore.js'
 
 const props = defineProps({
@@ -84,7 +84,7 @@ async function run() {
       const fd = new FormData()
       files.value.forEach((x) => fd.append('files', x))
       fd.append('container_id', c)
-      const r = await api('/api/photos/upload', { method: 'POST', body: fd })
+      const r = await upload('/api/photos/upload', fd)
       ElMessage.success('上传完成：落盘 ' + r.saved + '，新增 ' + r.added + '，重复跳过 ' + r.skipped)
     }
     emit('update:modelValue', false)

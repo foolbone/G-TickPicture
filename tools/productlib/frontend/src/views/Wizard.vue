@@ -166,21 +166,8 @@
       </template>
     </el-dialog>
 
-    <!-- 导入清单 -->
-    <el-dialog v-model="impClVisible" title="导入货品清单" width="520px">
-      <p class="faint">
-        将导入到<b>当前所选柜</b>（右上角切换柜）。柜是流程第一步，无柜不导。
-      </p>
-      <el-form label-width="90px">
-        <el-form-item label="Excel 文件" required>
-          <input type="file" accept=".xls,.xlsx" @change="onPickCl" />
-        </el-form-item>
-      </el-form>
-      <template #footer>
-        <el-button @click="impClVisible = false">取消</el-button>
-        <el-button type="primary" :loading="impClBusy" @click="doImportCl">导入</el-button>
-      </template>
-    </el-dialog>
+    <!-- 导入清单（与产品库页共用一份实现） -->
+    <ImportChecklistDialog v-model="impClVisible" @done="reload" />
 
     <!-- 导入照片（与照片库页共用一份实现） -->
     <ImportPhotosDialog v-model="impPhVisible" :cid="cid" @done="reload" />
@@ -215,6 +202,7 @@ import StepPhotos from '../components/wizard/StepPhotos.vue'
 import StepPicks from '../components/wizard/StepPicks.vue'
 import StepReport from '../components/wizard/StepReport.vue'
 import ImportPhotosDialog from '../components/ImportPhotosDialog.vue'
+import ImportChecklistDialog from '../components/ImportChecklistDialog.vue'
 
 const META_LABELS = { seal_no: '封条号', inspector: 'Inspector', client_name: '客户', location: 'Location' }
 const PREFILL = [['client_name', '客户'], ['inspector', 'Inspector'], ['location', 'Location']]
@@ -234,8 +222,6 @@ const newVisible = ref(false)
 const creating = ref(false)
 const impClVisible = ref(false)
 const impPhVisible = ref(false)
-const impClBusy = ref(false)
-const clFile = ref(null)
 const nc = reactive({
   container_no: '', seal_no: '', client_name: '', inspector: '',
   location: '', arrival_at: '', departure_at: '',
@@ -373,34 +359,6 @@ async function createContainer() {
     ElMessage.error('创建失败：' + e.message)
   } finally {
     creating.value = false
-  }
-}
-
-function onPickCl(e) { clFile.value = (e.target.files || [])[0] || null }
-
-async function doImportCl() {
-  if (!cid.value) { ElMessage.warning('请先选择柜'); return }
-  if (!clFile.value) { ElMessage.warning('请选择 Excel 文件（.xls / .xlsx）'); return }
-  impClBusy.value = true
-  const fd = new FormData()
-  fd.append('file', clFile.value)
-  fd.append('container_id', cid.value)
-  try {
-    // 清单导入端点只有一个（与旧版资产页共用）：POST /api/products/import
-    const r = await api('/api/products/import', { method: 'POST', body: fd })
-    impClVisible.value = false
-    let msg = '清单导入完成：解析 ' + r.parsed + ' 条，新增 ' + r.added
-      + '，合并 ' + r.updated
-      + (r.errors && r.errors.length ? '，跳过 ' + r.errors.length + ' 行（编码不合规）' : '')
-    if (r.relink_error) msg += '。补关联未执行：' + r.relink_error
-    else if (r.relink && r.relink.written > 0) msg += '。补关联 +' + r.relink.written + ' 条'
-    ElMessage.success(msg)
-    bus.emit('checklist:changed')
-    loadProgress(false)
-  } catch (e) {
-    ElMessage.error('导入失败：' + e.message)
-  } finally {
-    impClBusy.value = false
   }
 }
 

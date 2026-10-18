@@ -5,8 +5,14 @@ import { ElMessage } from 'element-plus'
 async function request(method, path, payload) {
   const opt = { method, headers: {} }
   if (payload !== undefined) {
-    opt.headers['Content-Type'] = 'application/json'
-    opt.body = JSON.stringify(payload)
+    /* 🔴 FormData 必须原样发出去：不能设 Content-Type（boundary 得让浏览器自己
+       带），也不能 JSON.stringify。走错这条路的症状是「上传没报错但一张没进来」。 */
+    if (typeof FormData !== 'undefined' && payload instanceof FormData) {
+      opt.body = payload
+    } else {
+      opt.headers['Content-Type'] = 'application/json'
+      opt.body = JSON.stringify(payload)
+    }
   }
   let r
   try {
@@ -32,3 +38,5 @@ export const api = (path) => request('GET', path)
 export const post = (path, payload) => request('POST', path, payload ?? {})
 export const patch = (path, payload) => request('PATCH', path, payload ?? {})
 export const del = (path) => request('DELETE', path)
+/** 文件上传：body 必须是 FormData（字段名/多文件见各调用处）。 */
+export const upload = (path, fd) => request('POST', path, fd)
