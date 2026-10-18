@@ -3477,7 +3477,7 @@ def merge_suggestions(con, max_photos=24):
 #   · 磁盘 TTL 兜底：超过 _CAND_DISK_TTL_DAY 天也重算（防漏维度）。
 _CAND_CACHE = {}
 _CAND_TTL_SEC = 60.0
-_CAND_CACHE_VER = 2
+_CAND_CACHE_VER = 3        # 3 = 反向前缀匹配（2026-10-18 标签图号场景）
 _CAND_DISK_TTL_DAY = 7
 _CAND_LOCK = threading.Lock()
 
@@ -3607,6 +3607,18 @@ def _match_codes(kv, buckets, text, conf, memo):
             if sc >= schema.CAND_MIN_SCORE:
                 out.append((best, sc, 'prefix'))
             continue
+        # 反向前缀（2026-10-18 现场实测）：**token 是某产品编码的前缀** ——
+        # 标签上印的是「图号」（105029020062E，13 位），产品编码 = 图号 +
+        # 尾缀（105029020062E41，Bracket RAL6012）。旧匹配只有「产品编码 ⊂
+        # token」一个方向，这个方向永远落空 → 明明库里有货却零候选。
+        # 只进「待确认关联」候选（自动关联仍只认 exact，防误挂）；
+        # 全库唯一命中才给，多命中视为歧义放弃。
+        rev = _prefix_rev_hit(v, buckets, memo)
+        if rev:
+            sc = min(1.0, BL.MATCH_BASE_PREFIX * conf)
+            if sc >= schema.CAND_MIN_SCORE:
+                out.append((rev, sc, 'prefix'))
+            continue
         # 编辑距离：先按置信度预筛 —— 分不够就不用算了（这是耗时的部分）
         if conf < schema.CAND_MIN_SCORE / BL.MATCH_BASE_EDIT1:
             continue
@@ -3643,6 +3655,34 @@ def _prefix_hit(v, kv, memo):
                     best = ((j - i), hit)
                 break                      # 本起点没有更长的了
     memo[key] = best[1] if best else None
+    return memo[key]
+
+
+def _prefix_rev_hit(v, buckets, memo):
+    """反向前缀：查**以 v 开头**的产品编码（v 是标签图号，产品编码 = 图号+尾缀）。
+
+    与 _prefix_hit 方向相反（那边是产品编码 ⊂ token）。全库**唯一**命中
+    才返回 code_norm；多个不同产品都以 v 开头 = 歧义，返回 None（让人工
+    手输，宁缺毋滥）。覆盖率守卫 len(v)/L ≥ 0.75 —— 防 4 位短 token 碰巧
+    是某长编码的前缀。按 (长度, 首字符) 桶查，token 尾缀一般 ≤8 位。
+    """
+    key = ('r', v)
+    if key in memo:
+        return memo[key]
+    n = len(v)
+    if n < 8:                      # 太短的前缀歧义风险高，不查
+        memo[key] = None
+        return None
+    best = None
+    seen = set()
+    for L in range(n + 1, n + 9):
+        if n * 4 < L * 3:          # 覆盖率 <75% 停止（更长的只会更差）
+            break
+        for k, cn in buckets.get((L, v[0]), ()):
+            if k.startswith(v) and cn not in seen:
+                seen.add(cn)
+                best = cn          # 记最后一个；唯一性在循环后判
+    memo[key] = best if len(seen) == 1 else None
     return memo[key]
 
 
