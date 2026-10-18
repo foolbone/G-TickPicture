@@ -7,6 +7,8 @@
 
     <el-card shadow="never">
       <template #header>
+        <!-- 一行放齐：返回 + 柜选择器 + 就绪度 + 步骤条（与旧版 wiz-head+wstepbar
+             同层）。原来分上下两行，向导每进一次都把内容整体下推一屏。 -->
         <div class="wiz-head">
           <!-- 双视图模式下由柜页显示；独立 /app/wizard 路由时隐藏 -->
           <el-button v-if="showBack" size="small" text @click="$emit('back-to-list')">
@@ -14,21 +16,22 @@
           </el-button>
           <el-button v-else size="small" text @click="$router.push('/containers')">← 柜列表</el-button>
           <el-select :model-value="cid" placeholder="选择柜…" filterable size="small"
-                     style="width:220px" @change="onSwitchCid">
+                     class="wiz-cid" @change="onSwitchCid">
             <el-option v-for="c in opts.containers" :key="c.id" :value="c.id" :label="c.container_no" />
           </el-select>
           <span class="pill">{{ pct }}</span>
-        </div>
-        <!-- 步骤条：状态派生自后端 progress，不落 localStorage 记账 -->
-        <div class="wstepbar">
-          <template v-for="(key, i) in STEPS" :key="key">
-            <div class="wstep" :class="stepCls(key)" @click="goto(key)">
-              <span class="wn">{{ META[key].n }}</span>
-              <span class="wt">{{ META[key].name }}</span>
-              <span class="ws">{{ stepState(key).summary }}</span>
-            </div>
-            <div v-if="i < STEPS.length - 1" class="wsep"></div>
-          </template>
+          <span class="head-div"></span>
+          <!-- 步骤条：状态派生自后端 progress，不落localStorage 记账 -->
+          <div class="wstepbar">
+            <template v-for="(key, i) in STEPS" :key="key">
+              <div class="wstep" :class="stepCls(key)" @click="goto(key)">
+                <span class="wn">{{ META[key].n }}</span>
+                <span class="wt">{{ META[key].name }}</span>
+                <span class="ws">{{ stepState(key).summary }}</span>
+              </div>
+              <div v-if="i < STEPS.length - 1" class="wsep"></div>
+            </template>
+          </div>
         </div>
       </template>
 
@@ -40,7 +43,7 @@
 
       <!-- 读不到进度：「还没查完」不等于「没问题」—— 渲染成错误态 + 重试 -->
       <div v-else-if="!wiz.prog" class="wcard err">
-        <div class="wcard-h"><b>读不到向导进度</b></div>
+        <div class="whead"><b>读不到向导进度</b></div>
         <div class="faint">{{ wiz.loadErr || '读取中…' }}</div>
         <div class="row" style="margin-top:12px">
           <el-button size="small" @click="reload">重试</el-button>
@@ -48,50 +51,52 @@
         </div>
       </div>
 
-      <!-- 当前步 -->
+      <!-- 当前步：标题、说明、状态摘要**并成一行**（原来是三块竖排，
+           占掉三四行高度，真正要操作的区域被挤到屏幕下方）。
+           说明文字超宽就省略号截断（全文挂 title，鼠标悬停可见）。 -->
       <div v-else class="wcard">
-        <div class="wcard-h">
+        <div class="whead" :title="META[active].desc">
           <span class="wnum">{{ META[active].n }}</span>
-          <b>{{ META[active].name }}</b>
+          <b class="wtitle">{{ META[active].name }}</b>
           <el-tag v-if="stepState(active).done" type="success" size="small">已完成</el-tag>
           <el-tag v-else size="small">待办</el-tag>
-        </div>
-        <p class="wdesc">{{ META[active].desc }}</p>
-        <div class="wstatus">
-          <template v-if="active === 'container'">
-            <el-tag v-if="missingMeta.length" type="warning" size="small">
-              缺：{{ missingMeta.map((m) => META_LABELS[m] || m).join('、') }}
-            </el-tag>
-            <el-tag v-else type="success" size="small">柜信息完整</el-tag>
-          </template>
-          <template v-else-if="active === 'checklist'">
-            <el-tag size="small">清单行 {{ S.checklist.row_total }}</el-tag>
-            <el-tag v-if="S.checklist.row_unchecked" type="warning" size="small">
-              未核对 {{ S.checklist.row_unchecked }}
-            </el-tag>
-            <el-tag v-else type="success" size="small">已核对</el-tag>
-            <span class="faint">清单批次 {{ S.checklist.batches }}</span>
-          </template>
-          <template v-else-if="active === 'photos'">
-            <el-tag size="small">照片 {{ S.photos.total }} 张</el-tag>
-            <span class="faint">批次 {{ S.photos.batches }} · 监装 {{ S.photos.supervision }}</span>
-            <el-tag :type="S.govern.done ? 'success' : 'info'" size="small">
-              已治理 {{ S.govern.done_cnt }}/{{ S.govern.total }}</el-tag>
-            <el-tag v-if="S.govern.pending" type="warning" size="small">待治理 {{ S.govern.pending }}</el-tag>
-            <el-tag v-if="S.govern.failed" type="danger" size="small">失败 {{ S.govern.failed }}</el-tag>
-            <span class="faint">已关联 {{ S.govern.linked }}</span>
-          </template>
-          <template v-else-if="active === 'picks'">
-            <el-tag v-if="pickCount()" type="success" size="small">已选 {{ pickCount() }} 张</el-tag>
-            <span v-else class="faint">未选 —— 可跳过，报告会按编码自动取图</span>
-            <el-tag v-if="pickStats && pickStats.codes_total"
-                    :type="pickStats.missing ? 'warning' : 'success'" size="small">
-              命中 {{ pickStats.with_photo }}/{{ pickStats.codes_total }}（{{ pickStats.hit_rate }}%）· 缺口 {{ pickStats.missing }}
-            </el-tag>
-          </template>
-          <template v-else-if="active === 'report'">
-            <el-tag size="small">{{ S.report.summary }}</el-tag>
-          </template>
+          <span class="wdesc">{{ META[active].desc }}</span>
+          <span class="wstatus">
+            <template v-if="active === 'container'">
+              <el-tag v-if="missingMeta.length" type="warning" size="small">
+                缺：{{ missingMeta.map((m) => META_LABELS[m] || m).join('、') }}
+              </el-tag>
+              <el-tag v-else type="success" size="small">柜信息完整</el-tag>
+            </template>
+            <template v-else-if="active === 'checklist'">
+              <el-tag size="small">清单行 {{ S.checklist.row_total }}</el-tag>
+              <el-tag v-if="S.checklist.row_unchecked" type="warning" size="small">
+                未核对 {{ S.checklist.row_unchecked }}
+              </el-tag>
+              <el-tag v-else type="success" size="small">已核对</el-tag>
+              <span class="faint">批次 {{ S.checklist.batches }}</span>
+            </template>
+            <template v-else-if="active === 'photos'">
+              <el-tag size="small">照片 {{ S.photos.total }} 张</el-tag>
+              <span class="faint">批次 {{ S.photos.batches }} · 监装 {{ S.photos.supervision }}</span>
+              <el-tag :type="S.govern.done ? 'success' : 'info'" size="small">
+                已治理 {{ S.govern.done_cnt }}/{{ S.govern.total }}</el-tag>
+              <el-tag v-if="S.govern.pending" type="warning" size="small">待治理 {{ S.govern.pending }}</el-tag>
+              <el-tag v-if="S.govern.failed" type="danger" size="small">失败 {{ S.govern.failed }}</el-tag>
+              <span class="faint">已关联 {{ S.govern.linked }}</span>
+            </template>
+            <template v-else-if="active === 'picks'">
+              <el-tag v-if="pickCount()" type="success" size="small">已选 {{ pickCount() }} 张</el-tag>
+              <span v-else class="faint">未选 —— 可跳过，报告会按编码自动取图</span>
+              <el-tag v-if="pickStats && pickStats.codes_total"
+                      :type="pickStats.missing ? 'warning' : 'success'" size="small">
+                命中 {{ pickStats.with_photo }}/{{ pickStats.codes_total }}（{{ pickStats.hit_rate }}%）· 缺口 {{ pickStats.missing }}
+              </el-tag>
+            </template>
+            <template v-else-if="active === 'report'">
+              <el-tag size="small">{{ S.report.summary }}</el-tag>
+            </template>
+          </span>
         </div>
 
         <div class="wdetail">
@@ -393,40 +398,71 @@ defineEmits(['back-to-list'])
 <style scoped>
 .wizard-page { max-width: 1400px; margin: 0 auto; }
 .anchor-warn { margin-bottom: 10px; }
-.wiz-head { display: flex; align-items: center; gap: 10px; margin-bottom: 10px; }
+/* 顶部一行：返回 + 柜选择 + 就绪度 + 步骤条。
+   原来 .wiz-head 与 .wstepbar 是上下两块，向导每换一步内容整体下移一屏；
+   现在同层 flex，窄屏才折行。 */
+.wiz-head { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.wiz-cid { width: 200px; flex: none; }
+.head-div { width: 1px; align-self: stretch; margin: 2px 2px; background: var(--pl-line); }
+/* 就绪度胶囊：旧版是 20px 全圆角的浅灰底小胶囊，不是半圆角 */
 .pill {
-  font-size: 12px; background: var(--el-fill-color); color: var(--el-text-color-secondary);
-  border-radius: 10px; padding: 2px 10px;
+  font-size: 12px; background: var(--pl-line-2); color: var(--pl-muted);
+  border-radius: 20px; padding: 4px 12px; white-space: nowrap;
 }
-/* 步骤条 */
-.wstepbar { display: flex; align-items: stretch; gap: 2px; flex-wrap: wrap; }
+/* 步骤条 ── 与旧版 app.css .wstepbar 同款：胶囊 pill，编号+名称+摘要同一行，
+   整条只占约 30px。新版原来做成方块+圆编号+分隔线，又高又散，看着像一排按钮。 */
+.wstepbar { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
 .wstep {
-  display: flex; align-items: center; gap: 6px; padding: 6px 12px;
-  border-radius: 6px; cursor: pointer; font-size: 13px;
-  border: 1px solid transparent;
+  display: flex; align-items: center; gap: 6px; padding: 4px 10px;
+  border-radius: 999px; cursor: pointer;
+  border: 1px solid var(--pl-line); background: var(--pl-panel-2);
+  font-size: 12px; white-space: nowrap; user-select: none;
+  transition: border-color .15s, background .15s;
 }
-.wstep:hover { background: var(--el-fill-color-light); }
-.wstep.cur { border-color: var(--el-color-primary); background: var(--el-color-primary-light-9); }
-.wstep.done .wn { background: var(--el-color-success); color: #fff; }
+.wstep:hover { border-color: var(--pl-brand); }
+/* 完成态是淡绿整颗（不是只把编号染绿）—— 一眼扫出「哪几步做完了」 */
+.wstep.done { background: var(--pl-ok-soft); border-color: #a7e8bd; }
+.wstep.done .wn { color: var(--pl-ok); background: transparent; }
+.wstep.cur {
+  background: var(--pl-panel); border-color: var(--pl-brand);
+  box-shadow: 0 0 0 2px var(--pl-brand-soft);
+}
+.wstep.cur .wn { background: var(--pl-brand); color: #fff; }
+.wstep.cur .wt { color: var(--pl-brand); }
 .wstep.blocked { opacity: .5; }
 .wn {
   width: 18px; height: 18px; border-radius: 50%; display: inline-flex;
   align-items: center; justify-content: center; font-size: 11px;
-  background: var(--el-fill-color); color: var(--el-text-color-secondary);
+  background: var(--pl-line-2); color: var(--pl-muted); font-weight: 700;
 }
 .wt { font-weight: 600; }
-.ws { color: var(--el-text-color-secondary); font-size: 12px; }
-.wsep { width: 14px; align-self: center; height: 1px; background: var(--el-border-color); }
+.ws { color: var(--pl-faint); }
+.wsep { flex: 0 0 9px; height: 1px; background: var(--pl-line); align-self: center; }
 
 .wcard { padding: 4px 2px; }
-.wcard.err { border: 1px solid var(--el-color-danger); border-radius: 8px; padding: 14px; }
-.wcard-h { display: flex; align-items: center; gap: 8px; font-size: 16px; }
-.wnum { color: var(--el-color-primary); }
-.wdesc { color: var(--el-text-color-secondary); font-size: 13px; margin: 6px 0 10px; }
-.wstatus { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 12px; }
-.wdetail { border-top: 1px dashed var(--el-border-color); padding-top: 12px; }
+.wcard.err { border: 1px solid var(--pl-err); border-radius: 8px; padding: 14px; }
+/* 步骤头部：编号 + 名称 + 状态 + 说明 + 数据摘要 全部并到一条横向流。
+   宽屏一行放下；放不下时 flex-wrap 折成两行，也不再纵向堆三四层。 */
+.whead { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 10px; }
+.wtitle { font-size: 15px; flex: none; }
+/* 编号是淡蓝圆底，不是裸文字 —— 原来只有个「③」，标题行看着像缺了什么 */
+.wnum {
+  width: 24px; height: 24px; border-radius: 50%;
+  background: var(--pl-brand-soft); color: var(--pl-brand);
+  font-size: 13px; font-weight: 700;
+  display: flex; align-items: center; justify-content: center; flex: none;
+}
+/* 说明文字：单行 + 省略号（全文在 whead 的 title 上）。原来独占一整行、
+   还常常折行，白占两三行高度只为说一句话。 */
+.wdesc {
+  font-size: 12px; color: var(--pl-muted); min-width: 0;
+  flex: 0 1 auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+/* 数据摘要：跟在说明后面同一行，不再单独占一块带边框的灰底 */
+.wstatus { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; min-width: 0; }
+.wdetail { border-top: 1px dashed var(--pl-line); padding-top: 12px; }
 .wactions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-top: 14px;
-  padding-top: 12px; border-top: 1px dashed var(--el-border-color); }
+  padding-top: 12px; border-top: 1px dashed var(--pl-line); }
 .wrecent { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; width: 100%; }
 .revlink { font-size: 12px; }
 .wd-h { font-weight: 600; margin-bottom: 10px; }

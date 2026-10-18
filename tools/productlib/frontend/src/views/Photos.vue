@@ -648,12 +648,21 @@ onMounted(async () => {
   color: var(--el-text-color-secondary); }
 .phead .spacer { flex: 1; }
 .intro { margin-top: 8px; font-size: 12px; line-height: 1.7; }
-.prow { display: flex; gap: 12px; align-items: flex-start; }
-.tree-card { flex: 0 0 210px; }
+/* 左树：带边框的白卡 + sticky（与向导第③步、也即旧版 .ptree 同款）。
+   裸列没有边界，与右侧网格糊在一起显得排版很乱。 */
+.prow { display: flex; gap: 14px; align-items: flex-start; }
+.tree-card {
+  flex: 0 0 200px; position: sticky; top: 8px;
+  background: var(--pl-panel); border: 1px solid var(--pl-line);
+  border-radius: 8px; padding: 8px 6px;
+  min-height: 320px; max-height: calc(100vh - 20px); overflow: auto;
+}
 .pmain { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 10px; }
-.toolbar { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+/* 工具条与下方选项卡之间一条实线，控件不再悬在半空 */
+.toolbar { display: flex; align-items: center; gap: 6px; flex-wrap: wrap;
+  padding-bottom: 10px; border-bottom: 1px solid var(--pl-line-2); }
 .chips { display: flex; align-items: center; gap: 6px; flex-wrap: wrap;
-  margin: 8px 0 0; padding-top: 8px; border-top: 1px dashed var(--el-border-color-lighter); }
+  margin: 8px 0 0; padding-top: 8px; border-top: 1px dashed var(--pl-line); }
 .pvgroup { margin-left: 14px; }
 .toolbar .spacer { flex: 1; }
 .faint { color: var(--el-text-color-secondary); font-size: 12px; }
@@ -661,7 +670,7 @@ onMounted(async () => {
 .shot-grid {
   display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 10px;
 }
-.shot-grid.compact { grid-template-columns: repeat(auto-fill, minmax(104px, 1fr)); }
+.shot-grid.compact { grid-template-columns: repeat(auto-fill, minmax(112px, 1fr)); }
 .more-row { padding: 10px 0 30px; text-align: center; }
 .ptabs { margin-top: 8px; }
 .ptabs :deep(.el-tabs__header) { margin-bottom: 0; }

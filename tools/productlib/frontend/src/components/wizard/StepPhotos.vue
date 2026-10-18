@@ -669,19 +669,33 @@ onMounted(async () => {
 </script>
 
 <style scoped>
-.w-photos { display: flex; flex-direction: column; gap: 8px; }
+.w-photos { display: flex; flex-direction: column; gap: 12px; }
 .wd-h { display: flex; align-items: center; gap: 8px; font-weight: 600; }
 .wd-h .spacer { flex: 1; }
-.prow { display: flex; gap: 12px; align-items: flex-start; }
-.ptree-wrap { flex: 0 0 210px; }
+/* 左右两栏：树是**带边框的白卡**、sticky 跟随滚动（原来是一条裸的 210px 列，
+   与右侧网格糊在一起，「排版很乱」的主因就是这里 —— 没有边界就分不清区域）。 */
+.prow { display: flex; gap: 14px; align-items: flex-start; }
+/* min-height 是因为：本柜还没照片时树只有几行，卡片塌成一条，
+   右侧大片空白看着像缺了东西 —— 树本来就是导航骨架，该一直占住一列。 */
+.ptree-wrap {
+  flex: 0 0 200px; position: sticky; top: 8px;
+  background: var(--pl-panel); border: 1px solid var(--pl-line);
+  border-radius: 8px; padding: 8px 6px;
+  min-height: 320px; max-height: calc(100vh - 20px); overflow: auto;
+}
 .pmain { flex: 1; min-width: 0; }
-.wclbar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+/* 工具条：与选项卡/网格之间给一条明确的分隔，控件不再悬空 */
+.wclbar {
+  display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+  padding-bottom: 10px; margin-bottom: 8px;
+  border-bottom: 1px solid var(--pl-line-2);
+}
 .wclbar .tgrp { display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap; }
 .wclbar .spacer { flex: 1; }
 .ptabs :deep(.el-tabs__header) { margin-bottom: 0; }
 .tab-label { display: inline-flex; align-items: center; gap: 6px; }
 .grid-body { min-height: 180px; margin-top: 8px; }
-.shot-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(104px, 1fr)); gap: 10px; }
+.shot-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(112px, 1fr)); gap: 10px; }
 .shot-wrap { display: flex; flex-direction: column; }
 .more-row { display: flex; align-items: center; gap: 10px; justify-content: center; padding: 8px 0 20px; }
 .faint { color: var(--el-text-color-secondary); font-size: 12px; font-weight: normal; }

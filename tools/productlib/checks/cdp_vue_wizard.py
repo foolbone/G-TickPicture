@@ -274,6 +274,30 @@ async def main():
         chk('7 当前步是①（柜信息表单可见）',
             await js("!!document.querySelector('.wd-h')&&"
                      "document.querySelector('.wd-h').textContent.includes('柜信息')") is True)
+        # 步骤头部必须并成一行（编号/名称/状态/说明/摘要同在一个 .whead 里）。
+        # 曾经是三块竖排（标题行 + 说明段 + 带边框状态块），白占三四行高度，
+        # 把真正要操作的区域挤到屏幕下方。
+        chk('7b 步骤头部并成一行（编号+名称+状态+说明+摘要同层）',
+            await js("(()=>{const h=document.querySelector('.whead');"
+                     "if(!h||!h.querySelector('.wnum')||!h.querySelector('.wtitle')||"
+                     "!h.querySelector('.wstatus')||!h.querySelector('.wdesc')) return false;"
+                     "return h.getBoundingClientRect().height < 44;})()") is True,
+            await js("(()=>{const h=document.querySelector('.whead');"
+                     "return h? Math.round(h.getBoundingClientRect().height) : -1;})()"))
+        # 柜选择器/就绪度 与 步骤条必须同一层（原来 wiz-head 与 wstepbar 上下两块，
+        # 每进一步内容整体下移一屏，窄屏更糟）
+        chk('7c 柜选择器与步骤条同层一行',
+            await js("(()=>{const hd=document.querySelector('.wiz-head');"
+                     "const sb=document.querySelector('.wstepbar');"
+                     "if(!hd||!sb||!hd.contains(sb)) return false;"
+                     "const a=sb.getBoundingClientRect(), b=hd.querySelector('.pill')"
+                     ".getBoundingClientRect();"
+                     "return Math.abs(a.top - b.top) < 14;})()") is True,
+            await js("(()=>{const sb=document.querySelector('.wstepbar');"
+                     "const p=document.querySelector('.wiz-head .pill');"
+                     "if(!sb||!p) return 'missing';"
+                     "return Math.round(Math.abs(sb.getBoundingClientRect().top"
+                     " - p.getBoundingClientRect().top));})()"))
         # 改「封条号」输入框（第 2 个：0 是只读柜号）
         async def set_input(idx, val):
             await js("""(()=>{const els=document.querySelectorAll('.wdetail input');
@@ -319,7 +343,7 @@ async def main():
         chk('9c 确认离开 → 落到②（导入清单）',
             await js("!!document.querySelector('.cl-bar')||"
                      "document.body.innerText.includes('还没有清单批次')") is True,
-            await js("document.querySelector('.wcard-h').innerText"))
+            await js("document.querySelector('.whead').innerText"))
 
         # ════ ④ ②清单 ════
         code, r = post_file('/api/products/import', {'container_id': wid},
