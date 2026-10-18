@@ -14,7 +14,7 @@ import Settings from './views/Settings.vue'
 export const router = createRouter({
   history: createWebHistory('/app/'),
   routes: [
-    { path: '/', redirect: '/photos' },
+    { path: '/', redirect: '/home' },
     { path: '/photos', name: 'photos', component: Photos, meta: { title: '照片库' } },
     { path: '/containers', name: 'containers', component: Containers, meta: { title: '柜' } },
     { path: '/wizard', name: 'wizard', component: Wizard, meta: { title: '柜作业' } },
@@ -24,8 +24,7 @@ export const router = createRouter({
     { path: '/report', name: 'report', component: Report, meta: { title: '报告档案' } },
     { path: '/settings', name: 'settings', component: Settings, meta: { title: '设置' } },
     { path: '/home', name: 'home', component: Home, meta: { title: '首页' } },
-    // 后续迁移的页面在此追加：home（首页概览）
-    { path: '/:pathMatch(.*)*', redirect: '/photos' },
+    { path: '/:pathMatch(.*)*', redirect: '/home' },
   ],
 })
 

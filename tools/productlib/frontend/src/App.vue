@@ -3,6 +3,9 @@
     <el-aside width="200px" class="app-aside">
       <div class="app-logo">集刻 · 产品库</div>
       <el-menu :default-active="active" router>
+        <el-menu-item index="/home">
+          <el-icon><HomeFilled /></el-icon><span>首页</span>
+        </el-menu-item>
         <el-menu-item index="/photos">
           <el-icon><Picture /></el-icon><span>照片库</span>
         </el-menu-item>
@@ -26,9 +29,6 @@
         </el-menu-item>
         <el-menu-item index="/settings">
           <el-icon><Setting /></el-icon><span>设置</span>
-        </el-menu-item>
-        <el-menu-item index="/home" disabled>
-          <el-icon><HomeFilled /></el-icon><span>首页（待迁移）</span>
         </el-menu-item>
       </el-menu>
       <div style="padding:12px;font-size:12px;color:var(--el-text-color-secondary)">
