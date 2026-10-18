@@ -179,41 +179,67 @@ async function pollOcrBackfill(){
     else toast('OCR 补跑完成：补提 '+s.done+' 张，自动关联 '+s.linked+' 条', 'ok');
   }
 }
+/* 多任务（2026-10-18 老板需求 4）：不同批次可并行治理。
+   status.tasks 每任务一行；进度条聚合运行中任务；完成报告按任务逐个 toast
+   （_govSeen 去重，避免每秒轮询重复弹）。 */
+const _govSeen = new Set();
+let _govHadRunning = false;
 async function pollGovern(){
   const s = await api('/api/govern/status');
-  const pct = s.total? Math.round(s.done/s.total*100) : 0;
+  const tasks = s.tasks || [];
+  const running = tasks.filter(t=>t.running);
+  const anyRunning = running.length > 0;
+  if(anyRunning) _govHadRunning = true;
+  let d=0, tot=0;
+  running.forEach(t=>{ d+=(t.done||0); tot+=(t.total||0); });
+  const pct = tot? Math.round(d/tot*100) : 0;
   $('#gBar').style.width = pct+'%';
   // 运行中把「开始」换成「停止」（2026-10-17）—— 治理会吃满 CPU，
-  // 用户必须能随时叫停，而不是只能等或杀进程。
-  $('#gRun').style.display = s.running ? 'none' : '';
-  $('#gStop').style.display = s.running ? '' : 'none';
-  $('#gText').textContent = s.running
-    ? ('治理中 '+s.done+'/'+s.total+'（'+pct+'%）· 已自动关联 '+s.linked+' 条 · 当前：'+s.file)
-    : (s.error ? ('失败：'+s.error)
-      : (s.result ? ('完成：治理 '+s.result.done+' 张，自动关联 '+s.result.linked+
-          ' 条，跳过 '+s.result.skipped+' 张，耗时 '+s.result.seconds+' 秒'
-          +(s.result.stopped?'（已按停止请求收尾）':''))
-        : '未开始'));
-  if(!s.running){
+  // 用户必须能随时叫停，而不是只能等或杀进程。停止请求不带批次 = 停全部。
+  $('#gRun').style.display = anyRunning ? 'none' : '';
+  $('#gStop').style.display = anyRunning ? '' : 'none';
+  const lines = tasks
+    .filter(t=>t.running || t.result || t.error)
+    .slice(-6)
+    .map(t=>{
+      const label = '['+(t.batch_id? (t.name||t.batch_id) : '全部照片')+'] ';
+      if(t.running){
+        const p = t.total? Math.round(t.done/t.total*100) : 0;
+        return label+'治理中 '+t.done+'/'+t.total+'（'+p+'%）· 当前：'+(t.file||'');
+      }
+      if(t.error) return label+'失败：'+t.error;
+      if(t.result) return label+'完成：治理 '+t.result.done+' 张，自动关联 '
+        +t.result.linked+' 条，跳过 '+t.result.skipped+' 张，耗时 '
+        +t.result.seconds+' 秒'+(t.result.stopped?'（已按停止请求收尾）':'');
+      return '';
+    }).filter(Boolean);
+  $('#gText').innerHTML = lines.length? lines.map(l=>esc(l)).join('<br>') : '未开始';
+  tasks.forEach(t=>{
+    const sig = t.key + '@' + (t.started||'');
+    if(!t.running && (t.result || t.error) && !_govSeen.has(sig)){
+      _govSeen.add(sig);
+      if(t.error) toast('治理失败（'+(t.batch_id? t.name : '全部照片')+'）：'+t.error,'err');
+      else if(t.result){
+        const nm = t.batch_id? t.name : '全部照片';
+        if(t.result.stopped){
+          toast('治理已停止（'+nm+'）：已治理的保留，剩下的下次接着跑','ok');
+        }else if(t.result.done === 0){
+          toast('「'+nm+'」没有待治理的照片（全部已治理过）','ok');
+        }else{
+          toast('治理完成（'+nm+'）：'+t.result.done+' 张，自动关联 '+t.result.linked+' 条','ok');
+        }
+        // 🔴 有失败时必须说清「为什么失败、怎么解决」——只报「失败 N 张」等于
+        //    把排查成本全推给用户（2026-10-06：换电脑治理失败率高但无从下手）。
+        showGovErrors(t.result);
+      }
+    }
+  });
+  if(!anyRunning && _govHadRunning){
     clearInterval(gTimer); gTimer=null;
+    _govHadRunning = false;
     loadStats(); loadGovernInfo(); loadBatches();
     // 通知向导刷新（③④合并后，就绪度/照片数/治理数都变了）
     window.dispatchEvent(new Event('wizard:refresh'));
-    if(s.error) toast('治理失败：'+s.error,'err');
-    else if(s.result){
-      if(s.result.stopped){
-        toast('治理已停止：已治理的保留，剩下的下次接着跑','ok');
-      }else if(s.result.done === 0){
-        $('#gText').textContent = '没有待治理的照片 —— 全部已治理过。'
-          + '刚配好多模态或改了规则，想按新配置重算请点「重新治理」。';
-        toast('没有待治理的照片（全部已治理过）。想按新配置重算请点「重新治理」');
-      }else{
-        toast('治理完成：'+s.result.done+' 张，自动关联 '+s.result.linked+' 条','ok');
-      }
-      // 🔴 有失败时必须说清「为什么失败、怎么���」——只报「失败 N 张」等于
-      //    把排查成本全推给用户（2026-10-06：换电脑治理失败率高但无从下手）。
-      showGovErrors(s.result);
-    }
   }
 }
 

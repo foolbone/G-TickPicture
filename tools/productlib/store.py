@@ -150,6 +150,106 @@ def _backfill_import_seq(con):
     return done
 
 
+# ── 照片路径便携化（2026-10-18 老板问题 1：U盘/换机后照片找不到）──────────
+# photos.path 曾存**绝对路径**（D:\集刻产品库\data\origin\...）—— 包拷到
+# U盘/别的盘符/别的机器后前缀失效，所有照片 404。实际文件本体都在
+# data 根之内（origin/{柜号}/...），所以修复 = 存相对路径 + 读时解析。
+_DATA_SEG_RE = re.compile(r'^.*?[\\/]+data[\\/]+(.+)$', re.IGNORECASE)
+
+
+def _data_root(con):
+    """照片相对路径的基准根 = **库文件所在目录**（现场结构 data/productlib.db）。
+
+    不能用全局 paths.data_dir()：测试/多库场景下库不在默认 data 根，
+    相对路径各归各的库。按 db 文件路径缓存（同一库只查一次 PRAGMA）。
+    """
+    try:
+        db_file = None
+        for r in con.execute('PRAGMA database_list'):
+            # database_list: (seq, name, file) —— main 库才有 file
+            if r[1] == 'main' and r[2]:
+                db_file = r[2]
+                break
+        key = os.path.abspath(db_file) if db_file else '__default__'
+    except Exception:  # noqa: BLE001
+        key = '__default__'
+    cached = _DATA_ROOT_CACHE.get(key)
+    if cached:
+        return cached
+    root = (os.path.dirname(os.path.abspath(db_file))
+            if db_file else paths.data_dir())
+    _DATA_ROOT_CACHE[key] = root
+    return root
+
+
+_DATA_ROOT_CACHE = {}
+
+
+def photo_rel_path(path):
+    """把任意形态的 path 归一为相对 data 根的路径（'origin/柜号/x.jpg'）。
+
+    已是相对（不含盘符且不以 / 开头）→ 原样（正斜杠归一）；
+    绝对路径里含 '/data/' 段 → 截取其后；
+    其余（真正的外部绝对路径）→ 返回 None（调用方保留原值）。
+    """
+    p = str(path or '').replace('\\', '/')
+    if re.match(r'^[A-Za-z]:', p) or p.startswith('/'):
+        m = _DATA_SEG_RE.match(p)
+        if m:
+            return m.group(1)
+        return None
+    return p.lstrip('/') or None
+
+
+def resolve_photo_path(con, pid, path):
+    """把 photos.path 解析为当前机器上可用的绝对路径（便携化读侧）。
+
+    三级解析，命中即返回：
+      1. 原 path 存在（本机绝对路径仍然有效）→ 直接用；
+      2. 相对路径或可截取 data 后缀的失效绝对路径 → 拼 data 根；
+         命中后顺手把库里的 path **惰性回写**为相对形态（自愈迁移）；
+      3. 都不行 → 返回原值（上层按文件不存在处理，如占位图）。
+    """
+    p = str(path or '')
+    if p and os.path.isabs(p) and os.path.exists(p):
+        return p
+    rel = photo_rel_path(p)
+    if not rel:
+        return p
+    full = os.path.join(_data_root(con), *rel.split('/'))
+    if os.path.exists(full):
+        if p != rel:
+            try:
+                con.execute('UPDATE photos SET path=? WHERE id=? AND path<>?',
+                            (rel, pid, rel))
+                con.commit()
+            except Exception:  # noqa: BLE001 —— 自愈回写失败不影响读
+                pass
+        return full
+    return p
+
+
+def _migrate_photo_paths(con):
+    """存量照片路径相对化（幂等，2026-10-18）。
+
+    把 path 里带 'data\\' 段的绝对路径统一改写为相对 data 根的形态，
+    包拷走/换盘符后照样能读。外部目录（不含 data 段）不动 —— 那类
+    本来就不随包走，resolve 读不到时按缺图占位。
+    """
+    n = 0
+    root = _data_root(con)
+    for r in con.execute("SELECT id, path FROM photos WHERE path LIKE '%data%'"):
+        rel = photo_rel_path(r['path'])
+        if rel and rel != r['path'].replace('\\', '/'):
+            full = os.path.join(root, *rel.split('/'))
+            if os.path.exists(full):
+                con.execute('UPDATE photos SET path=? WHERE id=?', (rel, r['id']))
+                n += 1
+    if n:
+        con.commit()
+    return n
+
+
 def _migrate(con):
     """老库增量迁移。CREATE IF NOT EXISTS 对已存在的表不生效，列在这里补。
 
@@ -213,6 +313,12 @@ def _migrate(con):
     if 'ignored_by' not in pcols:
         con.execute('ALTER TABLE photos ADD COLUMN ignored_by TEXT')
         con.commit()
+    # 照片路径便携化（2026-10-18）：存量绝对路径统一相对化（幂等）。
+    # 放最后 —— 依赖上面所有列迁移先完成，且每次 connect 只跑一次。
+    try:
+        _migrate_photo_paths(con)
+    except Exception:  # noqa: BLE001 —— 迁移失败不锁库，读侧 resolve 还能自愈
+        pass
     if not _has_index(con, 'idx_photos_suptag'):
         con.execute('CREATE INDEX IF NOT EXISTS idx_photos_suptag ON photos(supervision_tag)')
         con.commit()
@@ -679,17 +785,20 @@ def container_form_defaults(con, recent_limit=8):
             'fields': list(DEFAULT_FIELDS)}
 
 
-def list_containers(con, keyword=''):
+def list_containers(con, keyword='', date_from='', date_to=''):
     """柜列表。带照片/清单/报告生成的可选进度。
 
     逐个柜聚合而不是一条大 JOIN —— 柜数量是两位数级别，可读性优先
     （与 batches_stats 同一取舍）。
+    [date_from/date_to]（2026-10-18 老板需求 3）：按**作业日期**筛选 ——
+    柜内照片的拍摄日期（taken_at，预检/监装都算）。闭开区间：
+    from <= 日期 <= to（to 传日期当天包含）。
     """
     sql = 'SELECT * FROM containers'
-    args = ()
+    args = []
     if keyword:
         sql += " WHERE container_no LIKE ? OR IFNULL(seal_no,'') LIKE ?"
-        args = ('%%%s%%' % keyword, '%%%s%%' % keyword)
+        args += ['%%%s%%' % keyword, '%%%s%%' % keyword]
     sql += ' ORDER BY container_no'
     out = []
     for r in con.execute(sql, args):
@@ -712,6 +821,19 @@ def list_containers(con, keyword=''):
             "SELECT COUNT(*) FROM photos p JOIN batches b ON b.id=p.batch_id"
             " WHERE b.container_id=? AND p.is_dup=0 AND p.photo_usage='监装'",
             (cid,)).fetchone()[0]
+        if date_from or date_to:
+            # 作业日期筛选：ISO 文本直接按字典序比较（taken_at 前 10 位是日期）
+            lo = (date_from or '') and (date_from.replace('/', '-')[:10])
+            hi = (date_to or '') and (date_to.replace('/', '-')[:10] + 'Z')
+            row = con.execute(
+                'SELECT MIN(p.taken_at), MAX(p.taken_at) FROM photos p'
+                ' JOIN batches b ON b.id=p.batch_id'
+                ' WHERE b.container_id=? AND p.is_dup=0', (cid,)).fetchone()
+            lo_d = (row[0] or '')[:10]
+            hi_d = (row[1] or '')[:10]
+            if not lo_d or (lo and lo_d < lo) or (hi and hi_d > hi):
+                continue
+            d['work_date'] = lo_d
         out.append(d)
     return out
 
@@ -1364,6 +1486,7 @@ def add_photos(con, folder, batch_name=None, storage_dir=None, container_id=None
     for ph in photos:
         pid = uuid.uuid4().hex[:12]
         path = ph['path']
+        _abs_for_hash = path          # 归一前的绝对路径（dhash 要真开文件）
         rel = _rel_under(ph['path'], folder)
         if storage_dir:
             os.makedirs(storage_dir, exist_ok=True)
@@ -1372,6 +1495,26 @@ def add_photos(con, folder, batch_name=None, storage_dir=None, container_id=None
                 import shutil
                 shutil.copy2(ph['path'], dst)
             path = dst
+        elif not os.path.abspath(folder).lower().startswith(
+                os.path.abspath(_data_root(con)).lower() + os.sep):
+            # 便携化（2026-10-18 老板问题 1）：源目录在 data 根**之外**时，
+            # 把照片拷进 data/origin/{源目录名}/ 并存相对路径 —— 包拷到
+            # U盘/别的机器照片跟着走，源目录之后清理也不影响。
+            # 源目录已在 data 内（现场习惯：先放 data/origin/柜号/ 再导入）
+            # 则不拷贝，直接存相对路径。
+            import shutil as _sh
+            _sub = os.path.basename(folder.rstrip('\\/')) or 'imported'
+            _dst_dir = os.path.join(paths.data_dir(), 'origin', _sub)
+            _dst = os.path.join(_dst_dir, *rel.split('/'))
+            os.makedirs(os.path.dirname(_dst), exist_ok=True)
+            if not os.path.exists(_dst):
+                _sh.copy2(ph['path'], _dst)
+            path = _dst
+        # 统一归一：文件在库根之内 → path 存相对形态（便携）
+        _relp = photo_rel_path(path)
+        if _relp and os.path.exists(
+                os.path.join(_data_root(con), *_relp.split('/'))):
+            path = _relp
         try:
             carton = (carton_map or {}).get(ph['file'])
             if not carton:
@@ -1384,7 +1527,7 @@ def add_photos(con, folder, batch_name=None, storage_dir=None, container_id=None
                 (pid, rel, path, bid, ph['taken_at'].isoformat(),
                  ph.get('time_src'), ph['bytes'], ph['md5'],
                  1 if dup_of else 0, dup_of, ph['group_idx'],
-                 'pending', ts, carton, dhash_of(path)))
+                 'pending', ts, carton, dhash_of(_abs_for_hash)))
             added += 1
         except sqlite3.IntegrityError:
             # file 唯一冲突 = 这张已经在库里了（同一批交付重复导入）
@@ -4675,7 +4818,9 @@ def report_export(con, out_dir, codes, batch_ids=None, all_photos=False,
             std = standard_for_photo(con, ph['photo_id'])
             row = con.execute('SELECT path FROM photos WHERE id=?',
                               (ph['photo_id'],)).fetchone()
-            src = std['file'] if std else (row['path'] if row else None)
+            _rp = resolve_photo_path(con, ph['photo_id'], row['path']) \
+                if (row and not std) else None
+            src = std['file'] if std else _rp
             if not src or not os.path.exists(src):
                 continue
             lbl = ''.join(ph['tags']) or '照片'
@@ -5326,7 +5471,7 @@ def loading_report_data(con, container_id, reverse_checks=True, picks=None):
         if not row:
             conditions[tag] = []
             continue
-        images[row['id']] = row['path']
+        images[row['id']] = resolve_photo_path(con, row['id'], row['path'])
         conditions[tag] = [_report_image_path(con, row['id'], images)]
     for tag, val in (cond_picks or {}).items():
         if tag not in schema.CONTAINER_CONDITION_TAGS:
@@ -5344,7 +5489,7 @@ def loading_report_data(con, container_id, reverse_checks=True, picks=None):
                 "   AND IFNULL(p.supervision_tag,'other')=?",
                 (pid, container_id, tag)).fetchone()
             if row:
-                images[row['id']] = row['path']
+                images[row['id']] = resolve_photo_path(con, row['id'], row['path'])
                 paths.append(_report_image_path(con, row['id'], images))
         if paths:
             conditions[tag] = paths

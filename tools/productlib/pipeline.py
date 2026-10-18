@@ -32,6 +32,7 @@ pipeline.py -- 治理管道与自动关联（第 2、3 条）
 import hashlib
 import json
 import os
+import threading
 import re
 import sys
 import time
@@ -61,6 +62,9 @@ LEGACY_CACHE_PATHS = [
 ]
 
 _OCR_CACHE = {}
+# 并行治理（2026-10-18）：多任务线程共享此缓存 dict —— 所有读写拿锁。
+# 最坏情况是某条新缓存晚一轮落盘（下轮重跑时重新 OCR），不丢识别数据。
+_OCR_LOCK = threading.Lock()
 
 
 def load_ocr_cache():
@@ -78,13 +82,17 @@ def load_ocr_cache():
                     merged[r['file']] = r
         except Exception:  # noqa: BLE001  缓存坏了就当没有，不阻塞治理
             continue
-    _OCR_CACHE = merged
+    with _OCR_LOCK:
+        _OCR_CACHE = merged
     return len(merged)
 
 
 def save_ocr_cache():
-    if not _OCR_CACHE:
-        return 0
+    with _OCR_LOCK:
+        return _save_ocr_cache_locked()
+
+
+def _save_ocr_cache_locked():
     os.makedirs(DATA_DIR, exist_ok=True)
     dump = []
     for k, v in _OCR_CACHE.items():
@@ -406,9 +414,10 @@ def govern_one(con, photo, index, use_vision=True, use_ocr=True):
                 P.FOUR_DIR_CONF = BL.FOUR_DIR_CONF
                 r = P.run_photo(photo['path'], four_dir=True)
                 texts = r.get('texts', [])
-                _OCR_CACHE[photo['file']] = {
-                    'texts': texts, 'boxes': r.get('boxes', 0),
-                    'det_s': r.get('det_s', 0), 'rec_s': r.get('rec_s', 0)}
+                with _OCR_LOCK:
+                    _OCR_CACHE[photo['file']] = {
+                        'texts': texts, 'boxes': r.get('boxes', 0),
+                        'det_s': r.get('det_s', 0), 'rec_s': r.get('rec_s', 0)}
                 out['ocr_cached'] = False
             ocr_texts = [{'t': t.get('t', ''), 'c': t.get('c', 0.0)}
                          for t in texts]

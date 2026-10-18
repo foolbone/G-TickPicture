@@ -67,7 +67,14 @@ export async function loadContainerOptions(){
 /* ── 柜列表 ── */
 async function loadContainers(q){
   let d;
-  try{ d = await api('/api/containers'+(q? '?q='+encodeURIComponent(q) : '')); }
+  const df = ($('#cDateFrom') && $('#cDateFrom').value) || '';
+  const dt = ($('#cDateTo') && $('#cDateTo').value) || '';
+  const ps = new URLSearchParams();
+  if(q) ps.set('q', q);
+  if(df) ps.set('date_from', df);
+  if(dt) ps.set('date_to', dt);
+  const qs = ps.toString();
+  try{ d = await api('/api/containers'+(qs? '?'+qs : '')); }
   catch(e){ $('#cBody').innerHTML = ''; return; }
   const items = d.items || [];
   $('#cEmpty').style.display = items.length? 'none':'block';
@@ -104,6 +111,12 @@ $$('#cBody [data-c-wiz]').forEach(b=>b.onclick=()=>enterWizard(b.dataset.cWiz));
 }
 
 $('#cSearch').onclick = ()=>loadContainers($('#cQ').value.trim());
+$('#cDateClear').onclick = ()=>{ $('#cDateFrom').value=''; $('#cDateTo').value='';
+  loadContainers($('#cQ').value.trim()); };
+['cDateFrom','cDateTo'].forEach(id=>{
+  const el = document.getElementById(id);
+  if(el) el.onchange = ()=>loadContainers($('#cQ').value.trim());
+});
 $('#cQ').addEventListener('keydown', e=>{ if(e.key==='Enter') loadContainers($('#cQ').value.trim()); });
 $('#cReload').onclick = ()=>{ loadContainers($('#cQ').value.trim()); loadContainerOptions(); };
 

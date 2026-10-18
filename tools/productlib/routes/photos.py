@@ -819,13 +819,14 @@ def thumb(pid: str):
     c = con()
     try:
         r = c.execute('SELECT path FROM photos WHERE id=?', (pid,)).fetchone()
+        full = store.resolve_photo_path(c, pid, r['path']) if r else None
     finally:
         c.close()
-    if not r or not os.path.exists(r['path']):
+    if not r or not full or not os.path.exists(full):
         return _placeholder_svg()
     try:
         from PIL import Image
-        im = Image.open(r['path'])
+        im = Image.open(full)
         # draft：让 JPEG 解码器按 1/2^k 直接降采样到够用的量级，再精确缩放到目标。
         # 不加它时，这里会先把 12MP 的原图**完整解码**再缩小 —— 那部分开销全浪费了。
         im.draft('RGB', (360, 360))
@@ -850,14 +851,15 @@ def img(pid: str, w: int = 0):
     c = con()
     try:
         r = c.execute('SELECT path FROM photos WHERE id=?', (pid,)).fetchone()
+        full = store.resolve_photo_path(c, pid, r['path']) if r else None
     finally:
         c.close()
-    if not r or not os.path.exists(r['path']):
+    if not r or not full or not os.path.exists(full):
         raise HTTPException(404, '文件不在磁盘上')
     if w and w > 0:
-        return _scaled(r['path'], pid, min(int(w), 4000))
+        return _scaled(full, pid, min(int(w), 4000))
     # 原图同样可长期缓存：照片是取证原件、导入后 id 即固定、内容不会变
-    return FileResponse(r['path'], media_type='image/jpeg',
+    return FileResponse(full, media_type='image/jpeg',
                         headers={'Cache-Control': 'public, max-age=2592000'})
 
 

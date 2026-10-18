@@ -694,8 +694,9 @@ def build_loading_report(data, out_path, template=None, long_edge=PHOTO_LONG_EDG
                     ('Seal numbers', meta.get('seal_no') or '')])
     _kv_row(t4, 1, [('Order Quantity', _qty_str(s.get('order_qty_display'))),
                     ('Available Quantity', _qty_str(s.get('loading_qty_display')))])
-    _kv_row(t4, 2, [('Arrival time', meta.get('arrival_at') or ''),
-                    ('Departure time', meta.get('departure_at') or '')])
+    _kv_row(t4, 2, [('Arrival time', _fmt_en_date(meta.get('arrival_at')) or ''),
+                    ('Departure time',
+                     _fmt_en_date(meta.get('departure_at')) or '')])
     for ri in range(3):        # 标签列淡底，数据可读性
         for ci in (0, 2):
             _shade_cell(t4.rows[ri].cells[ci], SUBHEAD_FILL)
@@ -873,6 +874,26 @@ def _caption_check(item):
         pkg = 'Package: %s%s' % (shown, ('  +%d more' % more) if more > 0 else '')
         lines.append({'text': pkg, 'size': 7, 'color': GRAY_TEXT})
     return lines
+
+
+_EN_MONTHS = ('Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun',
+              'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec')
+
+
+def _fmt_en_date(v):
+    """把日期串转客户报告格式 'Oct.8 2026'（老板样例，2026-10-18）。
+
+    接受 2026-10-08 / 2026/10/8 / 2026.10.8；其它（已是英文、时刻、
+    自由文本）原样返回 —— 字段是自由登记，别把用户手写的改坏。
+    """
+    m = re.match(r'^(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})$',
+                 str(v or '').strip())
+    if not m:
+        return v
+    y, mo, d = int(m.group(1)), int(m.group(2)), int(m.group(3))
+    if 1 <= mo <= 12 and 1 <= d <= 31:
+        return '%s.%d %d' % (_EN_MONTHS[mo - 1], d, y)
+    return v
 
 
 def _qty_str(v):

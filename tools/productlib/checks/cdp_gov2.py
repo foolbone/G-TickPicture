@@ -222,8 +222,8 @@ async def main():
         await drain()
         tabs = await js("""(()=>[...document.querySelectorAll('#wShTabs [data-ptab]')]
             .map(b=>b.textContent.replace(/—|\\d+/g,'').trim()))()""")
-        chk('1 ③ 选项卡=全部/已关联/未关联/无效图片',
-            tabs == ['全部', '已关联', '未关联', '无效图片'], tabs)
+        chk('1 ③ 选项卡=全部/已关联/待关联/已忽略/无效图片',
+            tabs == ['全部', '已关联', '待关联', '已忽略', '无效图片'], tabs)
         inv_n = await js("""(()=>{const b=[...document.querySelectorAll(
             '#wShTabs [data-ptab]')].find(b=>b.dataset.ptab==='invalid');
             return b? b.querySelector('.n').textContent : 'NO-TAB';})()""")

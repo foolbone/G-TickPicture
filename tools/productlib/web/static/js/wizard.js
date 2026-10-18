@@ -414,7 +414,7 @@ function detailHtml(key){
 const META_FIELDS = [
   ['seal_no','封条号'], ['client_name','客户'], ['inspector','Inspector'],
   ['location','Location'], ['product_name','Product'],
-  ['arrival_at','到柜时间'], ['departure_at','离柜时间'],
+  ['arrival_at','到达日期（Arrival time）'], ['departure_at','完成日期（Departure time）'],
 ];
 function detailContainer(){
   const d = _detail;

@@ -33,11 +33,17 @@ def _err(e):
 
 
 @router.get('/api/containers')
-def api_containers(q: str = ''):
-    """柜列表 + 每柜的清单行数/照片数/监装数。柜页的数据源。"""
+def api_containers(q: str = '', date_from: str = '', date_to: str = ''):
+    """柜列表 + 每柜的清单行数/照片数/监装数。柜页的数据源。
+
+    [date_from/date_to]（2026-10-18）：按作业日期（柜内照片拍摄日期）
+    筛选柜 —— 老板需求 3。
+    """
     c = con()
     try:
-        items = store.list_containers(c, keyword=(q or '').strip())
+        items = store.list_containers(c, keyword=(q or '').strip(),
+                                      date_from=(date_from or '').strip(),
+                                      date_to=(date_to or '').strip())
         return {'items': items,
                 'tags': schema.SUPERVISION_TAGS,
                 'condition_tags': list(schema.CONTAINER_CONDITION_TAGS),

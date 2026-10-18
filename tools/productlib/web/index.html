@@ -116,7 +116,11 @@
       <!-- ③ 筛选条：只改显示，不动数据；有独立底色与分隔线 -->
       <div class="toolbar">
         <input type="text" id="cQ" placeholder="搜柜号 / 封条号" style="min-width:180px">
+        <label class="faint">作业日期 <input type="date" id="cDateFrom" style="padding:2px"></label>
+        <span class="faint">至</span>
+        <input type="date" id="cDateTo" style="padding:2px">
         <button class="btn sm" id="cSearch">筛选</button>
+        <button class="btn sm ghost" id="cDateClear" title="清掉日期筛选">清日期</button>
         <span class="spacer"></span>
         <span class="faint">建完柜到详情里补封条号 / 到离柜时间 / Inspector —— 这些进报告 General Information</span>
       </div>
