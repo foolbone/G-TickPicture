@@ -12,6 +12,12 @@
         <el-menu-item index="/wizard">
           <el-icon><Tickets /></el-icon><span>柜作业</span>
         </el-menu-item>
+        <el-menu-item index="/products">
+          <el-icon><Goods /></el-icon><span>产品库</span>
+        </el-menu-item>
+        <el-menu-item index="/review">
+          <el-icon><Select /></el-icon><span>新产品确认</span>
+        </el-menu-item>
         <el-menu-item index="/home" disabled>
           <el-icon><HomeFilled /></el-icon><span>首页（待迁移）</span>
         </el-menu-item>
@@ -29,6 +35,7 @@
 
 <script setup>
 import { computed } from 'vue'
+import { Picture, Box, Tickets, Goods, Select, HomeFilled } from '@element-plus/icons-vue'
 import { useRoute } from 'vue-router'
 const route = useRoute()
 const active = computed(() => route.path)
