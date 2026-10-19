@@ -2,9 +2,9 @@
 """打包版实测（pl-v0.10.0 发版铁律：源码全绿 != 打包版能跑）。
 
 隔离 PL_HOME + 端口 8795 起 exe，验证：
-  · /api/ping version=0.16.0 mode=frozen
+  · /api/ping version=0.17.0 mode=frozen
   · 本轮新端点 /api/govern/stop（0.12.0 时不存在，404 即旧代码）
-  · 版本 0.16.0：抽屉合并候选 / suggest 联想 / regovern mode / 便携化
+  · 版本 0.17.0：分类多选 IN / sort 排序 / 抽屉合并候选 / 联想 / regovern mode
   · 本轮新端点 POST /api/photos/ignore（0.13.0 时不存在，404 即旧代码）
   · 导 xlsx 清单 + 出报告 → docx pgSz=11909x16834（A4）
 """
@@ -18,7 +18,7 @@ import tempfile
 import time
 import urllib.request
 
-EXE = r'D:\G-TickPicture\dist\20261019_191919\集刻产品库\集刻产品库.exe'
+EXE = r'D:\G-TickPicture\dist\20261019_225304\集刻产品库\集刻产品库.exe'
 PORT = 8795
 DBHOME = os.environ.get('PL_PKG_DB') or os.path.join(tempfile.gettempdir(), 'pl_pkgA_db')
 REPO = r'D:\G-TickPicture'
@@ -101,7 +101,7 @@ def post_file(path, fields, files, timeout=900):
 try:
     ping = http_json('/api/ping')
     chk('1 打包版起来了 /api/ping', ping is not None, ping)
-    chk('2 version=0.16.0', (ping or {}).get('version') == '0.16.0',
+    chk('2 version=0.17.0', (ping or {}).get('version') == '0.17.0',
         (ping or {}).get('version'))
     chk('3 mode=frozen（PyInstaller 模式）', (ping or {}).get('mode') == 'frozen',
         (ping or {}).get('mode'))
@@ -166,6 +166,21 @@ try:
         chk('7g regovern mode=ocr 在打包版可跑',
             code == 200 and (rr or {}).get('mode') == 'ocr',
             '%s %s' % (code, json.dumps(rr, ensure_ascii=False)[:150]))
+        # 0.17.0 新能力：分类多选（逗号 IN）+ 排序参数（老代码没有会 400/忽略）
+        # ⚠️ 隔离库只上传了 2 张未分类照片（kind=_unset），所以用 _unset
+        #    做多选素材、并断言「不报错 + 多选 ⊇ 单选」，不写死条数 ——
+        #    写死 5 条会因隔离库只有 2 张而假红（第一次跑就栽在这）。
+        m1 = http_json('/api/photos?kind=_unset&limit=5') or {}
+        m2 = http_json('/api/photos?kind=_unset,label&limit=5') or {}
+        chk('7h 分类多选（逗号 IN）在打包版可跑且 ⊇ 单选',
+            'items' in m1 and 'items' in m2
+            and m2.get('total', 0) >= m1.get('total', 0),
+            {'_unset': m1.get('total'), '_unset+label': m2.get('total')})
+        s1 = http_json('/api/photos?sort=code&limit=5') or {}
+        s2 = http_json('/api/photos?sort=state&limit=5') or {}
+        chk('7i sort 排序参数（code/state）在打包版可跑',
+            0 < len(s1.get('items', [])) <= 5 and 0 < len(s2.get('items', [])) <= 5,
+            'code=%s state=%s' % (len(s1.get('items', [])), len(s2.get('items', []))))
     # 本轮新端点：photos/kind（③批量改判分类，0.11.0 时不存在，404 即旧代码）
     if items:
         code, kr = post_json('/api/photos/kind',
