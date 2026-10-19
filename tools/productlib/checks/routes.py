@@ -89,6 +89,11 @@ ADDED = {
         '照片详情抽屉 drawer.js（采用大模型给的监装细分建议）',
     # ── 10-05 已存在但当时漏登记的（历史欠账，本次补齐）──
     ('GET', '/api/products/containers'): 'products.js（柜号下拉）',
+    ('GET', '/api/products/suggest'):
+        '照片详情抽屉 drawer.js（关联编码输入联想，2026-10-19）',
+    # Vue 3 新前端（2026-10-18 改造分支）：/app/ 托管 web-app-dist 静态资源
+    ('GET', '/app/{rest:path}'):
+        'routes/app.py（Vue3 新前端入口，web-app-dist/ 静态托管）',
     ('GET', '/api/products/template'): 'products.js（导入模板）',
     ('GET', '/api/products/{code}/candidates'): 'products.js（详情候选）',
     ('GET', '/api/products/{code}/candidates/rejected'): 'products.js（已否决区）',

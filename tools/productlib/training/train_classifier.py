@@ -18,8 +18,11 @@ train_classifier.py — MobileNetV2 迁移学习微调，导出 ONNX
   usage_classifier.pth / usage_classifier.onnx ← 二分类
   labels.json                                  ← 类别映射（推理时用）
 """
-import argparse, os, json, time
+import argparse, os, json, time, sys
 from pathlib import Path
+
+# 🔴 PyTorch 装在 user site-packages（系统 C:\Python312 禁用了 user site）
+sys.path.insert(0, r'C:\Users\Bone\AppData\Roaming\Python\Python312\site-packages')
 
 from PIL import Image, ImageFile
 Image.MAX_IMAGE_PIXELS = None  # 解除超大图限制
@@ -198,6 +201,7 @@ def train_task(task_name, classes, data_subdir, epochs):
         input_names=['input'], output_names=['logits'],
         dynamic_axes={'input': {0: 'batch'}, 'logits': {0: 'batch'}},
         opset_version=14,
+        dynamo=False,  # legacy exporter，不需要 onnxscript
     )
     size_mb = onnx_path.stat().st_size / 1024 / 1024
     print(f'ONNX 已导出: {onnx_path} ({size_mb:.1f} MB)')
@@ -224,6 +228,7 @@ def export_onnx(task_name, classes):
         input_names=['input'], output_names=['logits'],
         dynamic_axes={'input': {0: 'batch'}, 'logits': {0: 'batch'}},
         opset_version=14,
+        dynamo=False,  # legacy exporter，不需要 onnxscript
     )
     size_mb = onnx_path.stat().st_size / 1024 / 1024
     print(f'ONNX 已导出: {onnx_path} ({size_mb:.1f} MB)')

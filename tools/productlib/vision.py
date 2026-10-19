@@ -252,36 +252,53 @@ CLASSIFY_PROMPT = """判断这张仓库/货物照片属于哪一类，并判断�
 注意：
 - 画面主体是集装箱/卡车/人/车牌 → usage=监装，kind=scene
 - 画面主体是产品/标签/包装/清单 → usage=预检，kind 按上面细分
-- label vs product：关键看**有没有可读的编码**。有清晰标识卡/手写码 = label；只有产品本体没码 = product
-- 整页打印表格 = packing_list；单张卡片写一个料号 = label
-- 监装细分易混对照（**这几组最容易判错，逐条照此判**）：
-  - 空柜 vs 装柜过程：看柜内**有没有货**。空的就是 empty_container，有货/在装就是 loading_process
-  - 空柜 vs 柜侧：看镜头**朝里还是朝外**。拍到内壁/地板是 empty_container，拍到外壁字样是 container_side
-  - 封条 vs 锁门：封条是**纸质/塑料封条带 + 一串号码**，锁门是**金属锁杆/凸轮锁扣**。有号码字样的是 container_seal
-  - 卡车头 vs 柜侧：拍的是**车**（车头、车牌、驾驶室）就是 truck_head；拍的是**集装箱箱体**才是 container_side
-- 判不准就归 unknown（预检）或 other（监装），confidence 给低分，别高置信猜错
+
+【预检细分易混对照（这几组最容易判错，逐条照此判）】
+- label vs product：关键看**有没有可读的编码**。
+  · 有清晰标识卡/手写码，且码能看清 = label
+  · 标识卡贴在产品侧面但只占画面很小、字模糊看不清 = product（不是 label）
+  · 画面里能看到产品本体轮廓，旁边有小卡片但卡上字看不清 = product
+- product vs packaging：
+  · 能看到产品本体轮廓/形状/材质/颜色 = product
+  · 只看到纸箱/缠绕膜/木箱整体，看不到里面具体产品 = packaging
+  · 多款不同产品混放在托盘上 = packaging
+- label vs packing_list：
+  · 单张小卡片/标识卡，写一个料号 = label
+  · 整页 A4 纸，表格多行多列 = packing_list
+- packing_list 识别线索：画面里出现 "PACKING LIST"、"装箱单"、"清单"、"INVOICE" 字样，或整页表格 = packing_list
+
+【OCR 文本辅助判断】
+下方「图中已识别文字」是本地 OCR 提取的文字片段（可能有错字/漏字/顺序乱），用作辅助判断线索：
+- 如果文字里出现 "PACKING LIST" / "装箱单" / "清单" / "INVOICE" → 倾向 packing_list
+- 如果文字里出现符合「数字开头 10~15 位、末尾可能带 1~3 个字母」形态的串（如 101039030015C、2030BG0000098）→ 倾向 label
+- 如果文字里只有模糊的产品名/规格、没有料号串 → 倾向 product
+- 如果没有识别到任何文字 → 不要强行猜 label，按画面本体判
+
+【监装细分易混对照】
+- 空柜 vs 装柜过程：看柜内**有没有货**。空的就是 empty_container，有货/在装就是 loading_process
+- 空柜 vs 柜侧：看镜头**朝里还是朝外**。拍到内壁/地板是 empty_container，拍到外壁字样是 container_side
+- 封条 vs 锁门：封条是**纸质/塑料封条带 + 一串号码**，锁门是**金属锁杆/凸轮锁扣**。有号码字样的是 container_seal
+- 卡车头 vs 柜侧：拍的是**车**（车头、车牌、驾驶室）就是 truck_head；拍的是**集装箱箱体**才是 container_side
+
+【兜底规则】
+- 判不准就归 unknown（预检）或 other（监装），confidence 给低分（<0.6），别高置信猜错
 - sup_tag 只在 usage=监装 时给，其他情况必须为 null"""
 
 
-def classify(image_path):
+def classify(image_path, ocr_text=None):
     """返回 (kind, conf, reason, usage, sup_tag, sup_tag_conf, sup_tag_reason) 或 None。
 
-    返回的 kind 会被校验在 schema.PHOTO_KINDS 里 ——
-    模型偶尔会自造类别（如 "document"），那种一律按 unknown 处理，
-    让它走"有码"路径，宁可多跑一次 OCR 也别漏掉编码。
-    usage 为 '监装' / '预检' / None（模型返回不确定或缺失时为 None）。
-
-    sup_tag 是监装细分**建议**（schema.SUPERVISION_TAGS 的键）。
-    三条口径：
-    ① 用途不是「监装」→ 一律 None（预检照没有报告版位可言）。
-    ② 自造值一律丢弃（与 kind 同理），丢弃后 conf 也置 0 —— 不能出现
-       「标签是编的但置信度 0.9」这种骗人的组合。
-    ③ 标签/置信度/理由**三件套同生共死**：没有可信的标签就三个都别给。
-       「算过了但不知道多准」必须能和「没算过」区分开。
+    ocr_text: 本地 PaddleOCR 提取的文字片段（多行字符串），拼进 prompt 辅助分类。
+              OCR 可能有错字/漏字，仅作线索，不让模型盲信。
     """
     from . import schema
+    prompt = CLASSIFY_PROMPT
+    if ocr_text:
+        # 截断过长 OCR 文本，避免挤占图片 token
+        snippet = ocr_text.strip()[:1500]
+        prompt += "\n\n【图中已识别文字（OCR 结果，仅供参考）】\n" + snippet
     try:
-        raw = _call(CLASSIFY_PROMPT, image_path, max_tokens=400)
+        raw = _call(prompt, image_path, max_tokens=400)
     except VisionUnavailable:
         return None
     except Exception:

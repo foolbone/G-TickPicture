@@ -111,6 +111,36 @@ def api_products(q: str = '', has: str = '', sort: str = 'code',
         c.close()
 
 
+@router.get('/api/products/suggest')
+def api_product_suggest(q: str = '', limit: int = 8):
+    """编码联想（2026-10-19 老板需求：关联产品输入编码时要能联想）。
+
+    抽屉里手输编码关联是高频操作，编码 14~16 位手打极易错 —— 输入
+    后几位就能带出完整编码 + 品名，点选即填。轻量专用端点，不复用
+    /api/products（那个带缩略图资产 enrich，200 条一次太重）。
+
+    匹配口径与编码检索（v0.24.0）一致的方向：**包含式** LIKE（现场记
+    后几位/中间几位，包含最实用），归一走 BL.normalize（全角转半角、
+    去分隔符），排序按 code_norm 长度（短编码=常用排前）再按编码序。
+    ⚠️ 字面量路由，必须排在 /api/products/{code} 之前（路由顺序坑）。
+    """
+    k = (q or '').strip()
+    if not k:
+        return {'items': []}
+    c = con()
+    try:
+        kn = store.BL.normalize(k)   # 归一化复用 store 已导入的 build_library
+        like = '%' + kn + '%'
+        rows = c.execute(
+            'SELECT code_norm, code, name FROM products '
+            'WHERE code_norm LIKE ? OR name LIKE ? '
+            'ORDER BY LENGTH(code_norm), code_norm LIMIT ?',
+            (like, '%' + k + '%', max(1, min(20, limit)))).fetchall()
+        return {'items': [dict(r) for r in rows]}
+    finally:
+        c.close()
+
+
 @router.get('/api/products/containers')
 def api_product_containers():
     """产品库「柜号」下拉的选项：**以产品清单里的柜号为准**（老板 10-05）。

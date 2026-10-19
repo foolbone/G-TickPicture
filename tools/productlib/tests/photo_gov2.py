@@ -43,14 +43,15 @@ con.execute("INSERT INTO products(code_norm,code,name,status,created_at,updated_
             " VALUES('ABC-123','ABC-123','测试产品A','active','2026-10-15','2026-10-15')")
 
 
-def mk(pid, kind='label', conf=0.82, phash=None, invalid=0, seq=0, fname=None):
+def mk(pid, kind='label', conf=0.82, phash=None, invalid=0, seq=0, fname=None,
+       batch='b1'):
     con.execute(
         'INSERT INTO photos(id,file,path,batch_id,taken_at,time_src,bytes,md5,'
         'width,height,is_dup,group_idx,govern_state,photo_kind,kind_conf,'
         'created_at,import_seq,phash,is_invalid) '
-        "VALUES(?,'/x/'||?,'/x/'||?,'b1','2026-10-15T10:00:00','exif',100,?,"
+        "VALUES(?,'/x/'||?,'/x/'||?,?,'2026-10-15T10:00:00','exif',100,?,"
         "800,600,0,0,'done',?,?,'2026-10-15',?,?,?)",
-        (pid, fname or pid, fname or pid, 'm' + pid, kind, conf,
+        (pid, fname or pid, fname or pid, batch, 'm' + pid, kind, conf,
          seq, phash, invalid))
 
 
@@ -74,6 +75,23 @@ chk('2 改判重治：精确命中自动关联',
 chk('3 改判重治：人工 kind 权威不翻案',
     con.execute('SELECT photo_kind,govern_state FROM photos WHERE id=?',
                 ('r1',)).fetchone()[0:2] == ('label', 'done'))
+
+# 1b/1c（2026-10-19）：重新识别拆两档 —— mode='ocr' 只跑本地 OCR。
+# 测试库 vision 未启用，'full' 本来也不跑视觉；用「vision 字段保留」来验：
+# 预置 codes/desc/model，跑 mode='ocr' 后必须原样保留（不能被清空）。
+con.execute("UPDATE photos SET vision_codes='[\"ABC-123\"]',"
+            " vision_desc='原描述', vision_model='vm-1' WHERE id='r1'")
+con.commit()
+row_m = con.execute('SELECT * FROM photos WHERE id=?', ('r1',)).fetchone()
+out_m = pipeline.regovern_one(con, row_m, 'label', pipeline._build_index(con),
+                              regen='ocr')
+_m = con.execute('SELECT vision_codes,vision_desc,vision_model FROM photos '
+                 "WHERE id='r1'").fetchone()
+chk('1b mode=ocr：vision 字段原值保留不被清',
+    _m[0] == '[\"ABC-123\"]' and _m[1] == '原描述' and _m[2] == 'vm-1', tuple(_m))
+chk('1c mode=ocr：旧 token 清了重跑（不复用）',
+    out_m['tokens_n'] == 0,   # 假路径 OCR 失败 → 0 条；关键是不复用旧 1 条
+    {'tokens_n': out_m['tokens_n'], 'ocr_ok': out_m['ocr_ok']})
 
 mk('r2', kind='packing_list')               # 清单：token 再多也绝不自动关联
 add_token('r2', 'ABC-123')
@@ -210,26 +228,43 @@ chk('17 默认列表排除无效照片',
     'i1' not in [x['id'] for x in lst_all['items']], len(lst_all['items']))
 
 # ══ ⑥ 全景候选端点 ═══════════════════════════════════════════════
-mk('L1', kind='label', seq=31, fname='img_l1.jpg')     # 标签近景（已关联）
+# ⚠️ 2026-10-19 换到独立批次 b2：合并候选后「同组段」会把同 batch 的
+#   group_idx=0 全部照片捞出来（b1 里 r/p/d 系列全是组 0），8 张截断
+#   把 V1/V2 挤掉 —— 那是真实库不存在的形态（真实组=一次连拍一小撮），
+#   测试数据不该全库一组。b2 只放本断言的三张，干净隔离。
+con.execute("INSERT INTO batches(id,container_id,name,kind,created_at)"
+            " VALUES('b2','c1','全景测试批','photos','2026-10-15')")
+mk('L1', kind='label', seq=31, fname='img_l1.jpg', batch='b2')   # 标签近景（已关联）
 con.execute("INSERT INTO links(code_norm,photo_id,source,created_at,created_by)"
             " VALUES('PANO-1','L1','manual','2026-10-15','web')")
 con.execute("INSERT INTO products(code_norm,code,name,status,created_at,updated_at)"
             " VALUES('PANO-1','PANO-1','全景产品','active','2026-10-15','2026-10-15')")
-mk('V1', kind='product', seq=32, fname='img_v1.jpg')   # 紧邻的产品全景（未关联）
-mk('V2', kind='packaging', seq=33, fname='img_v2.jpg') # 包装全景（未关联）
+mk('V1', kind='product', seq=32, fname='img_v1.jpg', batch='b2')   # 紧邻的产品全景
+mk('V2', kind='packaging', seq=33, fname='img_v2.jpg', batch='b2') # 包装全景
 con.commit()
 pano = RP.api_photo_panoramas('L1')
 pids = [x['photo_id'] for x in pano['items']]
 chk('18 邻近全景照进候选（V1/V2）', 'V1' in pids and 'V2' in pids, pids)
-chk('19 候选带来源编码', all(x.get('code') == 'PANO-1' for x in pano['items']),
-    [x.get('code') for x in pano['items']])
+# 2026-10-18 合并后：同组来源(source=group)的候选**不带 code** ——
+#   前端用当前照片已关联编码回退；只有 pano 来源（跨组邻居）带来源编码。
+#   V1/V2 与 L1 同组（怼标签+退后全景正是一次连拍）→ 走 group 段，code 为空。
+chk('19 group 候选无 code、pano 候选带来源编码',
+    all(x.get('code') is None for x in pano['items']
+        if x.get('source') == 'group')
+    and all(x.get('code') == 'PANO-1' for x in pano['items']
+            if x.get('source') == 'pano'),
+    [(x.get('source'), x.get('code')) for x in pano['items']])
 # 产品已有全景（V1 被关联）→ 引擎收声
 con.execute("INSERT INTO links(code_norm,photo_id,source,created_at,created_by)"
             " VALUES('PANO-1','V1','manual','2026-10-15','web')")
 con.commit()
 pano2 = RP.api_photo_panoramas('L1')
 pids2 = [x['photo_id'] for x in pano2['items']]
-chk('20 产品补上全景后引擎收声', 'V1' not in pids2 and 'V2' not in pids2, pids2)
+# 「收声」只对 pano 来源 —— 同组段是强语义，已关联的组内照仍列出
+#   （前端标「已用于 N 个产品」），这是合并定下的规则（真机验证过）。
+_pano2_src = [x['photo_id'] for x in pano2['items'] if x.get('source') == 'pano']
+chk('20 产品补上全景后引擎收声（pano 来源不再推）',
+    'V1' not in _pano2_src and 'V2' not in _pano2_src, _pano2_src)
 
 # 端点形状核对
 _ai = RP.api_auto_invalid('c1')

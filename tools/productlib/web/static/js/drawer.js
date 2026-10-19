@@ -146,14 +146,18 @@ async function openDrawer(pid){
   let right = '';
   // 无效标记（2026-10-15 需求1）：详情页直接标，不用回列表勾选。
   // 标过无效的照片按钮翻成「取消」—— 撤销入口就在手边。
-  // 「重新识别」（需求4）：手动触发 regovern —— 存量照片早期治理漏提
-  // 编码时的就地补救，不用回治理面板全量重跑。
+  // 重新识别拆成两个（2026-10-19 老板要求）：
+  //   「OCR 识别」—— 本地小模型，强制重跑文字提取 + 编码匹配，一分钱不花；
+  //   「大模型识别」—— 完整链路含视觉读码/描述，花多模态额度，留给
+  //     OCR 提不出的疑难图。
   right += '<div class="row" style="justify-content:flex-end;align-items:center;'+
     'gap:6px;margin-bottom:6px">'+
     (p.is_invalid ? '<span class="tag err">已无效 —— 默认退出各工作队列</span>' : '')+
     (p.photo_ignored ? '<span class="tag warn">已忽略 —— 退出关联队列</span>' : '')+
+    '<button class="btn sm ghost" id="dwRegovOcr"'+
+      ' title="按当前分类强制重跑本地 OCR + 编码匹配（清掉旧文字重新提，不花多模态额度）">OCR 识别</button>'+
     '<button class="btn sm ghost" id="dwRegov"'+
-      ' title="按当前分类重跑本地 OCR 与编码匹配（不花多模态额度）">重新识别</button>'+
+      ' title="按当前分类跑完整识别链路：本地 OCR + 大模型视觉读码与描述（花多模态额度，留给疑难图）">大模型识别</button>'+
     '<button class="btn sm '+(p.photo_ignored?'':'ghost')+'" id="dwIgnore"'+
       ' title="本次忽略：新产品暂不入库、退出关联队列；可在「已忽略」档恢复">'+
       (p.photo_ignored?'恢复忽略':'本次忽略')+'</button>'+
@@ -249,12 +253,24 @@ async function openDrawer(pid){
              '上方分类改判为产品图后，这里会出现关联入口。</div></div>';
   }
 
-  // ②' 可能的全景图（2026-10-15 需求4）：懒加载占位 —— 有关联产品才请求。
-  //    引擎与产品审核页同一份（product_panorama_candidates）：由已关联的
-  //    标签近景按拍照顺序推邻近照，人工确认 = 关联到同一产品。
+  // ②' 同组连拍 + 可能的全景图（2026-10-18 老板要求合并成一块）：懒加载占位。
+  //    合并前这里只显示「可能的全景图」，而下方「识别细节」里另有一块同组连拍
+  //    —— 两块回答同一个问题（这几张是不是同一件货），老板要点两次。
+  //    现在一块列表按来源打标签（同组连拍 / 可能的全景图），规则见
+  //    routes/photos.py:api_photo_panoramas。懒加载条件也放宽：
+  //    同组连拍与有没有关联产品无关。
   right += '<div class="dsec" id="dwPanoSec" style="display:none">'+
-    '<h4>可能的全景图<span class="sub">与当前照片是同一件货吗？确认后归入同一产品</span></h4>'+
-    '<div id="dwPano" class="dw-pano"><span class="faint">读取中…</span></div></div>';
+    '<h4>同组连拍 · 可能的全景图<span class="sub">同一件货？勾选后可一并关联到产品</span></h4>'+
+    '<div class="row" id="dwPanoBar" style="display:none;gap:6px;align-items:center;margin-bottom:8px">'+
+      '<label class="faint" style="font-size:12px;cursor:pointer"><input type="checkbox" id="dwPanoAll"> 全选</label>'+
+      '<button class="btn sm ghost" id="dwPanoLink" disabled>关联选中到产品</button>'+
+      '<input type="text" id="dwPanoCode" placeholder="产品编码" style="width:150px;margin-left:auto;padding:3px 8px">'+
+    '</div>'+
+    '<div id="dwPano" class="dw-pano"><span class="faint">读取中…</span></div>'+
+    '<div id="dwGroupMore" style="margin-top:6px"></div>'+
+    '<div id="dwGroupAllGrid" style="display:none;margin-top:8px"></div>'+
+    '<div id="dwSibs" style="margin-top:10px"></div>'+
+    '</div>';
 
   // 建议关联：**只有产品图 + 已关联产品的照片不显示**。
   //  非产品照（包装/清单/场景/其他）不出现 —— 老板 2026-10-17 规则，
@@ -292,7 +308,7 @@ async function openDrawer(pid){
           (p.govern_state!=='done'?' <span class="tag '+((p.govern_state==='failed')?'err':'')+'">'+esc(p.govern_state)+'</span>':'')+'</div>';
 
   // ⑤ 识别细节：低频信息默认折叠（2026-10-13）—— 右栏不再无限长
-  right += '<details class="dw-more"><summary>识别细节（编码 / OCR / 描述 / 标签提取 / 同组连拍）</summary>';
+  right += '<details class="dw-more"><summary>识别细节（编码 / OCR / 描述 / 标签提取）</summary>';
 
   right += '<div class="dsec"><h4>大模型提取到的编码'+(codes.length?'':'（无）')+'</h4>';
   if(codes.length){
@@ -351,38 +367,9 @@ async function openDrawer(pid){
 
   // 同组其他照片：group_idx 相同 = 同一次连拍（标签特写+全景图等）
   const gps = p.group_photos || [];
-  if(p.group_idx !== null && p.group_idx !== undefined && String(p.group_idx) !== ''){
-    right += '<div class="dsec"><h4>同组连拍照片（组 '+esc(p.group_idx)+'，共 '+(gps.length+1)+' 张）</h4>';
-    right += '<div class="faint" style="margin-bottom:8px">同组规则：导入时按拍摄时间和文件序列自动聚类，同一货品的标签特写、全景图、细节图等连拍归为一组。勾选后可批量关联到同一个产品。</div>';
-    if(gps.length){
-      // 已关联到本照片产品的同组照片（用于预勾选/标记）
-      const firstLinkedCode = links.length ? links[0].code_norm : '';
-      right += '<div class="row" style="margin-bottom:6px">'+
-        '<label class="faint" style="font-size:12px"><input type="checkbox" id="dwGroupAll"> 全选</label>'+
-        '<button class="btn sm ghost" id="dwGroupLink" style="margin-left:auto">关联选中到产品</button>'+
-        '<input type="text" id="dwGroupCode" placeholder="'+(firstLinkedCode? esc(firstLinkedCode) : '输入产品编码')+'" style="width:170px;margin-left:6px;padding:3px 8px">'+
-        '</div>';
-      right += '<div class="grid" style="grid-template-columns:repeat(auto-fill,minmax(100px,1fr));gap:6px">'+
-        _gp.map((g,i)=>{
-          const gkind = g.photo_kind||'unknown';
-          const linked = (g.linked_codes||[]).length ? ' <span class="tag ok" style="font-size:10px">已关联</span>' : '';
-          const gg = fmtGap(diffSec(i? _gp[i-1].taken_at : p.taken_at, g.taken_at));
-          return '<div class="shot-card" data-gpid="'+g.id+'" title="'+esc(g.file||'')+'">'+
-            '<label style="display:block;position:relative">'+
-            '<input type="checkbox" class="dwGChk" value="'+g.id+'" style="position:absolute;top:4px;left:4px;z-index:2">'+
-            '<img loading="lazy" src="'+g.thumb+'" style="width:100%;height:80px;object-fit:cover;border-radius:4px;cursor:pointer">'+
-            '</label>'+
-            // 拍照时间到秒 + 与上一张的间隔：这组是不是真连拍，看数字最快
-            '<div style="font-size:11px;margin-top:2px">'+kindChip(gkind)+linked+'</div>'+
-            '<div class="gshot-t" title="'+esc(g.taken_at||'无时间')+'">'+fmtTaken(g.taken_at)+
-              (gg? ' · '+gg : '')+'</div>'+
-            '</div>';
-        }).join('')+'</div>';
-    } else {
-      right += '<div class="faint">本组只有这一张照片。</div>';
-    }
-    right += '</div>';
-  }
+  // 🔴 2026-10-18：这一块的**渲染**已并入上方「同组连拍 · 可能的全景图」
+  //    （同一个问题不点两次），这里只保留数据：懒加载条件要用 gps.length，
+  //    大图图注的文件名/时间也从它取。
   right += '</details>';   // /details.dw-more
 
   let html = '<div class="dw-cols"><div class="dw-left">'+left+'</div>'+
@@ -425,63 +412,198 @@ async function openDrawer(pid){
     }catch(e){ toast('操作失败：' + e.message, 'err'); }
   };
 
-  // 重新识别（2026-10-15 需求4）：手动触发 regovern 补提编码
-  const rgBtn = $('#dwRegov');
-  if(rgBtn) rgBtn.onclick = async ()=>{
-    rgBtn.disabled = true;
-    rgBtn.textContent = '识别中…';
+  // 重新识别拆两档（2026-10-19）：同一套流程，只差 mode。
+  //   ocr  —— 本地免费，强制重跑文字提取；full —— 完整链路花多模态额度。
+  // 两个按钮互斥禁用：一个在跑时另一个也不能点（后台同一个照片并发重治
+  // 会把 ocr_tokens 写乱）。
+  const dwRegovRun = async (btn, mode)=>{
+    const label = mode === 'ocr' ? 'OCR 识别' : '大模型识别';
+    const other = $(mode === 'ocr' ? '#dwRegov' : '#dwRegovOcr');
+    btn.disabled = true;
+    if(other) other.disabled = true;
+    btn.textContent = '识别中…';
     try{
-      const r = await post('/api/photos/'+pid+'/regovern', {});
+      const r = await post('/api/photos/'+pid+'/regovern', {mode: mode});
       const bits = [];
       if((r.codes||[]).length) bits.push('读到 '+r.codes.length+' 个编码');
+      if(r.tokens_n) bits.push('文字 '+r.tokens_n+' 条');
       if(r.links_added) bits.push('自动关联 '+r.links_added+' 条');
       if(r.hits_n > r.links_added) bits.push((r.hits_n - r.links_added)+' 条进待确认');
-      toast('重新识别完成'+(bits.length?'：'+bits.join('，'):''), 'ok');
+      toast(label+'完成'+(bits.length?'：'+bits.join('，'):''), 'ok');
       const fresh = await api('/api/photos/'+pid);
       _drawerCache.set(pid, fresh);
       await openDrawer(pid);
       window.dispatchEvent(new Event('photos:changed'));
     }catch(e){
-      toast('重新识别失败：'+e.message, 'err');
-      rgBtn.disabled = false;
-      rgBtn.textContent = '重新识别';
+      toast(label+'失败：'+e.message, 'err');
+      btn.disabled = false;
+      btn.textContent = label;
+      if(other) other.disabled = false;
     }
   };
+  const rgBtn = $('#dwRegov');
+  if(rgBtn) rgBtn.onclick = ()=>dwRegovRun(rgBtn, 'full');
+  const rgOcrBtn = $('#dwRegovOcr');
+  if(rgOcrBtn) rgOcrBtn.onclick = ()=>dwRegovRun(rgOcrBtn, 'ocr');
 
-  // 可能的全景图：懒加载（2026-10-15 需求4）。有关联产品才发请求；
+  // 「同组连拍 · 可能的全景图」+「同编码的其他照片」：懒加载。
+  // 2026-10-18 合并：条件从「有关联产品」放宽为「有同组照片 **或** 已关联产品」
+  // （同组连拍与有没有关联无关）；两者皆无才不请求。
   // 抽屉被重绘后 $('#dwPano') 会换成新节点 —— 回调里先查再写，别写进旧 DOM。
-  if((p.links || []).length){
+  if((p.links || []).length || gps.length){
     api('/api/photos/' + pid + '/panoramas').then(d=>{
       const box = $('#dwPano'), sec = $('#dwPanoSec');
       if(!box || !sec) return;                     // 抽屉已切到别的照片
       const items = d.items || [];
-      if(!items.length){ sec.style.display = 'none'; return; }
-      box.innerHTML = items.map(s=>
-        '<div class="pano-item">'+
-          '<img loading="lazy" src="'+s.thumb+'" data-full="/img/'+esc(s.photo_id)+'" '+
-            'title="'+esc(s.file)+'（点击看大图）">'+
-          '<div class="pano-info">'+
-            '<span class="tag'+(s.same_group?' ok':'')+'">'+
-              (s.same_group ? '同组连拍'
-                : (s.gap_txt ? '间隔 '+esc(s.gap_txt) : '紧邻拍摄'))+'</span>'+
-            '<span class="faint">'+esc(kindName(s.photo_kind) || '未分类')+'</span>'+
-            ((s.used_by || 0) > 0
-              ? '<span class="tag warn" title="整托盘常装多件货">已用于 '+s.used_by+' 个产品</span>' : '')+
-          '</div>'+
-          '<button class="btn sm ghost" data-pano-link="'+esc(s.photo_id)+'"'+
-            ' data-pano-code="'+esc(s.code)+'">确认为同一产品</button>'+
-        '</div>').join('');
+      const sibs = d.siblings || [];
+      if(!items.length && !sibs.length){ sec.style.display = 'none'; return; }
+      const firstCode = links.length ? links[0].code_norm : '';
+      const codeIn = $('#dwPanoCode');
+      if(codeIn && !codeIn.value && firstCode) codeIn.value = firstCode;
+      const bar = $('#dwPanoBar');
+      if(items.length && bar) bar.style.display = '';
+      if(items.length){
+        // 合并列表：同组连拍在前（后端已排好序），两类都显示文件名 + 拍摄时间
+        box.innerHTML = items.map(s=>{
+          const srcTag = s.source === 'group'
+            ? '<span class="tag ok">同组连拍</span>'
+            : '<span class="tag">可能的全景图'+
+              (s.gap_txt ? ' · 间隔 '+esc(s.gap_txt) : '')+'</span>';
+          const gap = fmtGap(diffSec(p.taken_at, s.taken_at));
+          return '<div class="pano-item">'+
+            '<input type="checkbox" class="dwGChk" value="'+esc(s.photo_id)+'"'+
+              ' style="flex:0 0 auto" title="勾选后可一并关联">'+
+            '<img loading="lazy" src="'+s.thumb+'" data-full="/img/'+esc(s.photo_id)+'" '+
+              'data-cap="'+esc(s.file)+'" data-taken="'+esc(s.taken_at||'')+'" '+
+              'title="'+esc(s.file)+'（点击看大图）">'+
+            '<div class="pano-info">'+
+              srcTag+
+              '<span class="faint">'+esc(kindName(s.photo_kind))+'</span>'+
+              ((s.used_by || 0) > 0
+                ? '<span class="tag warn" title="整托盘常装多件货">已用于 '+s.used_by+' 个产品</span>' : '')+
+              // 文件名 + 拍摄时间：判断「是不是同一件货」靠的就是这两个。
+              // 2026-10-18 老板反馈「图片太小，文件名和时间看不清」：
+              // 拆成两行（文件名一行可截断有 title，时间一行完整显示），
+              // 缩略图也放大（见 app.css .pano-item img）。
+              // class 带 gshot-t：cdp_ui1007 的「展示图的地方都要有时间到秒」
+              // 断言扫的就是这个类，合并后仍然命中。
+              '<div class="pano-file" style="width:100%" title="'+esc(s.file||'')+'">'+
+                esc(s.file||'')+'</div>'+
+              '<div class="pano-sub faint gshot-t" style="width:100%" '+
+                'title="'+esc(s.taken_at||'无时间')+'">'+fmtTaken(s.taken_at)+
+                (gap? ' · 距本张 '+gap : '')+'</div>'+
+            '</div>'+
+            '<button class="btn sm ghost" data-pano-link="'+esc(s.photo_id)+'"'+
+              ' data-pano-code="'+esc(s.code||firstCode)+'">确认为同一产品</button>'+
+          '</div>';
+        }).join('');
+      } else {
+        box.innerHTML = '<div class="faint">没有同组连拍或邻近照片。</div>';
+      }
+      // 「不遗漏」出口（2026-10-18）：同组超过上限只展示前 8 张，
+      //   其余的给一个「展开整组」—— 数据就在详情的 group_photos 里（全量），
+      //   就地展开成只读网格，不打断当前上下文、不跳页。
+      //   口径与后端一致：排除无效照。
+      const gAll = gps.filter(g=>!g.is_invalid);
+      const gShown = items.filter(s=>s.source==='group').length;
+      const gRest = gAll.length - gShown;      // 当前照片本身不在 gAll 里
+      const moreBox = $('#dwGroupMore');
+      if(moreBox){
+        moreBox.innerHTML = (gRest > 0)
+          ? '<div class="row" style="gap:8px;align-items:center;margin-top:2px">'+
+            '<span class="faint">本组共 '+(gAll.length+1)+' 张，还有 '+gRest+
+            ' 张未显示（避免整组刷屏，只给前 8 张）</span>'+
+            '<button class="btn sm ghost" id="dwGroupMoreBtn">展开整组</button></div>'
+          : '';
+      }
+      // 同产品编码的其他照片：辅助判断参考（老板要看到同编码其它图长什么样）
+      const sbox = $('#dwSibs');
+      if(sbox){
+        sbox.innerHTML = sibs.length
+          ? '<div class="faint" style="margin-bottom:6px">同产品编码（'+
+            esc(links.map(l=>l.code_norm).join('、'))+
+            '）的其他照片 · '+sibs.length+' 张 —— 辅助判断参考，已关联的不用再确认</div>'+
+            '<div class="grid" style="grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:8px">'+
+            sibs.map(s=>'<div class="shot-card" data-sibpid="'+esc(s.photo_id)+'" '+
+              'title="'+esc(s.file||'')+'">'+kindChip(s.photo_kind||'unknown')+
+              // 2026-10-18 老板反馈看不清：小卡 80px 高 → 112px，时间 12px
+              '<img loading="lazy" src="'+s.thumb+'" style="width:100%;height:112px;object-fit:cover;border-radius:4px;cursor:pointer">'+
+              '<div class="gshot-t" style="font-size:12px" title="'+esc(s.taken_at||'无时间')+'">'+fmtTaken(s.taken_at)+'</div>'+
+              '<div class="faint" style="font-size:11px;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" '+
+              'title="'+esc(s.file||'')+'">'+esc(s.file||'')+'</div></div>').join('')+
+            '</div>'
+          : '';
+      }
       sec.style.display = '';
       $$('#dwPano .pano-item img').forEach(im=>{
-        im.onclick = ()=>openViewer(im.dataset.full);
+        im.onclick = ()=>openViewer(im.dataset.full, im.dataset.cap, im.dataset.taken);
+      });
+      $$('#dwBody [data-sibpid]').forEach(el=>el.onclick = ()=>{
+        const s = sibs.find(x=>x.photo_id===el.dataset.sibpid);
+        if(s) openViewer(s.full, s.file, s.taken_at);
       });
       $$('#dwPano [data-pano-link]').forEach(btn=>{
         btn.onclick = async ()=>{
           btn.disabled = true;
           await doDrawerLink(btn.dataset.panoLink, btn.dataset.panoCode);
-          btn.textContent = '已确认 ✓';
         };
       });
+      // 展开整组：把 group_photos 里未展示的补渲染成只读网格（点开看大图）。
+      // ⚠️ 只读、不做批量关联 —— 这段是「兜底可查」，不是推荐列表，
+      //    再塞一套勾选框等于把截断的负担原样还回去。
+      const moreBtn = $('#dwGroupMoreBtn');
+      if(moreBtn) moreBtn.onclick = ()=>{
+        const grid = $('#dwGroupAllGrid');
+        if(!grid) return;
+        const shownIds = new Set(items.map(s=>s.photo_id));
+        const rest = gps.filter(g=>!g.is_invalid && !shownIds.has(g.id));
+        grid.style.display = '';
+        grid.innerHTML = '<div class="faint" style="margin-bottom:6px">本组其余 '+
+          rest.length+' 张（只读，点开看大图；要关联的话它出现在推荐里再确认）</div>'+
+          '<div class="grid" style="grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:8px">'+
+          rest.map(g=>'<div class="shot-card" data-morepid="'+esc(g.id)+'" title="'+esc(g.file||'')+'">'+
+            kindChip(g.photo_kind||'unknown')+
+            '<img loading="lazy" src="'+g.thumb+'" style="width:100%;height:112px;object-fit:cover;border-radius:4px;cursor:pointer">'+
+            '<div class="gshot-t" style="font-size:12px" title="'+esc(g.taken_at||'无时间')+'">'+
+            fmtTaken(g.taken_at)+'</div>'+
+            '<div class="faint" style="font-size:11px;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" '+
+            'title="'+esc(g.file||'')+'">'+esc(g.file||'')+'</div></div>').join('')+'</div>';
+        moreBtn.parentElement.style.display = 'none';
+        $$('#dwGroupAllGrid [data-morepid]').forEach(el=>el.onclick = ()=>{
+          const g = gps.find(x=>x.id===el.dataset.morepid);
+          if(g) openViewer(g.full || ('/img/'+g.id), g.file||'', g.taken_at);
+        });
+      };
+      const pAll = $('#dwPanoAll'), pLink = $('#dwPanoLink');
+      const sync = ()=>{
+        const n = $$('#dwPano .dwGChk').filter(c=>c.checked).length;
+        if(!pLink) return;
+        pLink.disabled = !n;
+        pLink.textContent = n ? ('关联选中（'+n+'）到产品') : '关联选中到产品';
+      };
+      if(pAll) pAll.onchange = ()=>{
+        $$('#dwPano .dwGChk').forEach(c=>c.checked = pAll.checked);
+        sync();
+      };
+      $$('#dwPano .dwGChk').forEach(c=>c.onchange = sync);
+      if(pLink) pLink.onclick = async ()=>{
+        const ids = $$('#dwPano .dwGChk').filter(c=>c.checked).map(c=>c.value);
+        if(!ids.length) return toast('先勾选要关联的照片','err');
+        const code = (($('#dwPanoCode')||{}).value || firstCode || '').trim();
+        if(!code) return toast('输入产品编码，或用当前照片已关联的编码','err');
+        try{
+          const r = await post('/api/links',{photo_ids:ids, code:code, by:'web',
+                                            evidence:'同组连拍/全景批量关联'});
+          toast('已关联 '+r.linked+' 张照片到 '+code,'ok');
+          // 批量动了好几张（可能含当前这张）的关联关系 —— 整包详情缓存作废，
+          // 否则 openDrawer 复用旧数据，「已关联产品」不更新（2026-10-14 修）。
+          _drawerCache.clear();
+          openDrawer(pid); loadStats();
+          // ② 关联后自动刷新背后的列表；⚠️ 别发 wizard:refresh（advance
+          //    语义会把老板从③直接推到④，2026-10-14 实测）。
+          window.dispatchEvent(new Event('photos:changed'));
+        }catch(e){ toast('关联失败：'+e.message,'err'); }
+      };
     }).catch(()=>{ const s = $('#dwPanoSec'); if(s) s.style.display = 'none'; });
   }
 
@@ -573,44 +695,9 @@ async function openDrawer(pid){
   };
 
   $('#dwImg').onclick = ()=>{ $('#maskImg').src = p.full; resetViewer(); $('#mask').classList.add('on'); };
-  // 同组照片点击 → **看大图，不进详情页**（老板 10-02 要求）。
-  // 理由：同组本来就是同一件货的连拍，点进去换详情页只是在差不多的照片间
-  // 横跳，反而丢了当前上下文；老板真正想做的是「看清细节」。
-  // 要切换到那张照片的详情，用图片上的「打开详情」按钮。
-  $$('#dwBody [data-gpid]').forEach(el=>el.onclick=e=>{
-    if(e.target.tagName === 'INPUT' || e.target.tagName === 'LABEL') return;
-    const gid = el.dataset.gpid;
-    const g = gps.find(x=>x.id===gid);
-    if(!g) return;
-    openViewer(g.full || ('/img/'+gid), g.file||'', g.taken_at);
-  });
-  // 全选 / 取消全选
-  const ga = $('#dwGroupAll');
-  if(ga) ga.onchange = ()=>{
-    $$('#dwBody .dwGChk').forEach(c=>c.checked = ga.checked);
-  };
-  // 批量关联：把勾选的照片关联到指定产品编码
-  const gLink = $('#dwGroupLink');
-  if(gLink) gLink.onclick = async ()=>{
-    const codes = $$('#dwBody .dwGChk').filter(c=>c.checked).map(c=>c.value);
-    if(!codes.length) return toast('先勾选要关联的照片','err');
-    const firstLinkedCode = links.length ? links[0].code_norm : '';
-    const code = ($('#dwGroupCode').value.trim() || firstLinkedCode || '').trim();
-    if(!code) return toast('输入产品编码，或用当前照片已关联的编码','err');
-    try{
-      const r = await post('/api/links',{photo_ids:codes, code:code, by:'web', evidence:'同组连拍批量关联'});
-      toast('已关联 '+r.linked+' 张照片到 '+code,'ok');
-      // 批量动了好几张（可能含当前这张）的关联关系 —— 整包详情缓存作废，
-      // 否则 openDrawer 复用旧数据，「已关联产品」不更新（2026-10-14 修）。
-      _drawerCache.clear();
-      openDrawer(pid); loadStats();
-      // ② 关联后自动刷新背后的列表（2026-10-13 老板反馈：确认后结果不刷新）
-      // ⚠️ 别发 wizard:refresh —— 它带 advance 语义，③已完成时会把老板直接
-      //    推进④（2026-10-14 实测：确认关联后被甩到选图界面）。③的网格/
-      //    徽章/待办刷新由 photos:changed 覆盖，进度摘要由它的监听器轻量更新。
-      window.dispatchEvent(new Event('photos:changed'));
-    }catch(e){ toast('关联失败：'+e.message,'err'); }
-  };
+  // 候选 / 同编码照片的点开（data-pano-* / data-sibpid）在上面异步块里绑。
+  // 语义不变：点图 = 看大图，不换详情页（老板 10-02 要求）；要换详情用大图上的
+  // 「打开详情」。全选 / 批量关联也已并入同一块（dwPanoAll / dwPanoLink）。
   const metaBtn = $('#dwMetaApply');
   if(metaBtn) metaBtn.onclick = async ()=>{
     const code = links.length? links[0].code_norm : '';
@@ -642,6 +729,11 @@ async function openDrawer(pid){
   const codeInput = $('#dwCode');
   if(linkBtn) linkBtn.onclick = ()=>doDrawerLink(pid);
   if(codeInput) codeInput.onkeydown = e=>{ if(e.key==='Enter') doDrawerLink(pid); };
+  // 编码联想（2026-10-19）：手输 14~16 位极易错，输后几位带出完整编码。
+  //   dwCode：选中即关联（这个框的回车语义就是关联）；dwPanoCode：填入即可。
+  if(codeInput) attachCodeSuggest(codeInput, c=>doDrawerLink(pid, c));
+  const panoCodeIn = $('#dwPanoCode');
+  if(panoCodeIn) attachCodeSuggest(panoCodeIn, null);
   const stdBtn = $('#dwStd');
   if(stdBtn) stdBtn.onclick = ()=>openStdEditor(pid, kind, links.length?links[0].code_norm:'');
   // 标准图列表：等它落定再还原滚动 —— 早一步还原会被当时的内容高度钳住
@@ -669,6 +761,72 @@ async function openDrawer(pid){
   // 内容高度钳住（内容后来长高，scrollTop 不会自己长回去）。
   if(_dwKeepScroll >= 0 && db){ db.scrollTop = _dwKeepScroll; _dwKeepScroll = -1; }
 }
+
+/* ── 编码联想（2026-10-19 老板需求：输入编码要能联想，提升输入效率）──
+   抽屉两个输入框共用：dwCode（选中=直接关联）、dwPanoCode（选中=填入）。
+   后端 /api/products/suggest 包含式匹配（现场记的是后几位/中间几位）。
+   键盘：↑↓ 选择 / Enter 选中或原样提交 / Esc 关闭；点选同选中。
+   ⚠️ 下拉用 fixed + 实时坐标（无定位祖先时会挂 body，列表跟着滚动跑偏）。
+   ⚠️ 下拉节点**不能用固定 id**：两个输入框各挂一份联想，共用 id 时
+   全局选择器会命中别人的下拉 —— 点了 dwCode 的下拉直接触发写库关联
+   （CDP 实测踩过）。每实例持有自己的 box 引用，事件只绑 box 内部。 */
+function attachCodeSuggest(input, onPick){
+  let items = [], idx = -1, box = null, timer = null;
+
+  const close = ()=>{ if(box){ box.remove(); box = null; } idx = -1; };
+  const render = ()=>{
+    close();
+    if(!items.length) return;
+    box = document.createElement('div');
+    box.className = 'dw-suggest';
+    box.style.cssText = 'position:fixed;z-index:1000;background:#fff;border:1px solid var(--line);'
+      +'border-radius:8px;box-shadow:0 4px 16px rgba(0,0,0,.12);max-height:220px;'
+      +'overflow:auto;min-width:' + Math.max(220, input.offsetWidth) + 'px';
+    const r = input.getBoundingClientRect();
+    box.style.left = r.left + 'px';
+    box.style.top = (r.bottom + 4) + 'px';
+    box.innerHTML = items.map((p,i)=>
+      '<div class="dw-sg" data-i="'+i+'" style="padding:6px 10px;cursor:pointer;'
+        +(i===idx?'background:var(--line-2);':'')+'">'
+        +'<span style="font-weight:600">'+esc(p.code_norm)+'</span>'
+        +(p.name? ' <span class="faint" style="font-size:12px">'+esc(p.name)+'</span>':'')
+      +'</div>').join('');
+    document.body.appendChild(box);
+    // ⚠️ 只绑 box 内部 —— 事件走的是闭包里的这个实例自己的 items/onPick
+    box.querySelectorAll('.dw-sg').forEach(el=>el.onclick = ()=>{
+      pick(items[+el.dataset.i]);
+    });
+  };
+  const pick = (p)=>{
+    if(!p) return;
+    input.value = p.code_norm;
+    close();
+    if(onPick) onPick(p.code_norm);
+    else input.focus();
+  };
+  input.addEventListener('input', ()=>{
+    clearTimeout(timer);
+    const q = input.value.trim();
+    if(q.length < 2){ close(); return; }   // 一两位噪音太大，等两位再联想
+    timer = setTimeout(async ()=>{
+      try{
+        const d = await api('/api/products/suggest?q='+encodeURIComponent(q));
+        items = d.items || [];
+        idx = items.length ? 0 : -1;
+        render();
+      }catch(e){ close(); }
+    }, 200);
+  });
+  input.addEventListener('keydown', e=>{
+    if(!box || !items.length) return;      // 无下拉时走各自原有 Enter 逻辑
+    if(e.key === 'ArrowDown'){ idx = Math.min(items.length-1, idx+1); render(); e.preventDefault(); }
+    else if(e.key === 'ArrowUp'){ idx = Math.max(0, idx-1); render(); e.preventDefault(); }
+    else if(e.key === 'Enter'){ pick(items[idx]); e.preventDefault(); }
+    else if(e.key === 'Escape'){ close(); }
+  });
+  input.addEventListener('blur', ()=>setTimeout(close, 150));  // 留时间给点选
+}
+
 async function doDrawerLink(pid, code){
   code = (code||'').trim() || ($('#dwCode') ? $('#dwCode').value.trim() : '');
   if(!code) return;

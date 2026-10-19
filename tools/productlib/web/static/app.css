@@ -982,10 +982,18 @@ td.code{font-family:ui-monospace,Consolas,monospace;font-size:12px}
 .dupcell.keep img{border-color:#0F766E;border-width:2px}
 .dupcell .tag{font-size:10px;padding:1px 6px}
 
-/* ── 抽屉「可能的全景图」（2026-10-15 需求4）── */
-.dw-pano{display:flex;flex-direction:column;gap:8px}
-.pano-item{display:flex;gap:8px;align-items:center}
-.pano-item img{width:96px;height:72px;object-fit:cover;border-radius:6px;
-  border:1px solid var(--line);cursor:pointer}
-.pano-info{display:flex;gap:6px;align-items:center;flex-wrap:wrap;flex:1}
-.pano-info .tag{font-size:10px;padding:1px 6px}
+/* ── 抽屉「同组连拍 · 可能的全景图」（2026-10-18 两块合并为一块）── */
+.dw-pano{display:flex;flex-direction:column;gap:10px}
+.pano-item{display:flex;gap:10px;align-items:center;
+  border:1px solid var(--line);border-radius:8px;padding:8px}
+.pano-item img{width:168px;height:126px;object-fit:cover;border-radius:6px;
+  border:1px solid var(--line);cursor:pointer;flex:0 0 auto}
+/* 文件名 / 时间拆成两行：文件名长、时间短，挤一行时间必然被截断。
+   文件名最多两行换行（clamp），不再用 ellipsis —— 截掉的恰好是 _838.jpg
+   这类后缀，看不清就白显示了。 */
+.pano-file{font-size:12px;line-height:1.45;margin-top:2px;font-weight:600;
+  display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;
+  overflow:hidden;word-break:break-all}
+.pano-sub{font-size:12px;line-height:1.45;margin-top:1px;word-break:break-all}
+.pano-info{display:flex;gap:6px;align-items:center;flex-wrap:wrap;flex:1;min-width:0}
+.pano-info .tag{font-size:11px;padding:1px 6px}

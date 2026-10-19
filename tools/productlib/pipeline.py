@@ -178,17 +178,25 @@ def save_vision_cache():
     return len(_VISION_CACHE)
 
 
-def classify(con, photo, use_vision=True):
+def classify(con, photo, use_vision=True, ocr_text=None):
     """给一张照片定类。返回 (kind, conf, reason, model, usage, sup_tag, sup_conf, sup_reason)。
 
-    小模型（ONNX）优先：高置信监装照直接本地分流，省大模型 API。
+    ocr_text: 本地 PaddleOCR 提取的文字片段（多行字符串），拼进大模型分类 prompt
+              辅助判断 label/packing_list 等类别（2026-10-19 老板指令）。
+
+    小模型（ONNX）定位为「辅助分流」而非「权威定类」（2026-10-19 老板指令：
+    数据集标注尚不准，**准确性优先级最高**）：
+      · 监装照：粗粒度分流，错分代价小（监装不读码不关联），高置信才本地定 scene
+      · 预检照：是读码/关联的关键节点，错一个分类就漏一组码 —— **一律走大模型 classify()**
+        小模型 kind 结果只作诊断日志，不直接写 kind
+    任一级小模型不可用/低置信 → 回退大模型 classify()。
     """
     # ── 小模型二分类（本地 ONNX，零成本）──
     sm = govern_classifier.classify_usage(photo['path'])
     if sm:
         usage_sm, conf_sm = sm
-        # 高置信监装 → 直接本地定类为 scene，跳过整个大模型调用
-        if usage_sm == '监装' and conf_sm >= 0.85:
+        # 高置信监装 → 本地定类为 scene（阈值 0.90，保守；监装照不参与关联，错分代价小）
+        if usage_sm == '监装' and conf_sm >= 0.90:
             return ('scene', conf_sm, '小模型监装分流', 'onnx_usage',
                     '监装', None, 0.0, '')
 
@@ -206,7 +214,8 @@ def classify(con, photo, use_vision=True):
                 usage = sm[0]
             return (kind, conf, reason, model,
                     usage, sup_tag, sup_conf, sup_reason)
-        r = vision.classify(path)
+        # 🔴 把本地 OCR 文本拼进大模型分类 prompt（辅助 label/packing_list 判断）
+        r = vision.classify(path, ocr_text=ocr_text)
         if r:
             _VISION_CACHE[vkey] = list(r)
             kind, conf, reason, usage, sup_tag, sup_conf, sup_reason = r
@@ -216,7 +225,6 @@ def classify(con, photo, use_vision=True):
             return (kind, conf, reason, model,
                     usage, sup_tag, sup_conf, sup_reason)
     # 降级：本地无分类能力，先返回 unknown（由 OCR 结果反推，见 govern_one）
-    # 小模型有结果时也带上 usage
     usage_fb = sm[0] if sm else None
     return 'unknown', 0.0, 'no-vision', None, usage_fb, None, 0.0, ''
 
@@ -389,69 +397,40 @@ def govern_one(con, photo, index, use_vision=True, use_ocr=True):
     """治理一张照片并产出关联候选。
 
     返回 dict：{kind, hits:[(code,score,mode,evidence)], vision_codes, desc}
+
+    流水线顺序（2026-10-19 调整）：
+      1. 基础 OCR（拿文字片段，缓存命中则零成本）
+      2. 大模型 classify（把 OCR 文本拼进 prompt，辅助 label/packing_list 判断）
+      3. 如果 kind ∈ {label, unknown} → 标签区域裁剪放大再 OCR 一次（增强读码）
+      4. 编码匹配 + 关联候选
     """
     out = {'kind': None, 'hits': [], 'vision_codes': [], 'desc': None}
 
-    # ── 分类 ──
-    # sup_tag 是监装细分的**建议**（不是定论）：同一趟视觉调用顺带问出来，
-    # 不额外花钱。它只落 sup_tag_ai* 三列，报告只认人工确认的 supervision_tag。
-    (kind, conf, reason, model, usage,
-     sup_tag, sup_conf, sup_reason) = classify(con, photo, use_vision)
-    out['kind'] = kind
-    out['kind_conf'] = conf
-    out['model'] = model
-    out['usage'] = usage
-    out['sup_tag'] = sup_tag
-
-    # ── 分路（2026-10-15 需求4：全量 OCR，「先小模型铺底、大模型补充」）──
-    # OCR 是本地小模型，便宜且稳 —— **所有分类都跑**（scene 也不例外），
-    # token 全部落库。此前按分类跳过（scene/低置信外直接不跑）是「编码丢失、
-    # 关联上不去」的根源之一：分类错一步，编码丢全程。
-    # 高置信 scene 仍按 'skipped' 口径落库（统计口径不变），但 token 照存。
+    # ── 第一步：基础 OCR（先跑，文本喂给大模型分类）──
+    # OCR 是本地小模型，便宜且稳。所有分类都跑（scene 也不例外），token 全部落库。
     ocr_texts = []
-    crop_im = None      # 标签区域裁剪图（OCR 检测聚出区域时才有；给视觉模型用）
+    raw_texts = []      # 基础 OCR 拿到的原始文字列表
+    crop_im = None      # 标签区域裁剪图（标签增强 OCR 后才有；给视觉模型用）
     if use_ocr:
         cached = _OCR_CACHE.get(photo['file'])
         try:
             if cached is not None:
-                texts = cached.get('texts', [])
+                raw_texts = cached.get('texts', [])
                 out['ocr_cached'] = True
             else:
                 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
                 import pc_ocr_probe as P
                 P.FOUR_DIR_CONF = BL.FOUR_DIR_CONF
                 r = P.run_photo(photo['path'], four_dir=True)
-                texts = r.get('texts', [])
+                raw_texts = r.get('texts', [])
                 with _OCR_LOCK:
                     _OCR_CACHE[photo['file']] = {
-                        'texts': texts, 'boxes': r.get('boxes', 0),
+                        'texts': raw_texts, 'boxes': r.get('boxes', 0),
                         'det_s': r.get('det_s', 0), 'rec_s': r.get('rec_s', 0)}
                 out['ocr_cached'] = False
             ocr_texts = [{'t': t.get('t', ''), 'c': t.get('c', 0.0)}
-                         for t in texts]
-            # ── 标签区域二次 OCR（2026-10-17 老板需求）──
-            # det 框聚出标签区域 → 裁剪放大 → 再跑一遍本地 OCR：小字更清晰。
-            # 只对最依赖读码的 label/unknown 做；聚不出区域/旧缓存无框坐标
-            # 时原样返回，零风险。合并后的全文会重写 token（先删后加）。
-            # 裁出的区域图同时留给视觉模型（下文 describe 用区域图替代整图）。
-            crop_im = None
-            if kind in ('label', 'unknown') and texts:
-                try:
-                    merged, crop_im = _label_crop_ocr(con, photo, texts, kind)
-                    if merged != texts:
-                        ocr_texts = [{'t': t.get('t', ''), 'c': t.get('c', 0.0)}
-                                     for t in merged]
-                except Exception:
-                    crop_im = None  # 增强失败不挡治理
-            # 缓存命中时不必每轮重写 token —— 已写过的跳过
-            has = con.execute('SELECT 1 FROM ocr_tokens WHERE photo_id=? LIMIT 1',
-                              (photo['id'],)).fetchone()
-            if not has:
-                store.add_tokens(con, photo['id'], ocr_texts)
+                         for t in raw_texts]
         except Exception as e:  # noqa: BLE001
-            # 🔴 缺依赖要说清是哪缺了、怎么补（铁律：失败必须给原因）。
-            #   以前这里只写 str(e)，用户看到的是「No module named 'cv2'」——
-            #   不知道那是环境问题、更不知道装哪个包就没了。
             msg = str(e)
             try:
                 import pc_ocr_probe as _P
@@ -459,8 +438,39 @@ def govern_one(con, photo, index, use_vision=True, use_ocr=True):
                     msg = _P.OCR_MISSING
             except Exception:  # noqa: BLE001
                 pass
-            store.set_govern(con, photo['id'], 'failed', kind=kind, error=msg[:200])
+            store.set_govern(con, photo['id'], 'failed', kind=None, error=msg[:200])
             return out
+
+    # ── 第二步：分类（把 OCR 文本拼进大模型 prompt，辅助 label/packing_list 判断）──
+    # sup_tag 是监装细分的**建议**（不是定论）：同一趟视觉调用顺带问出来，不额外花钱。
+    ocr_snippet = '\n'.join(t.get('t', '') for t in ocr_texts if t.get('t'))
+    (kind, conf, reason, model, usage,
+     sup_tag, sup_conf, sup_reason) = classify(con, photo, use_vision,
+                                              ocr_text=ocr_snippet)
+    out['kind'] = kind
+    out['kind_conf'] = conf
+    out['model'] = model
+    out['usage'] = usage
+    out['sup_tag'] = sup_tag
+
+    # ── 第三步：标签区域二次 OCR（仅 label/unknown，小字增强）──
+    # det 框聚出标签区域 → 裁剪放大 → 再跑一遍本地 OCR。
+    # 裁出的区域图同时留给视觉模型（下文 describe 用区域图替代整图）。
+    if use_ocr and kind in ('label', 'unknown') and raw_texts:
+        try:
+            merged, crop_im = _label_crop_ocr(con, photo, raw_texts, kind)
+            if merged != raw_texts:
+                ocr_texts = [{'t': t.get('t', ''), 'c': t.get('c', 0.0)}
+                             for t in merged]
+        except Exception:
+            crop_im = None  # 增强失败不挡治理
+
+    # OCR token 落库（缓存命中时不重复写）
+    if use_ocr:
+        has = con.execute('SELECT 1 FROM ocr_tokens WHERE photo_id=? LIMIT 1',
+                          (photo['id'],)).fetchone()
+        if not has:
+            store.add_tokens(con, photo['id'], ocr_texts)
 
     # ── OCR 编码匹配（只认精确匹配才自动写；模糊码进人工工作台）──
     # 只有产品图（LINKABLE_KINDS=label/product）写关联（2026-10-17 老板规则
@@ -549,7 +559,7 @@ def govern_one(con, photo, index, use_vision=True, use_ocr=True):
     return out
 
 
-def regovern_one(con, photo, kind, index):
+def regovern_one(con, photo, kind, index, regen='full'):
     """人工改判后按新分类重跑「读码链路」（2026-10-15 需求1：分类准确性保障）。
 
     与 govern_one 的本质区别：**不重新分类** —— 人刚拍板的 kind 就是权威，
@@ -561,6 +571,14 @@ def regovern_one(con, photo, kind, index):
 
     容错：OCR 环境坏了（缺 cv2 等）只降级不炸 —— 已有 token 照样匹配，
     视觉照样跑，否则一次依赖故障就把人工的改判卡死。
+
+    regen（2026-10-19 老板要求：抽屉里拆成两个按钮）：
+      'full' —— 完整链路（默认）：OCR + 视觉读码/描述，花多模态额度；
+                库里已有 token 直接复用（重治是高频小操作）。
+      'ocr'  —— 只跑本地 OCR，一分钱不花：**强制重跑**（先清旧 token，
+                老板点它就是要重新提文字，复用旧 token 等于没点），
+                然后照常 token 匹配 + 自动关联；视觉段整段跳过，
+                vision_codes/desc/model 全部保留原值不动。
     """
     out = {'kind': kind, 'hits': [], 'vision_codes': [], 'links_added': 0,
            'tokens_n': 0, 'ocr_ok': True}
@@ -570,11 +588,14 @@ def regovern_one(con, photo, kind, index):
     #    没有这个初值后面 len(ocr_texts) 就是 UnboundLocalError，
     #    报「cannot access local variable 'ocr_texts'」—— 用户只看到「重新识别失败」。
     ocr_texts = []
-    # ── OCR：库里已有 token 直接复用（重治是高频小操作，别反复跑识别）──
+    # ── OCR：mode='ocr' 强制重跑（先清旧 token）；'full' 复用已有 token ──
     # 全量口径（2026-10-15 需求4）：scene 也跑 —— token 铺底不挑分类。
     have = con.execute(
         'SELECT raw_text,confidence FROM ocr_tokens WHERE photo_id=?',
         (pid,)).fetchall()
+    if regen == 'ocr':
+        con.execute('DELETE FROM ocr_tokens WHERE photo_id=?', (pid,))
+        have = []
     if have:
         ocr_texts = [{'t': r['raw_text'], 'c': r['confidence']} for r in have]
     else:
@@ -606,8 +627,9 @@ def regovern_one(con, photo, kind, index):
                                     'OCR:%s「%s」' % (mode, (t.get('t') or '')[:40])))
 
     # ── 视觉读码 + 描述（与 govern_one 同一套口径）──
+    # mode='ocr' 整段跳过：本地 OCR 不该顺带花钱，vision 字段全保留原值。
     model = None
-    if vision.enabled() and kind in ('label', 'unknown', 'product', 'packaging'):
+    if regen != 'ocr' and vision.enabled() and kind in ('label', 'unknown', 'product', 'packaging'):
         model = vision.load_config().get('model', 'vision')
         expect_codes = kind in ('label', 'unknown')
         d = vision.describe(photo['path'], expect_codes=expect_codes)
@@ -632,8 +654,20 @@ def regovern_one(con, photo, kind, index):
 
     # ── 写回。人工改判的 kind 原样写回（set_govern 会覆写 photo_kind）；
     #     desc 保留原描述 —— 治理描述是模型对画面的陈述，跟分类无关。
-    prev = con.execute('SELECT vision_desc,vision_model FROM photos WHERE id=?',
-                       (pid,)).fetchone()
+    #     ⚠️ mode='ocr' 没跑视觉，vision_codes 保留原值（set_govern 的 codes
+    #     是覆写语义，传空列表会把原读码结果清没 —— ocr_backfill 同坑）。
+    prev = con.execute('SELECT vision_desc,vision_model,vision_codes '
+                       'FROM photos WHERE id=?', (pid,)).fetchone()
+    if regen == 'ocr':
+        prev_codes = None
+        if prev and prev['vision_codes'] and prev['vision_codes'] not in ('', '[]'):
+            try:
+                prev_codes = (json.loads(prev['vision_codes'])
+                              if isinstance(prev['vision_codes'], str)
+                              else prev['vision_codes'])
+            except Exception:  # noqa: BLE001
+                prev_codes = None
+        out['vision_codes'] = prev_codes or []
     state = 'skipped' if kind == 'scene' else 'done'
     store.set_govern(con, pid, state, kind=kind, kind_conf=None,
                      desc=out.get('desc') or (prev['vision_desc'] if prev else None)

@@ -488,25 +488,35 @@ def api_set_photo_kind(payload: dict):
 
 
 @router.post('/api/photos/{pid}/regovern')
-def api_photo_regovern(pid: str):
+def api_photo_regovern(pid: str, payload: dict = None):
     """改判即重治（2026-10-15 需求1：分类准确性保障）。
 
     人工在抽屉里改了分类 → 前端紧接着调这里：按**人工的 kind** 重跑
     读码链路（OCR token 匹配 + 视觉读码 + 精确命中自动关联），把「分类
     判错导致编码没识别」的图救回来。不重新分类 —— 人拍板的值是权威。
     同步执行（单张本地 OCR 1~3s / 视觉 API 2~5s），前端 toast 等结果。
+
+    body: {mode: 'full'|'ocr'}（2026-10-19 老板要求：抽屉里拆成两个按钮）
+      · full（缺省，兼容老调用）—— 完整链路，含视觉读码，花多模态额度
+      · ocr  —— 只跑本地 OCR（**强制重跑**，先清旧 token），不花一分钱；
+                视觉字段（codes/desc/model）原值保留
     """
     c = con()
     try:
+        regen = ((payload or {}).get('mode') or 'full').strip().lower()
+        if regen not in ('full', 'ocr'):
+            raise HTTPException(400, 'mode 只支持 full / ocr')
         row = c.execute('SELECT * FROM photos WHERE id=?', (pid,)).fetchone()
         if not row:
             raise HTTPException(404, '照片不存在')
         index = pipeline._build_index(c)
-        out = pipeline.regovern_one(c, row, row['photo_kind'] or 'unknown', index)
+        out = pipeline.regovern_one(c, row, row['photo_kind'] or 'unknown',
+                                    index, regen=regen)
         c.commit()
         return {'ok': True, 'kind': out['kind'], 'tokens_n': out['tokens_n'],
                 'hits_n': len(out['hits']), 'links_added': out['links_added'],
-                'codes': out['vision_codes'], 'ocr_ok': out['ocr_ok']}
+                'codes': out['vision_codes'], 'ocr_ok': out['ocr_ok'],
+                'mode': regen}
     except HTTPException:
         raise
     except Exception as e:  # noqa: BLE001
@@ -737,31 +747,102 @@ def api_photo(pid: str):
 
 @router.get('/api/photos/{pid}/panoramas')
 def api_photo_panoramas(pid: str):
-    """这张照片关联产品的「可能的全景图」（2026-10-15 需求4）。
+    """「同组连拍 + 可能的全景图」**合并候选**（2026-10-18 老板要求）。
 
-    复用 product_panorama_candidates（产品审核页同一引擎）：由已关联的
-    标签近景按拍照顺序推邻近照 —— 抽屉里确认 = 人工关联到同一产品。
-    产品的全景缺口补上后引擎自然收声（只给缺全景的产品出候选）。
-    多个关联编码时合并去重，每条带上来源编码。
+    老板原话：「同组连拍照片可以合并至上方的『可能的全景图』，保留一个就可以，
+    规则进行融合。」—— 两块本来回答同一个问题（这几张是不是同一件货），
+    分两块等于让老板对同一件事判断两次。
+
+    合并口径（一块列表，按来源打标签，**同组排前**）：
+      · group —— 同 batch_id + 同 group_idx 的同一次连拍（强语义，导入时聚类得出）
+      · pano  —— product_panorama_candidates：已关联标签近景的**顺序邻居**
+                 （微信图无 EXIF，只能靠 import_seq 邻近，故叫「可能」）
+    去重按 photo_id；group 来源优先保留（它更确定），pano 补进来的带 gap_txt/used_by。
+    **绝不自动关联**，一律人工确认。
+
+    另附 `siblings`：**同产品编码的其他照片**，作为辅助判断参考 —— 老板看到
+    同编码的其它图，才能判断"这件货长什么样"。
     """
     c = con()
     try:
-        row = c.execute('SELECT id FROM photos WHERE id=?', (pid,)).fetchone()
+        row = c.execute(
+            'SELECT id, batch_id, group_idx FROM photos WHERE id=?', (pid,)).fetchone()
         if not row:
-            return {'items': []}
+            return {'items': [], 'siblings': []}
         codes = [r['code_norm'] for r in c.execute(
             'SELECT code_norm FROM links WHERE photo_id=?', (pid,))]
+        rej = store.rejected_pairs(c)
         items, seen = [], set()
+
+        def _add(it, source):
+            p = it.get('photo_id')
+            if not p or p == pid or p in seen:
+                return
+            it = dict(it)
+            it['source'] = source
+            seen.add(p)
+            items.append(it)
+
+        # ① 同组连拍：同批次同 group_idx = 同一次连拍（强语义，先入池）
+        gid, bid = row['group_idx'], row['batch_id']
+        if gid is not None and str(gid) != '' and bid:
+            gr = c.execute(
+                'SELECT p.* FROM photos p WHERE p.batch_id=? AND p.group_idx=? '
+                'AND p.id!=? AND IFNULL(p.is_dup,0)=0 AND IFNULL(p.is_invalid,0)=0 '
+                'ORDER BY p.taken_at, p.import_seq', (bid, gid, pid)).fetchall()
+            for i, x in enumerate(gr):
+                _add({'photo_id': x['id'], 'file': x['file'],
+                      'taken_at': x['taken_at'], 'photo_kind': x['photo_kind'],
+                      'thumb': '/thumb/%s' % x['id'], 'full': '/img/%s' % x['id'],
+                      'same_group': True, 'group_idx': gid,
+                      'used_by': c.execute(
+                          'SELECT COUNT(DISTINCT code_norm) FROM links '
+                          'WHERE photo_id=?', (x['id'],)).fetchone()[0],
+                      'seq': i}, 'group')
+
+        # ② 可能的全景图：已关联标签近景的顺序邻居（多个编码合并去重）
         for cn in codes:
             for s in store.product_panorama_candidates(c, cn, k=4):
-                if s['photo_id'] in seen:
+                if (cn, s['photo_id']) in rej:
                     continue
-                seen.add(s['photo_id'])
                 s = dict(s)
-                s['code'] = cn
-                items.append(s)
-        items.sort(key=lambda x: -x.get('score', 0))
-        return {'items': items[:8]}
+                s['code'] = cn            # 前端「确认为同一产品」直接用
+                _add(s, 'pano')
+
+        # 同组在前；组内按拍摄序，邻域按原打分。⚠️ 微信来源一组实测平均 22.9 张
+        # —— 整组甩出来不是建议是负担（与 pano 引擎同一条教训），同组最多 8 张。
+        GROUP_MAX = 8
+        g_n = 0
+        items.sort(key=lambda x: (0 if x['source'] == 'group' else 1,
+                                  x.get('seq') if x['source'] == 'group' else 0,
+                                  -int(x.get('score') or 0), str(x.get('taken_at') or '')))
+        kept = []
+        for it in items:
+            if it['source'] == 'group':
+                if g_n >= GROUP_MAX:
+                    continue
+                g_n += 1
+            kept.append(it)
+        for it in kept:
+            it.pop('seq', None)
+
+        # ③ 同产品编码的其他照片（辅助判断参考）
+        siblings = []
+        if codes:
+            qs = ','.join('?' * len(codes))
+            rows = c.execute(
+                'SELECT DISTINCT p.id, p.file, p.taken_at, p.photo_kind, p.time_src '
+                'FROM links l JOIN photos p ON p.id=l.photo_id '
+                'WHERE l.code_norm IN (%s) AND p.id!=? AND IFNULL(p.is_dup,0)=0 '
+                'AND IFNULL(p.is_invalid,0)=0 '
+                'ORDER BY p.taken_at LIMIT 36' % qs,
+                tuple(codes) + (pid,)).fetchall()
+            siblings = [{'photo_id': x['id'], 'file': x['file'],
+                         'taken_at': x['taken_at'], 'photo_kind': x['photo_kind'],
+                         'time_src': x['time_src'],
+                         'thumb': '/thumb/%s' % x['id'],
+                         'full': '/img/%s' % x['id']} for x in rows]
+        return {'items': kept, 'siblings': siblings}
     finally:
         c.close()
 
