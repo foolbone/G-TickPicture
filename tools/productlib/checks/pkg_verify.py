@@ -2,9 +2,9 @@
 """打包版实测（pl-v0.10.0 发版铁律：源码全绿 != 打包版能跑）。
 
 隔离 PL_HOME + 端口 8795 起 exe，验证：
-  · /api/ping version=0.15.0 mode=frozen
+  · /api/ping version=0.16.0 mode=frozen
   · 本轮新端点 /api/govern/stop（0.12.0 时不存在，404 即旧代码）
-  · 版本 0.15.0：跳过已关联 + 便携化 + 多批次并行 + 反向前缀
+  · 版本 0.16.0：抽屉合并候选 / suggest 联想 / regovern mode / 便携化
   · 本轮新端点 POST /api/photos/ignore（0.13.0 时不存在，404 即旧代码）
   · 导 xlsx 清单 + 出报告 → docx pgSz=11909x16834（A4）
 """
@@ -18,7 +18,7 @@ import tempfile
 import time
 import urllib.request
 
-EXE = r'D:\G-TickPicture\dist\20261018_134255\集刻产品库\集刻产品库.exe'
+EXE = r'D:\G-TickPicture\dist\20261019_191919\集刻产品库\集刻产品库.exe'
 PORT = 8795
 DBHOME = os.environ.get('PL_PKG_DB') or os.path.join(tempfile.gettempdir(), 'pl_pkgA_db')
 REPO = r'D:\G-TickPicture'
@@ -101,7 +101,7 @@ def post_file(path, fields, files, timeout=900):
 try:
     ping = http_json('/api/ping')
     chk('1 打包版起来了 /api/ping', ping is not None, ping)
-    chk('2 version=0.15.0', (ping or {}).get('version') == '0.15.0',
+    chk('2 version=0.16.0', (ping or {}).get('version') == '0.16.0',
         (ping or {}).get('version'))
     chk('3 mode=frozen（PyInstaller 模式）', (ping or {}).get('mode') == 'frozen',
         (ping or {}).get('mode'))
@@ -152,6 +152,20 @@ try:
     cg = http_json('/api/photos/carton-groups?container_id=%s' % cid) or {}
     chk('7c 新端点 photos/carton-groups（按箱号分组）',
         'total' in cg and 'items' in cg, cg)
+    # 0.16.0 新端点：编码联想 + 合并候选（抽屉三连，2026-10-18/19）
+    sg = http_json('/api/products/suggest?q=%s' % '1030') or {}
+    chk('7e 新端点 products/suggest（编码联想）',
+        isinstance(sg.get('items'), list), sg)
+    if items:
+        pn = http_json('/api/photos/%s/panoramas' % items[0]['id']) or {}
+        chk('7f panoramas 返回合并结构（items+siblings）',
+            'items' in pn and 'siblings' in pn,
+            sorted(pn.keys()))
+        code, rr = post_json('/api/photos/%s/regovern' % items[0]['id'],
+                             {'mode': 'ocr'}, timeout=60)
+        chk('7g regovern mode=ocr 在打包版可跑',
+            code == 200 and (rr or {}).get('mode') == 'ocr',
+            '%s %s' % (code, json.dumps(rr, ensure_ascii=False)[:150]))
     # 本轮新端点：photos/kind（③批量改判分类，0.11.0 时不存在，404 即旧代码）
     if items:
         code, kr = post_json('/api/photos/kind',
