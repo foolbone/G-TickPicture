@@ -265,10 +265,18 @@ async def main():
             (st.get('steps', {}).get('checklist', {}) or {}).get('done') is False)
         chk('6 步骤条第①步是 done 态',
             await js("!!document.querySelector('.wstep.done')") is True)
-        summaries = await js("JSON.stringify([...document.querySelectorAll('.wstep .ws')]"
-                             ".map(e=>e.textContent))")
-        chk('6b 五步摘要都非空（派生自后端 progress）',
-            all(s for s in json.loads(summaries or '[]')), summaries)
+        # 老板 2026-10-19：「步骤条上不需要那么多字」—— 胶囊里只留短名，
+        # 状态摘要挪进 title（不占版面，悬停可见）。
+        tips = await js("JSON.stringify([...document.querySelectorAll('.wstep')]"
+                        ".map(e=>e.getAttribute('title')||''))")
+        tl = json.loads(tips or '[]')
+        chk('6b 五步状态摘要都在 title 里（不占版面，悬停可见）',
+            len(tl) == 5 and all('：' in t and t.split('：')[1] for t in tl), tips)
+        names = await js("JSON.stringify([...document.querySelectorAll('.wstep')]"
+                         ".map(e=>(e.innerText||'').trim()))")
+        nl = json.loads(names or '[]')
+        chk('6c 胶囊上只有「编号+步骤名」（最长不超过 6 字）',
+            len(nl) == 5 and all(len(n.replace(' ', '')) <= 6 for n in nl), names)
 
         # ════ ③ ①柜信息编辑 ════
         chk('7 当前步是①（柜信息表单可见）',
@@ -325,26 +333,20 @@ async def main():
             g.get('order') is True, geo)
         chk('7f 整行高度收敛（单行约 32px，不是两行 70+）',
             isinstance(g.get('headH'), int) and g['headH'] <= 46, geo)
-        # 塞进一行不能靠把字压没。⚠️ 测试库照片只有几张，摘要天然偏短 ——
-        # 直接量真实文本会「假绿」（第一次就是这么漏的），必须**喂最坏情况**：
-        # 现场真实数据是 1000+ 张照片、1000+ 行清单、11 位柜号。
-        worst = await js("""(()=>{
-            const ws=[...document.querySelectorAll('.wstep .ws')];
-            const w=['EMCU9914616','1003 行','1072 张 · 治理 1072/1072',
-                     '未选（可跳过）','已生成 7 份'];
-            ws.forEach((e,i)=>{ if(w[i]) e.textContent=w[i]; });
-            const cut=[];
-            ws.forEach(e=>{ if(e.scrollWidth>e.clientWidth+1)
-                cut.push(e.textContent+' 需'+e.scrollWidth+' 给'+e.clientWidth); });
-            const hd=document.querySelector('.wiz-head');
+        # 一行不溢出：胶囊不再带摘要后宽度宽裕，但仍要钉死「整行不横向溢出」。
+        # （上一轮就是在「摘要被截」上翻过车：测试库照片少、摘要天然短，
+        #   直接量真实文本会假绿。现在摘要不占版面，这条风险从根上没了。）
+        ovf = await js("""(()=>{const hd=document.querySelector('.wiz-head');
             const sb=hd.querySelector('.wstepbar');
-            return JSON.stringify({cut:cut,
+            return JSON.stringify({
               headOverflow: hd.scrollWidth>hd.clientWidth+1,
-              headH: Math.round(hd.getBoundingClientRect().height)});})()""")
-        wj = json.loads(worst) if isinstance(worst, str) and worst.startswith('{') else {}
-        chk('7g 最坏情况(1000+张/行)下摘要仍完整、整行不溢出',
-            wj.get('cut') == [] and wj.get('headOverflow') is False
-            and (wj.get('headH') or 99) <= 46, worst)
+              barOverflow: sb.scrollWidth>sb.clientWidth+1,
+              headH: Math.round(hd.getBoundingClientRect().height),
+              barW: Math.round(sb.getBoundingClientRect().width)});})()""")
+        oj = json.loads(ovf) if isinstance(ovf, str) and ovf.startswith('{') else {}
+        chk('7g 整行不横向溢出（步骤条/顶栏都不裁）',
+            oj.get('headOverflow') is False and oj.get('barOverflow') is False
+            and (oj.get('headH') or 99) <= 46, ovf)
         # 编号与步骤名永不压缩（flex:none），整颗胶囊也不许被裁
         cl = await js("""(()=>{const out=[];
             document.querySelectorAll('.wstep').forEach(e=>{

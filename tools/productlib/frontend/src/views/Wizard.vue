@@ -20,18 +20,24 @@
           </el-button>
           <el-button v-else size="small" text @click="$router.push('/containers')">← 柜列表</el-button>
           <span class="head-div"></span>
-          <!-- 步骤条：状态派生自后端 progress，不落localStorage 记账 -->
+          <!-- 步骤条：状态派生自后端 progress，不落localStorage 记账。
+               老板 2026-10-19：「步骤条上不需要那么多字」——胶囊里只留
+               「① 建柜」这类短名，**不再挂状态摘要**（EMCU9914616 / 1003 行 /
+               1072 张…）。状态一眼可读：完成=淡绿整颗、当前=蓝圈蓝字、
+               被前置步骤挡住=淡显。摘要不丢，挂 title 悬停可见。 -->
           <div class="wstepbar">
             <template v-for="key in STEPS" :key="key">
               <div class="wstep" :class="stepCls(key)" @click="goto(key)"
                    :title="META[key].name + '：' + stepState(key).summary">
                 <span class="wn">{{ META[key].n }}</span>
                 <span class="wt">{{ META[key].name }}</span>
-                <span class="ws">{{ stepState(key).summary }}</span>
               </div>
             </template>
           </div>
           <span class="head-div"></span>
+          <!-- 柜下拉 + 就绪度靠右：第③步说明里写的就是「右上角选择器」，
+               步骤条去掉摘要后左侧会空出一大片，靠右才不散。 -->
+          <span class="spacer"></span>
           <el-select :model-value="cid" placeholder="选择柜…" filterable size="small"
                      class="wiz-cid" @change="onSwitchCid">
             <el-option v-for="c in opts.containers" :key="c.id" :value="c.id" :label="c.container_no" />
@@ -407,31 +413,29 @@ defineEmits(['back-to-list'])
    原来 flex-wrap:wrap，柜选择器 + 就绪度挤在左边把步骤条顶到第二行，
    一进向导就把内容整体下推一屏。 */
 .wiz-head {
-  display: flex; align-items: center; gap: 6px;
+  display: flex; align-items: center; gap: 8px;
   flex-wrap: nowrap; min-width: 0;
 }
-.wiz-cid { width: 150px; flex: none; }
+.wiz-cid { width: 180px; flex: none; }
 .head-div { width: 1px; flex: none; align-self: stretch; margin: 2px 0; background: var(--pl-line); }
 /* 就绪度胶囊：旧版是 20px 全圆角的浅灰底小胶囊，不是半圆角 */
 .pill {
   font-size: 12px; background: var(--pl-line-2); color: var(--pl-muted);
   border-radius: 20px; padding: 4px 12px; white-space: nowrap; flex: none;
 }
-/* 一行装 5 步 + 返回 + 下拉 + 就绪，宽度必须真挤得下。
-   实测最坏情况（EMCU9914616 / 1003 行 / 1072 张 · 治理 1072/1072 /
-   未选（可跳过）/ 已生成 7 份）需要 393px，而当时只给了 311px —— 全被截。
-   挤法：去掉步骤之间的短横分隔（胶囊自带边框，本来也分得清）、
-   padding 10→6、胶囊内 gap 5→4、下拉 200→150、整行 gap 8→6。
-   仍然只会牺牲**摘要**（编号与步骤名 flex:none 永不压缩），
-   且每个胶囊挂了 title，截断时悬停可看全文。 */
-.wstepbar { display: flex; align-items: center; gap: 4px; flex: 1 1 auto; min-width: 0; }
+/* 胶囊里只剩「编号 + 步骤名」（老板 2026-10-19：步骤条上不需要那么多字），
+   宽度不再是问题 —— 把上一轮为挤空间而收紧的留白还回去
+   （padding 6→10、编号圆片 16→18、gap 4→6）看着才不局促。
+   状态摘要不占版面，改挂 title 悬停可见；状态靠颜色读：
+   完成=淡绿整颗 / 当前=蓝圈蓝字 / 被前置步骤挡住=淡显。 */
+.wstepbar { display: flex; align-items: center; gap: 6px; flex: 0 1 auto; min-width: 0; }
 .wstep {
-  display: flex; align-items: center; gap: 4px; padding: 3px 6px;
+  display: flex; align-items: center; gap: 6px; padding: 4px 10px;
   border-radius: 999px; cursor: pointer;
   border: 1px solid var(--pl-line); background: var(--pl-panel-2);
   font-size: 12px; white-space: nowrap; user-select: none;
   transition: border-color .15s, background .15s;
-  flex: 0 1 auto; min-width: 0;
+  flex: none;
 }
 .wstep:hover { border-color: var(--pl-brand); }
 /* 完成态是淡绿整颗（不是只把编号染绿）—— 一眼扫出「哪几步做完了」 */
@@ -445,16 +449,12 @@ defineEmits(['back-to-list'])
 .wstep.cur .wt { color: var(--pl-brand); }
 .wstep.blocked { opacity: .5; }
 .wn {
-  width: 16px; height: 16px; border-radius: 50%; display: inline-flex;
-  align-items: center; justify-content: center; font-size: 10px;
+  width: 18px; height: 18px; border-radius: 50%; display: inline-flex;
+  align-items: center; justify-content: center; font-size: 11px;
   background: var(--pl-line-2); color: var(--pl-muted); font-weight: 700;
   flex: none;
 }
 .wt { font-weight: 600; flex: none; }
-.ws {
-  color: var(--pl-faint); min-width: 0;
-  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
-}
 
 .wcard { padding: 4px 2px; }
 .wcard.err { border: 1px solid var(--pl-err); border-radius: 8px; padding: 14px; }
