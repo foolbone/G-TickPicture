@@ -335,6 +335,15 @@
           <option value="skipped">已跳过（场景照）</option>
           <option value="failed">失败</option>
         </select>
+        <!-- 排序（2026-10-19 老板需求「显示当前图片的排序规则，增加更多排序方式」）：
+             时间（默认，连拍判断基线）/ 编码（同编码聚一起方便核对）/
+             状态（待治理先看到，干活先处理没做的）。当前规则常显在右侧。 -->
+        <select id="fSort" title="列表排序方式">
+          <option value="time">按拍摄时间</option>
+          <option value="code">按编码</option>
+          <option value="state">按治理状态</option>
+        </select>
+        <span class="faint" id="fSortNote" style="font-size:12px" title="当前排序规则"></span>
         <!-- 分类/用途改到左侧树形筛选（2026-10-14）；这两个下拉保留为状态真源，
              视觉上隐藏，避免同一件事两套入口 -->
         <select id="fKind" style="display:none"><option value="">全部分类</option></select>

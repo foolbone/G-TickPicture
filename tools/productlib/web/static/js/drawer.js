@@ -128,9 +128,20 @@ async function openDrawer(pid){
   const _gi = _gp.findIndex(x=>x.id===p.id);
   const prevT = (_gi>0) ? _gp[_gi-1].taken_at : (p.prev_taken_at||null);
   const gapTxt = fmtGap(diffSec(prevT, p.taken_at));
-  left += '<span class="faint" title="EXIF/文件时间：'+esc(p.taken_at||'无')+'">'+fmtTaken(p.taken_at, {full:true})+
-          (gapTxt? ' · 距上一张 '+gapTxt : '')+' · '+p.size_mb+' MB</span>';
+  // 2026-10-19 老板需求2：时间是最重要的线索，**加粗加大**突出
+  // （判断两张图是不是同一件货的两个视角，第一眼就要看到时间）。
+  left += '<span class="dw-taken" title="EXIF/文件时间：'+esc(p.taken_at||'无')+'">'+
+          fmtTaken(p.taken_at, {full:true})+
+          (gapTxt? ' · 距上一张 '+gapTxt : '')+'</span>'+
+          '<span class="faint"> · '+p.size_mb+' MB</span>';
   left += '</div>';
+  // 同产品编码的其他图片：**大图正下方**（2026-10-19 老板需求1：
+  // 「在图片下方，以缩略小图的方式展示」—— 原来在右栏底部，老板找不到）。
+  // 懒加载占位，数据与渲染在下方 panoramas 回调里填（#dwSibs）。
+  // 标准图标识：同编码有标准图时打「标准图」徽标（复用标准图接口数据）。
+  left += '<div id="dwSibsSec" class="dsec" style="display:none;margin-top:10px">'+
+    '<h4 style="font-size:13px">同产品编码的其他图片<span class="sub">辅助判断参考</span></h4>'+
+    '<div id="dwSibs"></div></div>';
   left += '</div>';
 
   const kind = p.photo_kind||'unknown';
@@ -269,7 +280,7 @@ async function openDrawer(pid){
     '<div id="dwPano" class="dw-pano"><span class="faint">读取中…</span></div>'+
     '<div id="dwGroupMore" style="margin-top:6px"></div>'+
     '<div id="dwGroupAllGrid" style="display:none;margin-top:8px"></div>'+
-    '<div id="dwSibs" style="margin-top:10px"></div>'+
+    // dwSibs 已移到左栏大图正下方（#dwSibsSec 内），这里不再占位
     '</div>';
 
   // 建议关联：**只有产品图 + 已关联产品的照片不显示**。
@@ -451,7 +462,7 @@ async function openDrawer(pid){
   // （同组连拍与有没有关联无关）；两者皆无才不请求。
   // 抽屉被重绘后 $('#dwPano') 会换成新节点 —— 回调里先查再写，别写进旧 DOM。
   if((p.links || []).length || gps.length){
-    api('/api/photos/' + pid + '/panoramas').then(d=>{
+    api('/api/photos/' + pid + '/panoramas').then(async d=>{
       const box = $('#dwPano'), sec = $('#dwPanoSec');
       if(!box || !sec) return;                     // 抽屉已切到别的照片
       const items = d.items || [];
@@ -516,23 +527,40 @@ async function openDrawer(pid){
             '<button class="btn sm ghost" id="dwGroupMoreBtn">展开整组</button></div>'
           : '';
       }
-      // 同产品编码的其他照片：辅助判断参考（老板要看到同编码其它图长什么样）
+      // 同产品编码的其他照片：**大图正下方**（2026-10-19 老板需求1）。
+      // 标准图标识：同编码有标准图时打「标准图」徽标（老板需求1「标准图
+      // 进行明显标识」）—— 标准图数据从 /api/standard-images 拿（已有
+      // loadDwStdList 用同一接口），这里只取「有没有」。
       const sbox = $('#dwSibs');
-      if(sbox){
-        sbox.innerHTML = sibs.length
-          ? '<div class="faint" style="margin-bottom:6px">同产品编码（'+
+      if(sbox && sibs.length){
+        let stdCodes = {};
+        try{
+          const sd = await api('/api/standard-images?code='+
+            encodeURIComponent(links.map(l=>l.code_norm)[0]||''));
+          stdCodes = (sd.items||[]).reduce((m,s)=>{ m[s.code_norm]=1; return m; },{});
+        }catch(_e){ /* 标准图取不到不挡参考块 */ }
+        // 标准图是**产品级**属性：同编码参考块整块按当前照片的编码查，
+        // 所以「有标准图」一个判断就够（不必逐张匹配）。
+        const hasStd = Object.keys(stdCodes).length > 0;
+        sbox.innerHTML =
+          '<div class="faint" style="margin-bottom:6px">同产品编码（'+
             esc(links.map(l=>l.code_norm).join('、'))+
             '）的其他照片 · '+sibs.length+' 张 —— 辅助判断参考，已关联的不用再确认</div>'+
             '<div class="grid" style="grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:8px">'+
-            sibs.map(s=>'<div class="shot-card" data-sibpid="'+esc(s.photo_id)+'" '+
-              'title="'+esc(s.file||'')+'">'+kindChip(s.photo_kind||'unknown')+
-              // 2026-10-18 老板反馈看不清：小卡 80px 高 → 112px，时间 12px
-              '<img loading="lazy" src="'+s.thumb+'" style="width:100%;height:112px;object-fit:cover;border-radius:4px;cursor:pointer">'+
-              '<div class="gshot-t" style="font-size:12px" title="'+esc(s.taken_at||'无时间')+'">'+fmtTaken(s.taken_at)+'</div>'+
-              '<div class="faint" style="font-size:11px;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" '+
-              'title="'+esc(s.file||'')+'">'+esc(s.file||'')+'</div></div>').join('')+
-            '</div>'
-          : '';
+            sibs.map(s=>{
+              return '<div class="shot-card" data-sibpid="'+esc(s.photo_id)+'" '+
+                'title="'+esc(s.file||'')+'">'+kindChip(s.photo_kind||'unknown')+
+                (hasStd? ' <span class="tag ok" style="font-size:10px" '+
+                  'title="该产品已制作标准图，导出报告时采用">标准图</span>' : '')+
+                // 2026-10-18 老板反馈看不清：小卡 80px 高 → 112px，时间 12px
+                '<img loading="lazy" src="'+s.thumb+'" style="width:100%;height:112px;object-fit:cover;border-radius:4px;cursor:pointer">'+
+                '<div class="gshot-t" style="font-size:12px" title="'+esc(s.taken_at||'无时间')+'">'+fmtTaken(s.taken_at)+'</div>'+
+                '<div class="faint" style="font-size:11px;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" '+
+                'title="'+esc(s.file||'')+'">'+esc(s.file||'')+'</div></div>';
+            }).join('')+
+            '</div>';
+        const sibSec = $('#dwSibsSec');
+        if(sibSec) sibSec.style.display = '';
       }
       sec.style.display = '';
       $$('#dwPano .pano-item img').forEach(im=>{
@@ -792,6 +820,13 @@ function attachCodeSuggest(input, onPick){
         +(p.name? ' <span class="faint" style="font-size:12px">'+esc(p.name)+'</span>':'')
       +'</div>').join('');
     document.body.appendChild(box);
+    // 🔴 mousedown 必须 preventDefault（2026-10-19 老板实测「点了没反应」）：
+    //    真实浏览器点击序列是 mousedown → blur → mouseup → click。
+    //    input 的 blur 监听 150ms 后 close() 把 box 移除，**已脱离文档流的
+    //    元素不再派发 click** —— 看着就是「点了没反应」。
+    //    （CDP 用 el.click() 强制派发能过 = 假绿，必须真实鼠标事件才测得出来。）
+    //    preventDefault 掉 mousedown 的默认行为 = 输入框不失焦，下拉存活。
+    box.addEventListener('mousedown', e=>e.preventDefault());
     // ⚠️ 只绑 box 内部 —— 事件走的是闭包里的这个实例自己的 items/onPick
     box.querySelectorAll('.dw-sg').forEach(el=>el.onclick = ()=>{
       pick(items[+el.dataset.i]);

@@ -3,6 +3,12 @@
 // 需求原话：「照片页（包括柜作业里，和照片库），需要将用途和分类在左侧以
 // 类似树形，先用途后分类的方式，让用户能够快速知道有哪些分类，并进行筛选」。
 //
+// 多选（2026-10-19 老板需求：「左侧按分类可以支持多选」）：
+//   value 从单选 {usage, kind} 改为多选集合 {usages: [], kinds: []}，
+//   每项是 checkbox 样式，点击 toggle 进/出集合。后端 photo_where_sql
+//   的 kind/usage 支持逗号分隔 IN（_unset 可与具体项混选），
+//   列表/徽章/ facets 全部同源 —— 数字不会漂。
+//
 // 设计（为什么是树 + 计数，而不是又一行下拉）：
 //   ① 下拉里看不到「有哪些」—— 树把用途/分类的全集和**当前范围下各有多少张**
 //      直接摆出来，「监装 37」一眼可见，还能看出分布；
@@ -11,7 +17,7 @@
 //      photo_where_sql），树上点进去的条数不会对不上。
 //
 // 交叉筛选：选了「监装」后，分类计数只算监装照的（点进去不会是 0）；
-// 选了某个分类后，用途计数只算该分类的。再点一次已选项 = 取消。
+// 选了某个分类后，用途计数只算该分类的。多选时交叉口径 = 已选集合的并集。
 //
 // 柜作业③还多一段「监装待确认」（细分待办合并进来，不单独占块）——
 // showPending=true 时渲染，选中即按待办集合筛选（pending=1）。
@@ -30,16 +36,18 @@ function kindLabel(k){
   return KIND_LABELS[k] || k || '未识别';
 }
 
-/** 树的一节。sections: [{key, title, items:[{v, label, n}], value}] */
+/** 树的一节（多选 checkbox 样式，2026-10-19）。
+ *  sections: [{key, title, items:[{v, label, n}], values:[]（已选集合）}] */
 function sectionHtml(sec){
   if(!sec.items.length){
     return '<div class="ptree-sec"><div class="ptree-t">'+esc(sec.title)+'</div>'+
       '<div class="faint" style="font-size:12px">（没有）</div></div>';
   }
   const rows = sec.items.map(it=>{
-    const on = it.v === sec.value;
+    const on = (sec.values || []).indexOf(it.v) >= 0;
     return '<button class="ptree-i'+(on?' on':'')+'" data-v="'+esc(it.v)+'"'+
       ' title="'+esc(it.label)+'（'+it.n+' 张）'+(on?' —— 再点一次取消':'')+'">'+
+      '<span class="ptree-cb"></span>'+
       '<span class="ptree-l">'+esc(it.label)+'</span>'+
       '<span class="ptree-n'+(it.n?'':' zero')+'">'+it.n+'</span></button>';
   }).join('');
@@ -47,7 +55,8 @@ function sectionHtml(sec){
 }
 
 /** 拉计数并重绘。ctx 里带上**当前另一维**的选中值做交叉筛选。
- *  [o] {bar:容器选择器, ctx:()=>当前筛选上下文, value:{usage,kind,pending},
+ *  [o] {bar:容器选择器, ctx:()=>当前筛选上下文,
+ *       value:{usages:[], kinds:[], pending}（多选集合）,
  *       onChange:(v)=>{}, showPending:bool, pendingN:number} */
 export async function loadPhotoTree(o){
   const bar = $(o.bar);
@@ -60,14 +69,19 @@ export async function loadPhotoTree(o){
       batch: ctx.batch || '', state: ctx.state || '',
       q: ctx.q || '', unlinked: ctx.unlinked ? 1 : 0,
       invalid: ctx.invalid || 'hide',
-      // 交叉筛选：数用途时带上已选分类，数分类时带上已选用途
-      kind: o.value.kind || '', usage: o.value.usage || '',
+      // 交叉筛选：数用途时带上已选分类，数分类时带上已选用途。
+      // 多选（2026-10-19）：逗号分隔传给后端 IN —— 与列表同一份
+      // photo_where_sql，数字同源不漂。
+      kind: (o.value.kinds || []).join(','),
+      usage: (o.value.usages || []).join(','),
       todo: ctx.todo || ''}));
   }catch(e){
     bar.innerHTML = '<div class="faint">计数读取失败</div>';
     return;
   }
   const val = o.value;
+  const usages = val.usages || [];
+  const kinds = val.kinds || [];
   // 用途段：固定编号序（01 监装 → 02 预检 → 03 其他 → 未分类收尾）——
   //   编号（老板分类表）只用来定顺序，不上文案。三档的计数排序没收益。
   const USAGE_ORDER = ['监装', '预检', '其他', '_unset'];
@@ -80,9 +94,9 @@ export async function loadPhotoTree(o){
     .map(([v, n])=>({v: v, label: kindLabel(v), n: n}))
     .sort((a, b)=>b.n - a.n || a.label.localeCompare(b.label, 'zh'));
   let html = sectionHtml({key: 'usage', title: '按用途', items: usageItems,
-                          value: val.pending ? '' : (val.usage || '')});
+                          values: val.pending ? [] : usages});
   html += sectionHtml({key: 'kind', title: '按分类', items: kindItems,
-                       value: val.pending ? '' : (val.kind || '')});
+                       values: val.pending ? [] : kinds});
   if(o.showPending){
     const pn = (o.pendingN == null) ? null : o.pendingN;
     html += '<div class="ptree-sec"><div class="ptree-t">监装待确认</div>'+
@@ -94,22 +108,25 @@ export async function loadPhotoTree(o){
       (pn == null ? '…' : pn)+'</span></button></div>';
   }
   bar.innerHTML = html;
-  // 绑定：点已选项=取消，点别的=切换；pending 与 用途/分类互斥
+  // 绑定（多选 toggle，2026-10-19）：点未选=加入集合，点已选=移出；
+  // pending 与 用途/分类互斥（待办是独立集合口径）
   $$('.ptree-i', bar).forEach(b=>{
     b.onclick = ()=>{
       if(b.dataset.pending){
-        o.onChange({usage: '', kind: '', pending: !val.pending});
+        o.onChange({usages: [], kinds: [], pending: !val.pending});
         return;
       }
       const sec = b.closest('.ptree-sec');
       const isUsage = sec.querySelector('.ptree-t').textContent === '按用途';
       const v = b.dataset.v;
+      const toggle = (arr)=> {
+        const i = arr.indexOf(v);
+        return i >= 0 ? arr.filter(x=>x!==v) : arr.concat([v]);
+      };
       if(isUsage){
-        o.onChange({usage: val.usage === v ? '' : v, kind: val.kind,
-                    pending: false});
+        o.onChange({usages: toggle(usages), kinds: kinds, pending: false});
       }else{
-        o.onChange({usage: val.usage, kind: val.kind === v ? '' : v,
-                    pending: false});
+        o.onChange({usages: usages, kinds: toggle(kinds), pending: false});
       }
     };
   });

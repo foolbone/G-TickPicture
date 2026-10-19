@@ -323,6 +323,15 @@ onMounted(async () => {
     loadProgress(false)
   })
   await loadAllOptions()
+  /* 无柜时自动选第一个（2026-10-19 老板实测「柜作业直接进不起作用」）：
+     侧栏「柜作业（直接进）」落到 /app/wizard，localStorage 没存过 cid 就是
+     空态「先建一个柜」—— 老板的体感是「点了没反应」。库里明明有柜，
+     直接进就该落在最近/第一个柜上，空态只留给「库里真没有柜」。 */
+  if (!anchor.cid) {
+    // opts.containers 已由 loadContainerOptions 滤掉未分柜，直接取第一个
+    const first = (opts.containers || [])[0]
+    if (first) anchor.setCid(first.id)
+  }
   await loadProgress(false)
   /* 深链：/app/wizard?step=photos 或 localStorage 里的上次步骤 */
   const q = new URLSearchParams(location.search).get('step')

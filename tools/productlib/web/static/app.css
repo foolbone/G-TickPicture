@@ -183,6 +183,12 @@ td.code{font-family:ui-monospace,Consolas,monospace;font-size:12px}
 .shot .badge{position:absolute;left:6px;top:6px;background:rgba(0,0,0,.6);
   color:#fff;font-size:10px;padding:1px 6px;border-radius:4px}
 .shot .badge.stdb{right:6px;left:auto;background:var(--brand);color:#fff}
+/* 已关联/待关联角标（2026-10-19 老板需求）：绿=已关联，橙=待关联。
+   放在右上（stdb 占右下），与分类角标（左上）错开不叠字。 */
+.shot .badge.linkb{left:auto;right:6px;background:var(--ok);color:#fff}
+.shot .badge.todob{left:auto;right:6px;background:var(--warn);color:#fff}
+.shot .badge.stdb{right:6px;top:24px}
+.shot .badge.invalb{right:6px;top:42px}
 /* 无效照片（2026-10-12）：灰角标 + 整卡降透明 —— 一眼看出「不在工作队列里」 */
 .shot .badge.invalb{background:var(--muted);color:#fff;left:auto;right:6px}
 .shot.inval{opacity:.45}
@@ -408,6 +414,10 @@ td.code{font-family:ui-monospace,Consolas,monospace;font-size:12px}
 .dw-zoomhint{position:absolute;right:8px;bottom:8px;background:rgba(17,24,39,.72);
   color:#fff;font-size:11px;padding:3px 8px;border-radius:4px;pointer-events:none}
 .dw-src{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-top:7px;font-size:12px}
+/* 拍摄时间：判断「同一件货两个视角」的第一依据，加粗加大突出
+   （2026-10-19 老板需求2）。 */
+.dw-taken{font-size:14px;font-weight:700;color:var(--text);
+  font-family:ui-monospace,Consolas,monospace}
 .dw-std{background:var(--brand-soft);border:1px solid var(--brand-soft);border-radius:var(--radius-sm);
   padding:10px 12px}
 .dsec h4 .sub{font-weight:400;color:var(--faint);font-size:11px;margin-left:6px}
@@ -606,6 +616,13 @@ td.code{font-family:ui-monospace,Consolas,monospace;font-size:12px}
   padding:6px 8px;border-radius:6px;line-height:1.3}
 .ptree-i:hover{background:var(--line-2)}
 .ptree-i.on{background:var(--brand-soft);color:var(--brand-ink);font-weight:600}
+/* 多选 checkbox（2026-10-19）：空心方框，选中打勾 —— 一眼看出「可多选」 */
+.ptree-cb{flex:none;width:14px;height:14px;border:1.5px solid var(--muted);
+  border-radius:3px;position:relative;background:var(--panel)}
+.ptree-i.on .ptree-cb{background:var(--brand);border-color:var(--brand)}
+.ptree-i.on .ptree-cb::after{content:'';position:absolute;left:3.5px;top:0.5px;
+  width:4px;height:8px;border:solid #fff;border-width:0 2px 2px 0;
+  transform:rotate(45deg)}
 .ptree-l{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;
   white-space:nowrap}
 .ptree-n{font-size:11px;background:var(--line-2);color:var(--muted);
@@ -968,8 +985,11 @@ td.code{font-family:ui-monospace,Consolas,monospace;font-size:12px}
 .supact .tag{font-size:10px;padding:1px 5px}
 
 /* ════ v6：③ 向导内的照片网格 ════ */
-.wshots .grid{grid-template-columns:repeat(auto-fill,minmax(96px,1fr));gap:8px}
-.wshots .shot img{height:72px}
+/* 柜作业③照片网格（2026-10-19 老板需求「缩略图要大些」）：
+   96px/72px → 150px/112px —— 与照片库卡片观感一致，连拍细节能看清。
+   pending 视图本来就大（215px），保持。 */
+.wshots .grid{grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:8px}
+.wshots .shot img{height:112px}
 .wshots .shot .meta{display:none}
 
 /* ── 清单/包装清理 & 重复图片确认模态（2026-10-15 需求2/3）── */
@@ -982,8 +1002,7 @@ td.code{font-family:ui-monospace,Consolas,monospace;font-size:12px}
 .dupcell.keep img{border-color:#0F766E;border-width:2px}
 .dupcell .tag{font-size:10px;padding:1px 6px}
 
-/* ── 抽屉「同组连拍 · 可能的全景图」（2026-10-18 两块合并为一块）── */
-.dw-pano{display:flex;flex-direction:column;gap:10px}
+/* ── 抽屉「同组连拍 · 可能的全景图」（2026-10-18 两块合并为一块）── */.dw-pano{display:flex;flex-direction:column;gap:10px}
 .pano-item{display:flex;gap:10px;align-items:center;
   border:1px solid var(--line);border-radius:8px;padding:8px}
 .pano-item img{width:168px;height:126px;object-fit:cover;border-radius:6px;

@@ -112,6 +112,31 @@ async def main():
         return True
     pid = r['id']
     db.close()
+    # 2026-10-19 ±5min 时间窗生效后，pano 来源候选会被过滤掉 —— 2 号断言
+    # 「可能的全景图」标签需要**时间窗内真有邻居**的照片。抽样后先调接口
+    # 确认，没有 pano 来源就换一张（最多试 10 张）。
+    import urllib.request as _uq
+    _op = _uq.build_opener(_uq.ProxyHandler({}))
+    for _try in range(10):
+        try:
+            _d = json.load(_op.open(
+                'http://127.0.0.1:%d/api/photos/%s/panoramas' % (PORT, pid),
+                timeout=10))
+            if any(x.get('source') == 'pano' for x in _d.get('items', [])):
+                break
+        except Exception:  # noqa: BLE001
+            pass
+        db = sqlite3.connect(paths.db_path())
+        db.row_factory = sqlite3.Row
+        r = db.execute(
+            'SELECT p.id FROM photos p JOIN links l ON l.photo_id=p.id '
+            'WHERE p.group_idx IS NOT NULL AND IFNULL(p.is_dup,0)=0 '
+            'AND IFNULL(p.is_invalid,0)=0' + big_conds +
+            ' ORDER BY RANDOM() LIMIT 1').fetchone()
+        db.close()
+        if not r:
+            break
+        pid = r['id']
     print('  目标照片：%s' % pid)
 
     page = next((t for t in http_json('/json/list') if t.get('type') == 'page'), None)

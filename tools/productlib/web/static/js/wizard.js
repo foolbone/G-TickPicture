@@ -596,7 +596,8 @@ async function saveChecklist(){
 const SH_PAGE = 60;
 let _shOffset = 0, _shTotal = 0;
 let _wTabs = tabsInit();      // ③ 五档分组选项卡的翻页/计数状态
-let _wTree = {usage:'', kind:'', pending:false};   // ③ 左侧树选中态
+// ③ 左侧树选中态（2026-10-19 多选：usages/kinds 集合，逗号分隔进查询）
+let _wTree = {usages:[], kinds:[], pending:false};
 const W_SEL_IDS = {btn:'#wSelBtn', bar:'#wSelBar', n:'#wSelN',
                    invalid:'#wSelInvalid', valid:'#wSelValid', all:'#wSelAll',
                    clear:'#wSelClear',
@@ -751,9 +752,9 @@ function refreshWizardTree(){
     bar:'#wPhTree', ctx:_wTreeCtx, value:_wTree, showPending:true,
     pendingN: (_supPend && _supPend.items) ? _supPend.items.length : null,
     onChange:(v)=>{
-      _wTree.usage = v.usage; _wTree.kind = v.kind; _wTree.pending = v.pending;
-      $('#wShUsage').value = v.usage;      // 下拉 = 筛选状态真源（保持隐藏）
-      $('#wShKind').value = v.kind;
+      _wTree.usages = v.usages || [];
+      _wTree.kinds = v.kinds || [];
+      _wTree.pending = v.pending;
       const grid = $('#wizShots');
       if(grid) grid.classList.toggle('pending', !!v.pending);
       _showSupBar(v.pending);
@@ -877,7 +878,10 @@ function _wBaseQs(cid){
   const val = id => { const e = $('#'+id); return e ? (e.value || '') : ''; };
   return {
     container_id: cid,
-    state: val('wShState'), kind: val('wShKind'), usage: val('wShUsage'),
+    // 树多选集合优先（逗号分隔 → 后端 IN），空则回退隐藏下拉
+    state: val('wShState'),
+    kind: _wTree.kinds.length ? _wTree.kinds.join(',') : val('wShKind'),
+    usage: _wTree.usages.length ? _wTree.usages.join(',') : val('wShUsage'),
     q: val('wShQ').trim(),
     unlinked: ($('#wShUnlinked') && $('#wShUnlinked').checked) ? 1 : 0,
     todo: val('wShCand'),
@@ -1542,7 +1546,7 @@ function bindStep(key){
       if(ql) ql.value = '';
       if(ul) ul.checked = false;
       _wTabs = tabsInit();          // 重置也把分组档拨回「全部」
-      _wTree = {usage:'', kind:'', pending:false};   // 树的选中一起清
+      _wTree = {usages:[], kinds:[], pending:false};   // 树的选中一起清
       $('#wizShots').classList.remove('pending');
       _showSupBar(false);
       _wReload(cid, true);

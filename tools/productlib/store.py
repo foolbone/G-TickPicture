@@ -4004,17 +4004,36 @@ def photo_where_sql(state='', kind='', batch='', usage='', unlinked=0,
     if kind:
         # 树的「按分类」把 NULL 归到 '_unset'（与 facets 的 IFNULL 一致）——
         # 点它要按 NULL 过滤，不然点「未分类」永远 0 行（2026-10-15）
-        if kind == '_unset':
-            add('p.photo_kind IS NULL')
-        else:
-            add('p.photo_kind=?', [kind])
+        # 多选（2026-10-19 老板需求）：逗号分隔 → IN；'_unset' 可与具体
+        # 分类混选（NULL OR IN(...)）。单值走原路径（索引友好）。
+        ks = [k for k in str(kind).split(',') if k]
+        if '_unset' in ks:
+            others = [k for k in ks if k != '_unset']
+            if others:
+                add('(p.photo_kind IS NULL OR p.photo_kind IN (%s))'
+                    % ','.join('?' * len(others)), others)
+            else:
+                add('p.photo_kind IS NULL')
+        elif len(ks) == 1:
+            add('p.photo_kind=?', ks)
+        elif ks:
+            add('p.photo_kind IN (%s)' % ','.join('?' * len(ks)), ks)
     if batch:
         add('p.batch_id=?', [batch])
     if usage:
-        if usage == '_unset':
-            add('p.photo_usage IS NULL')
-        else:
-            add('p.photo_usage=?', [usage])
+        # 多选同 kind（2026-10-19）：逗号分隔 → IN，'_unset' 可混选
+        us = [u for u in str(usage).split(',') if u]
+        if '_unset' in us:
+            others = [u for u in us if u != '_unset']
+            if others:
+                add('(p.photo_usage IS NULL OR p.photo_usage IN (%s))'
+                    % ','.join('?' * len(others)), others)
+            else:
+                add('p.photo_usage IS NULL')
+        elif len(us) == 1:
+            add('p.photo_usage=?', us)
+        elif us:
+            add('p.photo_usage IN (%s)' % ','.join('?' * len(us)), us)
     if unlinked:
         # 监装照片不进未关联（2026-10-16 老板需求：监装不需要关联）——
         # 与徽章/树/分组视图/工作台同用 _UNLINKED_SQL，数字同源。

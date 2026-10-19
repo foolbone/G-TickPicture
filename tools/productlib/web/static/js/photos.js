@@ -33,11 +33,21 @@ function shotCard(p, showLink, stdSet, prevTaken){
       + ' · '+p.size_mb+'MB'+(p.nlink?' · 关联 '+p.nlink:'')+tail;
   // 无效照片（2026-10-12）：角标 + 卡片降透明 —— 一眼看出「这批不在工作队列里」
   const invalid = !!p.is_invalid;
+  // 已关联/待关联角标（2026-10-19 老板需求「图片上标识已关联和待关联」）：
+  //   已关联 = 有 links（nlink>0）；待关联 = 产品图（label/product，
+  //   与 _UNLINKED_SQL 白名单同口径）且无 links。非产品照不标（不关它的事）。
+  const isLinkable = (kind==='label' || kind==='product');
+  const linkBadge = (p.nlink > 0)
+    ? '<span class="badge linkb" title="已关联 '+p.nlink+' 个产品编码">已关联</span>'
+    : (isLinkable
+        ? '<span class="badge todob" title="产品图但还没关联编码 —— 待关联队列">待关联</span>'
+        : '');
   return '<div class="shot'+(invalid?' inval':'')+'" data-id="'+p.id+'">'+
     '<img loading="lazy" src="'+p.thumb+'" alt="">'+
     kindBadge(kind)+
     (invalid? '<span class="badge invalb" title="已标记无效：默认不出现在列表/候选/选图等工作队列">无效</span>':'')+
     (stdSet && stdSet.has(p.id) ? '<span class="badge stdb" title="已用此图制作标准图，导出时优先">标</span>':'')+
+    linkBadge+
     flagHtml+
     (codeLine || '')+
     // 紧凑模式下 hover 才浮出：文件名 / 时间 / 大小
@@ -285,13 +295,14 @@ async function loadShots(reset){
   const seq = ++_loadSeq;
   if(reset) fOffset = 0;
   const qs = new URLSearchParams({
-    state:$('#fState').value, kind:$('#fKind').value,
-    batch:$('#fBatch').value, usage:$('#fUsage').value,
+    state:$('#fState').value, kind:_kindQs(),
+    batch:$('#fBatch').value, usage:_usageQs(),
     invalid:$('#fInvalid').value,
     unlinked:$('#fUnlinked').checked?1:0,
     todo:(($('#fCand') && $('#fCand').value) || ''),
     q:$('#fQ').value.trim(),
     container_id:(($('#fContainer') && $('#fContainer').value) || ''),
+    sort:_sortVal(),
     limit:60, offset:fOffset});
   const d = await api('/api/photos?'+qs);
   if(seq !== _loadSeq) return;    // 已有更新的请求，这份旧响应丢弃
@@ -341,13 +352,14 @@ async function loadGroups(reset){
   const seq = ++_loadSeq;
   if(reset) fOffset = 0;
   const qs = new URLSearchParams({
-    state:$('#fState').value, kind:$('#fKind').value,
-    batch:$('#fBatch').value, usage:$('#fUsage').value,
+    state:$('#fState').value, kind:_kindQs(),
+    batch:$('#fBatch').value, usage:_usageQs(),
     invalid:$('#fInvalid').value,
     unlinked:$('#fUnlinked').checked?1:0,
     todo:(($('#fCand') && $('#fCand').value) || ''),
     q:$('#fQ').value.trim(),
     container_id:(($('#fContainer') && $('#fContainer').value) || ''),
+    sort:_sortVal(),
     limit:30, offset:fOffset});
   const d = await api('/api/photos/groups?'+qs);
   if(seq !== _loadSeq) return;    // 已有更新的请求，这份旧响应丢弃
@@ -515,13 +527,14 @@ let _tabs = tabsInit();
 /* 五档视图的公共筛选参数（换柜/改筛选/刷新都从这取，别各写一份）。 */
 function _tabBaseQs(){
   return {
-    state:$('#fState').value, kind:$('#fKind').value,
-    batch:$('#fBatch').value, usage:$('#fUsage').value,
+    state:$('#fState').value, kind:_kindQs(),
+    batch:$('#fBatch').value, usage:_usageQs(),
     invalid:$('#fInvalid').value,
     unlinked:$('#fUnlinked').checked?1:0,
     todo:(($('#fCand') && $('#fCand').value) || ''),
     q:$('#fQ').value.trim(),
-    container_id:(($('#fContainer') && $('#fContainer').value) || '')};
+    container_id:(($('#fContainer') && $('#fContainer').value) || ''),
+    sort:_sortVal()};
 }
 function loadTabView(reset){
   return loadPhotoTabs({
@@ -584,7 +597,11 @@ catch(e){ _curView='full'; }
    树是「看见全集 + 快速点」的入口，筛选状态的真源仍是工具栏下拉
    （loadShots/loadGroups/loadTabView 都读它们）—— 不另养一份筛选逻辑，
    点点树 = 改下拉的值 + 重载。计数走 /api/photos/facets，与列表同源。 */
-const _treeVal = {usage:'', kind:'', pending:false};
+// 左侧树多选集合（2026-10-19 老板需求「按分类支持多选」）——
+// 树是新的筛选真源之一：查询参数优先取树的集合（逗号分隔 → 后端 IN），
+// 空时回退工具栏下拉（单选快捷）。下拉 onchange 会清空对应树集合
+// （下拉是单选语义，选了就覆盖多选）。
+const _treeVal = {usages:[], kinds:[], pending:false};
 function _treeCtx(){
   return {
     container_id: ($('#fContainer') && $('#fContainer').value) || '',
@@ -593,13 +610,16 @@ function _treeCtx(){
     invalid: $('#fInvalid').value,
     todo:(($('#fCand') && $('#fCand').value) || '')};
 }
+/** kind/usage 查询值：树多选集合优先，空则回退下拉单选。 */
+function _kindQs(){ return _treeVal.kinds.length ? _treeVal.kinds.join(',') : $('#fKind').value; }
+function _usageQs(){ return _treeVal.usages.length ? _treeVal.usages.join(',') : $('#fUsage').value; }
 function refreshPhotoTree(){
   return loadPhotoTree({
     bar:'#phTree', ctx:_treeCtx, value:_treeVal, showPending:false,
     onChange:(v)=>{
-      _treeVal.usage = v.usage; _treeVal.kind = v.kind; _treeVal.pending = v.pending;
-      $('#fUsage').value = v.usage;
-      $('#fKind').value = v.kind;
+      _treeVal.usages = v.usages || [];
+      _treeVal.kinds = v.kinds || [];
+      _treeVal.pending = v.pending;
       loadCurrent(true);
       refreshPhotoTree();     // 交叉筛选：另一维的计数跟着收窄
     }});
@@ -607,8 +627,23 @@ function refreshPhotoTree(){
 
 $('#fState').onchange = $('#fKind').onchange = $('#fUsage').onchange = $('#fUnlinked').onchange
                       = $('#fBatch').onchange = $('#fInvalid').onchange = $('#fCand').onchange = ()=>{
+  // 下拉是单选语义：选了它，树的多选集合作废（避免两个真源打架）
+  if(this && this.id === 'fKind') _treeVal.kinds = [];
+  if(this && this.id === 'fUsage') _treeVal.usages = [];
   loadCurrent(true); refreshPhotoTree();
 };
+// 排序（2026-10-19 老板需求「显示当前排序规则，增加更多排序方式」）：
+//   下拉切换即重载；当前规则常显在工具栏右侧（fSortNote）。
+const _SORT_LABELS = {time:'按拍摄时间', code:'按编码', state:'按治理状态'};
+function _sortVal(){ const e = $('#fSort'); return (e && e.value) || 'time'; }
+function _showSortNote(){
+  const n = $('#fSortNote');
+  if(n) n.textContent = '排序：' + (_SORT_LABELS[_sortVal()] || '按拍摄时间');
+}
+if($('#fSort')){
+  $('#fSort').onchange = ()=>{ _showSortNote(); loadCurrent(true); };
+  _showSortNote();
+}
 
 /* ② 关联确认后自动刷新（2026-10-13 老板反馈）：
    抽屉里确认关联 / 解除关联后广播 photos:changed —— 这里重拉当前视图，

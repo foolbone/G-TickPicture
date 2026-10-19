@@ -24,6 +24,20 @@ from tools.productlib import pipeline, schema, store, vision
 
 router = APIRouter()
 
+
+def _parse_dt(s):
+    """taken_at 字符串 → datetime；解析不了返回 None（调用方不过滤）。
+    容忍 'YYYY-MM-DD HH:MM:SS' / 'YYYY-MM-DDTHH:MM:SS' / 带小数秒。"""
+    if not s:
+        return None
+    t = str(s).strip().replace('T', ' ')
+    for fmt in ('%Y-%m-%d %H:%M:%S.%f', '%Y-%m-%d %H:%M:%S', '%Y-%m-%d %H:%M'):
+        try:
+            return datetime.strptime(t[:26], fmt)
+        except ValueError:
+            continue
+    return None
+
 # ═══════════════════════════════════════════════════════════════════
 # 第 2 条：照片批量上传
 # ═══════════════════════════════════════════════════════════════════
@@ -202,7 +216,7 @@ def api_photos(state: str = '', kind: str = '', unlinked: int = 0,
                container_id: str = '', limit: int = 60, offset: int = 0,
                flag: str = '', mark: int = 0, invalid: str = 'hide',
                ignored: str = 'hide',
-               pending: int = 0, todo: str = ''):
+               pending: int = 0, todo: str = '', sort: str = 'time'):
     """[linked] 1 = 只要已关联的（10-07 老板：照片要能按「已关联/未关联」分组看）。
 
     ⚠️ 与 `unlinked` 是**两把独立的筛子**，不是同一个开关的两态 —— 前端分组视图
@@ -295,7 +309,18 @@ def api_photos(state: str = '', kind: str = '', unlinked: int = 0,
         total = c.execute(
             'SELECT COUNT(*) FROM (%s)' % sql.replace('SELECT p.*,', 'SELECT p.id,', 1),
             list(args)).fetchone()[0]
-        sql += ' ORDER BY p.taken_at, p.id LIMIT ? OFFSET ?'
+        # 排序（2026-10-19 老板需求「显示当前排序规则，增加更多排序方式」）：
+        #   time（默认，拍摄时间升序 —— 连拍判断的基线）/ code（按读出的编码，
+        #   同编码聚在一起方便核对）/ state（按治理状态：待治理→已治理，
+        #   干活时先看到没处理的）。全部带 id 兜底保证稳定分页。
+        _SORTS = {
+            'time': 'p.taken_at, p.id',
+            'code': 'p.vision_codes, p.taken_at, p.id',
+            'state': "CASE p.govern_state WHEN 'pending' THEN 0 WHEN 'failed' THEN 1"
+                     " WHEN 'done' THEN 2 ELSE 3 END, p.taken_at, p.id",
+        }
+        sql += ' ORDER BY %s LIMIT ? OFFSET ?' % _SORTS.get(sort or 'time',
+                                                            _SORTS['time'])
         args2 = list(args) + [limit, offset]
         rows = c.execute(sql, args2).fetchall()
         items = [_photo_out(c, r) for r in rows]
@@ -801,10 +826,28 @@ def api_photo_panoramas(pid: str):
                       'seq': i}, 'group')
 
         # ② 可能的全景图：已关联标签近景的顺序邻居（多个编码合并去重）
+        # ⏱ 时间窗（2026-10-19 老板需求：「不是前后 5 分钟内的就不要推荐」）：
+        #    连拍判断的第一依据是时间。两档口径：
+        #      · exif 可信时间 → 严格 ±5min（相机原图，时间就是拍摄时刻）
+        #      · mtime 不可信（微信图是接收时刻）→ 放宽 ±30min（同批转发的
+        #        接收窗口；再宽就失去过滤意义）
+        #      · 无时间 → 不过滤（宁留勿杀：误杀的代价是漏关联，比多推一张高）
+        #    同组段不过滤 —— 组是导入时按文件序+时间聚类的强语义，且微信组
+        #    的 mtime 全组接近，过滤会把整组杀光。
+        base_row = c.execute(
+            'SELECT taken_at, time_src FROM photos WHERE id=?', (pid,)).fetchone()
+        base_t = _parse_dt(base_row['taken_at']) if base_row else None
         for cn in codes:
             for s in store.product_panorama_candidates(c, cn, k=4):
                 if (cn, s['photo_id']) in rej:
                     continue
+                if base_t and s.get('taken_at'):
+                    st = _parse_dt(s['taken_at'])
+                    if st:
+                        gap = abs((st - base_t).total_seconds())
+                        win = 300 if s.get('time_src') == 'exif' else 1800
+                        if gap > win:
+                            continue
                 s = dict(s)
                 s['code'] = cn            # 前端「确认为同一产品」直接用
                 _add(s, 'pano')

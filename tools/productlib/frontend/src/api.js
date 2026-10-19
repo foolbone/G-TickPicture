@@ -37,6 +37,7 @@ async function request(method, path, payload) {
 export const api = (path) => request('GET', path)
 export const post = (path, payload) => request('POST', path, payload ?? {})
 export const patch = (path, payload) => request('PATCH', path, payload ?? {})
+export const put = (path, payload) => request('PUT', path, payload ?? {})
 export const del = (path) => request('DELETE', path)
 /** 文件上传：body 必须是 FormData（字段名/多文件见各调用处）。 */
 export const upload = (path, fd) => request('POST', path, fd)

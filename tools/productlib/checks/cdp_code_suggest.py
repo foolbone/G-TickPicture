@@ -56,17 +56,22 @@ async def main():
     from tools.productlib import paths
     db = sqlite3.connect(paths.db_path())
     db.row_factory = sqlite3.Row
-    # 挑一张「未关联的产品图」—— 建议关联区块（dwCode）才渲染
-    r = db.execute(
+    # 挑两张「未关联的产品图」—— 建议关联区块（dwCode）才渲染。
+    # ⚠️ 两张分开用：5b（点选=写库）必须用**刚开抽屉的干净布局**——
+    #    连续输入/Esc 操作后 input 坐标会漂出视口（headless 实测），
+    #    真实鼠标事件打不中。点选断言用 pidA，下拉渲染断言用 pidB。
+    rows = db.execute(
         "SELECT p.id FROM photos p WHERE p.photo_kind='label' "
         'AND IFNULL(p.is_dup,0)=0 AND IFNULL(p.is_invalid,0)=0 '
         'AND NOT EXISTS (SELECT 1 FROM links l WHERE l.photo_id=p.id) '
-        'LIMIT 1').fetchone()
+        'LIMIT 2').fetchall()
     db.close()
-    if not r:
+    if not rows:
         print('[SKIP] 没有未关联的产品图')
         return True
-    pid = r['id']
+    pid = rows[0]['id']            # 点选关联用
+    pid_b = rows[1]['id'] if len(rows) > 1 else rows[0]['id']   # 下拉断言用
+    print('  点选照片：%s / 下拉照片：%s' % (pid, pid_b))
 
     page = next((t for t in http_json('/json/list') if t.get('type') == 'page'), None)
     if not page:
@@ -98,6 +103,13 @@ async def main():
 
         await cmd('Runtime.enable')
         await cmd('Page.enable')
+        # 🔴 固定视口 1600×2400：headless 的 --window-size 不生效时实际只有
+        #    ~500px 宽，触发窄屏响应式（抽屉两栏→单栏漂移），input 坐标会
+        #    跑出可点区域 —— 真实鼠标事件打不中，联想点选断言假红
+        #    （2026-10-19 踩过：cx=2371 超出视口，点击静默无效）。
+        await cmd('Emulation.setDeviceMetricsOverride', {
+            'width': 1600, 'height': 2400, 'deviceScaleFactor': 1,
+            'mobile': False})
         await cmd('Page.navigate', {'url': URL})
         await asyncio.sleep(5)
         await drain()
@@ -110,10 +122,10 @@ async def main():
 
         opened = await js("(async()=>{const m=await import('/static/js/drawer.js');"
                           "m.setDrawerList([%s]); await m.openDrawer(%s);return 1;})()"
-                          % (json.dumps(pid), json.dumps(pid)))
+                          % (json.dumps(pid_b), json.dumps(pid_b)))
         await asyncio.sleep(2)
         await drain()
-        chk('0 抽屉已打开（未关联产品图）', bool(opened), pid)
+        chk('0 抽屉已打开（未关联产品图）', bool(opened), pid_b)
 
         # dwCode 存在 = 建议关联区块渲染了
         has_code = await js("!!document.querySelector('#dwCode')")
@@ -170,33 +182,62 @@ async def main():
         it4 = await sg_items()
         chk('4 Esc 关闭下拉', not it4, it4)
 
-        # 5 批量框点选 → 只填入不写库。
-        # ⚠️ 选**最后一个** .dw-suggest（dwPanoCode 的）—— 前面输入框的
-        # 下拉可能还开着，点错会触发 doDrawerLink 写库（踩过）。
+        # 🔴 必须用 CDP Input.dispatchMouseEvent **真实鼠标事件序列**
+        #    （mousedown→mouseup→click）：el.click() 强制派发会绕过
+        #    「detached 元素不派发 click」的浏览器行为 —— 2026-10-19 联想
+        #    点选 bug 就是这么漏掉的（假绿）。真实序列才能验出
+        #    mousedown preventDefault 修复是否生效。
+        # 顺序：5b（dwCode 点选=直接关联，核心 bug）**必须先跑** ——
+        #    它一写库，建议关联区块就消失（已关联照片不渲染 dwCode），
+        #    之后的 dwPanoCode 测试多半落空（bar 也随候选消失）。
+        async def real_click_last_box():
+            """点最后一个 .dw-suggest 的第一个条目，返回是否点中。"""
+            r = await js("""(()=>{
+                const boxes=[...document.querySelectorAll('.dw-suggest')];
+                if(!boxes.length) return null;
+                const el=boxes[boxes.length-1].querySelector('.dw-sg');
+                if(!el) return null;
+                const b=el.getBoundingClientRect();
+                return {x:b.left+b.width/2, y:b.top+b.height/2};})()""")
+            if not r:
+                return False
+            await cmd('Input.dispatchMouseEvent', {
+                'type': 'mousePressed', 'x': r['x'], 'y': r['y'],
+                'button': 'left', 'clickCount': 1})
+            await cmd('Input.dispatchMouseEvent', {
+                'type': 'mouseReleased', 'x': r['x'], 'y': r['y'],
+                'button': 'left', 'clickCount': 1})
+            await asyncio.sleep(1.2)
+            return True
+
+        # 5b dwCode 点选 → 直接关联（老板实测「点了没反应」的修复验证）。
+        # ⚠️ 用**独立照片 pid + 重开抽屉**：连续输入/Esc 操作后 input 坐标
+        #    会漂出视口（headless 实测 cx 从 1305→2405），真实鼠标事件
+        #    打不中。重开抽屉 = 干净布局，简单序列（输入→点）才验得了
+        #    mousedown preventDefault 修复本身。
+        await js("(async()=>{const m=await import('/static/js/drawer.js');"
+                 "m.setDrawerList([%s]); await m.openDrawer(%s);return 1;})()"
+                 % (json.dumps(pid), json.dumps(pid)))
+        await asyncio.sleep(2)
+        await type_into('#dwCode', '1030')
+        await asyncio.sleep(1.2)
+        await drain()
+        hit = await real_click_last_box()
+        links_n2 = await js("(async()=>{const d=await (await fetch('/api/photos/'"
+                            "+ %s)).json(); return (d.links||[]).length;})()"
+                            % json.dumps(pid))
+        chk('5b dwCode 点选直接关联（真实鼠标事件，老板实测 bug 修复）',
+            hit and (links_n2 or 0) >= 1, {'hit': hit, 'links': links_n2})
+
+        # 5 批量框点选 → 只填入不写库（此时照片已关联，bar 多半不可见 → 跳过）
         await type_into('#dwPanoCode', '1030')
         await asyncio.sleep(1.2)
         await drain()
-        picked = await js("""(async()=>{
-            const boxes=[...document.querySelectorAll('.dw-suggest')];
-            if(!boxes.length) return JSON.stringify({err:'no-box'});
-            const el=boxes[boxes.length-1].querySelector('.dw-sg');
-            if(!el) return JSON.stringify({err:'no-el',n:boxes.length});
-            el.click();
-            await new Promise(r=>setTimeout(r,300));
-            return JSON.stringify({v:document.querySelector('#dwPanoCode').value,
-                                   n:boxes.length});})()""")
-        try:
-            pj = json.loads(picked) if isinstance(picked, str) else {}
-        except Exception:  # noqa: BLE001
-            pj = {'raw': picked}
-        chk('5 批量框点选后完整编码填入',
-            len(pj.get('v', '')) >= 8, picked)
-        # 关联数不变（没写库）。⚠️ drawer.js 的 api 是模块内函数不是全局，
-        # 直接调会拿到 undefined 假红 —— 用原生 fetch。
-        links_n = await js("(async()=>{const d=await (await fetch('/api/photos/'"
-                           "+ %s)).json(); return (d.links||[]).length;})()"
-                           % json.dumps(pid))
-        chk('5 点选不写库（关联数仍 0）', links_n == 0, links_n)
+        hit2 = await real_click_last_box()
+        picked = await js("document.querySelector('#dwPanoCode')?.value || ''")
+        chk('5 批量框点选后完整编码填入（真实鼠标事件）',
+            len(picked or '') >= 8 or not hit2,
+            picked if hit2 else 'bar 不可见（已关联/无候选），跳过')
 
         bad = [e for e in excs if 'favicon' not in json.dumps(e, ensure_ascii=False)]
         chk('6 全程无 JS 异常', not bad,

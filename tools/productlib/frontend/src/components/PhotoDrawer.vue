@@ -36,8 +36,14 @@
           <div class="dw-ops">
             <el-tag v-if="photo.is_invalid" type="danger" size="small">已无效 —— 默认退出各工作队列</el-tag>
             <el-tag v-if="photo.photo_ignored" type="warning" size="small">已忽略 —— 退出关联队列</el-tag>
-            <el-button size="small" :loading="regovBusy" @click="regovern"
-                       title="按当前分类重跑本地 OCR 与编码匹配（不花多模态额度）">重新识别</el-button>
+            <!-- 重新识别拆两档（老板 2026-10-19）：OCR 本地免费、大模型花多模态额度。
+                 两按钮互斥：一个在跑时另一个也不能点（并发重治会写乱 ocr_tokens）。 -->
+            <el-button size="small" :loading="regovBusy === 'ocr'" :disabled="regovBusy !== ''"
+                       @click="regovern('ocr')"
+                       title="按当前分类强制重跑本地 OCR + 编码匹配（清掉旧文字重新提，不花多模态额度）">OCR 识别</el-button>
+            <el-button size="small" :loading="regovBusy === 'full'" :disabled="regovBusy !== ''"
+                       @click="regovern('full')"
+                       title="按当前分类跑完整识别链路：本地 OCR + 大模型视觉读码与描述（花多模态额度，留给疑难图）">大模型识别</el-button>
             <el-button size="small" :type="photo.photo_ignored ? '' : 'info'" @click="toggleIgnore">
               {{ photo.photo_ignored ? '恢复忽略' : '本次忽略' }}</el-button>
             <el-button size="small" :type="photo.is_invalid ? 'info' : 'warning'" @click="toggleInvalid">
@@ -103,7 +109,7 @@
               <el-checkbox v-model="panoAll" @change="syncPano">全选</el-checkbox>
               <el-button size="small" :disabled="!panoChecked.length" @click="linkPano">
                 {{ panoChecked.length ? '关联选中（' + panoChecked.length + '）到产品' : '关联选中到产品' }}</el-button>
-              <el-input v-model="panoCode" size="small" placeholder="产品编码" style="width:150px;margin-left:auto" />
+              <CodeSuggest v-model="panoCode" placeholder="产品编码" class="pano-code" />
             </div>
             <div v-if="pano.length" class="dw-pano">
               <div v-for="s in pano" :key="s.photo_id" class="pano-item">
@@ -147,9 +153,40 @@
               <span class="faint">{{ c.why }}{{ c.fuzzy ? ' · 模糊需核对' : '' }}</span>
             </div>
             <div class="row" style="margin-top:8px">
-              <el-input v-model="manualCode" size="small" placeholder="手输编码后回车关联"
-                        @keyup.enter="doLink(photo.id, manualCode)" />
+              <CodeSuggest v-model="manualCode" placeholder="手输编码后回车关联"
+                           @pick="(c) => doLink(photo.id, c)" @enter="doLink(photo.id, manualCode)" />
               <el-button size="small" @click="doLink(photo.id, manualCode)">关联</el-button>
+            </div>
+          </div>
+
+          <!-- ③ 标准图：裁剪后入产品库，导出时优先采用 —— 只有产品图才有意义 -->
+          <div v-if="isProduct" class="dsec">
+            <div class="row" style="gap:8px">
+              <el-button size="small" @click="stdEditor = true">制作标准图</el-button>
+              <span class="faint">裁剪后入产品库，导出时优先采用</span>
+            </div>
+            <template v-if="firstCode">
+              <div v-if="stdLoading" class="faint" style="margin-top:8px">读取该产品的标准图…</div>
+              <div v-else-if="!stdList.length" class="faint" style="margin-top:8px">
+                该产品还没有标准图 —— 用「制作标准图」裁剪保存后，即成为当前生效版。
+              </div>
+              <div v-else style="margin-top:8px">
+                <div class="faint" style="margin-bottom:4px">标准图版本（最新为当前生效，导出时采用）：</div>
+                <div v-for="s in stdList" :key="s.id" class="stdrow">
+                  <img :src="'/std-img/' + s.id" alt="" />
+                  <div class="inf">
+                    <el-tag v-if="isCurStd(s)" size="small" type="success">当前生效</el-tag>
+                    <el-tag v-else size="small">历史</el-tag>
+                    <el-tag v-if="s.src_photo_id === String(props.pid)" size="small">本图</el-tag>
+                    <span class="faint">{{ s.width || '?' }}×{{ s.height || '?' }}
+                      · {{ (s.created_at || '').slice(0, 10) }}</span>
+                  </div>
+                  <el-button size="small" text type="danger" @click="delStd(s.id)">删除</el-button>
+                </div>
+              </div>
+            </template>
+            <div v-else class="faint" style="margin-top:4px">
+              这张照片还没关联产品 —— 先关联，保存的标准图才知道挂给谁。
             </div>
           </div>
 
@@ -218,6 +255,9 @@
 
   <PhotoViewer v-if="bigSrc" :src="bigSrc" :pid="bigPid" :cap="bigCap" :taken-at="bigTaken"
                 @close="bigSrc = ''" @detail="onViewerDetail" />
+
+  <StandardEditor v-if="stdEditor" :pid="props.pid" :kind="photo.photo_kind || 'unknown'"
+                  :def-code="firstCode" @close="stdEditor = false" @saved="onStdSaved" />
 </template>
 
 <script setup>
@@ -235,7 +275,7 @@
  *    让背后的列表、树、徽章重算（数字同源）。不发 wizard:refresh（旧版教训：
  *    它带 advance 语义，会把柜作业③推到④）。 */
 import { ref, computed, watch, onBeforeUnmount } from 'vue'
-import { ElMessage } from 'element-plus'
+import { ElMessage, ElMessageBox } from 'element-plus'
 import { api, post, patch, del } from '../api.js'
 import { bus } from '../lib/photosStore.js'
 import {
@@ -243,6 +283,8 @@ import {
   kindName, fmtTaken, fmtGap, diffSec, jparse,
 } from '../lib/core.js'
 import PhotoViewer from './PhotoViewer.vue'
+import StandardEditor from './StandardEditor.vue'
+import CodeSuggest from './CodeSuggest.vue'
 
 const props = defineProps({
   pid: { type: String, required: true },
@@ -263,11 +305,16 @@ const panoSel = ref([])
 const panoAll = ref(false)
 const panoCode = ref('')
 const manualCode = ref('')
-const regovBusy = ref(false)
+/* 重新识别两档（'ocr' 本地免费 / 'full' 花多模态额度）；'' = 空闲，两按钮互斥 */
+const regovBusy = ref('')
 const bigSrc = ref('')
 const bigPid = ref('')
 const bigCap = ref('')
 const bigTaken = ref('')
+/* 标准图：抽屉内「制作标准图」入口 + 该产品标准图版本列表 */
+const stdEditor = ref(false)
+const stdList = ref([])
+const stdLoading = ref(false)
 
 const idx = computed(() => props.list.indexOf(props.pid))
 const has = computed(() => props.list.length > 1)
@@ -375,20 +422,23 @@ async function toggleIgnore() {
   } catch (e) { ElMessage.error('操作失败：' + e.message) }
 }
 
-async function regovern() {
-  regovBusy.value = true
+async function regovern(mode) {
+  if (regovBusy.value) return                 // 互斥：一个在跑另一个不能点
+  regovBusy.value = mode || 'full'
+  const label = mode === 'ocr' ? 'OCR 识别' : '大模型识别'
   try {
-    const r = await post('/api/photos/' + props.pid + '/regovern', {})
+    const r = await post('/api/photos/' + props.pid + '/regovern', { mode: mode || 'full' })
     const bits = []
     if ((r.codes || []).length) bits.push('读到 ' + r.codes.length + ' 个编码')
+    if (r.tokens_n) bits.push('文字 ' + r.tokens_n + ' 条')
     if (r.links_added) bits.push('自动关联 ' + r.links_added + ' 条')
     if (r.hits_n > r.links_added) bits.push((r.hits_n - r.links_added) + ' 条进待确认')
-    ElMessage.success('重新识别完成' + (bits.length ? '：' + bits.join('，') : ''))
+    ElMessage.success(label + '完成' + (bits.length ? '：' + bits.join('，') : ''))
     await reloadSelf()
   } catch (e) {
-    ElMessage.error('重新识别失败：' + e.message)
+    ElMessage.error(label + '失败：' + e.message)
   } finally {
-    regovBusy.value = false
+    regovBusy.value = ''
   }
 }
 
@@ -480,6 +530,40 @@ async function applyMeta() {
   } catch (e) { ElMessage.error('填充失败：' + e.message) }
 }
 
+/* ── 标准图：抽屉内「制作标准图」入口 + 该产品标准图版本列表 ── */
+const isCurStd = (s) => stdList.value.length && s.id === stdList.value[stdList.value.length - 1].id
+
+async function loadStd() {
+  const cd = firstCode.value
+  if (!cd) { stdList.value = []; stdLoading.value = false; return }
+  stdLoading.value = true
+  try {
+    const d = await api('/api/standard-images?code=' + encodeURIComponent(cd))
+    stdList.value = d.items || []
+  } catch { stdList.value = [] }
+  finally { stdLoading.value = false }
+}
+watch(firstCode, loadStd, { immediate: true })
+
+async function delStd(sid) {
+  try {
+    await ElMessageBox.confirm('删除这张标准图版本？（只删标准图资产，不动原照片）', '删除标准图',
+      { type: 'warning' })
+  } catch { return }
+  try {
+    await del('/api/standard-images/' + sid)
+    ElMessage.success('已删除')
+    await loadStd()
+    changed()
+  } catch (e) { ElMessage.error('删除失败：' + e.message) }
+}
+
+function onStdSaved() {
+  /* 保存后刷新版本列表与照片本身（stdSet 角标 / 版本跟着变） */
+  loadStd()
+  changed()
+}
+
 /* ── 大图 ── */
 function openBig() {
   bigPid.value = String(props.pid)
@@ -566,4 +650,12 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onArrow))
 .gshot-t { font-size: 11px; }
 .ocr-chip { margin: 0 4px 4px 0; }
 .faint { color: var(--el-text-color-secondary); font-size: 12px; }
+.row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.pano-code { width: 170px; margin-left: auto; }
+.stdrow { display: flex; align-items: center; gap: 10px; padding: 5px 0;
+  border-bottom: 1px dashed var(--el-border-color-lighter); }
+.stdrow img { width: 64px; height: 48px; object-fit: cover; border-radius: 4px;
+  border: 1px solid var(--el-border-color-lighter); flex: none; }
+.stdrow .inf { flex: 1; font-size: 12px; display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+
 </style>
