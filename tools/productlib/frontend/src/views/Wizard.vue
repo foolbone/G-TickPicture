@@ -7,40 +7,42 @@
 
     <el-card shadow="never">
       <template #header>
-        <!-- 一行放齐：返回 + 步骤条 + 柜选择器 + 就绪度。
-             老板 2026-10-19：「柜列表和步骤导航放一列，柜选择下拉和就绪值放到
-             步骤导航后面，所有内容处于一行」—— 所以顺序是
-             返回 → 步骤 → 柜下拉 → 就绪，且 nowrap 不折行。
-             步骤摘要（如「1072 张 · 治理 1072/1072」）在窄屏可省略号收缩，
-             免得整行被顶出去；步骤名与编号永远完整。 -->
+        <!-- 顶栏对标旧版（老板 2026-10-19 给了旧版截图）：
+             ←柜列表(描边按钮) │ 柜作业(无框标签) │ ①..⑤ 胶囊(编号+名称+摘要)
+             │ …… │ [柜号 · N 行] │ 就绪 x%
+             逐项对齐：① 编号用 ① **字形本身**（自带圆圈，旧版就是纯文字，
+             新版之前多套了一层圆底 → 变成双圈，看着重）；
+             ② 胶囊全圆角 pill、13px、padding 4px 12px；
+             ③ 步骤之间有短横分隔（新版之前去掉了）；
+             ④ 下拉选项带「· N 行」（口径同旧版 containers.js）；
+             ⑤ 完成=淡绿整颗+绿编号、当前=白底蓝框蓝字、被挡=淡显。 -->
         <div class="wiz-head">
-          <!-- 双视图模式下由柜页显示；独立 /app/wizard 路由时隐藏 -->
-          <el-button v-if="showBack" size="small" text @click="$emit('back-to-list')">
+          <!-- 双视图模式下由柜页显示；独立 /app/wizard 路由时自己跳回柜页 -->
+          <el-button v-if="showBack" size="small" @click="$emit('back-to-list')">
             ← 柜列表
           </el-button>
-          <el-button v-else size="small" text @click="$router.push('/containers')">← 柜列表</el-button>
-          <span class="head-div"></span>
-          <!-- 步骤条：状态派生自后端 progress，不落localStorage 记账。
-               老板 2026-10-19：「步骤条上不需要那么多字」——胶囊里只留
-               「① 建柜」这类短名，**不再挂状态摘要**（EMCU9914616 / 1003 行 /
-               1072 张…）。状态一眼可读：完成=淡绿整颗、当前=蓝圈蓝字、
-               被前置步骤挡住=淡显。摘要不丢，挂 title 悬停可见。 -->
+          <el-button v-else size="small" @click="$router.push('/containers')">← 柜列表</el-button>
+          <span class="wizttl">柜作业</span>
+          <!-- 步骤条：状态派生自后端 progress，不落 localStorage 记账 -->
           <div class="wstepbar">
-            <template v-for="key in STEPS" :key="key">
+            <template v-for="(key, i) in STEPS" :key="key">
               <div class="wstep" :class="stepCls(key)" @click="goto(key)"
                    :title="META[key].name + '：' + stepState(key).summary">
                 <span class="wn">{{ META[key].n }}</span>
                 <span class="wt">{{ META[key].name }}</span>
+                <span class="ws">{{ stepState(key).summary }}</span>
               </div>
+              <div v-if="i < STEPS.length - 1" class="wsep"></div>
             </template>
           </div>
-          <span class="head-div"></span>
-          <!-- 柜下拉 + 就绪度靠右：第③步说明里写的就是「右上角选择器」，
-               步骤条去掉摘要后左侧会空出一大片，靠右才不散。 -->
           <span class="spacer"></span>
           <el-select :model-value="cid" placeholder="选择柜…" filterable size="small"
-                     class="wiz-cid" @change="onSwitchCid">
-            <el-option v-for="c in opts.containers" :key="c.id" :value="c.id" :label="c.container_no" />
+                     class="wiz-cid" title="当前柜 —— 切换它，下面五步整套换成这个柜的作业"
+                     @change="onSwitchCid">
+            <!-- 下拉文案与旧版一致：柜号 · 清单行数（无行数就不加尾巴） -->
+            <el-option v-for="c in opts.containers" :key="c.id" :value="c.id"
+                       :label="(c.container_no || '（未分柜）')
+                         + (c.checklist_rows ? ' · ' + c.checklist_rows + ' 行' : '')" />
           </el-select>
           <span class="pill">{{ pct }}</span>
         </div>
@@ -409,52 +411,54 @@ defineEmits(['back-to-list'])
 <style scoped>
 .wizard-page { max-width: 1400px; margin: 0 auto; }
 .anchor-warn { margin-bottom: 10px; }
-/* 顶部一行：返回 → 步骤条 → 柜选择 → 就绪度，**不折行**（老板 2026-10-19）。
-   原来 flex-wrap:wrap，柜选择器 + 就绪度挤在左边把步骤条顶到第二行，
-   一进向导就把内容整体下推一屏。 */
+/* 顶栏**逐项对标旧版**（web/static/app.css .wizbar/.wstepbar/.wstep，
+   老板 2026-10-19 直接给了旧版截图）：一行不折、13px、全圆角 pill、
+   步骤间短横分隔、编号用 ① 字形本身、摘要灰色跟在名称后。 */
 .wiz-head {
-  display: flex; align-items: center; gap: 8px;
+  display: flex; align-items: center; gap: 6px;
   flex-wrap: nowrap; min-width: 0;
 }
-.wiz-cid { width: 180px; flex: none; }
-.head-div { width: 1px; flex: none; align-self: stretch; margin: 2px 0; background: var(--pl-line); }
-/* 就绪度胶囊：旧版是 20px 全圆角的浅灰底小胶囊，不是半圆角 */
+/* 「柜作业」是无框标签（旧版 .wizttl），不是按钮 —— 它只是说明这块是什么 */
+.wizttl {
+  font-size: 13px; font-weight: 600; color: var(--pl-muted);
+  white-space: nowrap; flex: none;
+}
+.wiz-cid { width: 230px; flex: none; }
+/* 就绪度胶囊：旧版是全圆角的浅灰底小胶囊 */
 .pill {
   font-size: 12px; background: var(--pl-line-2); color: var(--pl-muted);
-  border-radius: 20px; padding: 4px 12px; white-space: nowrap; flex: none;
+  border-radius: 999px; padding: 4px 10px; white-space: nowrap; flex: none;
 }
-/* 胶囊里只剩「编号 + 步骤名」（老板 2026-10-19：步骤条上不需要那么多字），
-   宽度不再是问题 —— 把上一轮为挤空间而收紧的留白还回去
-   （padding 6→10、编号圆片 16→18、gap 4→6）看着才不局促。
-   状态摘要不占版面，改挂 title 悬停可见；状态靠颜色读：
-   完成=淡绿整颗 / 当前=蓝圈蓝字 / 被前置步骤挡住=淡显。 */
-.wstepbar { display: flex; align-items: center; gap: 6px; flex: 0 1 auto; min-width: 0; }
+.wstepbar { display: flex; align-items: center; gap: 5px; flex: 0 1 auto; min-width: 0; }
 .wstep {
-  display: flex; align-items: center; gap: 6px; padding: 4px 10px;
+  display: flex; align-items: center; gap: 6px; padding: 4px 9px;
   border-radius: 999px; cursor: pointer;
   border: 1px solid var(--pl-line); background: var(--pl-panel-2);
-  font-size: 12px; white-space: nowrap; user-select: none;
+  font-size: 13px; white-space: nowrap; user-select: none;
   transition: border-color .15s, background .15s;
-  flex: none;
+  /* 名字与编号不许压缩，只有摘要可省略号让位（老版 flex-wrap 会整条折行，
+     这里改成「一行内压缩」—— 老板明确要求所有内容处于一行）。 */
+  flex: 0 1 auto; min-width: 0;
 }
 .wstep:hover { border-color: var(--pl-brand); }
-/* 完成态是淡绿整颗（不是只把编号染绿）—— 一眼扫出「哪几步做完了」 */
+/* 完成态是淡绿整颗 + 绿编号；当前步白底蓝框蓝字；被前置步骤挡住淡显 */
 .wstep.done { background: var(--pl-ok-soft); border-color: #a7e8bd; }
-.wstep.done .wn { color: var(--pl-ok); background: transparent; }
 .wstep.cur {
   background: var(--pl-panel); border-color: var(--pl-brand);
   box-shadow: 0 0 0 2px var(--pl-brand-soft);
 }
-.wstep.cur .wn { background: var(--pl-brand); color: #fff; }
-.wstep.cur .wt { color: var(--pl-brand); }
+.wstep.cur .wn, .wstep.cur .wt { color: var(--pl-brand); }
 .wstep.blocked { opacity: .5; }
-.wn {
-  width: 18px; height: 18px; border-radius: 50%; display: inline-flex;
-  align-items: center; justify-content: center; font-size: 11px;
-  background: var(--pl-line-2); color: var(--pl-muted); font-weight: 700;
-  flex: none;
-}
+/* ⚠️ 编号是 ① ② ③ 字形本身，**自带圆圈** —— 不要再套一层圆底，
+   否则变成「圈内还有一圈」，比旧版重得多（这正是之前看着不如旧版的原因之一）。 */
+.wn { font-weight: 700; color: var(--pl-muted); flex: none; }
 .wt { font-weight: 600; flex: none; }
+/* 摘要可省略号让位，编号/名称永远完整；截断时 title 上有全文 */
+.ws {
+  color: var(--pl-faint); min-width: 0;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.wsep { flex: 0 0 9px; height: 1px; background: var(--pl-line); align-self: center; }
 
 .wcard { padding: 4px 2px; }
 .wcard.err { border: 1px solid var(--pl-err); border-radius: 8px; padding: 14px; }

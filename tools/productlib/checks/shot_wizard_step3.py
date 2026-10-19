@@ -171,6 +171,25 @@ async def main():
         print('网格卡片数 =', n, flush=True)
         print('截图:', await shot('3_top.png'), flush=True)
 
+        # 1920 视口再截一张：顶栏摘要要全字（老板现场屏幕 ≥1920，
+        # 1500 测试窗下摘要会省略号，看不出对标旧版的效果）
+        await cmd('Emulation.setDeviceMetricsOverride',
+                  {'width': 1920, 'height': 1000,
+                   'deviceScaleFactor': 1, 'mobile': False})
+        await asyncio.sleep(1.5)
+        print('1920 顶栏:', await js("""(()=>{
+            const ws=[...document.querySelectorAll('.wstep .ws')];
+            const cut=ws.filter(e=>e.scrollWidth>e.clientWidth+1).length;
+            const sb=document.querySelector('.wstepbar');
+            return JSON.stringify({cut:cut,
+              barW:Math.round(sb.getBoundingClientRect().width),
+              steps:[...document.querySelectorAll('.wstep')]
+                     .map(e=>e.innerText.replace(/\\n/g,' ').trim())});})()"""),
+              flush=True)
+        print('截图:', await shot('3_top_wide.png'), flush=True)
+        await cmd('Emulation.clearDeviceMetricsOverride')
+        await asyncio.sleep(1.0)
+
         geo = await js("""(()=>{
             const tr=document.querySelector('.ptree-wrap');
             const grid=document.querySelector('.shot-grid');

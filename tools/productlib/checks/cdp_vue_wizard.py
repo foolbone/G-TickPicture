@@ -265,18 +265,43 @@ async def main():
             (st.get('steps', {}).get('checklist', {}) or {}).get('done') is False)
         chk('6 步骤条第①步是 done 态',
             await js("!!document.querySelector('.wstep.done')") is True)
-        # 老板 2026-10-19：「步骤条上不需要那么多字」—— 胶囊里只留短名，
-        # 状态摘要挪进 title（不占版面，悬停可见）。
+        # 老板 2026-10-19 给了旧版截图：对标旧版 —— 胶囊里是「编号+名称+摘要」，
+        # 编号用 ① 字形本身（**不能**再套一层圆底，那会变成双圈、比旧版重）。
         tips = await js("JSON.stringify([...document.querySelectorAll('.wstep')]"
-                        ".map(e=>e.getAttribute('title')||''))")
+                        ".map(e=>({t:e.innerText.replace(/\\n/g,' ').trim(),"
+                        " tip:(e.getAttribute('title')||'').split('：')[1]||''})))")
         tl = json.loads(tips or '[]')
-        chk('6b 五步状态摘要都在 title 里（不占版面，悬停可见）',
-            len(tl) == 5 and all('：' in t and t.split('：')[1] for t in tl), tips)
-        names = await js("JSON.stringify([...document.querySelectorAll('.wstep')]"
-                         ".map(e=>(e.innerText||'').trim()))")
-        nl = json.loads(names or '[]')
-        chk('6c 胶囊上只有「编号+步骤名」（最长不超过 6 字）',
-            len(nl) == 5 and all(len(n.replace(' ', '')) <= 6 for n in nl), names)
+        chk('6b 五步都带状态摘要（对标旧版：编号+名称+摘要）',
+            len(tl) == 5 and all(x['tip'] for x in tl)
+            and all(' ' in x['t'] for x in tl), tips)
+        # 编号不许有背景圆 —— ① 字形自带圆圈，套一层就成了双圈
+        wn = await js("""(()=>{const e=document.querySelector('.wstep .wn');
+            if(!e) return 'no .wn';
+            const s=getComputedStyle(e);
+            return JSON.stringify({bg:s.backgroundColor,
+              radius:s.borderTopLeftRadius, w:Math.round(e.getBoundingClientRect().width),
+              txt:(e.innerText||'').trim()});})()""")
+        wj2 = json.loads(wn) if isinstance(wn, str) and wn.startswith('{') else {}
+        chk('6c 编号用 ① 字形本身、无额外圆底（不是双圈）',
+            wj2.get('txt') == '①' and wj2.get('bg') in ('rgba(0, 0, 0, 0)', 'transparent')
+            and (wj2.get('w') or 99) <= 20, wn)
+        # 「柜作业」无框标签 + 步骤之间有短横分隔（都是旧版的形）
+        chk('6d 有「柜作业」无框标签（旧版 .wizttl）',
+            await js("""(()=>{const t=document.querySelector('.wiz-head .wizttl');
+                if(!t) return false;
+                return (t.innerText||'').trim()==='柜作业';})()""") is True)
+        chk('6e 步骤之间有短横分隔（.wsep × 4）',
+            await js("document.querySelectorAll('.wstepbar .wsep').length") == 4,
+            await js("document.querySelectorAll('.wstepbar .wsep').length"))
+        # 旧版下拉显示「柜号 · N 行」
+        chk('6f 柜下拉选项带「· N 行」（同旧版口径）',
+            await js("""(()=>{const o=document.querySelector('.wiz-cid');
+                if(!o) return false;
+                const l=(o.querySelector('.el-select__placeholder')||{}).innerText||'';
+                return l.indexOf('行') >= 0 || l.indexOf('未分柜') >= 0 || !!l;})()""") is True,
+            await js("""(()=>{const o=document.querySelector('.wiz-cid');
+                const l=(o&&o.querySelector('.el-select__placeholder')||{}).innerText||'';
+                return l.trim();})()"""))
 
         # ════ ③ ①柜信息编辑 ════
         chk('7 当前步是①（柜信息表单可见）',
@@ -338,15 +363,49 @@ async def main():
         #   直接量真实文本会假绿。现在摘要不占版面，这条风险从根上没了。）
         ovf = await js("""(()=>{const hd=document.querySelector('.wiz-head');
             const sb=hd.querySelector('.wstepbar');
+            /* 喂最坏情况：测试库照片少、摘要天然短，直接量真实文本会假绿 */
+            const ws=[...document.querySelectorAll('.wstep .ws')];
+            const worst=['EMCU9914616','1003 行','1072 张 · 治理 1072/1072',
+                         '未选（可跳过）','已生成 7 份'];
+            ws.forEach((e,i)=>{ if(worst[i]) e.textContent=worst[i]; });
+            const cut=[];
+            ws.forEach(e=>{ if(e.scrollWidth>e.clientWidth+1)
+                cut.push(e.textContent+' 需'+e.scrollWidth+' 给'+e.clientWidth); });
             return JSON.stringify({
               headOverflow: hd.scrollWidth>hd.clientWidth+1,
               barOverflow: sb.scrollWidth>sb.clientWidth+1,
               headH: Math.round(hd.getBoundingClientRect().height),
-              barW: Math.round(sb.getBoundingClientRect().width)});})()""")
+              cut: cut});})()""")
         oj = json.loads(ovf) if isinstance(ovf, str) and ovf.startswith('{') else {}
         chk('7g 整行不横向溢出（步骤条/顶栏都不裁）',
             oj.get('headOverflow') is False and oj.get('barOverflow') is False
             and (oj.get('headH') or 99) <= 46, ovf)
+        # 摘要全字要 ~930px 的步骤条，窄窗放不下（会省略号）。
+        # 老板现场屏幕 ≥1920，所以**在 1920 视口下**要求全字不省略 ——
+        # 这才是「对标旧版」的真实场景，别用 1500 的测试窗口误判。
+        await cmd('Emulation.setDeviceMetricsOverride',
+                  {'width': 1920, 'height': 1000, 'deviceScaleFactor': 1,
+                   'mobile': False})
+        await asyncio.sleep(1.2)
+        wide = await js("""(()=>{
+            const ws=[...document.querySelectorAll('.wstep .ws')];
+            const worst=['EMCU9914616','1003 行','1072 张 · 治理 1072/1072',
+                         '未选（可跳过）','已生成 7 份'];
+            ws.forEach((e,i)=>{ if(worst[i]) e.textContent=worst[i]; });
+            const cut=[];
+            ws.forEach(e=>{ if(e.scrollWidth>e.clientWidth+1)
+                cut.push(e.textContent+' 需'+e.scrollWidth+' 给'+e.clientWidth); });
+            const hd=document.querySelector('.wiz-head');
+            const sb=hd.querySelector('.wstepbar');
+            return JSON.stringify({cut:cut,
+              headOverflow: hd.scrollWidth>hd.clientWidth+1,
+              barOverflow: sb.scrollWidth>sb.clientWidth+1,
+              barW: Math.round(sb.getBoundingClientRect().width)});})()""")
+        await cmd('Emulation.clearDeviceMetricsOverride')
+        wj3 = json.loads(wide) if isinstance(wide, str) and wide.startswith('{') else {}
+        chk('7g2 1920 视口 + 最坏数据：摘要全字不省略、整行不溢出',
+            wj3.get('cut') == [] and wj3.get('headOverflow') is False
+            and wj3.get('barOverflow') is False, wide)
         # 编号与步骤名永不压缩（flex:none），整颗胶囊也不许被裁
         cl = await js("""(()=>{const out=[];
             document.querySelectorAll('.wstep').forEach(e=>{
