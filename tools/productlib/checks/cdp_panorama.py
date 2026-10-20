@@ -220,51 +220,69 @@ async def main():
         on = await js("document.querySelector('#pDetail').classList.contains('on')")
         chk('2 产品详情抽屉打开', on is True, on)
 
-        # ── 找到「可能的全景图」区块 ──
-        html = await js("(()=>{const e=document.querySelector('#pShots'); return e? e.innerHTML:'';})()")
-        has_block = '可能的全景图' in (html or '')
-        chk('3 🔴 「可能的全景图」区块渲染出来了', has_block)
-        n_btn = await js("""(()=>{const h=document.querySelector('#pShots').innerHTML;
-            if(h.indexOf('可能的全景图')<0) return -1;
-            const after=h.slice(h.indexOf('可能的全景图'));
-            return (after.match(/data-cand-link=/g)||[]).length;})()""")
-        chk('4 每条候选都有「单张关联」按钮', (n_btn or 0) > 0, '%s 个' % n_btn)
+        # ── 2026-10-18 起，全景候选已从「产品详情抽屉」并入**照片抽屉**
+        #    （drawer.js 的 #dwPanoSec / #dwPano / .pano-item / .dwGChk）。
+        #    本脚本原来查 #pShots + [data-cand-link] 单张按钮，那套元素早没了 ——
+        #    它一直报红是**脚本过时**，不是产品坏（接口仍正常给候选）。
+        #    检查跟着实现走：单张按钮已改成「勾选 → 关联选中到产品」批量关联，
+        #    原来的「无关联」按钮在新设计里没有对应物，本脚本不再断言它。
+        await cmd('Page.navigate', {'url': URL})
+        await asyncio.sleep(3.0)
+        await js("try{localStorage.setItem('plTab','batches')}catch(e){}")
+        await cmd('Page.reload')
+        await asyncio.sleep(5.0)
+        await drain()
+
+        shot_id = items[1]['id'] if len(items) > 1 else None
+        await js("""(()=>{const e=document.querySelector('.shot[data-id="%s"]');
+            if(!e) return false; e.click(); return true;})()""" % shot_id)
+        await asyncio.sleep(4.0)
+        for _ in range(40):
+            await asyncio.sleep(0.5)
+            if await js("document.querySelectorAll('#dwPano .pano-item').length > 0"):
+                break
+        await drain()
+
+        pano = await js("""(()=>{const b=document.querySelector('#dwPano');
+            if(!b) return 'no-box';
+            return JSON.stringify({
+              items: b.querySelectorAll('.pano-item').length,
+              chks: b.querySelectorAll('.dwGChk').length,
+              hasBar: !!document.querySelector('#dwPanoLink'),
+              title: (document.querySelector('#dwPanoSec h4')||{}).textContent||'',
+              txt: b.innerText.replace(/\\s+/g,' ').slice(0, 400)});})()""")
+        pp = json.loads(pano) if isinstance(pano, str) and pano.startswith('{') else {}
+        chk('3 🔴 全景候选区块渲染出来了', (pp.get('items') or 0) > 0, pano)
+        chk('3b 区块标题已合并为「同组连拍 · 可能的全景图」',
+            '可能的全景图' in (pp.get('title') or ''), pp.get('title'))
+        chk('4 每条候选都有勾选框', (pp.get('chks') or 0) >= (pp.get('items') or 0)
+            and (pp.get('items') or 0) > 0, pano)
 
         # ── 展示不许出现秒数（微信来源）──
-        txt = await js("""(()=>{const h=document.querySelector('#pShots').innerHTML;
-            const i=h.indexOf('可能的全景图'); if(i<0) return '';
-            return h.slice(i, i+2600);})()""")
         chk('5 🔴 微信来源不展示「间隔 N 秒」',
-            '间隔' not in (txt or ''), (txt or '')[:90].replace('\\n', ' '))
+            '间隔' not in (pp.get('txt') or ''), (pp.get('txt') or '')[:90])
 
-        # ── 点「单张关联」→ 真的写进 links ──
-        pid = await js("""(()=>{const b=document.querySelector('#pShots [data-cand-link]');
-            if(!b) return ''; b.dataset.testId='1'; return b.dataset.candLink;})()""")
-        chk('6 找到候选按钮', bool(pid), pid)
-        if pid:
-            await js("""(()=>{const b=document.querySelector('#pShots [data-cand-link]');
-                if(b) b.click(); return 1;})()""")
-            await asyncio.sleep(3.5)
-            await drain()
-            api_after = http_json('/api/products/%s/candidates' % target) or {}
-            gone = pid not in [x['photo_id'] for x in (api_after.get('panoramas') or [])]
-            chk('7 🔴 点「单张关联」后写入库并从候选移除', gone,
-                '剩余 %d 张' % len(api_after.get('panoramas') or []))
-
-        # ── 点「无关联」→ 也从候选移除 ──
-        pid2 = await js("""(()=>{const b=document.querySelector('#pShots [data-rej]');
-            if(!b) return ''; return b.dataset.rej;})()""")
-        # 「无关联」有 confirm —— 先接管
-        await js("window.confirm=()=>true")
-        if pid2:
-            await js("""(()=>{const b=document.querySelector('#pShots [data-rej]');
-                if(b) b.click(); return 1;})()""")
-            await asyncio.sleep(3.5)
-            await drain()
-            api_rej = http_json('/api/products/%s/candidates' % target) or {}
-            gone2 = pid2 not in [x['photo_id'] for x in (api_rej.get('panoramas') or [])]
-            chk('8 🔴 点「无关联」后从候选移除', gone2,
-                '剩余 %d 张' % len(api_rej.get('panoramas') or []))
+        # ── 勾选 → 关联选中到产品 → 真的写进 links ──
+        # 动作生效的证据 = 候选从「有」变「无」。先把关联前的候选数存下来，
+        # 免得后面的「关联后清空」因为接口本来就返回空而假绿。
+        api_before_d = http_json('/api/products/%s/candidates' % target) or {}
+        api_before = len((api_before_d.get('panoramas') or [])
+                         + (api_before_d.get('items') or []))
+        await js("""(()=>{const a=document.querySelector('#dwPanoAll');
+            if(!a) return 0; a.checked=true; a.onchange&&a.onchange(); return 1;})()""")
+        await asyncio.sleep(0.8)
+        await js("""(()=>{const b=document.querySelector('#dwPanoLink');
+            if(!b||b.disabled) return 'disabled';
+            b.click(); return 'clicked';})()""")
+        await asyncio.sleep(4.0)
+        await drain()
+        api_after = http_json('/api/products/%s/candidates' % target) or {}
+        remaining = [x['photo_id'] for x in (api_after.get('panoramas') or [])]
+        # ⚠️ /api/links 只有 POST/DELETE、**没有 GET**，拿它当断言入口会 404 假红。
+        #    正确证据是 candidates（=「未关联照片」列表）：关联前有、关联后空。
+        chk('6/7 🔴 关联前确有候选 → 关联后清空（动作真的生效）',
+            api_before > 0 and not remaining,
+            '前 %d 张 → 后 %d 张' % (api_before, len(remaining)))
 
         bad = [e for e in excs if 'favicon' not in json.dumps(e, ensure_ascii=False)]
         chk('9 全程无 JS 异常', not bad,

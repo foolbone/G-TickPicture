@@ -2,8 +2,9 @@
 """打包版实测（pl-v0.10.0 发版铁律：源码全绿 != 打包版能跑）。
 
 隔离 PL_HOME + 端口 8795 起 exe，验证：
-  · /api/ping version=0.17.0 mode=frozen
+  · /api/ping version=0.18.0 mode=frozen
   · 本轮新端点 /api/govern/stop（0.12.0 时不存在，404 即旧代码）
+  · 版本 0.18.0：柜作业时长（/api/containers 的 work + 详情的 work_segments）
   · 版本 0.17.0：分类多选 IN / sort 排序 / 抽屉合并候选 / 联想 / regovern mode
   · 本轮新端点 POST /api/photos/ignore（0.13.0 时不存在，404 即旧代码）
   · 导 xlsx 清单 + 出报告 → docx pgSz=11909x16834（A4）
@@ -18,7 +19,7 @@ import tempfile
 import time
 import urllib.request
 
-EXE = r'D:\G-TickPicture\dist\20261019_225304\集刻产品库\集刻产品库.exe'
+EXE = r'D:\G-TickPicture\dist\20261020_114243\集刻产品库\集刻产品库.exe'
 PORT = 8795
 DBHOME = os.environ.get('PL_PKG_DB') or os.path.join(tempfile.gettempdir(), 'pl_pkgA_db')
 REPO = r'D:\G-TickPicture'
@@ -101,7 +102,7 @@ def post_file(path, fields, files, timeout=900):
 try:
     ping = http_json('/api/ping')
     chk('1 打包版起来了 /api/ping', ping is not None, ping)
-    chk('2 version=0.17.0', (ping or {}).get('version') == '0.17.0',
+    chk('2 version=0.18.0', (ping or {}).get('version') == '0.18.0',
         (ping or {}).get('version'))
     chk('3 mode=frozen（PyInstaller 模式）', (ping or {}).get('mode') == 'frozen',
         (ping or {}).get('mode'))
@@ -144,6 +145,20 @@ try:
             raise
         post_json('/api/photos/supervision-tag',
                   {'photo_ids': [it['id']], 'tag': tg, 'by': 'pkg'}, timeout=30)
+
+    # 0.18.0 新能力：柜作业时长（老包里 list_containers 不回 work、
+    # container_detail 不回 work_segments —— 少字段即旧代码）
+    cl = http_json('/api/containers') or {}
+    mine = next((x for x in (cl.get('items') or [])
+                 if x.get('id') == cid), {})
+    wk = mine.get('work') or {}
+    chk('0.18a 柜列表带作业时长汇总 work',
+        bool(wk) and wk.get('segments', 0) >= 1 and 'active_sec' in wk, wk)
+    det = http_json('/api/containers/%s' % cid) or {}
+    segs = det.get('work_segments') or []
+    chk('0.18b 柜详情带逐段明细 work_segments',
+        bool(segs) and 'span_sec' in segs[0] and 'trusted' in segs[0],
+        segs[:1])
 
     # 本轮新端点：facets（左侧树形筛选，2026-10-14），404 即旧代码
     f = http_json('/api/photos/facets?container_id=%s' % cid) or {}

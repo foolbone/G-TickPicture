@@ -5,6 +5,8 @@ store.py -- 产品库数据访问层
 所有写操作集中在这里。理由与 APP 侧 `AssignService` 是唯一写归属入口
 同一条原则：**关联（links）只能从这里写入**，且每条都记 source 与 created_by。
 """
+import datetime
+import functools
 import io
 import json
 import os
@@ -79,6 +81,10 @@ def connect(db_path=None):
     os.makedirs(os.path.dirname(db_path), exist_ok=True)
     con = sqlite3.connect(db_path, timeout=30)
     con.row_factory = sqlite3.Row
+    # 柜作业段聚合要在 SQL 里判「这张照片的时间是不是快门时刻」，
+    # 口径必须与 Python 侧 time_trustworthy 同源 —— App 采集命名也是
+    # time_src='filename'，用 time_src 近似会把真时间误判成不可信。
+    _register_time_fn(con)
     # WAL + 长超时：治理任务写库时，查询请求最多等 30 秒而不是 5 秒就 500
     con.execute('PRAGMA journal_mode=WAL')
     con.execute('PRAGMA busy_timeout=30000')
@@ -531,6 +537,163 @@ def needs_migration(db_path=None):
 
 
 _WECHAT_NAME_RE = re.compile(r'微信图片_(\d{14})_(\d+)_(\d+)')
+# within_burst 的可选参数哨兵（None 是合法的目录键，不能拿它当"没传"）
+_MISSING = object()
+# App 采集命名（project_paths.rawFileName）：`20260927_151257_00896.jpg`
+# 前两段是拍摄时刻（App 采集时写入，等于快门时间），末段是**会话内连拍序号**。
+_APP_SEQ_RE = re.compile(r'^(\d{8})_(\d{6})_(\d+)\.')
+# 相机原生命名 `IMG_20250405_083614.jpg` / `P_20260927_101234.jpg`
+_CAM_NAME_RE = re.compile(r'^[A-Za-z]+_(\d{8})_(\d{6})\.')
+
+
+def _row_get(r, key, default=None):
+    """sqlite3.Row / dict 都能取（老代码两种都在传）。"""
+    try:
+        v = r[key]
+    except (IndexError, KeyError, TypeError):
+        return default
+    return default if v is None else v
+
+
+def photo_dir_key(row):
+    """照片所属「文件夹」键 —— 「同一件货的照片在同一个文件夹里」。
+
+    App 交付包的结构是 `预检/<箱号>/20260927_151257_00896.jpg`：
+      · carton_no 已由导入时从目录名提取 → 优先用它（最干净）
+      · 没箱号的（监装/平铺）→ 退回 path 的目录（path 一直存着完整层级）
+      · import_standard_folder 只把 basename 写进 file，所以**绝不能只看 file**
+        —— 那一列在 App 包里全是空的目录，用它等于所有照片都"同目录"。
+    """
+    cno = _row_get(row, 'carton_no')
+    if cno not in (None, '', 'None'):
+        return 'carton:%s' % cno
+    for col in ('path', 'file'):
+        v = _row_get(row, col, '')
+        if v:
+            d = os.path.dirname(str(v).replace('\\', '/'))
+            if d:
+                return 'dir:%s' % d
+    return ''
+
+
+@functools.lru_cache(maxsize=8192)
+def photo_time_window(time_src=None, file_name=None):
+    """「同一段连拍」的时间窗（秒）—— 老板口径：不是前后 5 分钟内的就不要推荐。
+
+    三档，判据是**时间到底是不是拍摄时刻**，不是 time_src 这一列：
+      · App 采集命名 / 相机原生命名 / EXIF → 时间就是快门时刻 → ±300s
+      · 微信命名 `微信图片_20260915103314_...` → 时间戳是**转发/接收**时刻，
+        一次转发几十张会挤在同一秒、与真实拍摄差好几天 → ±1800s
+      · mtime（文件写入时刻）→ 最不可信 → ±1800s
+
+    ⚠️ 2026-10-19 事故：之前只看 time_src，App 命名也是 'filename'，
+       于是被当成"微信那种不可信时间"放宽到 30 分钟 —— 实测候选里 61%
+       是 5 分钟以外的（59% 在 10 分钟以上），跨箱推荐占 36%。
+    """
+    base = os.path.basename(file_name or '')
+    if _WECHAT_NAME_RE.match(base):
+        return 1800
+    if _APP_SEQ_RE.match(base) or _CAM_NAME_RE.match(base):
+        return 300
+    src = (time_src or '').lower()
+    if src == 'exif':
+        return 300
+    if src == 'filename':
+        # 认不出形态的文件名时间：宁宽勿杀，但不能按 5 分钟硬切（可能差很远）
+        return 1800
+    return 1800
+
+
+def burst_gap_sec(a, b):
+    """两张照片的拍摄时间差（秒）；任一没时间 → None（不参与过滤）。"""
+    ta, tb = _row_get(a, 'taken_at'), _row_get(b, 'taken_at')
+    if not ta or not tb:
+        return None
+    try:
+        return abs((_dt(tb) - _dt(ta)).total_seconds())
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def within_burst(a, b, ka=_MISSING, kb=_MISSING):
+    """两张照片是否可能是「同一段拍摄」—— 全景推荐的唯一入口（口径同源）。
+
+    两条硬规则，都来自老板 2026-10-19 的原话：
+      1. **同一个文件夹里**：App 交付包按箱号分目录，一件货的照片不会散在
+         两个箱目录里。跨目录 = 必错，直接淘汰。
+      2. **同一时间段内**：窗宽取两张照片各自的**较小值**（一方时间可信、
+         一方不可信时按严的来）。
+
+    ka/kb 是预先算好的 photo_dir_key（大循环里省掉重复算目录，逻辑不变）。
+    返回 (bool, gap_sec, reason)：reason 是直接给人看的依据文案。
+    """
+    d_a = photo_dir_key(a) if ka is _MISSING else ka
+    d_b = photo_dir_key(b) if kb is _MISSING else kb
+    if d_a != d_b:
+        return False, None, ''
+    w = min(photo_time_window(_row_get(a, 'time_src'), _row_get(a, 'file')),
+            photo_time_window(_row_get(b, 'time_src'), _row_get(b, 'file')))
+    gap = burst_gap_sec(a, b)
+    if gap is not None and gap > w:
+        return False, gap, ''
+    return True, gap, burst_reason(a, b, gap)
+
+
+def time_trustworthy(time_src=None, file_name=None):
+    """这张照片的 taken_at 是不是**拍摄时刻**（可信到能给人看秒差）。
+
+    微信图的时间是接收时刻、mtime 是文件写入时刻 —— 一次转发几十张会挤在
+    同一秒里，显示"相隔 1 秒"是**假证据**（真实拍摄可能差好几天）。
+    只有 App 采集命名 / 相机原生命名 / EXIF 才允许把秒差摆到界面上。
+    """
+    return photo_time_window(time_src, file_name) <= 300
+
+
+def _time_trusted_sql(time_src, file_name):
+    """time_trustworthy 的 SQL 版（供作业段聚合调用）。
+    出错一律当**不可信** —— 宁可少标「可信」，绝不能给假证据。"""
+    try:
+        return 1 if time_trustworthy(time_src, file_name) else 0
+    except Exception:  # noqa: BLE001
+        return 0
+
+
+def _register_time_fn(con):
+    """把时间可信度判定注册成 SQL 函数 pl_time_trusted（幂等）。
+    裸连接（如升级探测）走到聚合查询时也能补注册。"""
+    try:
+        con.create_function('pl_time_trusted', 2, _time_trusted_sql,
+                            deterministic=True)
+    except Exception:  # noqa: BLE001
+        pass
+    return con
+
+
+def burst_reason(a, b, gap):
+    """给人看的依据：同箱 N · 相隔 X 秒 · 连拍序号相邻。
+
+    ⚠️ 秒差只在**时间可信**时才写 —— 微信/mtime 的"相隔 1 秒"是假的，
+    宁可少写一条依据，也不给老板一个看起来很确凿的错数字。
+    """
+    parts = []
+    cno = _row_get(a, 'carton_no') or _row_get(b, 'carton_no')
+    if cno not in (None, '', 'None'):
+        parts.append('同箱 %s' % cno)
+    if gap is not None and time_trustworthy(_row_get(a, 'time_src'),
+                                            _row_get(a, 'file')) \
+            and time_trustworthy(_row_get(b, 'time_src'), _row_get(b, 'file')):
+        if gap < 60:
+            parts.append('相隔 %d 秒' % int(round(gap)))
+        else:
+            parts.append('相隔 %d 分' % int(round(gap / 60.0)))
+    sa, _ = file_seq(_row_get(a, 'file'))
+    sb, _ = file_seq(_row_get(b, 'file'))
+    if sa is not None and sb is not None and abs(sa - sb) <= 2:
+        parts.append('连拍序号相邻')
+    elif _row_get(a, 'group_idx') is not None \
+            and _row_get(a, 'group_idx') == _row_get(b, 'group_idx'):
+        parts.append('同一次连拍')
+    return ' · '.join(parts)
 
 
 def file_seq(file_name):
@@ -560,33 +723,44 @@ def _photo_seq_key(con_batch):
         r['import_seq'] if r['import_seq'] is not None else 10 ** 9, r['rowid']))
 
 
-def product_panorama_candidates(con, code_norm, k=3):
+def product_panorama_candidates(con, code_norm, k=3, anchor=None):
     """「可能的全景图」候选：由**已关联的标签近景**推出来的邻近照片。
 
     场景（2026-10-11 老板提出）：作业时对一件货拍两张 —— 怼标签拍的近景
     （OCR/多模态读得到编码，自动关联的就是它），退后拍的**产品全景**（图上
     没有编码，系统无从下手）。要帮老板把后者找出来确认。
 
-    🔴 三条设计约束，都是实测换来的：
-    1. **顺序，不能用时间**：真实库 1166 张微信图没有 EXIF，taken_at 是接收
-       时间（35% 与他人同秒、与真实拍摄差约 2.7 天）。所以主信号是同批次内
-       的 `import_seq`（= 导入序 = 文件名序），时间只在 `time_src='exif'`
-       时才当加权。
-    2. **只给缺全景的产品**：已经有 product/packaging 类照片的产品不出声，
+    🔴 四条设计约束，都是实测换来的：
+    1. **同一个文件夹里**（2026-10-19 老板口径）：App 交付包是
+       `预检/<箱号>/xxx.jpg`，一件货的照片只在它那个箱目录里。跨目录 = 必错。
+    2. **同一时间段内**：窗宽按**文件名形态**分档（见 photo_time_window）——
+       App 采集命名里的 `yyyyMMdd_HHmmss` 就是快门时刻，可信 → ±5min；
+       微信命名是转发时刻 → 只能放宽。
+    3. **只给缺全景的产品**：已经有 product/packaging 类照片的产品不出声，
        不给老板推他已经有东西的提醒。
-    3. **同组不许整组甩**：微信来源的组实测平均 22.9 张、一次能给 29 张 ——
-       那不是建议，是负担。同组只作**排序加分**，候选一律按顺序收敛到 k。
+    4. **同组不许整组甩**：微信来源的组实测平均 22.9 张 —— 那不是建议，
+       是负担。同组只作**排序加分**，候选一律收敛到 k。
+
+    ⚠️ 2026-10-19 重写（老板反馈「推荐的图片不是很准」）：
+    旧口径按 `import_seq`（= 文件系统扫描顺序）取 ±k 邻居 —— 而扫描顺序
+    **跨箱号跳跃**（实测同一批里 seq0-3 是箱239 @15:12，seq4 起跳到箱240
+    @11:23），于是推荐里 35.8% 跨箱、61.3% 相隔 5 分钟以上（59% 超 10 分钟）。
+    现在改成「同目录 + 时间窗 + 连拍序号」三信号打分。
 
     绝不自动关联：全景只能证明"同一托盘/同一批发送"，证明不了"同一件货"。
     过滤口径复用 `_cand_filter_sql` + `rejected_pairs`（角标与列表同源）。
+
+    [anchor] 当前打开抽屉的那张照片。给了就**先按它筛再截断** ——
+    ⚠️ 顺序很关键：同一个编码常在多个箱号里都有已关联照，不传 anchor 时
+    k 条名额会被别的箱号的候选占满，等路由层再按当前这张一过滤就全没了
+    （实测 300 张样本里 76 张因此变成 0 条）。宁可多算，不能截错。
     """
     pr = con.execute('SELECT code_norm FROM products '
                      'WHERE code_norm=? OR code=?', (code_norm, code_norm)).fetchone()
     cn = pr['code_norm'] if pr else code_norm
 
     linked_rows = con.execute(
-        'SELECT p.id, p.batch_id, p.import_seq, p.taken_at, p.time_src, p.group_idx, '
-        '       p.photo_kind, p.file FROM links l JOIN photos p ON p.id=l.photo_id '
+        'SELECT p.* FROM links l JOIN photos p ON p.id=l.photo_id '
         'WHERE l.code_norm=? AND IFNULL(p.is_dup,0)=0', (cn,)).fetchall()
     if not linked_rows:
         return []
@@ -603,58 +777,93 @@ def product_panorama_candidates(con, code_norm, k=3):
     if not batch_ids:
         return []
 
-    # 每批照片按 import_seq 排序（NULL 退回 rowid）
-    seq_lists = {}
+    # 每批的候选池：**按目录键建索引**（不是按 import_seq 排序）——
+    # 扫描顺序会跨箱号跳跃，用它取邻居就是噪音来源；按目录直接命中同箱的那几十张，
+    # 顺带把 O(批内张数) 的扫描降到 O(同目录张数)（真库 1617 张关联照 × 905 张
+    # 批次，不建索引会跑到分钟级）。
+    pools = {}
+    _dir_keys = {}      # photo_id -> 目录键（只算一次）
     for bid in batch_ids:
         rows = con.execute(
-            'SELECT p.*, p.rowid AS rowid FROM photos p '
-            'WHERE p.batch_id=? AND IFNULL(p.is_dup,0)=0', (bid,)).fetchall()
-        if rows:
-            seq_lists[bid] = _photo_seq_key(rows)
-    if not seq_lists:
+            'SELECT p.* FROM photos p '
+            'WHERE p.batch_id=? AND IFNULL(p.is_dup,0)=0 '
+            'AND IFNULL(p.is_invalid,0)=0', (bid,)).fetchall()
+        if not rows:
+            continue
+        by_dir = {}
+        for x in rows:
+            # ⚠️ 别用 k 当循环变量 —— 外层参数 k（返回条数上限）会被遮蔽，
+            # 最后的 out[:k] 直接 TypeError（2026-10-19 踩）。
+            dk = photo_dir_key(x)
+            _dir_keys[x['id']] = dk
+            by_dir.setdefault(dk, []).append(x)
+        pools[bid] = by_dir
+    if not pools:
         return []
-
     cand = {}   # photo_id -> 打分信息
+    _anchor_key = photo_dir_key(anchor) if anchor is not None else None
     for r in linked_rows:
-        lst = seq_lists.get(r['batch_id'])
-        if not lst:
+        by_dir = pools.get(r['batch_id'])
+        if not by_dir:
             continue
-        pos = next((i for i, x in enumerate(lst) if x['id'] == r['id']), None)
-        if pos is None:
-            continue
+        kr = photo_dir_key(r)
         seq_src, seq_batch = file_seq(r['file'])
-        for j in range(max(0, pos - k), min(len(lst), pos + k + 1)):
-            if j == pos:
-                continue
-            p = lst[j]
+        r_usage = _row_get(r, 'photo_usage')
+        for p in by_dir.get(kr, ()):            # 只扫同目录的那几十张
             pid = p['id']
-            if pid in linked_ids or pid in cand:
+            if pid in linked_ids:
                 continue
-            cseq, cbatch = file_seq(p['file'])
-            score = 10 - abs(j - pos)                    # 越近分越高
-            if p['group_idx'] is not None and r['group_idx'] == p['group_idx']:
-                score += 3                                 # 同组：确认度高
+            ok, gap, reason = within_burst(r, p, kr, kr)
+            if not ok:
+                continue
+            if anchor is not None and not within_burst(anchor, p, _anchor_key, kr)[0]:
+                continue                        # 与**当前这张**不同箱/隔太久
+            # 用途不同（预检 vs 监装）= 两件事，绝不互推
+            p_usage = _row_get(p, 'photo_usage')
+            if r_usage and p_usage and r_usage != p_usage:
+                continue
+            # 打分：时间越近越高；同一次连拍、连拍序号相邻各自加分
+            if gap is None:
+                score = 4                                  # 没时间：只靠目录
+            elif gap <= 30:
+                score = 12
+            elif gap <= 120:
+                score = 9
+            elif gap <= 300:
+                score = 6
+            else:
+                score = 3
+            same_group = (_row_get(p, 'group_idx') is not None
+                          and _row_get(r, 'group_idx') == _row_get(p, 'group_idx'))
+            if same_group:
+                score += 4                                 # 同组：确认度高
+            cseq, cbatch = file_seq(_row_get(p, 'file'))
             if seq_src is not None and cseq is not None and \
                     (seq_batch is None or cbatch is None or seq_batch == cbatch):
-                if abs(cseq - seq_src) <= k:
-                    score += 2                             # 文件名序号也相邻
-            gap_txt = None
-            if r['time_src'] == 'exif' and r['taken_at'] and p['taken_at']:
-                # 只有 exif 的时间可信，才允许给"间隔 N 秒"
-                try:
-                    d = abs(int((_dt(p['taken_at']) - _dt(r['taken_at'])).total_seconds()))
-                    gap_txt = '%d 秒' % d
-                    score += 2 if d <= 60 else 0
-                except Exception:  # noqa: BLE001
-                    gap_txt = None
+                d = abs(cseq - seq_src)
+                if d <= 2:
+                    score += 3                             # App 会话内连拍序号相邻
+                elif d <= 5:
+                    score += 1
+            # 秒差只在时间可信时给（微信接收时刻的"相隔 1 秒"是假证据）
+            _trust = time_trustworthy(_row_get(r, 'time_src'), _row_get(r, 'file')) \
+                and time_trustworthy(_row_get(p, 'time_src'), _row_get(p, 'file'))
+            gap_txt = ('%d 秒' % int(round(gap))) if (gap is not None and _trust) else None
+            old = cand.get(pid)
+            if old and old['score'] >= score:
+                continue
             cand[pid] = {
-                'photo_id': pid, 'file': p['file'], 'taken_at': p['taken_at'],
-                'photo_kind': p['photo_kind'], 'time_src': p['time_src'],
+                'photo_id': pid, 'file': _row_get(p, 'file'),
+                'path': _row_get(p, 'path'),
+                'taken_at': _row_get(p, 'taken_at'),
+                'photo_kind': _row_get(p, 'photo_kind'),
+                'time_src': _row_get(p, 'time_src'),
                 'thumb': '/thumb/%s' % pid, 'full': '/img/%s' % pid,
-                'batch_id': p['batch_id'], 'group_idx': p['group_idx'],
-                'same_group': (p['group_idx'] is not None
-                               and r['group_idx'] == p['group_idx']),
-                'gap_txt': gap_txt, 'score': score,
+                'batch_id': _row_get(p, 'batch_id'),
+                'group_idx': _row_get(p, 'group_idx'),
+                'carton_no': _row_get(p, 'carton_no'),
+                'same_group': same_group,
+                'gap_txt': gap_txt, 'reason': reason, 'score': score,
                 'used_by': con.execute('SELECT COUNT(DISTINCT code_norm) FROM links '
                                        'WHERE photo_id=?', (pid,)).fetchone()[0],
             }
@@ -785,6 +994,121 @@ def container_form_defaults(con, recent_limit=8):
             'fields': list(DEFAULT_FIELDS)}
 
 
+WORK_SEG_DETAIL_MAX = 60
+"""柜详情最多回传多少个作业段。「历史图片」那种兜底柜段数上百，
+全传会把抽屉撑到几千行；这里取最近 N 段并把总数一起给前端（详情页写明
+「只显示最近 60 段，共 N 段」）。"""
+
+WORK_SEG_WIDE_SEC = 12 * 3600
+"""单段跨度超过 12h 就不是「一个人连着拍了 12 小时」，而是数据本身零散
+（实测「历史图片」柜里有一段跨 5 年：分组的 45s 窗口对兜底数据失效）。
+命中的段标 wide，前端不显示该段耗时 —— 免得把数据问题说成作业强度。
+
+🔴 曾用「段数>30 或 跨度>7 天」当零散判据，被真实库打回：那会把
+EMCU9914616（138 段、跨 3 天、净作业 2.8h、全部 EXIF 可信）这种最正常的
+多次作业柜也判成零散，7 个柜里 7 个中招，功能等于废了。**段数多/跨度大
+本身是正常业务形态，只有「宽段」才是数据异常。**"""
+
+
+def container_work_segments(con, cid, max_segments=0):
+    """柜的**作业段**（2026-10-20 老板需求：每柜的作业时长/起止/耗时）。
+
+    🔴 绝对不能直接对全柜照片取 MIN/MAX(taken_at) 当「作业时长」，真实库实测：
+       · EMCU9914616 首末跨 3 天 → 334.7 小时，实际是多次进厂作业；
+       · 「历史图片」兜底柜 3197 张跨 18 天 → 44855 小时，毫无意义；
+       · MRSU* 四个柜照片 100% 是文件 mtime → 那个 9.6 分钟是**文件拷贝耗时**。
+
+    所以按项目现成的连拍分组真源 (batch_id, group_idx) 切段（切分规则见
+    regroup_photos_by_time），每段独立给起止/跨度/张数/可信度。跨度一律用
+    **秒数**返回，格式化交给前端 fmtGap（两端已有同一套实现）。
+
+    可信度经 pl_time_trusted 与 time_trustworthy 同源判定 —— 段里只要有
+    一张不可信，整段就是不可信（宁可保守，不可给假证据）。
+
+    max_segments>0 时只回最近 N 段（详情页折叠用）。
+    """
+    _register_time_fn(con)
+    rows = con.execute(
+        'SELECT MIN(p.taken_at) AS t_from, MAX(p.taken_at) AS t_to,'
+        ' COUNT(*) AS n, MIN(pl_time_trusted(p.time_src, p.file)) AS ok'
+        ' FROM photos p JOIN batches b ON b.id = p.batch_id'
+        ' WHERE b.container_id=? AND p.is_dup=0 AND p.taken_at IS NOT NULL'
+        ' GROUP BY p.batch_id, p.group_idx'
+        ' ORDER BY t_from, p.batch_id, p.group_idx', (cid,)).fetchall()
+    out = []
+    for r in rows:
+        t1, t2 = r['t_from'], r['t_to']
+        try:
+            span = int((_dt(t2) - _dt(t1)).total_seconds())
+        except Exception:  # noqa: BLE001
+            span = None
+        out.append({'from': t1, 'to': t2, 'span_sec': span,
+                    'n': r['n'], 'trusted': bool(r['ok']),
+                    'wide': bool(span and span > WORK_SEG_WIDE_SEC)})
+    if max_segments and len(out) > max_segments:
+        out = out[-max_segments:]
+    return out
+
+
+def _merged_span(segs):
+    """作业段区间的**并集**总秒数（段与段之间允许重叠）。
+
+    🔴 不能把各段跨度简单相加：多批次的照片时间会交错重叠（补传、
+    「历史图片」兜底柜跨多年），实测 MIEU2012616 相加得 1025.7h，
+    比它自己的全程跨度 256.6h 还长 —— 那是算法错，不是数据怪。
+    并集之后恒有「净作业 ≤ 全程跨度」。
+    """
+    iv = []
+    for s in segs:
+        if s.get('span_sec') is None:
+            return None
+        iv.append((_dt(s['from']), _dt(s['to'])))
+    iv.sort()
+    total = 0.0
+    cs = ce = None
+    for a, b in iv:
+        if ce is None or a > ce:
+            if ce is not None:
+                total += (ce - cs).total_seconds()
+            cs, ce = a, b
+        elif b > ce:
+            ce = b
+    if ce is not None:
+        total += (ce - cs).total_seconds()
+    return int(total)
+
+
+def work_summary(segs):
+    """作业段 → 柜级汇总。列表列与详情页共用这一份口径。
+
+    两个时长必须分开给，含义不同：
+      span_sec  全程跨度（首段开始 → 末段结束，**含中途停工**）—— 回答
+                「这个柜的事跨了几天」，跨天柜才看得出问题；
+      active_sec 净作业时长（各段跨度之和）—— 回答「实际干了多久」。
+    只显示前者，跨 3 天的柜会报出「作业 334 小时」的假结论。
+    """
+    segs = [s for s in segs if s.get('from') and s.get('to')]
+    if not segs:
+        return None
+    segs = sorted(segs, key=lambda s: (s['from'], s['to']))
+    first, last = segs[0]['from'], max(s['to'] for s in segs)
+    try:
+        span = int((_dt(last) - _dt(first)).total_seconds())
+    except Exception:  # noqa: BLE001
+        span = None
+    active = _merged_span(segs)
+    return {'segments': len(segs),
+            'photos': sum(s.get('n') or 0 for s in segs),
+            'from': first, 'to': last,
+            'span_sec': span, 'active_sec': active,
+            'trusted': all(s.get('trusted') for s in segs),
+            'untrusted': sum(0 if s.get('trusted') else 1 for s in segs),
+            'wide': sum(1 for s in segs if s.get('wide')),
+            # 零散数据：含宽段时算出来的净作业时长没有业务含义（历史图片
+            # 兜底柜算出来是 44855 小时），前端据此只显示首末与段数。
+            'scattered': any(s.get('wide') for s in segs)}
+
+
 def list_containers(con, keyword='', date_from='', date_to=''):
     """柜列表。带照片/清单/报告生成的可选进度。
 
@@ -821,16 +1145,16 @@ def list_containers(con, keyword='', date_from='', date_to=''):
             "SELECT COUNT(*) FROM photos p JOIN batches b ON b.id=p.batch_id"
             " WHERE b.container_id=? AND p.is_dup=0 AND p.photo_usage='监装'",
             (cid,)).fetchone()[0]
+        # 作业时长（2026-10-20）：作业段汇总，**不受日期筛选影响**；
+        # 筛选直接复用同一份起止，避免两套口径漂移。
+        d['work'] = work_summary(container_work_segments(con, cid))
         if date_from or date_to:
             # 作业日期筛选：ISO 文本直接按字典序比较（taken_at 前 10 位是日期）
             lo = (date_from or '') and (date_from.replace('/', '-')[:10])
             hi = (date_to or '') and (date_to.replace('/', '-')[:10] + 'Z')
-            row = con.execute(
-                'SELECT MIN(p.taken_at), MAX(p.taken_at) FROM photos p'
-                ' JOIN batches b ON b.id=p.batch_id'
-                ' WHERE b.container_id=? AND p.is_dup=0', (cid,)).fetchone()
-            lo_d = (row[0] or '')[:10]
-            hi_d = (row[1] or '')[:10]
+            w = d['work'] or {}
+            lo_d = (w.get('from') or '')[:10]
+            hi_d = (w.get('to') or '')[:10]
             if not lo_d or (lo and lo_d < lo) or (hi and hi_d > hi):
                 continue
             d['work_date'] = lo_d
@@ -906,6 +1230,14 @@ def container_detail(con, cid):
             " WHERE b.container_id=? AND p.supervision_tag=? AND p.is_dup=0"
             ' ORDER BY p.taken_at DESC, p.created_at DESC LIMIT 1', (cid, tag)).fetchone()
         d['condition_photos'][tag] = dict(row) if row else None
+
+    # 作业时长明细（2026-10-20）：柜列表给的是汇总，这里给逐段起止/跨度/
+    # 张数/可信度 —— 跨天柜必须能看出「分几次来的」，否则一个 334 小时的
+    # 跨度没人敢信。work 与列表同源（work_summary），两处数字不会漂。
+    segs = container_work_segments(con, cid)
+    d['work_segments_total'] = len(segs)
+    d['work_segments'] = segs[-WORK_SEG_DETAIL_MAX:]
+    d['work'] = work_summary(segs)
     return d
 
 
@@ -1817,7 +2149,7 @@ def import_standard_folder(con, root, storage_dir=None, container_id=None):
                     ' VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
                     (pid, stored_name, full_path, bid, taken_at,
                      'exif' if (taken_at and not (len(parts) >= 2 and len(parts[0]) == 8)) else 'filename',
-                     len(data), md5, w, h, added, 'pending', ts, carton or None,
+                     len(data), md5, w, h, None, 'pending', ts, carton or None,
                      usage if usage in schema.PHOTO_USAGES else None, added))
                 added += 1
             except Exception as e:
@@ -1836,6 +2168,17 @@ def import_standard_folder(con, root, storage_dir=None, container_id=None):
         else:
             con.execute('UPDATE batches SET item_count=? WHERE id=?', (added, bid))
             con.commit()
+            # 🔴 group_idx 必须**真分组**，不能是插入序号。
+            # 2026-10-19 事故：这里原来直接写 `added`（自增），于是每个 App
+            # 交付包里每张照片自成一组（实测 1285 组全是 1 张）—— 抽屉里的
+            # 「同组连拍」永远空、组视图也退化成单张，老板看得见的功能是死的。
+            # 现在按「同目录（箱号）+ 拍摄时间间隔」聚类，与 regroup 同口径。
+            try:
+                regroup_photos_by_time(con, batch_id=bid, dry_run=False)
+            except Exception as e:  # noqa: BLE001
+                # 分组失败不能把已经导进去的照片弄丢 —— 但要留下痕迹，
+                # 绝不静默（照片在、组没了，是全表 group_idx=NULL 的静默降级）。
+                print('[WARN] 分组失败 batch=%s: %s' % (bid, e))
             container_results.append({
                 'container_no': container_no,
                 'src_dir': src_dir,
@@ -2785,14 +3128,19 @@ def _q_filter(q):
 
 
 def regroup_photos_by_time(con, batch_id=None, dry_run=False, gap_sec=None,
-                           max_per_group=None):
-    """按拍照时间重算 group_idx：主规则是间隔，张数上限只作安全阀。
+                           max_per_group=None, split_by_dir=True):
+    """按「同目录 + 拍照时间」重算 group_idx：主规则是间隔，张数上限只作安全阀。
 
     老口径：间隔 > 45s **或** 满 12 张就切一组 —— 一次连拍十几张是常态，
     被 12 张硬切得很碎（实测某批次前一组结束与后一组开始是同一秒）。
-    新口径（10-04 老板拍板）：间隔 > gap_sec（默认 45s）才切；
-    张数上限从 12 放宽到 30，**只当安全阀** —— 主力那批照片是 0~2 秒一张的
-    连续流，没上限会切出 412 张的巨型组（同组推荐一次列 400 张 = 没法用）。
+    10-04 老板拍板：间隔 > gap_sec（默认 45s）才切；张数上限放宽到 30，
+    **只当安全阀** —— 主力那批照片是 0~2 秒一张的连续流，没上限会切出
+    412 张的巨型组（同组推荐一次列 400 张 = 没法用）。
+
+    🔴 2026-10-19 加**目录强制切组**（老板口径「同一个产品拍的照片……
+    是在一个组里或者文件夹里的」）：App 交付包是 `预检/<箱号>/`，
+    一件货不会跨两个箱目录拍。只按时间切会把相邻箱号的两段连拍并成一组
+    （换箱往往只隔几十秒）。
 
     时间缺失的照片各自单独成组，不猜它属于哪段连拍。
 
@@ -2811,12 +3159,13 @@ def regroup_photos_by_time(con, batch_id=None, dry_run=False, gap_sec=None,
         except Exception:
             return None
 
-    sql = 'SELECT id, batch_id, group_idx, taken_at FROM photos'
+    sql = 'SELECT id, batch_id, group_idx, taken_at, carton_no, path, file FROM photos'
     args = []
     if batch_id:
         sql += ' WHERE batch_id=?'
         args.append(batch_id)
-    sql += ' ORDER BY batch_id, taken_at, file'
+    # 目录优先、时间次之：先看同一文件夹里的时间序，再看跨文件夹
+    sql += ' ORDER BY batch_id, carton_no, path, taken_at, file'
     rows = con.execute(sql, args).fetchall()
 
     by_batch = {}
@@ -2828,21 +3177,28 @@ def regroup_photos_by_time(con, batch_id=None, dry_run=False, gap_sec=None,
         gi = -1
         prev = None
         cur_n = 0
+        prev_dir = _MISSING
         for r in items:
+            dk = photo_dir_key(r) if split_by_dir else None
             t = _dt(r['taken_at'])
             if t is None:
                 gi += 1          # 没时间的单独成组（不猜它属于哪段连拍）
                 plan.append((r['id'], gi))
                 prev = None
                 cur_n = 1
+                prev_dir = dk
                 continue
-            if prev is None or (t - prev).total_seconds() > gap \
-                    or (cap and cur_n >= cap):
+            cut = prev is None or (t - prev).total_seconds() > gap \
+                or (cap and cur_n >= cap)
+            if split_by_dir and prev_dir is not _MISSING and dk != prev_dir:
+                cut = True       # 换文件夹 = 换一段拍摄，必切
+            if cut:
                 gi += 1
                 cur_n = 0
             plan.append((r['id'], gi))
             prev = t
             cur_n += 1
+            prev_dir = dk
 
     new_of = dict(plan)
     old_pairs = {(r['batch_id'], r['group_idx']) for r in rows}
@@ -2861,6 +3217,7 @@ def regroup_photos_by_time(con, batch_id=None, dry_run=False, gap_sec=None,
         'changed': changed,
         'gap_sec': gap,
         'max_per_group': cap,
+        'split_by_dir': bool(split_by_dir),
         'dry_run': bool(dry_run),
     }
     if not dry_run and changed:
@@ -4227,44 +4584,59 @@ def photo_facet_counts(con, state='', kind='', batch='', q='', usage='',
 
     交叉筛选（facet 的标准行为）：传了 kind 时，用途计数反映该分类范围
     （监装照都有哪些分类）；传了 usage 时，分类计数反映该用途范围。
-    两个维度各自过滤对方，树才不会列出一堆点进去是 0 的项。
+    两个维度各自过滤**对方**，树才不会列出一堆点进去是 0 的项。
+
+    🔴 自身维度必须排除（2026-10-19 修多选只生效一个）：
+      数「用途」时只带 kind、**不带 usage**；数「分类」时只带 usage、
+      **不带 kind**。否则选中分类 A 后，kind 的 GROUP BY 结果里只剩 A
+      一项，树上其他分类直接消失 —— 用户根本点不到 B，勾选框看着是多选，
+      实际只能选一个（老板反馈「虽然有了多选框，但还是只能选一个」）。
+      排除自身后，每项的计数 = 「单选它」的张数，点进去的条数与之一致；
+      多选总条数 = 所选项计数之和（IN 是互斥并集），数字仍然可验。
 
     用途侧把 NULL 归到 '_unset'（未分类）—— 与前端下拉的值一致。
     """
-    join, where, args = photo_where_sql(
-        state=state, kind=kind, batch=batch, q=q, usage=usage,
-        unlinked=unlinked, container_id=container_id, invalid=invalid)
-    # 待办收窄（2026-10-15 需求3）：树上的计数与列表同一口径 ——
-    # 选了「待确认关联」后，树里各分类的计数只算待办集合内的。
-    if todo in ('cand', 'newprod'):
-        ids = set(cand_photo_ids(con)) if todo == 'cand' \
-            else set(newprod_photo_map(con))
-        if container_id:
-            scope = {r[0] for r in con.execute(
-                'SELECT p.id FROM photos p JOIN batches b ON b.id=p.batch_id'
-                ' WHERE b.container_id=?', [container_id])}
-            ids &= scope
-        ids = sorted(ids)
-        parts, ea = [], []
-        for i in range(0, len(ids), 400):
-            chunk = ids[i:i + 400]
-            parts.append('p.id IN (%s)' % ','.join('?' * len(chunk)))
-            ea.extend(chunk)
-        if parts:
-            where += (' WHERE ' if not where.strip() else ' AND ') + \
-                '(%s)' % ' OR '.join(parts)
-            args = list(args) + ea
-    base = 'FROM photos p' + join + where
+    def _base(kind_kw, usage_kw):
+        """拼一份 base（FROM+WHERE）。kind/usage 二选一带入，另一个留空。"""
+        j, w, a = photo_where_sql(
+            state=state, kind=kind_kw, batch=batch, q=q, usage=usage_kw,
+            unlinked=unlinked, container_id=container_id, invalid=invalid)
+        # 待办收窄（2026-10-15 需求3）：树上的计数与列表同一口径 ——
+        # 选了「待确认关联」后，树里各分类的计数只算待办集合内的。
+        if todo in ('cand', 'newprod'):
+            ids = set(cand_photo_ids(con)) if todo == 'cand' \
+                else set(newprod_photo_map(con))
+            if container_id:
+                scope = {r[0] for r in con.execute(
+                    'SELECT p.id FROM photos p JOIN batches b ON b.id=p.batch_id'
+                    ' WHERE b.container_id=?', [container_id])}
+                ids &= scope
+            ids = sorted(ids)
+            parts, ea = [], []
+            for i in range(0, len(ids), 400):
+                chunk = ids[i:i + 400]
+                parts.append('p.id IN (%s)' % ','.join('?' * len(chunk)))
+                ea.extend(chunk)
+            if parts:
+                w += (' WHERE ' if not w.strip() else ' AND ') + \
+                    '(%s)' % ' OR '.join(parts)
+                a = list(a) + ea
+        return 'FROM photos p' + j + w, list(a)
 
-    def group_by(col):
+    # 用途分布：按已选分类收窄，不受已选用途影响（否则选了监装就只剩监装）
+    base_u, args_u = _base(kind, '')
+    # 分类分布：按已选用途收窄，不受已选分类影响（否则选了标签就只剩标签）
+    base_k, args_k = _base('', usage)
+
+    def group_by(base, args, col):
         # 🔴 GROUP BY 用**表达式本身**而不是 SELECT 别名：SQLite 允许别名，
         #    但混用别名与表达式在不同版本行为不一，直接写表达式最稳。
         sql = ('SELECT IFNULL(%s, \'_unset\') AS k, COUNT(*) AS n ' % col
                + base + ' GROUP BY IFNULL(%s, \'_unset\')' % col)
-        return {r['k']: r['n'] for r in con.execute(sql, list(args))}
+        return {r['k']: r['n'] for r in con.execute(sql, args)}
 
-    return {'usage': group_by('p.photo_usage'),
-            'kind': group_by('p.photo_kind')}
+    return {'usage': group_by(base_u, args_u, 'p.photo_usage'),
+            'kind': group_by(base_k, args_k, 'p.photo_kind')}
 
 
 def cand_photo_ids(con):

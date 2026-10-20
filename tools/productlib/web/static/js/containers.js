@@ -4,10 +4,24 @@
 // 柜详情是聚合面板（元数据 / 清单行核对 / 照片批次 / 柜况代表图），
 // 数据来自 GET /api/containers/{cid} —— 报告页吃同一份数据，数字不会漂。
 import { $, $$, api, post, esc, toast, emptyHtml, go, onTab, onEscape, fmtTaken,
+         fmtDur, workRange, workDur,
          getCid, setCid, enterWizard, showWizView } from './core.js';
 import { openModal } from './modal.js';
 
 const UNC = '_UNCATEGORIZED';
+
+/** 柜列表「作业时长」单元格：起止一行（主）+ 时长一行（次）。
+ *  口径与文案全在 core.js 的 workRange/workDur 里（与 Vue3 新端同一份），
+ *  这里只负责排版与警示标签。 */
+function workCell(w){
+  let dur = workDur(w);
+  if(!w.scattered) dur += ' · '+w.segments+' 段';
+  const warn = w.trusted ? ''
+    : ' <span class="tag warn" title="这个柜的照片时间取自文件写入时刻，不是快门时刻 —— 时长可能只是拷贝耗时">⚠ 文件时刻</span>';
+  const scat = w.scattered ? ' <span class="tag warn">数据零散</span>' : '';
+  return '<div class="wt">'+esc(workRange(w))+'</div>'+
+         '<div class="wt-d">'+esc(dur)+warn+scat+'</div>';
+}
 /* 键序 = 老板分类表编号序（0101–0104）；文案不带编号，括号内英文 = 报告区块④对应版位 */
 const COND_LABELS = {
   empty_container: '空柜（Empty container）',
@@ -96,6 +110,9 @@ async function loadContainers(q){
         '</td>'+
       '<td>'+(c.photos||0)+' <span class="faint">/ 监装 '+(c.supervision||0)+'</span></td>'+
       '<td class="faint">'+(c.photo_batches||0)+' 批照片 · '+(c.checklist_batches||0)+' 批清单</td>'+
+      // 作业时长（2026-10-20）：起止 + 净作业时长。零散数据不给时长，
+      // 时间不可靠的挂个警示 —— 宁可少说，不能把拷贝耗时说成作业时长。
+      '<td>'+(c.work ? workCell(c.work) : '<span class="faint">—</span>')+'</td>'+
       '<td>'+ops+'</td>'+
     '</tr>';
   }).join('');
@@ -271,6 +288,41 @@ async function _loadDetail(cid){
     '<span class="tag '+(nCond===4?'ok':'warn')+'">柜况图 '+nCond+'/4</span>'+
     (st['truck_head']? '<span class="tag ok">卡车头 1</span>' : '<span class="tag warn">缺卡车头</span>')+
     '</div></div>';
+
+  /* 作业时长（2026-10-20 老板需求）：按连拍分组切段，逐段给起止/耗时。
+     不对全柜取 MIN/MAX —— 跨 3 天的柜会报出「作业 334 小时」的假结论。
+     后端最多回传 60 段（兜底柜有几百段），这里只铺最近 10 段。 */
+  if(d.work){
+    const segs = d.work_segments || [];
+    const show = segs.slice(-10);
+    html += '<div class="dsec"><h4>作业时长<span class="faint">（按连拍分组切段；时间取自文件写入时刻的段会标出来）</span></h4>'+
+      '<div class="wsum">'+
+        '<b class="wsum-r">'+esc(workRange(d.work))+'</b>'+
+        '<span class="wsum-d">'+esc(workDur(d.work))+'</span>'+
+        (d.work.trusted? '' : '<span class="tag warn">时间取自文件</span>')+
+        (d.work.scattered? '<span class="tag warn">数据零散</span>':'')+
+      '</div>'+
+      '<table class="wsegt"><thead><tr><th>作业段</th><th class="rr">耗时</th>'+
+        '<th class="rr">照片</th><th>时间来源</th></tr></thead><tbody>'+
+      show.map(s=>'<tr>'+
+        '<td class="mono">'+esc(fmtTaken(s.from,{full:true}))+' ~ '+esc(fmtTaken(s.to,{clock:true}))+'</td>'+
+        '<td class="rr">'+(s.wide
+          ? '<span class="faint" title="这一段的时间跨度超过 12 小时，不是连续作业，是数据零散">不可用</span>'
+          : esc(fmtDur(s.span_sec)||'—'))+'</td>'+
+        '<td class="rr">'+s.n+'</td>'+
+        '<td>'+(s.trusted? '<span class="tag ok">拍摄时刻</span>'
+                         : '<span class="tag warn">文件时刻</span>')+'</td>'+
+      '</tr>').join('')+
+      '</tbody></table>'+
+      (segs.length<d.work_segments_total
+        ? '<div class="faint" style="margin-top:6px">共 '+d.work_segments_total
+          +' 段，只显示最近 '+show.length+' 段</div>'
+        : '')+
+      '</div>';
+  } else {
+    html += '<div class="dsec"><h4>作业时长</h4>'+
+      '<div class="faint">这个柜还没有带拍摄时间的照片。</div></div>';
+  }
 
   /* 柜况 4 图代表图（每类最新一张；报告④直接用这些） */
   html += '<div class="dsec"><h4>柜况代表图<span class="faint">（每类取最新一张，在照片详情里给监装照打标签即可换）</span></h4>'+

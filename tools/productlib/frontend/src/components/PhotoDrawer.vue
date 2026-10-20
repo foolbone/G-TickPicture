@@ -19,6 +19,7 @@
             <div class="dw-zoomhint">点击看大图</div>
           </div>
           <div class="dw-src">
+            <span class="dw-fname" :title="photo.file">{{ photo.file }}</span>
             <el-tag size="small">{{ containerNo || '未标柜号' }}</el-tag>
             <span v-if="photo.batch && photo.batch.name" class="faint">{{ photo.batch.name }}</span>
             <el-tag v-if="photo.carton_no" size="small" type="success">箱号 {{ photo.carton_no }}</el-tag>
@@ -28,29 +29,42 @@
               · {{ photo.size_mb }} MB
             </span>
           </div>
+          <!-- 同产品编码的其他照片：大图正下方（2026-10-19 需求），
+               2026-10-20 老板再要求「小一点、只放最近几个、可展开」——
+               历史各批次可能几十张，全铺开会把大图挤出首屏。 -->
+          <div v-if="siblings.length" class="dw-sibs">
+            <div class="faint sib-h">同编码其他照片 · 最近 {{ sibHead.length }}/{{ siblings.length }} 张</div>
+            <div class="dw-sibgrid">
+              <div v-for="s in sibHead" :key="s.photo_id" class="dw-sib"
+                   :title="s.file" @click="viewOther(s)">
+                <el-tag size="small" class="dw-sibkind">{{ kindName(s.photo_kind) }}</el-tag>
+                <el-tag v-if="hasStd" size="small" type="success" class="dw-sibstd"
+                        title="该产品已制作标准图，导出报告时采用">标准图</el-tag>
+                <img :src="s.thumb" />
+                <div class="gshot-t faint">{{ fmtTaken(s.taken_at) }}</div>
+                <div class="dw-sibf faint">{{ s.file }}</div>
+              </div>
+            </div>
+            <el-collapse v-if="sibRest.length" class="dw-sibmore">
+              <el-collapse-item :title="'展开更早的 ' + sibRest.length + ' 张'" name="sibrest">
+                <div class="dw-sibgrid">
+                  <div v-for="s in sibRest" :key="s.photo_id" class="dw-sib"
+                       :title="s.file" @click="viewOther(s)">
+                    <el-tag size="small" class="dw-sibkind">{{ kindName(s.photo_kind) }}</el-tag>
+                    <img :src="s.thumb" />
+                    <div class="gshot-t faint">{{ fmtTaken(s.taken_at) }}</div>
+                    <div class="dw-sibf faint">{{ s.file }}</div>
+                  </div>
+                </div>
+              </el-collapse-item>
+            </el-collapse>
+          </div>
         </div>
 
-        <!-- 右栏：按使用频率排序 —— 分类/用途 → 关联 → 标准图 → 文件 → 识别细节 -->
+        <!-- 右栏：先看「这是什么」（分类/用途/处理动作），再给「关联」。
+             2026-10-20 老板：关联产品从置顶挪到识别按钮下方。 -->
         <div class="dw-right">
-          <!-- 状态与就地操作 -->
-          <div class="dw-ops">
-            <el-tag v-if="photo.is_invalid" type="danger" size="small">已无效 —— 默认退出各工作队列</el-tag>
-            <el-tag v-if="photo.photo_ignored" type="warning" size="small">已忽略 —— 退出关联队列</el-tag>
-            <!-- 重新识别拆两档（老板 2026-10-19）：OCR 本地免费、大模型花多模态额度。
-                 两按钮互斥：一个在跑时另一个也不能点（并发重治会写乱 ocr_tokens）。 -->
-            <el-button size="small" :loading="regovBusy === 'ocr'" :disabled="regovBusy !== ''"
-                       @click="regovern('ocr')"
-                       title="按当前分类强制重跑本地 OCR + 编码匹配（清掉旧文字重新提，不花多模态额度）">OCR 识别</el-button>
-            <el-button size="small" :loading="regovBusy === 'full'" :disabled="regovBusy !== ''"
-                       @click="regovern('full')"
-                       title="按当前分类跑完整识别链路：本地 OCR + 大模型视觉读码与描述（花多模态额度，留给疑难图）">大模型识别</el-button>
-            <el-button size="small" :type="photo.photo_ignored ? '' : 'info'" @click="toggleIgnore">
-              {{ photo.photo_ignored ? '恢复忽略' : '本次忽略' }}</el-button>
-            <el-button size="small" :type="photo.is_invalid ? 'info' : 'warning'" @click="toggleInvalid">
-              {{ photo.is_invalid ? '取消无效标记' : '标记为无效' }}</el-button>
-          </div>
-
-          <!-- ⓪ 分类（模型不一定准，人工可改；改动会触发重识别） -->
+          <!-- ① 分类（模型不一定准，人工可改；改动会触发重识别） -->
           <div class="kv">
             <span class="k">分类</span>
             <el-select :model-value="photo.photo_kind || 'unknown'" size="small" style="width:170px"
@@ -88,17 +102,62 @@
             <span v-else class="faint">无模型建议</span>
           </div>
 
-          <!-- ② 已关联产品：只有产品图 / 已有历史关联才出现（老板 2026-10-17 规则） -->
-          <div class="dsec">
-            <h4>已关联产品（{{ links.length }}）</h4>
-            <div v-if="!isProduct && !links.length" class="faint">
-              只有产品图（有编码 / 无编码）才需要关联产品 —— 上方分类改判为产品图后，这里会出现关联入口。
+          <!-- ② 就地操作（2026-10-20 从最上面挪下来）：这些是**处理动作**，
+               不是每天必点；先让人看清「这是什么、关联给谁」再给动作。 -->
+          <div class="dw-ops">
+            <el-tag v-if="photo.is_invalid" type="danger" size="small">已无效 —— 默认退出各工作队列</el-tag>
+            <el-tag v-if="photo.photo_ignored" type="warning" size="small">已忽略 —— 退出关联队列</el-tag>
+            <!-- 重新识别拆两档（老板 2026-10-19）：OCR 本地免费、大模型花多模态额度。
+                 两按钮互斥：一个在跑时另一个也不能点（并发重治会写乱 ocr_tokens）。 -->
+            <el-button size="small" :loading="regovBusy === 'ocr'" :disabled="regovBusy !== ''"
+                       @click="regovern('ocr')"
+                       title="按当前分类强制重跑本地 OCR + 编码匹配（清掉旧文字重新提，不花多模态额度）">OCR 识别</el-button>
+            <el-button size="small" :loading="regovBusy === 'full'" :disabled="regovBusy !== ''"
+                       @click="regovern('full')"
+                       title="按当前分类跑完整识别链路：本地 OCR + 大模型视觉读码与描述（花多模态额度，留给疑难图）">大模型识别</el-button>
+            <el-button size="small" :type="photo.photo_ignored ? '' : 'info'" @click="toggleIgnore">
+              {{ photo.photo_ignored ? '恢复忽略' : '本次忽略' }}</el-button>
+            <el-button size="small" :type="photo.is_invalid ? 'info' : 'warning'" @click="toggleInvalid">
+              {{ photo.is_invalid ? '取消无效标记' : '标记为无效' }}</el-button>
+          </div>
+
+          <!-- ②' 关联产品（2026-10-20 老板：从置顶移到识别按钮下方 ——
+               先看「这是什么、要不要处理」再给关联。手输 + 已关联 + 建议候选合成一块，
+               已关联的照片也有手输入口（旧版只在未关联时给，想加第二个编码没地方输）。 -->
+          <div v-if="isProduct || links.length" class="dsec dw-topsec">
+            <h4>关联产品<span class="sub">输入编码后回车，可输后几位联想</span></h4>
+            <div class="row" style="gap:6px">
+              <CodeSuggest v-model="manualCode" placeholder="产品编码" style="flex:1"
+                           @pick="(c) => doLink(photo.id, c)" @enter="doLink(photo.id, manualCode)" />
+              <el-button size="small" type="primary" @click="doLink(photo.id, manualCode)">关联</el-button>
             </div>
             <div v-for="l in links" :key="l.code_norm" class="linkrow">
               <span class="c">{{ l.code_norm }}</span>
               <span class="muted">{{ l.name }}</span>
               <span class="src">{{ l.source }} · {{ l.created_by }}</span>
               <el-button size="small" text type="danger" @click="unlink(l.code_norm)">解除</el-button>
+            </div>
+            <div v-if="!links.length" class="faint" style="margin-top:4px">
+              尚未关联 —— 用上方输入框，或点下面的建议编码。
+            </div>
+            <!-- 建议关联：只有「产品图 + 还没关联」才请求（已关联的别再刷候选，
+                 那是在诱导重复关联） -->
+            <template v-if="isProduct && !links.length">
+              <div v-if="candLoading" class="faint" style="margin-top:6px">读取中…</div>
+              <div v-else-if="!cands.length" class="faint" style="margin-top:6px">
+                没有候选编码 —— 这张照片没读出可匹配的编码，用上方输入框手输。
+              </div>
+              <div v-for="c in cands" :key="c.code" class="linkrow">
+                <el-tag :type="c.fuzzy ? 'warning' : 'primary'" effect="plain" class="cand-chip"
+                        @click="doLink(photo.id, c.code)">{{ c.code }}</el-tag>
+                <span class="muted">{{ c.name }}</span>
+                <span class="faint">{{ c.why }}{{ c.fuzzy ? ' · 模糊需核对' : '' }}</span>
+              </div>
+            </template>
+          </div>
+          <div v-else class="dsec">
+            <div class="faint">
+              只有产品图（有编码 / 无编码）才需要关联产品 —— 上方分类改判为产品图后，这里会出现关联入口。
             </div>
           </div>
 
@@ -117,47 +176,22 @@
                 <img :src="s.thumb" :title="s.file + '（点击看大图）'" @click="viewOther(s)" />
                 <div class="pano-info">
                   <el-tag v-if="s.source === 'group'" type="success" size="small">同组连拍</el-tag>
-                  <el-tag v-else size="small">可能的全景图<template v-if="s.gap_txt"> · 间隔 {{ s.gap_txt }}</template></el-tag>
+                  <el-tag v-else size="small">可能的全景图</el-tag>
                   <span class="faint">{{ kindName(s.photo_kind) }}</span>
                   <el-tag v-if="s.used_by > 0" type="warning" size="small" title="整托盘常装多件货">已用于 {{ s.used_by }} 个产品</el-tag>
                   <div class="pano-sub faint">{{ s.file }} · {{ fmtTaken(s.taken_at) }}</div>
+                  <!-- 推荐依据（2026-10-19）：把「凭什么推这张」写在脸上 -->
+                  <div v-if="s.reason" class="pano-why">依据：{{ s.reason }}</div>
                 </div>
                 <el-button size="small" @click="doLink(s.photo_id, s.code || firstCode)">确认为同一产品</el-button>
               </div>
             </div>
             <div v-else class="faint">没有同组连拍或邻近照片。</div>
-            <div v-if="siblings.length" class="sibs">
-              <div class="faint" style="margin:8px 0 4px">
-                同产品编码（{{ links.map(l => l.code_norm).join('、') }}）的其他照片 · {{ siblings.length }} 张
-              </div>
-              <div class="sib-grid">
-                <div v-for="s in siblings" :key="s.photo_id" class="sib" :title="s.file" @click="viewOther(s)">
-                  <img :src="s.thumb" />
-                  <div class="gshot-t faint">{{ fmtTaken(s.taken_at) }}</div>
-                </div>
-              </div>
-            </div>
           </div>
 
-          <!-- 建议关联：仅产品图且尚未关联 -->
-          <div v-if="isProduct && !links.length" class="dsec">
-            <h4>建议关联<span class="sub">只给高置信度的编码命中</span></h4>
-            <div v-if="candLoading" class="faint">读取中…</div>
-            <div v-else-if="!cands.length" class="faint">
-              没有候选编码 —— 这张照片没读出可匹配的编码，可在下方手输编码关联。
-            </div>
-            <div v-for="c in cands" :key="c.code" class="linkrow">
-              <el-tag :type="c.fuzzy ? 'warning' : 'primary'" effect="plain" class="cand-chip"
-                      @click="doLink(photo.id, c.code)">{{ c.code }}</el-tag>
-              <span class="muted">{{ c.name }}</span>
-              <span class="faint">{{ c.why }}{{ c.fuzzy ? ' · 模糊需核对' : '' }}</span>
-            </div>
-            <div class="row" style="margin-top:8px">
-              <CodeSuggest v-model="manualCode" placeholder="手输编码后回车关联"
-                           @pick="(c) => doLink(photo.id, c)" @enter="doLink(photo.id, manualCode)" />
-              <el-button size="small" @click="doLink(photo.id, manualCode)">关联</el-button>
-            </div>
-          </div>
+          <!-- 以下低频内容折进「更多」（2026-10-20 老板：初始一屏不滚动） -->
+          <el-collapse class="dw-more">
+            <el-collapse-item title="更多（标准图 / 文件信息 / 识别细节）" name="more">
 
           <!-- ③ 标准图：裁剪后入产品库，导出时优先采用 —— 只有产品图才有意义 -->
           <div v-if="isProduct" class="dsec">
@@ -201,9 +235,9 @@
                     :type="photo.govern_state === 'failed' ? 'danger' : 'info'">{{ photo.govern_state }}</el-tag>
           </div>
 
-          <!-- ⑤ 识别细节：低频，默认折叠 -->
-          <el-collapse>
-            <el-collapse-item title="识别细节（编码 / OCR / 描述 / 标签提取）" name="detail">
+          <!-- ⑤ 识别细节：已在「更多」里，不再自己套一层（嵌套要点两次） -->
+          <div class="dsec">
+            <h4>识别细节（编码 / OCR / 描述 / 标签提取）</h4>
               <div class="dsec">
                 <h4>大模型提取到的编码{{ codes.length ? '' : '（无）' }}</h4>
                 <div v-if="codes.length">
@@ -246,6 +280,7 @@
                 <el-button v-if="links.length" size="small" @click="applyMeta">应用到产品「{{ firstCode }}」</el-button>
                 <div v-else class="faint">这张照片还没关联产品 —— 先关联，再把标签信息填过去。</div>
               </div>
+          </div>
             </el-collapse-item>
           </el-collapse>
         </div>
@@ -325,6 +360,13 @@ const isProduct = computed(() => kind.value === 'label' || kind.value === 'produ
 const links = computed(() => photo.value.links || [])
 const firstCode = computed(() => (links.value.length ? links.value[0].code_norm : ''))
 const linkedSet = computed(() => new Set(links.value.map((l) => l.code_norm)))
+// 同产品编码参考图：按时间倒序，**只铺最近 8 张**，更早的折起来
+// （2026-10-20 老板要求；排序在这层做，后端不保证 siblings 的次序）。
+const sibSorted = computed(() => siblings.value.slice().sort(
+  (a, b) => String(b.taken_at || '').localeCompare(String(a.taken_at || ''))))
+const sibHead = computed(() => sibSorted.value.slice(0, 8))
+const sibRest = computed(() => sibSorted.value.slice(8))
+const hasStd = computed(() => stdList.value.length > 0)
 const codes = computed(() => jparse(photo.value.vision_codes, []))
 const tokens = computed(() => (photo.value.tokens || []).filter((t) => (t.raw_text || '').length >= 3))
 const vmeta = computed(() => jparse(photo.value.vision_meta, {}))
@@ -612,16 +654,32 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onArrow))
   border-bottom: 1px solid var(--el-border-color-light); }
 .dw-head .spacer { flex: 1; }
 .dw-head .file { font-size: 13px; }
+/* 2026-10-20 老板：初始一屏不滚动 —— 整栏高度受 .dw 约束，左栏图片吃
+   「剩下的空间」，而不是固定高度把内容顶出去。 */
 .dw-cols { display: flex; gap: 16px; padding-top: 10px; flex: 1; min-height: 0; }
-.dw-left { width: 46%; flex: 0 0 46%; }
-.dw-imgwrap { position: relative; cursor: zoom-in; }
-.dw-imgwrap img { width: 100%; border-radius: 6px; display: block; }
+.dw-left { width: 46%; flex: 0 0 46%; display: flex; flex-direction: column; min-height: 0; }
+/* 2026-10-20 老板：图片和文件名之间不许有空白。
+   原来 wrap 是 flex 容器，img 又带 `max-height: min(56vh, 100%)`——那个 100%
+   挂在 auto 高度的 wrap 上（循环依赖，解析不出）。flex 撑 wrap 高度时取的是
+   img「未限高」的 hypothetical cross size（498 宽→664 高），而 img 本身被
+   max-height 压到 504，两者在底部裂开 160px（CDP 实测 slackInWrap=160，
+   gapImgToSrc=168），空白全落在图片下方。
+   改成 block 容器 + block img：容器高度直接等于图片高度，空白消失；
+   水平居中改用 margin:auto（原来靠 justify-content:center）。 */
+.dw-imgwrap { position: relative; cursor: zoom-in; flex: 0 0 auto;
+  display: block; line-height: 0; }
+.dw-imgwrap img { max-width: 100%; width: auto; height: auto;
+  max-height: 56vh; margin: 0 auto;
+  object-fit: contain; border-radius: 6px; display: block; }
 .dw-zoomhint {
   position: absolute; right: 8px; bottom: 8px; background: rgba(0,0,0,.55);
   color: #fff; font-size: 12px; padding: 2px 8px; border-radius: 10px;
 }
 .dw-src { display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
   margin-top: 8px; font-size: 12px; }
+/* 文件名：来源信息第一条，加粗突出（2026-10-20 老板） */
+.dw-src .dw-fname { font-weight: 600; font-size: 13px;
+  color: var(--el-text-color-primary); word-break: break-all; }
 .dw-right { flex: 1; min-width: 0; overflow: auto; padding-right: 6px; }
 .dw-ops { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin-bottom: 8px; }
 .kv { display: flex; align-items: center; gap: 8px; margin: 8px 0; font-size: 13px; flex-wrap: wrap; }
@@ -644,9 +702,25 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onArrow))
 .pano-item img { width: 56px; height: 56px; object-fit: cover; border-radius: 4px; cursor: zoom-in; }
 .pano-info { flex: 1; min-width: 0; display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
 .pano-sub { width: 100%; font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.sib-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(100px, 1fr)); gap: 6px; }
-.sib { cursor: zoom-in; }
-.sib img { width: 100%; height: 80px; object-fit: cover; border-radius: 4px; }
+/* 同产品编码参考图：小卡片（84px / 64px 高），最近几张 + 展开更早的 */
+.dw-sibs { margin-top: 8px; border-top: 1px solid var(--el-border-color-lighter); padding-top: 6px; }
+.dw-sibs .sib-h { font-size: 12px; margin-bottom: 4px; }
+.dw-sibgrid { display: grid; grid-template-columns: repeat(auto-fill, minmax(84px, 1fr)); gap: 6px; }
+.dw-sib { position: relative; cursor: zoom-in; line-height: 1.3; }
+.dw-sib img { width: 100%; height: 64px; object-fit: cover; border-radius: 4px; }
+.dw-sib .dw-sibkind, .dw-sib .dw-sibstd {
+  position: absolute; top: 2px; font-size: 10px; height: 16px; padding: 0 3px;
+  line-height: 14px; border: none;
+}
+.dw-sib .dw-sibkind { left: 2px; }
+.dw-sib .dw-sibstd { right: 2px; }
+.dw-sib .gshot-t { font-size: 10px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.dw-sib .dw-sibf { font-size: 10px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.dw-sibmore { margin-top: 6px; border-top: none; }
+/* 关联产品区：给浅底色和只读信息区分开（现已不在置顶，位于识别按钮下方） */
+.dw-topsec { background: var(--el-color-primary-light-9); border-radius: 6px; padding: 10px 12px; }
+.dw-topsec h4 { margin: 0 0 6px; }
+.dw-more { margin-top: 10px; }
 .gshot-t { font-size: 11px; }
 .ocr-chip { margin: 0 4px 4px 0; }
 .faint { color: var(--el-text-color-secondary); font-size: 12px; }

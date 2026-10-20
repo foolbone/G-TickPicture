@@ -14,6 +14,10 @@
   7 一张全景可以同时是多个产品的候选（整托盘常常一图多货）
   8 同组候选收敛到 ≤3（原先整组给，微信来源实测一次 29 张）
   9 import_seq 历史回填：老库跑完 _migrate 不该有 NULL
+ 10 🔴 同一个文件夹是硬边界：隔壁箱号目录里再近的照片也不推
+    （2026-10-19 老板「推荐的图片不是很准」：实测跨箱推荐占 33%）
+ 11 App 采集命名的时间戳 = 快门时刻 → 超 5 分钟的同箱照片也不推
+ 12 微信命名的「相隔 N 秒」是假证据 → 不给秒差
 
 跑法：python tools/productlib/tests/panorama_cand.py
 """
@@ -197,6 +201,49 @@ finally:
 # 回填后顺序仍可用（老照片也能给候选）
 chk('F2 回填后候选照样给得出',
     len(store.product_panorama_candidates(con, 'WA001')) >= 0)
+
+# ── 场景 H：同文件夹硬边界 + App 命名时间窗（2026-10-19 老板「推荐不准」）──
+# 病根：旧口径按 import_seq（文件系统扫描顺序）取 ±4 邻居，而扫描顺序**跨箱号
+# 跳跃**（同一批里 seq0-3 是箱239@15:12，seq4 起跳到箱240@11:23），于是 33%
+# 的推荐跑到了别的箱号里。真实 App 交付包是 `预检/<箱号>/` 一棵树。
+def add_photo_h(seq, kind, file_name, carton, taken):
+    pid = 'p_bH_%03d' % seq
+    con.execute(
+        'INSERT INTO photos(id,file,path,batch_id,taken_at,time_src,bytes,md5,'
+        'width,height,group_idx,govern_state,created_at,photo_kind,is_dup,'
+        'import_seq,carton_no) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+        (pid, file_name, os.path.join(tmp, carton, file_name), 'bH', taken,
+         'filename', 100, pid, 800, 600, None, 'done', '2026-10-01T10:00:00',
+         kind, 0, seq, carton))
+    return pid
+
+
+hL = add_photo_h(0, 'label', '20260927_100000_00001.jpg', 'A',
+                 '2026-09-27T10:00:00')       # 已关联的标签近景（箱 A）
+hP1 = add_photo_h(1, 'product', '20260927_100010_00002.jpg', 'A',
+                  '2026-09-27T10:00:10')      # 同箱、10 秒后 —— 该推
+hP2 = add_photo_h(2, 'product', '20260927_100020_00003.jpg', 'A',
+                  '2026-09-27T10:00:20')      # 同箱、20 秒后 —— 该推
+hQ = add_photo_h(3, 'product', '20260927_100012_00004.jpg', 'B',
+                 '2026-09-27T10:00:12')       # 隔壁箱、12 秒 —— **不推**
+hFar = add_photo_h(4, 'product', '20260927_102000_00005.jpg', 'A',
+                   '2026-09-27T10:20:00')     # 同箱、20 分钟后 —— 不推
+con.commit()
+store.upsert_products(con, [{'code': 'WH001', 'name': '货H', 'spec': ''}])
+link('WH001', hL)
+panH = store.product_panorama_candidates(con, 'WH001')
+h_ids = [p['photo_id'] for p in panH]
+chk('H1 同箱近邻的全景被推出来', hP1 in h_ids and hP2 in h_ids, h_ids)
+chk('H2 隔壁箱号目录里再近的照片也不推', hQ not in h_ids,
+    '箱B 的 %s 不在候选里' % hQ)
+chk('H3 同箱但超 5 分钟的也不推（App 时间戳可信，按严的来）',
+    hFar not in h_ids, h_ids)
+chk('H4 依据文案点明是哪个箱',
+    all('同箱 A' in (p.get('reason') or '') for p in panH),
+    [p.get('reason') for p in panH])
+chk('H5 App 命名的时间可信 → 给秒差',
+    any(p.get('gap_txt') and '秒' in p['gap_txt'] for p in panH),
+    [p.get('gap_txt') for p in panH])
 
 # ── 场景 G：边界不炸 ──
 chk('G1 不存在的产品返回空', store.product_panorama_candidates(con, 'NOPE') == [])

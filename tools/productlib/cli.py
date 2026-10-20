@@ -110,13 +110,16 @@ def cmd_regroup(a):
     c = _con()
     r = store.regroup_photos_by_time(c, batch_id=a.batch, dry_run=a.dry_run,
                                      gap_sec=a.gap or None,
-                                     max_per_group=a.max or None)
+                                     max_per_group=a.max or None,
+                                     split_by_dir=not a.no_dir_split)
     mark = '试算' if r['dry_run'] else '已重算'
     print('[ OK ] %s：照片 %d 张 / 批次 %d 个；分组 %d 组 → %d 组（%d 张的组别变了）'
           % (mark, r['photos'], r['batches'], r['groups_before'],
              r['groups_after'], r['changed']))
     print('[ .. ] 切分间隔 %d 秒 · 每组最多 %d 张 · 重算后最大组 %d 张'
           % (r['gap_sec'], r['max_per_group'], r['max_group_size']))
+    print('[ .. ] 按文件夹强制切组：%s'
+          % ('开' if r.get('split_by_dir') else '关'))
     if r['dry_run']:
         print('[ .. ] 这是试算，没写库。确认无误去掉 --dry-run 再跑一次。')
     c.close()
@@ -191,6 +194,8 @@ def main():
     p.add_argument('--max', type=int, default=None,
                    help='每组最多几张（安全阀），默认 30')
     p.add_argument('--dry-run', action='store_true', help='只统计，不写库')
+    p.add_argument('--no-dir-split', action='store_true',
+                   help='不按文件夹强制切组（默认：换文件夹就换一组）')
     p.set_defaults(fn=cmd_regroup)
 
     p = sub.add_parser('link')

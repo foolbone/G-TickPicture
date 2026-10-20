@@ -816,8 +816,14 @@ def api_photo_panoramas(pid: str):
                 'AND p.id!=? AND IFNULL(p.is_dup,0)=0 AND IFNULL(p.is_invalid,0)=0 '
                 'ORDER BY p.taken_at, p.import_seq', (bid, gid, pid)).fetchall()
             for i, x in enumerate(gr):
+                _why = store.burst_reason(row, x, store.burst_gap_sec(row, x))
                 _add({'photo_id': x['id'], 'file': x['file'],
+                      'path': x['path'],
                       'taken_at': x['taken_at'], 'photo_kind': x['photo_kind'],
+                      # carton_no 必须带上：前端/测试要靠它确认「推荐的还是这个箱」
+                      # —— 同组条目原先没有这个字段，一校验就被当成跨箱。
+                      'carton_no': x['carton_no'],
+                      'reason': _why or '同一次连拍',
                       'thumb': '/thumb/%s' % x['id'], 'full': '/img/%s' % x['id'],
                       'same_group': True, 'group_idx': gid,
                       'used_by': c.execute(
@@ -825,29 +831,26 @@ def api_photo_panoramas(pid: str):
                           'WHERE photo_id=?', (x['id'],)).fetchone()[0],
                       'seq': i}, 'group')
 
-        # ② 可能的全景图：已关联标签近景的顺序邻居（多个编码合并去重）
-        # ⏱ 时间窗（2026-10-19 老板需求：「不是前后 5 分钟内的就不要推荐」）：
-        #    连拍判断的第一依据是时间。两档口径：
-        #      · exif 可信时间 → 严格 ±5min（相机原图，时间就是拍摄时刻）
-        #      · mtime 不可信（微信图是接收时刻）→ 放宽 ±30min（同批转发的
-        #        接收窗口；再宽就失去过滤意义）
-        #      · 无时间 → 不过滤（宁留勿杀：误杀的代价是漏关联，比多推一张高）
-        #    同组段不过滤 —— 组是导入时按文件序+时间聚类的强语义，且微信组
-        #    的 mtime 全组接近，过滤会把整组杀光。
-        base_row = c.execute(
-            'SELECT taken_at, time_src FROM photos WHERE id=?', (pid,)).fetchone()
-        base_t = _parse_dt(base_row['taken_at']) if base_row else None
+        # ② 可能的全景图：同文件夹 + 同一时间段内的邻居（多个编码合并去重）
+        #
+        # ⏱ 口径全部委托给 store.within_burst（**唯一真源**），这里不再自己
+        #    算时间窗 —— 2026-10-19 事故：这里原来写
+        #    `win = 300 if time_src=='exif' else 1800`，把 App 采集命名
+        #    （`20260927_151257_00896.jpg`，时间戳就是快门时刻）当成"微信那种
+        #    不可信时间"放宽到 30 分钟。实测候选里 61% 相隔 5 分钟以上、
+        #    36% 推荐到了别的箱号 —— 老板反馈「推荐不是很准」就是这么来的。
+        #
+        #    现在两道闸：① 同一个文件夹（箱号目录）② 时间窗按文件名形态分档。
+        #    store 侧已按「已关联的那张照」筛过一次，这里再按**当前这张**筛一次
+        #    （同一编码可能在两个箱里都有，两个方向都要卡）。
+        base_row = c.execute('SELECT * FROM photos WHERE id=?', (pid,)).fetchone()
         for cn in codes:
-            for s in store.product_panorama_candidates(c, cn, k=4):
+            # anchor=当前这张：store 内部**先按它筛再截断**，否则 k 条名额会被
+            # 别的箱号的候选占满（同一编码常常在多个箱里都有已关联照）。
+            for s in store.product_panorama_candidates(c, cn, k=4,
+                                                       anchor=base_row):
                 if (cn, s['photo_id']) in rej:
                     continue
-                if base_t and s.get('taken_at'):
-                    st = _parse_dt(s['taken_at'])
-                    if st:
-                        gap = abs((st - base_t).total_seconds())
-                        win = 300 if s.get('time_src') == 'exif' else 1800
-                        if gap > win:
-                            continue
                 s = dict(s)
                 s['code'] = cn            # 前端「确认为同一产品」直接用
                 _add(s, 'pano')

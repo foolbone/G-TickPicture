@@ -239,7 +239,9 @@ async def main():
             bool(btn) and not btn.get('dis') and '（1）' in (btn.get('t') or ''), btn)
 
         # ⑤ 同编码其他照片（辅助判断参考）
-        sibs = await js("(()=>[...document.querySelectorAll('#dwSibs .shot-card')]"
+        #    2026-10-20 参考块改成小卡片（.dw-sib，只铺最近 8 张 + 展开更早的），
+        #    类名随之一并更新。
+        sibs = await js("(()=>[...document.querySelectorAll('#dwSibs .dw-sib')]"
                         ".map(e=>e.innerText.replace(/\\s+/g,' ').trim()))()")
         head = await js("(()=>{const e=document.querySelector('#dwSibs');"
                         "return e? e.innerText.split('\\n')[0]:''})()")

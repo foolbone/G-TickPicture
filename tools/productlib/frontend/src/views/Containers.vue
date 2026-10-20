@@ -63,6 +63,24 @@
             <el-table-column prop="supervision" label="监装" width="80" align="right">
               <template #default="{ row }">{{ row.supervision || 0 }}</template>
             </el-table-column>
+            <!-- 作业时长（2026-10-20）：起止 + 净作业时长。零散数据不给时长，
+                 时间不可靠的挂个警示图标 —— 宁可少说，不能把拷贝耗时说成作业时长。 -->
+            <el-table-column label="作业时长" min-width="240">
+              <template #default="{ row }">
+                <div v-if="row.work" class="wt">
+                  <span class="wt-r">{{ workRange(row.work) }}</span>
+                  <span class="wt-d">
+                    {{ workDur(row.work) }}<template
+                      v-if="!row.work.scattered"> · {{ row.work.segments }} 段</template>
+                    <el-tooltip v-if="!row.work.trusted" placement="top"
+                                content="这个柜的照片时间取自文件写入时刻，不是快门时刻 —— 时长可能只是拷贝耗时">
+                      <el-icon class="wt-warn"><WarningFilled /></el-icon>
+                    </el-tooltip>
+                  </span>
+                </div>
+                <span v-else class="faint">—</span>
+              </template>
+            </el-table-column>
             <el-table-column label="操作" width="190" fixed="right">
               <template #default="{ row }">
                 <el-button v-if="!row.is_uncategorized" size="small" text @click="openDetail(row)">详情</el-button>
@@ -136,10 +154,11 @@
  * 所以「柜作业」不是侧栏一级项，点柜号即进作业视图。
  */
 import { ref, computed, onMounted, watch } from 'vue'
-import { Plus } from '@element-plus/icons-vue'
+import { Plus, WarningFilled } from '@element-plus/icons-vue'
 import { ElMessage } from 'element-plus'
 import { api, post } from '../api.js'
 import { anchor } from '../lib/photosStore.js'
+import { fmtDur, fmtTaken, workRange, workDur } from '../lib/core.js'
 import Wizard from './Wizard.vue'
 import ContainerDetailDrawer from '../components/ContainerDetailDrawer.vue'
 
@@ -305,4 +324,10 @@ onMounted(load)
 .clink:hover { text-decoration: underline; }
 .faint { color: var(--el-text-color-secondary); font-size: 12px; }
 .prefill-hint { margin: -6px 0 10px; font-size: 12px; }
+/* 作业时长列：起止一行（主）+ 时长一行（次），行距收紧，别把表格撑高 */
+.wt { display: flex; flex-direction: column; gap: 1px; line-height: 1.35; }
+.wt-r { font-size: 12px; color: var(--el-text-color-regular); }
+.wt-d { font-size: 12px; color: var(--el-text-color-secondary); display: inline-flex;
+  align-items: center; gap: 3px; }
+.wt-warn { color: var(--el-color-warning); font-size: 13px; }
 </style>

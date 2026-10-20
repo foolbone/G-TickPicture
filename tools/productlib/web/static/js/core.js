@@ -65,6 +65,36 @@ export function fmtGap(sec){
   const h = Math.floor(m/60);
   return '+'+h+'h'+(m%60? (m%60)+'m' : '');
 }
+/* 时长（秒）→ 人话。作业耗时用：跨天出「2天3小时」，不到 1 分钟出秒。
+   与 fmtGap 的分工：fmtGap 是「相邻两张的间隔」带 + 号，fmtDur 是
+   「一整段作业的时长」不带号。 */
+export function fmtDur(sec){
+  if(sec==null || !isFinite(sec)) return '';
+  const s = Math.max(0, Math.round(sec));
+  if(s < 60) return s+'秒';
+  const m = Math.floor(s/60);
+  if(m < 60)    return m+'分'+(s%60? (s%60)+'秒' : '');
+  const h = Math.floor(m/60);
+  if(h < 24)    return h+'小时'+(m%60? (m%60)+'分' : '');
+  const d = Math.floor(h/24);
+  return d+'天'+(h%24? (h%24)+'小时' : '');
+}
+/* 柜作业时长（后端 work 汇总）→ 起止区间，如「09-15 20:40 ~ 09-29 19:24」。
+   两端共用同一份口径，别在页面里各写一遍。 */
+export function workRange(w){
+  if(!w || !w.from || !w.to) return '';
+  return fmtTaken(w.from)+' ~ '+fmtTaken(w.to);
+}
+/* 柜作业时长（后端 work 汇总）→ 时长文案。
+   🔴 零散数据（后端 scattered：含跨度异常的段）只给段数不给时长 ——
+      「历史图片」那种兜底柜能算出 44855 小时，宁可少说也不能把数据
+      问题说成作业强度。 */
+export function workDur(w){
+  if(!w) return '';
+  if(w.scattered) return w.segments+' 段（数据零散，不计时长）';
+  const d = fmtDur(w.active_sec);
+  return d ? '净作业 '+d : '时长未知';
+}
 /* 两个 ISO 串之间的秒差（任一为空 → NaN，交给调用方决定显示什么） */
 export function diffSec(a, b){
   const ta = Date.parse(String(a||'').replace(' ', 'T'));

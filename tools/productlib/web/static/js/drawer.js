@@ -118,6 +118,8 @@ async function openDrawer(pid){
   const b = p.batch || {};
   const containerNo = b.container_no || p.container_no || '';
   left += '<div class="dw-src">';
+  // 文件名：第一眼看是哪张图（2026-10-20 老板：突出展示文件名紧挨图片）
+  left += '<span class="dw-fname" title="'+esc(p.file||'')+'">'+esc(p.file||'')+'</span>';
   left += '<span class="tag">'+(containerNo? esc(containerNo) : '未标柜号')+'</span>';
   if(b.name) left += '<span class="faint">'+esc(b.name)+'</span>';
   if(p.carton_no) left += '<span class="tag ok">箱号 '+esc(p.carton_no)+'</span>';
@@ -139,8 +141,8 @@ async function openDrawer(pid){
   // 「在图片下方，以缩略小图的方式展示」—— 原来在右栏底部，老板找不到）。
   // 懒加载占位，数据与渲染在下方 panoramas 回调里填（#dwSibs）。
   // 标准图标识：同编码有标准图时打「标准图」徽标（复用标准图接口数据）。
-  left += '<div id="dwSibsSec" class="dsec" style="display:none;margin-top:10px">'+
-    '<h4 style="font-size:13px">同产品编码的其他图片<span class="sub">辅助判断参考</span></h4>'+
+  left += '<div id="dwSibsSec" class="dsec" style="display:none;margin-top:6px">'+
+    '<h4 style="font-size:13px">同编码其他照片</h4>'+
     '<div id="dwSibs"></div></div>';
   left += '</div>';
 
@@ -153,29 +155,11 @@ async function openDrawer(pid){
   const isDoc = (kind==='packing_list');
   const kindLabel = isDoc ? '0204 清单（参考文档 · 不关联产品）'
                  : (kind==='scene' ? '场景照（监装照 · 细分见「监装细分」）' : kind);
+  const isProduct = (kind==='label' || kind==='product');
 
   let right = '';
-  // 无效标记（2026-10-15 需求1）：详情页直接标，不用回列表勾选。
-  // 标过无效的照片按钮翻成「取消」—— 撤销入口就在手边。
-  // 重新识别拆成两个（2026-10-19 老板要求）：
-  //   「OCR 识别」—— 本地小模型，强制重跑文字提取 + 编码匹配，一分钱不花；
-  //   「大模型识别」—— 完整链路含视觉读码/描述，花多模态额度，留给
-  //     OCR 提不出的疑难图。
-  right += '<div class="row" style="justify-content:flex-end;align-items:center;'+
-    'gap:6px;margin-bottom:6px">'+
-    (p.is_invalid ? '<span class="tag err">已无效 —— 默认退出各工作队列</span>' : '')+
-    (p.photo_ignored ? '<span class="tag warn">已忽略 —— 退出关联队列</span>' : '')+
-    '<button class="btn sm ghost" id="dwRegovOcr"'+
-      ' title="按当前分类强制重跑本地 OCR + 编码匹配（清掉旧文字重新提，不花多模态额度）">OCR 识别</button>'+
-    '<button class="btn sm ghost" id="dwRegov"'+
-      ' title="按当前分类跑完整识别链路：本地 OCR + 大模型视觉读码与描述（花多模态额度，留给疑难图）">大模型识别</button>'+
-    '<button class="btn sm '+(p.photo_ignored?'':'ghost')+'" id="dwIgnore"'+
-      ' title="本次忽略：新产品暂不入库、退出关联队列；可在「已忽略」档恢复">'+
-      (p.photo_ignored?'恢复忽略':'本次忽略')+'</button>'+
-    '<button class="btn sm '+(p.is_invalid?'ghost':'')+'" id="dwInvalid">'+
-    (p.is_invalid?'取消无效标记':'标记为无效')+'</button></div>';
-  // ⓪ 照片分类（清单/产品/场景…）：模型识别不一定准，人工可改（2026-10-15 老板需求）。
-  //   放在最上面 —— 它是这张照片「是什么」的第一属性，用途/关联都跟着它走。
+  // ⓪' 照片分类（清单/产品/场景…）：它是这张照片「是什么」的
+  //   第一属性，用途/关联都跟着它走（2026-10-15 老板需求）。
   const kindOpts = Object.keys(KIND_LABELS).map(k=>
     '<option value="'+esc(k)+'"'+(kind===k?' selected':'')+'>'+esc(KIND_LABELS[k])+'</option>').join('');
   const confTxt = conf ? ('模型判定 '+kindName(kind)+' '+Math.round(conf*100)+'%（可改）')
@@ -242,21 +226,49 @@ async function openDrawer(pid){
     right += '</span></div>';
   }
 
-  // ② 已关联产品：「这张照片现在算谁的」—— 紧跟操作区。
-  // 🔴 2026-10-17 老板规则「只有产品需要关联」：只有产品图（label 有编码 /
-  //    product 无编码）才出现关联产品的相关内容（已关联/建议关联/手输/标准图），
-  //    与上方「分类」下拉联动 —— 改判分类后 openDrawer 整体重绘，显隐自动跟随。
-  //    已有历史关联的非产品照仍显示已关联列表（要留解除入口，不能藏成幽灵关联）。
-  const isProduct = (kind==='label' || kind==='product');
+  // ② 操作区（无效 / 忽略 / 重新识别）—— 2026-10-20 挪到属性区下面：
+  //   这些都是**处理动作**，不是每天必点；上面先让人看清「这是什么、
+  //   关联给谁」，再给动作。原来它压在最顶上，第一屏被几个按钮占了。
+  //   重新识别拆成两个（2026-10-19 老板要求）：
+  //   「OCR 识别」—— 本地小模型，强制重跑文字提取 + 编码匹配，一分钱不花；
+  //   「大模型识别」—— 完整链路含视觉读码/描述，花多模态额度，留给
+  //     OCR 提不出的疑难图。
+  right += '<div class="row" style="align-items:center;gap:6px;margin:8px 0 2px">'+
+    (p.is_invalid ? '<span class="tag err">已无效 —— 默认退出各工作队列</span>' : '')+
+    (p.photo_ignored ? '<span class="tag warn">已忽略 —— 退出关联队列</span>' : '')+
+    '<button class="btn sm ghost" id="dwRegovOcr"'+
+      ' title="按当前分类强制重跑本地 OCR + 编码匹配（清掉旧文字重新提，不花多模态额度）">OCR 识别</button>'+
+    '<button class="btn sm ghost" id="dwRegov"'+
+      ' title="按当前分类跑完整识别链路：本地 OCR + 大模型视觉读码与描述（花多模态额度，留给疑难图）">大模型识别</button>'+
+    '<button class="btn sm '+(p.photo_ignored?'':'ghost')+'" id="dwIgnore"'+
+      ' title="本次忽略：新产品暂不入库、退出关联队列；可在「已忽略」档恢复">'+
+      (p.photo_ignored?'恢复忽略':'本次忽略')+'</button>'+
+    '<button class="btn sm '+(p.is_invalid?'ghost':'')+'" id="dwInvalid">'+
+    (p.is_invalid?'取消无效标记':'标记为无效')+'</button></div>';
+
+  // ⓪ 关联产品（2026-10-20 老板：从置顶移到识别按钮下方 —— 先看「这是什么、
+  //   要不要处理」再给关联。手输 + 已关联 + 建议候选合成一块，已关联的照片
+  //   也有手输入口（旧版只在未关联时给，想加第二个编码没地方输）。）
   if(isProduct || links.length){
-    right += '<div class="dsec"><h4>已关联产品（'+links.length+'）</h4>';
-    if(links.length){
-      right += links.map(l=>'<div class="linkrow"><span class="c">'+esc(l.code_norm)+'</span>'+
-        '<span class="muted">'+esc(l.name||'')+'</span>'+
-        '<span class="src">'+esc(l.source)+' · '+(l.created_by||'')+'</span>'+
-        '<span class="un" data-un="'+esc(l.code_norm)+'">解除</span></div>').join('');
-    } else {
-      right += '<div class="faint">尚未关联。可用下方「建议关联」或手输编码。</div>';
+    right += '<div class="dsec dw-topsec">'+
+      '<h4>关联产品<span class="sub">输入编码后回车，可输后几位联想</span></h4>'+
+      '<div class="row" style="gap:6px">'+
+        '<input type="text" id="dwCode" placeholder="产品编码" autocomplete="off" '+
+          'style="flex:1;padding:3px 8px">'+
+        '<button class="btn sm" id="dwLink">关联</button></div>';
+    // 已关联列表（就在这块里，不用再滚到中间去找）
+    right += '<div style="margin-top:6px">'+
+      (links.length
+        ? links.map(l=>'<div class="linkrow"><span class="c">'+esc(l.code_norm)+'</span>'+
+            '<span class="muted">'+esc(l.name||'')+'</span>'+
+            '<span class="src">'+esc(l.source)+' · '+(l.created_by||'')+'</span>'+
+            '<span class="un" data-un="'+esc(l.code_norm)+'">解除</span></div>').join('')
+        : '<div class="faint">尚未关联 —— 用上方输入框，或点下面的建议编码。</div>')+
+      '</div>';
+    // 建议关联：只有「产品图 + 还没关联」才请求（已关联的别再刷候选，
+    // 那是在诱导重复关联）。占位先给，异步填。
+    if(isProduct && links.length === 0){
+      right += '<div id="dwCands" style="margin-top:6px">读取中…</div>';
     }
     right += '</div>';
   } else {
@@ -283,17 +295,15 @@ async function openDrawer(pid){
     // dwSibs 已移到左栏大图正下方（#dwSibsSec 内），这里不再占位
     '</div>';
 
-  // 建议关联：**只有产品图 + 已关联产品的照片不显示**。
-  //  非产品照（包装/清单/场景/其他）不出现 —— 老板 2026-10-17 规则，
-  //  与「已关联产品」区块的显隐口径一致。
-  if(isProduct && links.length === 0){
-    right += '<div class="dsec"><h4>建议关联<span class="sub">只给高置信度的编码命中</span></h4>'+
-      '<div id="dwCands">读取中…</div>'+
-      '<div class="row" style="margin-top:8px"><input type="text" id="dwCode" placeholder="手输编码后回车关联" style="flex:1">'+
-      '<button class="btn sm" id="dwLink">关联</button></div></div>';
-  }
+  // 「建议关联」的候选已并入顶部「关联产品」块（#dwCands），这里不再重复。
 
-  // ③ 标准图：裁剪后入产品库，导出时优先采用 —— 只有产品图才有意义
+  // ③ 以下都是低频内容 —— 2026-10-20 老板「初始一屏不用滚动」：
+  //    标准图 / 文件信息 / 识别细节 全部折进一个 details，首屏只留一行摘要。
+  //    ⚠️ 折叠不影响任何 id 绑定（DOM 一直在，只是不渲染），
+  //       异步回填（#dwStdList）也照常写。
+  right += '<details class="dw-more"><summary>更多（标准图 / 文件信息 / 识别细节）</summary>';
+
+  // 标准图：裁剪后入产品库，导出时优先采用 —— 只有产品图才有意义
   //   （2026-10-17：与「只有产品需要关联」同口径；曾经的 scene/清单排除
   //   被白名单取代 —— 包装/其他预检也不该做标准图）。
   const stdAllowed = isProduct;
@@ -318,9 +328,8 @@ async function openDrawer(pid){
           (p.vision_model?' <span class="faint">· '+esc(p.vision_model)+'</span>':'')+
           (p.govern_state!=='done'?' <span class="tag '+((p.govern_state==='failed')?'err':'')+'">'+esc(p.govern_state)+'</span>':'')+'</div>';
 
-  // ⑤ 识别细节：低频信息默认折叠（2026-10-13）—— 右栏不再无限长
-  right += '<details class="dw-more"><summary>识别细节（编码 / OCR / 描述 / 标签提取）</summary>';
-
+  // 识别细节（编码 / OCR / 描述 / 标签提取）—— 已在「更多」details 内，
+  // 不再自己套一层（嵌套 details 会让人点两次）。
   right += '<div class="dsec"><h4>大模型提取到的编码'+(codes.length?'':'（无）')+'</h4>';
   if(codes.length){
     right += codes.map(c=>{
@@ -478,8 +487,7 @@ async function openDrawer(pid){
         box.innerHTML = items.map(s=>{
           const srcTag = s.source === 'group'
             ? '<span class="tag ok">同组连拍</span>'
-            : '<span class="tag">可能的全景图'+
-              (s.gap_txt ? ' · 间隔 '+esc(s.gap_txt) : '')+'</span>';
+            : '<span class="tag">可能的全景图</span>';
           const gap = fmtGap(diffSec(p.taken_at, s.taken_at));
           return '<div class="pano-item">'+
             '<input type="checkbox" class="dwGChk" value="'+esc(s.photo_id)+'"'+
@@ -503,6 +511,12 @@ async function openDrawer(pid){
               '<div class="pano-sub faint gshot-t" style="width:100%" '+
                 'title="'+esc(s.taken_at||'无时间')+'">'+fmtTaken(s.taken_at)+
                 (gap? ' · 距本张 '+gap : '')+'</div>'+
+              // 推荐依据（2026-10-19 老板：「推荐不是很准」）：
+              // 把「凭什么推这张」写在脸上 —— 同箱 N / 相隔几秒 / 连拍序号相邻。
+              // 老板一眼能判该不该点「确认为同一产品」，不用去猜系统怎么算的。
+              (s.reason
+                ? '<div class="pano-why" style="width:100%" title="推荐依据：'+
+                  esc(s.reason)+'">依据：'+esc(s.reason)+'</div>' : '')+
             '</div>'+
             '<button class="btn sm ghost" data-pano-link="'+esc(s.photo_id)+'"'+
               ' data-pano-code="'+esc(s.code||firstCode)+'">确认为同一产品</button>'+
@@ -542,23 +556,32 @@ async function openDrawer(pid){
         // 标准图是**产品级**属性：同编码参考块整块按当前照片的编码查，
         // 所以「有标准图」一个判断就够（不必逐张匹配）。
         const hasStd = Object.keys(stdCodes).length > 0;
-        sbox.innerHTML =
-          '<div class="faint" style="margin-bottom:6px">同产品编码（'+
-            esc(links.map(l=>l.code_norm).join('、'))+
-            '）的其他照片 · '+sibs.length+' 张 —— 辅助判断参考，已关联的不用再确认</div>'+
-            '<div class="grid" style="grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:8px">'+
-            sibs.map(s=>{
-              return '<div class="shot-card" data-sibpid="'+esc(s.photo_id)+'" '+
-                'title="'+esc(s.file||'')+'">'+kindChip(s.photo_kind||'unknown')+
-                (hasStd? ' <span class="tag ok" style="font-size:10px" '+
+        // 2026-10-20 老板：这块要「小一点、往上放、只放最近的几个」——
+        // 同编码可能有几十张（历史各批次），全铺开会把大图挤出首屏。
+        // 口径：**按拍摄时间倒序取前 SIB_FIRST 张**，更早的折起来。
+        // 排序在这层做（后端 siblings 不保证顺序，别依赖它的返回次序）。
+        const SIB_FIRST = 8;
+        const byTime = (a,b)=>String(b.taken_at||'').localeCompare(String(a.taken_at||''));
+        const sibSorted = sibs.slice().sort(byTime);
+        const head = sibSorted.slice(0, SIB_FIRST), rest = sibSorted.slice(SIB_FIRST);
+        const sibCard = s => '<div class="dw-sib" data-sibpid="'+esc(s.photo_id)+'" '+
+                'title="'+esc(s.file||'')+'">'+kindChip(s.photo_kind||'unknown','dw-sibkind')+
+                (hasStd? ' <span class="tag ok dw-sibstd" style="font-size:10px" '+
                   'title="该产品已制作标准图，导出报告时采用">标准图</span>' : '')+
-                // 2026-10-18 老板反馈看不清：小卡 80px 高 → 112px，时间 12px
-                '<img loading="lazy" src="'+s.thumb+'" style="width:100%;height:112px;object-fit:cover;border-radius:4px;cursor:pointer">'+
-                '<div class="gshot-t" style="font-size:12px" title="'+esc(s.taken_at||'无时间')+'">'+fmtTaken(s.taken_at)+'</div>'+
-                '<div class="faint" style="font-size:11px;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" '+
-                'title="'+esc(s.file||'')+'">'+esc(s.file||'')+'</div></div>';
-            }).join('')+
-            '</div>';
+                '<img loading="lazy" src="'+s.thumb+'">'+
+                '<div class="gshot-t" title="'+esc(s.taken_at||'无时间')+'">'+fmtTaken(s.taken_at)+'</div>'+
+                // 文件名留一行（10px 截断）：卡片虽小，判断「是不是同一件货」
+                // 还是常要扫一眼文件名；完整值在 title 里 hover 可见。
+                '<div class="dw-sibf" title="'+esc(s.file||'')+'">'+esc(s.file||'')+'</div>'+
+                '</div>';
+        sbox.innerHTML =
+          '<div class="faint" style="margin-bottom:4px">最近 '+head.length+'/'+sibs.length+' 张</div>'+
+            '<div class="dw-sibgrid">'+head.map(sibCard).join('')+'</div>'+
+            (rest.length
+              ? '<details class="dw-sibmore"><summary>展开更早的 '+rest.length+' 张</summary>'+
+                '<div class="dw-sibgrid" style="margin-top:6px">'+
+                rest.map(sibCard).join('')+'</div></details>'
+              : '');
         const sibSec = $('#dwSibsSec');
         if(sibSec) sibSec.style.display = '';
       }

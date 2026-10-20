@@ -350,7 +350,15 @@ const fchips = computed(() => {
       const b = opts.batches.find((x) => x.id === v)
       t = '批次 ' + (b ? (b.name || b.id) : v)
     } else if (k === 'kind') {
-      t = F_LABELS[k] + ' ' + kindName(v)
+      // 多选（2026-10-19）：值是逗号分隔集合 —— 一项显示名称，多项显示项数，
+      // 别把 "label,scene" 这种内部串直接摊给用户。
+      const ks = String(v).split(',').filter(Boolean)
+      t = ks.length > 1 ? F_LABELS[k] + ' ' + ks.length + ' 项'
+        : F_LABELS[k] + ' ' + kindName(ks[0] || v)
+    } else if (k === 'usage') {
+      const us = String(v).split(',').filter(Boolean)
+      t = us.length > 1 ? F_LABELS[k] + ' ' + us.length + ' 项'
+        : F_LABELS[k] + '：' + (us[0] || v)
     } else if (k === 'state' || k === 'todo') {
       t = F_LABELS[k] + ' ' + STATE_LABELS[k][v]
     } else {

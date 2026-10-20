@@ -245,12 +245,15 @@ def classify(con, photo, use_vision=True, ocr_text=None):
 #   · 区域太小（宽或高 <160px）不值得发，跳过
 #   · 聚不出来就不裁，一切按原整图路径走（可回退，零风险）
 
-LABEL_REGION_MAX_AREA = 0.45
-LABEL_REGION_PAD = 0.12
+LABEL_REGION_MAX_AREA = 0.5
+LABEL_REGION_PAD = 0.3
+# 多方向 det（0°+逆时针90°）合并后检测框已覆盖完整标签，只需小 pad 兜底，
+# 无需大 pad 去补 det 漏检——大 pad 反而会让区域膨胀超面积上限。
+LABEL_REGION_PAD_MULTI = 0.15
 LABEL_REGION_MIN_PX = 160
 
 
-def label_region(boxes, img_w, img_h):
+def label_region(boxes, img_w, img_h, pad=None):
     """从 det 框聚出标签区域。boxes=[[x0,y0,x1,y1],...]（原图坐标）。
 
     返回 (rx0, ry0, rx1, ry1) 或 None（聚不出有效区域）。
@@ -265,8 +268,9 @@ def label_region(boxes, img_w, img_h):
     y1 = min(img_h, max(int(b[3]) for b in pts))
     if x1 <= x0 or y1 <= y0:
         return None
-    pw = int((x1 - x0) * LABEL_REGION_PAD)
-    ph = int((y1 - y0) * LABEL_REGION_PAD)
+    pad = LABEL_REGION_PAD if pad is None else pad
+    pw = int((x1 - x0) * pad)
+    ph = int((y1 - y0) * pad)
     rx0, ry0 = max(0, x0 - pw), max(0, y0 - ph)
     rx1, ry1 = min(img_w, x1 + pw), min(img_h, y1 + ph)
     area = (rx1 - rx0) * (ry1 - ry0)
@@ -277,15 +281,73 @@ def label_region(boxes, img_w, img_h):
     return (rx0, ry0, rx1, ry1)
 
 
-def _label_crop_ocr(con, photo, texts, kind):
+def _main_cluster(boxes, img_w, img_h, pad_ratio=LABEL_REGION_PAD_MULTI,
+                  max_area_ratio=0.5):
+    """多方向 det 合并框的「主簇」过滤：迭代剥掉离群框，把包围盒压回主标签区。
+
+    背景（2026-10-20）：多方向 det 会把旋转图里标签之外的噪声文字也检出来，
+    合并框包围盒可能远超主标签（甚至 > MAX_AREA 上限）→ label_region 返回 None，
+    或裁剪含大量背景。这里每次移除一个「使 pad 后包围盒面积减少最多」的框
+    （即离主区最远的孤立框），直到包围盒面积 ≤ max_area_ratio*图面积 或只剩一个框。
+    竖排标签字段本来横跨标签宽，只要包围盒不超上限就不剥，保证字段完整。
+    纯函数，不碰图像。
+    """
+    if not boxes:
+        return boxes
+    best = [list(b[:4]) for b in boxes if len(b) >= 4]
+    if len(best) <= 1:
+        return best
+    cap = img_w * img_h * max_area_ratio
+
+    def box_area(pts):
+        x0 = min(int(b[0]) for b in pts); y0 = min(int(b[1]) for b in pts)
+        x1 = max(int(b[2]) for b in pts); y1 = max(int(b[3]) for b in pts)
+        pw = int((x1 - x0) * pad_ratio); ph = int((y1 - y0) * pad_ratio)
+        return (x1 - x0 + 2 * pw) * (y1 - y0 + 2 * ph)
+
+    while len(best) > 1:
+        if box_area(best) <= cap:
+            break
+        # 找移除后面积减少最多的框
+        best_i, best_delta = 0, -1
+        for i in range(len(best)):
+            sub = best[:i] + best[i + 1:]
+            delta = box_area(best) - box_area(sub)
+            if delta > best_delta:
+                best_delta, best_i = delta, i
+        best.pop(best_i)
+    return best
+
+
+def _label_crop_ocr(con, photo, texts, kind, det_boxes=None, use_multi=False):
     """标签区域二次 OCR（本地，零 API 成本）。
 
     texts 带框坐标（run_photo 新格式）→ 聚区域 → 裁剪落临时 jpg →
     再跑一遍 PaddleOCR（放大图上小字更清晰）→ 新文本并入返回。
     只对 label/unknown 调用；任何异常静默降级返回原 texts ——
     裁剪增强是锦上添花，绝不能让它把治理搞挂。
+
+    2026-10-19 增强（老板要求）：**识别文本为空 ≠ 检测框为空**。
+    texts 一个框都没有、但 det_boxes 存在时，用检测框直接聚标签区
+    —— 解决「OCR 识别出了框坐标但 rec 全空 / 或没出文本」导致标签区
+    裁剪被跳过的漏网（整图缩 1024 后小标签读不出码的根因之一）。
+
+    2026-10-20 增强：**det 漏检竖排标签字段**。det 模型对旋转 90° 的小字
+    标签召回弱（如竖排 label 只在 0° 检出右半、漏左半 PNUM/PNAME），导致
+    聚类区只含标签一部分 → 裁剪把标签裁掉一块。use_multi=True 时改用
+    多方向 det（0°+逆时针90°）合并框聚区，配小 pad —— 框已覆盖完整标签。
     """
     boxes = [t.get('box') for t in texts if t.get('box')]
+    if use_multi:
+        # 多方向 det 合并框优先：能覆盖完整标签（含竖排字段）
+        sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+        import pc_ocr_probe as P
+        multi_boxes = P.det_boxes_multi(photo['path'], dirs=(0, 2))
+        if multi_boxes:
+            boxes = [list(b[:4]) for b in multi_boxes if len(b) >= 4]
+    elif not boxes and det_boxes:
+        # rec 文本为空但检测框在：拿 det 框（原图坐标 [x0,y0,x1,y1,...]）聚区
+        boxes = [list(b[:4]) for b in det_boxes if len(b) >= 4]
     if not boxes:
         return texts, None
     try:
@@ -293,7 +355,11 @@ def _label_crop_ocr(con, photo, texts, kind):
         Image.MAX_IMAGE_PIXELS = None
         with Image.open(photo['path']) as im:
             W, H = im.size
-            reg = label_region(boxes, W, H)
+            if use_multi and len(boxes) > 1:
+                # 多方向合并框可能含旋转图里的离群噪声 → 主簇过滤压回标签区
+                boxes = _main_cluster(boxes, W, H)
+            pad = LABEL_REGION_PAD_MULTI if use_multi else None
+            reg = label_region(boxes, W, H, pad=pad)
             if reg is None:
                 return texts, None
             crop = im.convert('RGB').crop(reg)
@@ -410,12 +476,14 @@ def govern_one(con, photo, index, use_vision=True, use_ocr=True):
     # OCR 是本地小模型，便宜且稳。所有分类都跑（scene 也不例外），token 全部落库。
     ocr_texts = []
     raw_texts = []      # 基础 OCR 拿到的原始文字列表
+    det_boxes = []      # 基础 OCR 的检测框（识别文本空 ≠ 检测框空，2026-10-19）
     crop_im = None      # 标签区域裁剪图（标签增强 OCR 后才有；给视觉模型用）
     if use_ocr:
         cached = _OCR_CACHE.get(photo['file'])
         try:
             if cached is not None:
                 raw_texts = cached.get('texts', [])
+                det_boxes = cached.get('det_boxes', [])
                 out['ocr_cached'] = True
             else:
                 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -423,9 +491,11 @@ def govern_one(con, photo, index, use_vision=True, use_ocr=True):
                 P.FOUR_DIR_CONF = BL.FOUR_DIR_CONF
                 r = P.run_photo(photo['path'], four_dir=True)
                 raw_texts = r.get('texts', [])
+                det_boxes = r.get('det_boxes', [])
                 with _OCR_LOCK:
                     _OCR_CACHE[photo['file']] = {
                         'texts': raw_texts, 'boxes': r.get('boxes', 0),
+                        'det_boxes': det_boxes,
                         'det_s': r.get('det_s', 0), 'rec_s': r.get('rec_s', 0)}
                 out['ocr_cached'] = False
             ocr_texts = [{'t': t.get('t', ''), 'c': t.get('c', 0.0)}
@@ -456,9 +526,16 @@ def govern_one(con, photo, index, use_vision=True, use_ocr=True):
     # ── 第三步：标签区域二次 OCR（仅 label/unknown，小字增强）──
     # det 框聚出标签区域 → 裁剪放大 → 再跑一遍本地 OCR。
     # 裁出的区域图同时留给视觉模型（下文 describe 用区域图替代整图）。
-    if use_ocr and kind in ('label', 'unknown') and raw_texts:
+    # 2026-10-19：触发条件从 `raw_texts` 放宽为 `(raw_texts or det_boxes)` ——
+    # 识别文本为空但检测框存在（rec 空 ≠ det 空）也要聚区放大，否则整图缩
+    # 1024 后小标签读不出码（老板实测漏读的根因）。
+    if use_ocr and kind in ('label', 'unknown') and (raw_texts or det_boxes):
         try:
-            merged, crop_im = _label_crop_ocr(con, photo, raw_texts, kind)
+            # 检测框稀疏（≤8）时疑似漏检竖排/旋转标签字段 → 多方向 det 补全聚区，
+            # 避免裁剪只含标签一部分（2026-10-20 误裁修复）
+            use_multi = len(det_boxes) <= 8
+            merged, crop_im = _label_crop_ocr(con, photo, raw_texts, kind, det_boxes,
+                                              use_multi=use_multi)
             if merged != raw_texts:
                 ocr_texts = [{'t': t.get('t', ''), 'c': t.get('c', 0.0)}
                              for t in merged]
@@ -588,6 +665,8 @@ def regovern_one(con, photo, kind, index, regen='full'):
     #    没有这个初值后面 len(ocr_texts) 就是 UnboundLocalError，
     #    报「cannot access local variable 'ocr_texts'」—— 用户只看到「重新识别失败」。
     ocr_texts = []
+    det_boxes = []   # OCR 检测框（识别文本空 ≠ 检测框空，2026-10-19）
+    crop_im = None   # 标签区裁剪放大图（给视觉替代整图，小标签读码）
     # ── OCR：mode='ocr' 强制重跑（先清旧 token）；'full' 复用已有 token ──
     # 全量口径（2026-10-15 需求4）：scene 也跑 —— token 铺底不挑分类。
     have = con.execute(
@@ -606,6 +685,7 @@ def regovern_one(con, photo, kind, index, regen='full'):
             P.FOUR_DIR_CONF = BL.FOUR_DIR_CONF
             r = P.run_photo(photo['path'], four_dir=True)
             texts = r.get('texts', [])
+            det_boxes = r.get('det_boxes', [])
             ocr_texts = [{'t': t.get('t', ''), 'c': t.get('c', 0.0)}
                          for t in texts]
             if ocr_texts:
@@ -614,6 +694,17 @@ def regovern_one(con, photo, kind, index, regen='full'):
             out['ocr_ok'] = False
             out['ocr_error'] = str(e)[:160]
     out['tokens_n'] = len(ocr_texts)
+
+    # ── 标签区裁剪放大（fix A，2026-10-19）：label/unknown 且文本空但检测框在时，
+    #    用 det 框聚标签区、裁剪放大；crop 给下方视觉替代整图 —— 小标签整图缩
+    #    1024 后读不出码的根因。失败静默回退整图。──
+    if regen == 'full' and kind in ('label', 'unknown') and (ocr_texts or det_boxes):
+        try:
+            use_multi = len(det_boxes) <= 8
+            _merged, crop_im = _label_crop_ocr(con, photo, ocr_texts, kind, det_boxes,
+                                               use_multi=use_multi)
+        except Exception:
+            crop_im = None
 
     # ── token 匹配（口径与 govern_one 一致：精确命中才进 hits）──
     hit_codes = set()
@@ -632,7 +723,9 @@ def regovern_one(con, photo, kind, index, regen='full'):
     if regen != 'ocr' and vision.enabled() and kind in ('label', 'unknown', 'product', 'packaging'):
         model = vision.load_config().get('model', 'vision')
         expect_codes = kind in ('label', 'unknown')
-        d = vision.describe(photo['path'], expect_codes=expect_codes)
+        # 标签区裁剪放大图优先（fix A）：label/unknown 聚出区域时用放大图替代整图
+        _d_img = crop_im if (expect_codes and crop_im is not None) else None
+        d = vision.describe(photo['path'], expect_codes=expect_codes, image=_d_img)
         if d:
             codes, desc, has_product, vmeta = d
             out['vision_codes'] = codes

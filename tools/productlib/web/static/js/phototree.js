@@ -37,21 +37,37 @@ function kindLabel(k){
 }
 
 /** 树的一节（多选 checkbox 样式，2026-10-19）。
- *  sections: [{key, title, items:[{v, label, n}], values:[]（已选集合）}] */
+ *  sections: [{key, title, items:[{v, label, n}], values:[]（已选集合）}]
+ *
+ *  ⚠️ 已选但当前计数为 0 的项要**补回来**（2026-10-19）：交叉筛选下该项
+ *  在另一维范围内没有照片 → facets 的 GROUP BY 里没有它 → 若是单选无所谓，
+ *  多选就会「勾了却找不到地方取消」，而且列表条数对不上还找不到原因。
+ *  补成 n=0 显示，高亮保留，再点一次照样能移出集合。 */
 function sectionHtml(sec){
-  if(!sec.items.length){
+  if(!sec.items.length && !(sec.values || []).length){
     return '<div class="ptree-sec"><div class="ptree-t">'+esc(sec.title)+'</div>'+
       '<div class="faint" style="font-size:12px">（没有）</div></div>';
   }
-  const rows = sec.items.map(it=>{
-    const on = (sec.values || []).indexOf(it.v) >= 0;
+  const vals = sec.values || [];
+  const seen = new Set(sec.items.map(it=>it.v));
+  const items = sec.items.concat(
+    vals.filter(v=>!seen.has(v)).map(v=>({v: v, label: sec.labelOf(v), n: 0})));
+  const rows = items.map(it=>{
+    const on = vals.indexOf(it.v) >= 0;
     return '<button class="ptree-i'+(on?' on':'')+'" data-v="'+esc(it.v)+'"'+
       ' title="'+esc(it.label)+'（'+it.n+' 张）'+(on?' —— 再点一次取消':'')+'">'+
       '<span class="ptree-cb"></span>'+
       '<span class="ptree-l">'+esc(it.label)+'</span>'+
       '<span class="ptree-n'+(it.n?'':' zero')+'">'+it.n+'</span></button>';
   }).join('');
-  return '<div class="ptree-sec"><div class="ptree-t">'+esc(sec.title)+'</div>'+rows+'</div>';
+  // 多选的反操作：勾了三项要一个一个点掉太笨，选中时给个「清空」
+  const clr = vals.length
+    ? '<button class="ptree-clr" data-clr="1" title="清空本段已选（'+vals.length+
+      ' 项）">清空</button>'
+    : '';
+  const cnt = vals.length ? '<span class="ptree-cnt">'+vals.length+'</span>' : '';
+  return '<div class="ptree-sec" data-sec="'+esc(sec.key || '')+'">'+
+    '<div class="ptree-t">'+esc(sec.title)+cnt+clr+'</div>'+rows+'</div>';
 }
 
 /** 拉计数并重绘。ctx 里带上**当前另一维**的选中值做交叉筛选。
@@ -94,9 +110,11 @@ export async function loadPhotoTree(o){
     .map(([v, n])=>({v: v, label: kindLabel(v), n: n}))
     .sort((a, b)=>b.n - a.n || a.label.localeCompare(b.label, 'zh'));
   let html = sectionHtml({key: 'usage', title: '按用途', items: usageItems,
-                          values: val.pending ? [] : usages});
+                          values: val.pending ? [] : usages,
+                          labelOf: usageLabel});
   html += sectionHtml({key: 'kind', title: '按分类', items: kindItems,
-                       values: val.pending ? [] : kinds});
+                       values: val.pending ? [] : kinds,
+                       labelOf: kindLabel});
   if(o.showPending){
     const pn = (o.pendingN == null) ? null : o.pendingN;
     html += '<div class="ptree-sec"><div class="ptree-t">监装待确认</div>'+
@@ -117,7 +135,7 @@ export async function loadPhotoTree(o){
         return;
       }
       const sec = b.closest('.ptree-sec');
-      const isUsage = sec.querySelector('.ptree-t').textContent === '按用途';
+      const isUsage = sec.dataset.sec === 'usage';
       const v = b.dataset.v;
       const toggle = (arr)=> {
         const i = arr.indexOf(v);
@@ -128,6 +146,14 @@ export async function loadPhotoTree(o){
       }else{
         o.onChange({usages: usages, kinds: toggle(kinds), pending: false});
       }
+    };
+  });
+  // 「清空」本段（2026-10-19）：多选的反操作，不然勾了五类要点五次
+  $$('.ptree-clr', bar).forEach(b=>{
+    b.onclick = ()=>{
+      const isUsage = b.closest('.ptree-sec').dataset.sec === 'usage';
+      if(isUsage) o.onChange({usages: [], kinds: kinds, pending: false});
+      else o.onChange({usages: usages, kinds: [], pending: false});
     };
   });
 }

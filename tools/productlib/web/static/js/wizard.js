@@ -880,8 +880,10 @@ function _wBaseQs(cid){
     container_id: cid,
     // 树多选集合优先（逗号分隔 → 后端 IN），空则回退隐藏下拉
     state: val('wShState'),
-    kind: _wTree.kinds.length ? _wTree.kinds.join(',') : val('wShKind'),
-    usage: _wTree.usages.length ? _wTree.usages.join(',') : val('wShUsage'),
+    // 结构防御：取不到数组就当没选（宁可退化成下拉口径，也别抛异常把
+    // 整个列表加载打断 —— 2026-10-19 的坑就是这么静默发生的）
+    kind: (_wTree.kinds || []).length ? _wTree.kinds.join(',') : val('wShKind'),
+    usage: (_wTree.usages || []).length ? _wTree.usages.join(',') : val('wShUsage'),
     q: val('wShQ').trim(),
     unlinked: ($('#wShUnlinked') && $('#wShUnlinked').checked) ? 1 : 0,
     todo: val('wShCand'),
@@ -1523,7 +1525,11 @@ function bindStep(key){
     // 左侧树（用途/分类/监装待确认）+ 批量选择操作条（与照片库同款实现）
     selReset();                               // 别把照片库那边的勾选带进来
     selSetIds(W_SEL_IDS);
-    _wTree = {usage:'', kind:'', pending:false};
+    // 🔴 必须是多选结构 {usages,kinds}：写成旧的 {usage,kind} 会让
+    //    _wTree.kinds.length 抛 TypeError（async 函数里变成 rejected
+    //    promise，静默吞掉）→ 进③首屏列表一张不出，要等用户点了树才恢复
+    //    （2026-10-19 多选改造漏改这一处，CDP 实测抓到）。
+    _wTree = {usages:[], kinds:[], pending:false};
     _wCarton = {on:false, off:0, n:0, total:0, html:''};   // 箱号分组开关复位
     const cb = $('#wShCarton'); if(cb) cb.classList.remove('on');
     loadWizardPhotos(cid, true);

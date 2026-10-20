@@ -61,7 +61,12 @@ def main():
     if not os.path.exists(CHECKLIST):
         print('缺少清单文件：%s' % CHECKLIST)
         return 1
-    r = store.import_checklist_file(con, CHECKLIST)
+    # 2026-10-05 起 import_checklist_file 必填 container_id（柜是一等实体），
+    # 这里一直漏传 → selftest 静默失修跑不过。建个柜再导。
+    sel_cid = store.create_container(con, container_no='SELFTEST001',
+                                     seal_no='SELFTEST',
+                                     inspector='selftest')['id']
+    r = store.import_checklist_file(con, CHECKLIST, container_id=sel_cid)
     n_products = con.execute('SELECT COUNT(*) FROM products').fetchone()[0]
     ok('S1a 清单解析出产品', n_products > 0,
        '解析 %d 条 → 新增 %d / 合并 %d / 跳过 %d' %
@@ -79,7 +84,7 @@ def main():
     before = con.execute('SELECT name,spec FROM products WHERE code_norm=?',
                          (con.execute('SELECT code_norm FROM products LIMIT 1')
                           .fetchone()[0],)).fetchone()
-    store.import_checklist_file(con, CHECKLIST)
+    store.import_checklist_file(con, CHECKLIST, container_id=sel_cid)
     after = con.execute('SELECT name,spec FROM products WHERE code_norm=?',
                         (con.execute('SELECT code_norm FROM products LIMIT 1')
                          .fetchone()[0],)).fetchone()
@@ -88,7 +93,7 @@ def main():
 
     # ── 第 2 条 ──────────────────────────────────────────────
     print('\n--- 第 2 条：照片批量导入 ---')
-    pr = store.add_photos(con, DOC, batch_name='selftest')
+    pr = store.add_photos(con, DOC, batch_name='selftest', container_id=sel_cid)
     n_photos = con.execute('SELECT COUNT(*) FROM photos').fetchone()[0]
     n_dup = con.execute('SELECT COUNT(*) FROM photos WHERE is_dup=1').fetchone()[0]
     ok('S2a 照片入库', n_photos > 0,

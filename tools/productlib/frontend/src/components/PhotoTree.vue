@@ -1,12 +1,19 @@
 <template>
   <div class="ptree">
-    <div v-for="sec in sections" :key="sec.key" class="ptree-sec">
-      <div class="ptree-t">{{ sec.title }}</div>
+    <div v-for="sec in sections" :key="sec.key" class="ptree-sec" :data-sec="sec.key">
+      <div class="ptree-t">
+        {{ sec.title }}
+        <span v-if="selected(sec).length" class="ptree-cnt">{{ selected(sec).length }}</span>
+        <button v-if="selected(sec).length" class="ptree-clr"
+                :title="'清空本段已选（' + selected(sec).length + ' 项）'"
+                @click="clear(sec.key)">清空</button>
+      </div>
       <div v-if="!sec.items.length" class="ptree-empty">（没有）</div>
-      <button v-for="it in sec.items" :key="sec.key + ':' + it.v"
-              class="ptree-i" :class="{ on: it.v === sec.value }"
-              :title="it.label + '（' + it.n + ' 张）' + (it.v === sec.value ? ' —— 再点一次取消' : '')"
+      <button v-for="it in sec.items" :key="sec.key + ':' + it.v" :data-v="it.v"
+              class="ptree-i" :class="{ on: isOn(sec, it.v) }"
+              :title="it.label + '（' + it.n + ' 张）' + (isOn(sec, it.v) ? ' —— 再点一次取消' : '')"
               @click="pick(sec.key, it.v)">
+        <span class="ptree-cb"></span>
         <span class="ptree-l">{{ it.label }}</span>
         <span class="ptree-n" :class="{ zero: !it.n }">{{ it.n }}</span>
       </button>
@@ -99,13 +106,34 @@ const sections = computed(() => {
     .map(([v, n]) => ({ v, label: kindLabel(v), n }))
     .sort((a, b) => b.n - a.n || a.label.localeCompare(b.label, 'zh'))
   return [
-    { key: 'usage', title: '按用途', value: f.usage, items: usageItems },
-    { key: 'kind', title: '按分类', value: f.kind, items: kindItems },
+    { key: 'usage', title: '按用途', items: usageItems },
+    { key: 'kind', title: '按分类', items: kindItems },
   ]
 })
 
+/* 多选（2026-10-19）：f.usage / f.kind 存**逗号分隔**的字符串（后端
+   photo_where_sql 走 IN），界面上是 checkbox 集合 —— 点已选 = 移出集合。
+   ⚠️ 计数必须排除自身维度（后端已改）：否则选了 A 之后分类段只剩 A 一项，
+   用户点不到 B，勾选框再多也等于单选（老板反馈的原话）。 */
+const selected = (sec) => (f[sec.key] || '').split(',').filter(Boolean)
+const isOn = (sec, v) => selected(sec).includes(v)
+
 function pick(dim, v) {
-  f[dim] = f[dim] === v ? '' : v
+  if (dim === 'pending') {
+    f.pending = f.pending === 1 || f.pending === '1' ? 0 : 1
+    emit('change')
+    return
+  }
+  const cur = (f[dim] || '').split(',').filter(Boolean)
+  const i = cur.indexOf(v)
+  if (i >= 0) cur.splice(i, 1)
+  else cur.push(v)
+  f[dim] = cur.join(',')
+  emit('change')
+}
+
+function clear(dim) {
+  f[dim] = ''
   emit('change')
 }
 
@@ -120,7 +148,29 @@ defineExpose({ load })
 <style scoped>
 .ptree { font-size: 13px; }
 .ptree-sec + .ptree-sec { margin-top: 10px; border-top: 1px solid var(--el-border-color-lighter); padding-top: 8px; }
-.ptree-t { font-size: 12px; font-weight: 600; color: var(--el-text-color-secondary); padding: 2px 8px 6px; }
+.ptree-t {
+  font-size: 12px; font-weight: 600; color: var(--el-text-color-secondary);
+  padding: 2px 8px 6px; display: flex; align-items: center; gap: 6px;
+}
+/* 多选（2026-10-19）：空心方框 + 已选数 + 清空 —— 一眼看出「可以多选」 */
+.ptree-cb {
+  flex: none; width: 14px; height: 14px; border: 1.5px solid var(--el-text-color-secondary);
+  border-radius: 3px; position: relative; background: var(--el-bg-color);
+}
+.ptree-i.on .ptree-cb { background: var(--el-color-primary); border-color: var(--el-color-primary); }
+.ptree-i.on .ptree-cb::after {
+  content: ''; position: absolute; left: 3.5px; top: 0.5px; width: 4px; height: 8px;
+  border: solid #fff; border-width: 0 2px 2px 0; transform: rotate(45deg);
+}
+.ptree-cnt {
+  font-size: 11px; font-weight: 700; color: #fff; background: var(--el-color-primary);
+  border-radius: 9px; padding: 0 6px; line-height: 16px;
+}
+.ptree-clr {
+  margin-left: auto; border: 0; background: none; cursor: pointer; font-size: 11px;
+  color: var(--el-text-color-secondary); padding: 0 2px; text-decoration: underline;
+}
+.ptree-clr:hover { color: var(--el-color-primary); }
 .ptree-i {
   display: flex; align-items: center; gap: 6px; width: 100%; text-align: left;
   border: 0; background: none; cursor: pointer; font-size: 13px;
