@@ -132,7 +132,7 @@ class SystemCameraBridge(private val activity: Activity) {
         pendingResult = result
         pendingBaseline = baseline
         // 会话起点与「相机在用的目录」清单 —— 文件系统兜底扫描用（见
-        // scanDirsForNewFiles）。目录必须在**会话开始时**收集：那时这些
+        // scanCandidates / collectByFilesystem）。目录必须在**会话开始时**收集：那时这些
         // 目录里已有旧照片，是相机 App 真实在用的落点（各家 ROM 不同：
         // DCIM/Camera、DCIM/100APP、DCIM/… 都有）。
         pendingSessionStartMs = System.currentTimeMillis()
@@ -190,11 +190,26 @@ class SystemCameraBridge(private val activity: Activity) {
         } catch (e: Exception) {
             // 拿不到就算了，MediaStore 结果仍照常返回
         }
+        // v0.24.7：相机存储可能被设到 **SD 卡等非主卷**，此时上面的
+        // 公共目录（主卷）里根本不会有新照片。用本 App 在所有卷上的
+        // media 目录反推卷根，把每个卷的 DCIM/Pictures 都纳入扫描。
+        try {
+            for (mediaDir in activity.getExternalMediaDirs()) {
+                // /storage/VOL/Android/media/<pkg> → 上溯三层 = 卷根
+                val volRoot = mediaDir?.parentFile?.parentFile?.parentFile ?: continue
+                dirs.add(File(volRoot, Environment.DIRECTORY_DCIM).absolutePath)
+                dirs.add(File(volRoot, Environment.DIRECTORY_PICTURES).absolutePath)
+            }
+        } catch (e: Exception) {
+            // 个别 ROM 不给 media 目录 —— 主卷兜底仍在
+        }
+        Log.i(TAG, "session camera dirs(${dirs.size}): $dirs")
         return dirs
     }
 
     /**
-     * **文件系统兜底**（v0.24.6）：扫会话期间相机目录里新增/改动的图片。
+     * **文件系统兜底**（v0.24.6 起；v0.24.7 改轮询到稳定）：扫会话期间
+     * 相机目录里新增/改动的图片。
      *
      * 为什么必须有这一步：MediaStore 的可见性是**相机 App 通知**出来的，
      * 何时通知、通知几张全看 ROM。v0.24.5 在真机上仍出现「拍 3 张只收
@@ -211,23 +226,79 @@ class SystemCameraBridge(private val activity: Activity) {
      *
      * 目录不可读（没权限 / 分区存储挡住）就跳过 —— 这层是兜底，
      * 失败不能影响 MediaStore 已经收到的部分。
+     *
+     * 线程约定：后台线程（内部会 sleep）。
      */
-    private fun scanDirsForNewFiles(
+    private fun collectByFilesystem(
         sessionStartMs: Long,
         dirs: Set<String>,
+        hasStoreEvidence: Boolean,
+        diag: MutableList<String>,
     ): List<Map<String, Any?>> {
         if (sessionStartMs <= 0L || dirs.isEmpty()) return emptyList()
-        val found = mutableListOf<Map<String, Any?>>()
+        // 「媒体库已经查到新图」= 用户确实拍了 → 给足等文件落盘的时间；
+        // 媒体库也空则很可能是没拍，短等即收场（别让放弃拍照的用户干等）。
+        val emptyWait =
+            if (hasStoreEvidence) FS_EMPTY_WAIT_WHILE_SHOOTING_MS else FS_EMPTY_WAIT_MS
+        var lastSig = ""
+        var stable = 0
+        var waited = 0L
+        var rounds = 0
+        var hits: List<FsHit> = emptyList()
+        while (waited <= FS_MAX_WAIT_MS) {
+            rounds++
+            hits = scanCandidates(sessionStartMs, dirs)
+            // 签名 = 路径 + 大小：相机还在写时大小会变，从而不判稳定。
+            val sig = hits.joinToString("|") { "${it.path}#${it.size}" }
+            if (hits.isEmpty()) {
+                // 一个候选都没有：相机可能还在内存里憋着没落盘。
+                if (waited >= emptyWait) break
+                stable = 0
+            } else if (sig == lastSig) {
+                // 集合与大小连续几轮不变 = 写完了、也不会再多出来
+                if (++stable >= FS_STABLE_ROUNDS) break
+            } else {
+                stable = 0
+            }
+            lastSig = sig
+            if (!sleepOrGiveUp(FS_POLL_MS)) break
+            waited += FS_POLL_MS
+        }
+        // 空文件（相机正在写 / 上次残骸）不入账
+        val done = hits.filter { it.size > 0L }
+        diag.add("文件系统 ${done.size} 张 / 扫 $rounds 轮 / 等 ${waited}ms")
+        Log.i(
+            TAG,
+            "fs collect: ${done.size} file(s), candidates=${hits.size}, " +
+                "rounds=$rounds waited=${waited}ms storeEvidence=$hasStoreEvidence"
+        )
+        return done.map {
+            mapOf("path" to it.path, "dateTakenMs" to it.mtime)
+        }
+    }
+
+    /** 一次目录扫描的候选（**含 size=0**：稳定性判据需要它）。 */
+    private class FsHit(val path: String, val mtime: Long, val size: Long)
+
+    /**
+     * 扫一遍相机目录，返回会话期间创建/改动的图片候选。
+     *
+     * 两层：目录本身 + 它的直接子目录（相机照片不会更深）。目录名不猜 ——
+     * 用会话开始时从媒体库收集到的真实目录集合（各家 ROM 不一样）。
+     */
+    private fun scanCandidates(
+        sessionStartMs: Long,
+        dirs: Set<String>,
+    ): List<FsHit> {
+        val found = mutableListOf<FsHit>()
         val seen = mutableSetOf<String>()
         for (dir in dirs) {
-            val root = File(dir)
             val children = try {
-                root.listFiles()
+                File(dir).listFiles()
             } catch (e: Exception) {
                 null
             } ?: continue
             for (f in children) {
-                // 扫两层：目录本身 + 它的直接子目录（相机照片不会更深）
                 val files: Sequence<File> = if (f.isDirectory) {
                     try {
                         f.listFiles()?.asSequence() ?: emptySequence()
@@ -238,15 +309,13 @@ class SystemCameraBridge(private val activity: Activity) {
                     sequenceOf(f)
                 }
                 for (file in files) {
-                    if (!file.isFile) continue
                     if (!_looksLikeImage(file.name)) continue
-                    // 空文件 = 相机还在写（或上次拍照的残骸），不入账
-                    val len = try {
+                    val size = try {
+                        if (!file.isFile) continue
                         file.length()
                     } catch (e: Exception) {
-                        0L
+                        continue
                     }
-                    if (len <= 0L) continue
                     val mtime = try {
                         file.lastModified()
                     } catch (e: Exception) {
@@ -256,14 +325,11 @@ class SystemCameraBridge(private val activity: Activity) {
                     // 拍完才写内容，时间戳会略早于起点。
                     if (mtime < sessionStartMs - 2000L) continue
                     if (!seen.add(file.absolutePath)) continue
-                    found.add(
-                        mapOf("path" to file.absolutePath, "dateTakenMs" to mtime)
-                    )
+                    found.add(FsHit(file.absolutePath, mtime, size))
                 }
             }
         }
-        found.sortBy { it["dateTakenMs"] as Long }
-        Log.i(TAG, "fs fallback: ${found.size} file(s) since session start")
+        found.sortBy { it.mtime }
         return found
     }
 
@@ -325,114 +391,116 @@ class SystemCameraBridge(private val activity: Activity) {
     }
 
     /**
-     * 收会话期间新入媒体库的图片 —— **等「收不动了」再交卷**（v0.24.5）。
+     * 收会话期间相机新落盘的图片（三代判据，教训都留在这里）。
      *
-     * v0.24.4 的判据错在哪：只在「首查为空」时重试，一查到非空就交卷。
-     * 相机 App 是**逐张**往 MediaStore 索引的 —— 用户按返回的瞬间往往
-     * 只索引了最先那一张，后两张还在路上。「非空」不等于「收齐」，
-     * 症状就是真机 10-17 复测的「拍 3 张只存 1 张」「补拍 3 张只挂 2 张」
-     * （两次少的张数不同，恰好等于首查索引到的张数）。
+     * **v0.24.4 的错法**：只在「首查为空」时重试，一查到非空就交卷。
+     * 相机 App 是逐张往 MediaStore 索引的，按返回瞬间往往只索引了最先
+     * 那张 —— 「非空」≠「收齐」，真机分别只收 1/3 与 2/3。
      *
-     * 现在的判据：
-     *  · **首查为空** → 短确认窗口 [EMPTY_POLL_MS]（共约 0.9s）：区分
-     *    「用户真没拍」与「索引还没来」。用尽仍空 = 真没拍。
-     *  · **首查非空** → 收集窗口 [COLLECT_POLL_MS]（共约 3.5s）：每轮
-     *    查询都是**全量** `_id > 基线`，所以只取最后一次结果即可（不累加，
-     *    累加会重复计数）。窗口结束取当时最新的那份。
-     *  · **提前收工**（优化）：最新一张的拍摄时刻距今已 ≥ [SETTLED_AGE_MS]
-     *    且连续 [STABLE_ROUNDS] 轮数量没增长 —— 说明这批照片都是老早
-     *    拍的、索引早该齐了，不必空等满窗口。
+     * **v0.24.5 的错法**：把「查到非空后继续轮询 3.5 秒」当成解法。
+     * 仍然漏，且**没有**触发「收到 N 张、只存下 M 张」提示 —— 说明原生
+     * 交回的张数本来就等于入库张数，丢在收图阶段，加长窗口只是赌机型。
      *
-     * 代价与取舍：按返回后最多多等约 3.5 秒（采集页 HUD 上明写「正在收
-     * 照片…」，等待是可见的）。宁可多等几秒，也不能让照片留在相册而 App
-     * 里没有 —— 后者在现场等于「白拍」，是这个坑第一版没想清楚的。
+     * **v0.24.6**：加文件系统扫描兜底（媒体库可见性由相机 App 通知，
+     * 靠不住；文件落盘才是事实）。**但只扫了一次**、且跳过 size=0 的
+     * 文件 —— 用户「立刻返回」时最后一张还没写完盘，照样漏（老板 10-20
+     * 「要等一下返回，照片才能进 App」）。
+     *
+     * **v0.24.7（当前）**：文件系统改成**轮询到稳定**（[collectByFilesystem]：
+     * 文件集合与各文件大小连续两轮不变才算写完），并覆盖所有存储卷的
+     * DCIM/Pictures。MediaStore 只作两件事：前置快查（尽早确认有无新图）
+     * 与后置补时刻（真 DATE_TAKEN 优先于 mtime）。
+     *
+     * 代价与取舍：按返回后可能要等几秒（等待期间采集页 HUD 明写「正在
+     * 收照片…」）。宁可多等，也不能让照片留在相册而 App 里没有 ——
+     * 后者在现场等于「白拍」。
      *
      * 线程约定：**只允许在后台线程调用**（内部 sleep；UI 线程调用会 ANR）。
-     *
-     * ⚠️ v0.24.6：**轮询只是主路，文件系统扫描才是权威兜底**。真机
-     * 10-17 复测仍是「拍 3 张只存 1 张」，而且没有触发「收到 N 张、只存
-     * 下 M 张」提示 —— 说明原生交回的张数本来就等于入库张数，照片丢在
-     * 收图阶段：MediaStore 的可见性完全由相机 App 通知，几秒内不一定
-     * 通知齐，单纯加长窗口是赌机型。所以窗口跑完（无论收几张）**一律**
-     * 再扫一遍相机目录（[scanDirsForNewFiles]）并按路径去重合并 ——
-     * 文件已经在盘上，就一定要收进来。
      */
     private fun collectNewImages(
         baselineId: Long,
         sessionStartMs: Long,
         dirs: Set<String>,
     ): List<Map<String, Any?>> {
+        val diag = mutableListOf<String>()
         val polls = mutableListOf<Int>()
-        var shots = queryImagesAfter(baselineId)
-        polls.add(shots.size)
-        var waited = 0L
-        if (shots.isEmpty()) {
+
+        // ① 媒体库前置快查：拿到 DATE_TAKEN（真快门时刻），顺带确认有无新图。
+        var storeShots = queryImagesAfter(baselineId)
+        polls.add(storeShots.size)
+        if (storeShots.isEmpty()) {
             for (delayMs in EMPTY_POLL_MS) {
                 if (!sleepOrGiveUp(delayMs)) break
-                waited += delayMs
-                val now = queryImagesAfter(baselineId)
-                polls.add(now.size)
-                if (now.isNotEmpty()) {
-                    shots = now
-                    break
-                }
-            }
-        }
-        if (shots.isNotEmpty()) {
-            var stable = 0
-            for (delayMs in COLLECT_POLL_MS) {
-                if (!sleepOrGiveUp(delayMs)) break
-                waited += delayMs
-                val now = queryImagesAfter(baselineId)
-                polls.add(now.size)
-                if (now.size > shots.size) {
-                    Log.i(TAG, "session collect: ${shots.size} -> ${now.size} @ ${waited}ms")
-                    stable = 0
-                } else {
-                    stable++
-                }
-                shots = now // 全量查询，取最新的那份
-                val age = newestShotAgeMs(shots)
-                if (stable >= STABLE_ROUNDS && age != null && age >= SETTLED_AGE_MS) {
-                    Log.i(TAG, "session collect settled: ${shots.size} shots @ ${waited}ms")
-                    break
-                }
+                storeShots = queryImagesAfter(baselineId)
+                polls.add(storeShots.size)
+                if (storeShots.isNotEmpty()) break
             }
         }
 
-        // ⭐ 文件系统兜底：把 MediaStore 没通知到的那些补回来。
-        val fromStore = shots.size
-        val merged = mergeWithFilesystem(shots, sessionStartMs, dirs)
+        // ② 文件系统轮询到「写完 + 收齐」—— 不依赖媒体库索引，按返回即开始。
+        //
+        // 「用户到底拍没拍」决定空窗口等多久：媒体库已经看到新图 → 拍了；
+        // 媒体库一张都没有但**在相机里待了≥2.5 秒** → 大概率也拍了（索引
+        // 慢而已，拍一张再怎么快也要 1~2 秒）。两者都没有才按「没拍」短等。
+        val dwellMs = System.currentTimeMillis() - sessionStartMs
+        val likelyShot = storeShots.isNotEmpty() || dwellMs >= SHOOT_DWELL_MS
+        diag.add("停留 ${dwellMs}ms")
+        val fsShots = collectByFilesystem(
+            sessionStartMs = sessionStartMs,
+            dirs = dirs,
+            hasStoreEvidence = likelyShot,
+            diag = diag,
+        )
+
+        // ③ 媒体库后置再查一次：此刻索引大概率也齐了，能把 fs 项的 mtime
+        //    换成真 DATE_TAKEN（排序与分组更准）。
+        if (fsShots.isNotEmpty() || storeShots.isNotEmpty()) {
+            val again = queryImagesAfter(baselineId)
+            if (again.size > storeShots.size) {
+                polls.add(again.size)
+                storeShots = again
+            }
+        }
+
+        val merged = mergeShots(storeShots, fsShots)
         Log.i(
             TAG,
-            "session collect done: mediaStore=$fromStore merged=${merged.size} " +
-                "polls=$polls waited=${waited}ms"
+            "session collect done: mediaStore=${storeShots.size} fs=${fsShots.size} " +
+                "merged=${merged.size} polls=$polls"
         )
-        lastDiag = "媒体库 ${fromStore} 张 → 合并后 ${merged.size} 张；" +
-            "轮询快照 $polls；等待 ${waited}ms"
+        lastDiag = "媒体库 ${storeShots.size} 张 / 文件系统 ${fsShots.size} 张 " +
+            "→ 合并 ${merged.size} 张；媒体库快照 $polls；${diag.joinToString("；")}"
         return merged
     }
 
     /**
-     * 用文件系统扫描结果补齐 MediaStore 结果（按绝对路径去重，
-     * MediaStore 的条目优先 —— 它带真 DATE_TAKEN）。
+     * 用文件系统扫描结果补齐 MediaStore 结果（按绝对路径去重）。
+     *
+     * 优先用 MediaStore 项的 DATE_TAKEN（真快门时刻）；它缺失时才用
+     * 文件系统项的 mtime（落盘时刻，近似）。最后按拍摄时刻升序 ——
+     * ingest 的 seq 按这个顺序分配，交付时的「按时间」排序才对得上。
      */
-    private fun mergeWithFilesystem(
+    private fun mergeShots(
         storeShots: List<Map<String, Any?>>,
-        sessionStartMs: Long,
-        dirs: Set<String>,
+        fsShots: List<Map<String, Any?>>,
     ): List<Map<String, Any?>> {
-        val seen = mutableSetOf<String>()
-        val out = mutableListOf<Map<String, Any?>>()
+        val byPath = LinkedHashMap<String, Map<String, Any?>>()
+        for (s in fsShots) {
+            val p = s["path"] as? String ?: continue
+            byPath[p] = s
+        }
         for (s in storeShots) {
             val p = s["path"] as? String ?: continue
-            if (seen.add(p)) out.add(s)
+            val date = s["dateTakenMs"]
+            byPath[p] = if (date is Long && date > 0L) {
+                s
+            } else {
+                // MediaStore 这条没有可信时刻 —— 保留 fs 的 mtime
+                val prev = byPath[p]?.get("dateTakenMs")
+                mapOf("path" to p, "dateTakenMs" to prev)
+            }
         }
-        for (s in scanDirsForNewFiles(sessionStartMs, dirs)) {
-            val p = s["path"] as? String ?: continue
-            if (seen.add(p)) out.add(s)
-        }
-        return out
+        return byPath.values.sortedBy { (it["dateTakenMs"] as? Long) ?: 0L }
     }
 
     /** 睡一觉再查；进程在被回收（Interrupted）时返回 false 让调用方立刻收工。 */
@@ -441,13 +509,6 @@ class SystemCameraBridge(private val activity: Activity) {
         true
     } catch (e: InterruptedException) {
         false
-    }
-
-    /** 已收到的图里最新一张的拍摄时刻距今多少毫秒；无 DATE_TAKEN 返回 null。 */
-    private fun newestShotAgeMs(shots: List<Map<String, Any?>>): Long? {
-        val newest = shots.mapNotNull { it["dateTakenMs"] as? Long }.maxOrNull()
-            ?: return null
-        return System.currentTimeMillis() - newest
     }
 
     /**
@@ -491,14 +552,14 @@ class SystemCameraBridge(private val activity: Activity) {
             pendingBaseline = -1L
             pendingSessionStartMs = 0L
             pendingDirs = emptySet()
-            // ⚠️ 收图两路并行口径（2026-10-17 v0.24.6 定稿）：
-            //  ① 主路 MediaStore 增量：轮询到「收不动了」为止
-            //     （[collectNewImages] 里的空→短窗口 / 非空→收集窗口）；
-            //  ② 兜底**文件系统扫描**：媒体库的可见性由相机 App 通知，
-            //     几秒内不一定通知齐（真机 10-17：拍 3 张只收 1 张且没有
-            //     「收到 N 张只存下 M 张」提示，说明原生就只交回 1 张）。
-            //     照片只要落盘就必须收进来，所以窗口跑完一律再扫一遍相机
-            //     目录并按路径去重合并（[scanDirsForNewFiles]）。
+            // ⚠️ 收图两路口径（v0.24.7 定稿）：
+            //  ① 文件系统**轮询到稳定**（[collectByFilesystem]）：相机是
+            //     在用户按返回之后才把最后一张写完盘的，「立刻返回」时
+            //     文件还没写完 —— 只扫一次必然漏（老板 10-20 反馈「要等
+            //     一下返回才能进 App」正是这个时间差）。判据=文件集合与
+            //     各文件大小连续两轮不变。
+            //  ② MediaStore 只作前置快查与后置补时刻（真 DATE_TAKEN
+            //     优先于文件 mtime）。
             // 查完回 UI 线程完成 Result（UI 线程 sleep 会 ANR）。
             // 两路都空 = 用户真的一张没拍就返回了 —— 空列表交回，
             // Dart 侧 cancelled 静默收场（反悔不是错误，不报错）。
@@ -525,15 +586,27 @@ class SystemCameraBridge(private val activity: Activity) {
         /// 首查为空时的短确认窗口（ms）：区分「真没拍」与「索引还没来」。
         private val EMPTY_POLL_MS = longArrayOf(400L, 500L)
 
-        /// 首查非空时的收集窗口（ms，**每轮间隔**）：7 轮共约 3.5s。
-        private val COLLECT_POLL_MS =
-            longArrayOf(500L, 500L, 500L, 500L, 500L, 500L, 500L)
+        /// 文件系统扫描的轮询间隔（ms）。
+        private const val FS_POLL_MS = 500L
 
-        /// 连续多少轮数量没增长，才认作「索引不再来了」。
-        private const val STABLE_ROUNDS = 3
+        /// 文件集合与各文件大小连续这么多轮不变 = 相机写完了、不会再多。
+        /// 取 3 轮（1.5s）：相机写大图偶有卡顿，2 轮容易把「写一半」误判成写完。
+        private const val FS_STABLE_ROUNDS = 3
 
-        /// 提前收工门槛：最新一张拍摄于这么久之前（ms）。见
-        /// [collectNewImages] 的「提前收工」段。
-        private const val SETTLED_AGE_MS = 3500L
+        /// 一个候选都没发现、且媒体库也没有新图时，等这么久就收场（ms）。
+        /// 这种情况多半是用户进相机看了看没拍 —— 别让人干等。
+        private const val FS_EMPTY_WAIT_MS = 2000L
+
+        /// 一个候选都没发现，但**媒体库已查到新图**（用户确实拍了，只是
+        /// 文件还没落盘 / 还没扫到）—— 给足写作窗口（v0.24.7 真机教训：
+        /// 用户「拍完立刻返回」时最后一张可能几秒后才写完）。
+        private const val FS_EMPTY_WAIT_WHILE_SHOOTING_MS = 8000L
+
+        /// 文件系统轮询的总上限（ms）—— 低端机写多张大图可能很慢，兜底用。
+        private const val FS_MAX_WAIT_MS = 15000L
+
+        /// 在相机里停留超过这么久，就认为「用户大概率拍了」（即便媒体库
+        /// 还一张都没索引到，也只是索引慢）。用于决定文件系统空窗口长度。
+        private const val SHOOT_DWELL_MS = 2500L
     }
 }

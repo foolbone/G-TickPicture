@@ -528,6 +528,15 @@ class _CapturePageState extends ConsumerState<CapturePage>
       ingested++;
       if (mounted) _showHud('正在收图… 已 $ingested 张');
     });
+    // v0.24.7：相机 App 是**在用户按返回之后**才把最后一张写完盘的
+    // （4~8MB 大图 + 低端机，1~3 秒很常见），原生会等文件写完才交回。
+    // 这期间 HUD 一直停在「正在打开系统相机…」会让人以为卡死了 ——
+    // 3 秒后若还没进入 ingest，就明说是「等相机保存」。
+    final saveHint = Timer(const Duration(seconds: 3), () {
+      if (mounted && ingested == 0) {
+        _showHud('正在收照片，请稍候…（相机可能还在保存）');
+      }
+    });
     try {
       final (outcome, ids, shotCount) = await runSystemCameraSession(
         ref: ref,
@@ -570,6 +579,7 @@ class _CapturePageState extends ConsumerState<CapturePage>
           _showHudFor('拍照没成功 · 请再按一次快门', const Duration(seconds: 3));
       }
     } finally {
+      saveHint.cancel();
       await progressSub.cancel();
       if (mounted) setState(() => _systemLaunching = false);
     }
