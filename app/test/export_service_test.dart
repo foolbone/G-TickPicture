@@ -967,7 +967,9 @@ void main() {
 
       final result = await ExportServiceImpl(db).build(
         projectId: projectId,
-        options: const ExportOptions(),
+        // 2026-10-20：压缩改成显式开关（默认关，交付带原图）——
+        // 这个用例测的就是压缩路径，必须显式打开。
+        options: const ExportOptions(compressPhotos: true),
       );
 
       // 包内 = 压缩产物（32 字节 0xAB），不是原图（64 字节 0xFF）
@@ -1009,7 +1011,8 @@ void main() {
 
       final result = await ExportServiceImpl(db).build(
         projectId: projectId,
-        options: const ExportOptions(),
+        // 显式开压缩（默认已关，2026-10-20）—— 本用例测「压缩失败回退」
+        options: const ExportOptions(compressPhotos: true),
       );
 
       expect(result.photoCount, 2, reason: '压缩失败绝不能丢照片');
@@ -1027,7 +1030,8 @@ void main() {
 
       final result = await ExportServiceImpl(db).build(
         projectId: projectId,
-        options: const ExportOptions(),
+        // 显式开压缩（默认已关，2026-10-20）—— 本用例测「原生 skipped」
+        options: const ExportOptions(compressPhotos: true),
       );
 
       final preDir = Directory(p.join(result.folderPath, '预检'));

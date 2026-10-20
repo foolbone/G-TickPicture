@@ -8,6 +8,7 @@ import '../../app/providers.dart';
 import '../../app/router.dart';
 import '../../app/theme.dart';
 import '../../domain/capture/gallery_service.dart';
+import '../../domain/export/delivery_history.dart';
 import '../../domain/export/delivery_share.dart';
 import '../../domain/export/export_service.dart';
 import '../../domain/export/export_service_impl.dart';
@@ -240,11 +241,6 @@ class _ProjectConsolePageState extends ConsumerState<ProjectConsolePage> {
                     _mergeIntoOtherProject(summary);
                   } else if (v == 'about') {
                     openAboutSheet(context);
-                  } else if (v == 'search') {
-                    context.push(
-                      '${AppRoutes.search}?project='
-                      '${Uri.encodeComponent(widget.projectId)}',
-                    );
                   }
                 },
                 itemBuilder: (_) => [
@@ -274,19 +270,10 @@ class _ProjectConsolePageState extends ConsumerState<ProjectConsolePage> {
                       ],
                     ),
                   ),
-                  // 「搜索本项目照片」（2026-10-15 v0.24.0）：按编码找
-                  // 历史照片，限定在本项目 —— 从项目里进去的人要的是
-                  // "这个项目里那批 XX 在哪"，不该被别的项目的照片干扰。
-                  const PopupMenuItem(
-                    value: 'search',
-                    child: Row(
-                      children: [
-                        Icon(Icons.qr_code_2_outlined, size: 18),
-                        SizedBox(width: 8),
-                        Text('按编码搜照片'),
-                      ],
-                    ),
-                  ),
+                  // 「搜索本项目照片」已移到首页（2026-10-20 老板：「把项目里
+                  // 的按编码搜索操作放到外面」）—— 找照片的起点常是「记不清
+                  // 在哪个项目拍的」，限制在本项目反而挡路。首页入口见
+                  // project_list_page 顶栏。
                   const PopupMenuItem(
                     value: 'gallery',
                     child: Row(
@@ -364,8 +351,10 @@ class _ProjectConsolePageState extends ConsumerState<ProjectConsolePage> {
 
 /// 左上角统一的「所有项目」出口。
 ///
-/// 用 [context.go] 而不是 `pop` —— 工作台是列表页 `go()` 过来的替换式跳转，
-/// 导航栈里不一定还留着列表页；`pop` 在那种情况下会直接退出 App。
+/// 2026-10-20：进项目的入口已从 `go` 改成 `push`（老板反馈「在项目里按
+/// 返回直接退出 App」—— go 是**替换**导航栈，栈里没有上一页，返回键就退出
+/// 应用）。所以这里优先 `pop` 回到真正的上一页（列表 / 搜索结果）；
+/// 只有深链直接进项目、栈里确实没有上一页时，才 `go` 兜底回列表。
 class _BackToListButton extends StatelessWidget {
   const _BackToListButton();
 
@@ -374,7 +363,9 @@ class _BackToListButton extends StatelessWidget {
     return IconButton(
       icon: const Icon(Icons.arrow_back, color: Colors.white),
       tooltip: '所有项目',
-      onPressed: () => context.go(AppRoutes.projects),
+      onPressed: () => context.canPop()
+          ? context.pop()
+          : context.go(AppRoutes.projects),
     );
   }
 }
@@ -600,8 +591,11 @@ class _DeliverTabState extends ConsumerState<_DeliverTab> {
                   subtitle: null,
                   value: _options.compressPhotos,
                   enabled: packing == null,
-                  hint: '长边 2560 / 质量 85，标签和箱号依然清晰；'
-                      '原图不会被改动，关掉就交付原图。',
+                  // 2026-10-20 老板拍板：**默认不压缩**，交付带原图画质。
+                  // 只有要发微信、嫌包太大时才手动打开（长边 2560 / 质量 85）。
+                  hint: '默认关闭：交付原图，画质零损失。'
+                      '打开后长边压到 2560 / 质量 85，适合发微信；'
+                      'App 内的原图始终不会被改动。',
                   onChanged: (v) => setState(
                     () => _options = _copyOptions(compressPhotos: v),
                   ),
@@ -657,6 +651,16 @@ class _DeliverTabState extends ConsumerState<_DeliverTab> {
                   onShareAll: _shareAllVolumes,
                 ),
               ],
+
+              // ── 历史交付包（2026-10-20 v0.24.8）──
+              // 「已经交付打包，退出重进看不到前面打的包」：记录早就落库了
+              // （deliveries 表），只是一直没人读。现在把本项目最近几个包
+              // 列出来，退出重进、杀进程重开都还在，且能直接重新分享。
+              _HistoryCard(
+                projectId: widget.projectId,
+                currentDeliveryId: _lastResult?.deliveryId,
+                onShare: _shareHistoryItem,
+              ),
       ],
     );
   }
@@ -710,6 +714,9 @@ class _DeliverTabState extends ConsumerState<_DeliverTab> {
         _packing = null;
         _lastResult = result;
       });
+      // 新包已落库 —— 刷新「历史交付包」，否则列表里还是打之前那几个
+      // （v0.24.8：交付记录要退出重进也看得到）。
+      ref.invalidate(deliveryHistoryProvider(widget.projectId));
     } on ExportCancelled {
       if (!mounted) return;
       setState(() => _packing = null);
@@ -787,6 +794,89 @@ class _DeliverTabState extends ConsumerState<_DeliverTab> {
     } catch (e) {
       if (!mounted) return;
       _showError('分享失败：$e');
+    }
+  }
+
+  /// 分享一条**历史**交付包（2026-10-20 v0.24.8）。
+  ///
+  /// 退出重进后 `_lastResult` 是空的，但文件还在、交付记录还在库里 ——
+  /// 这里用记录重建 [DeliveryResult] 再走同一套分享策略：
+  ///  · 单卷 → 直接发（ACTION_SEND，微信在面板里）；
+  ///  · 多卷 → 弹菜单让用户挑卷（微信只收单文件，现场就是逐卷发）。
+  Future<void> _shareHistoryItem(DeliveryHistoryItem item) async {
+    if (item.volumePaths.isEmpty) {
+      _showError('这个包的文件已不在手机上（可能被清理了）。重新打一次即可。');
+      return;
+    }
+    final result = DeliveryResult(
+      deliveryId: item.id,
+      zipPath: item.volumePaths.first,
+      folderPath: item.folderPath,
+      bytes: item.bytes,
+      itemCount: item.itemCount,
+      photoCount: item.photoCount,
+      volumes: [
+        for (final path in item.volumePaths)
+          DeliveryVolume(path: path, bytes: 0),
+      ],
+    );
+
+    if (!item.isSplit) {
+      try {
+        await _sharer.shareVolume(result, result.volumes.first);
+        if (!mounted) return;
+        setState(() => _sentVolumes.add(item.volumePaths.first));
+      } catch (e) {
+        if (mounted) _showError('分享失败：$e');
+      }
+      return;
+    }
+
+    final picked = await showModalBottomSheet<int>(
+      context: context,
+      showDragHandle: true,
+      builder: (ctx) => SafeArea(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            const ListTile(
+              dense: true,
+              title: Text(
+                '这个包分成了多卷 —— 微信一次只能收一个文件，请逐卷发送',
+                style: TextStyle(fontSize: 12.5),
+              ),
+            ),
+            for (var i = 0; i < result.volumes.length; i++)
+              ListTile(
+                leading: const Icon(Icons.inventory_2_outlined),
+                title: Text(result.volumes[i].fileName),
+                trailing: _sentVolumes.contains(item.volumePaths[i])
+                    ? const Icon(Icons.check, size: 18, color: AppTheme.green)
+                    : null,
+                onTap: () => Navigator.of(ctx).pop(i),
+              ),
+            const Divider(height: 1),
+            ListTile(
+              leading: const Icon(Icons.send_and_archive_outlined),
+              title: const Text('全部一起发（不含微信）'),
+              onTap: () => Navigator.of(ctx).pop(-1),
+            ),
+            const SizedBox(height: 8),
+          ],
+        ),
+      ),
+    );
+    if (picked == null || !mounted) return;
+    try {
+      if (picked < 0) {
+        await _sharer.shareAll(result);
+      } else {
+        await _sharer.shareVolume(result, result.volumes[picked]);
+        if (!mounted) return;
+        setState(() => _sentVolumes.add(item.volumePaths[picked]));
+      }
+    } catch (e) {
+      if (mounted) _showError('分享失败：$e');
     }
   }
 
@@ -986,6 +1076,145 @@ class _PackageLayoutCard extends StatelessWidget {
           ),
         ],
       ),
+    );
+  }
+}
+
+/// 历史交付包（2026-10-20 v0.24.8）。
+///
+/// 数据来自 `deliveries` 表 —— 打包那一刻就落库了，只是一直没人读。
+/// 所以**退出重进、杀进程重开都还在**（老板 10-20：「看不到前面打的包」）。
+/// 行内显示时间 / 张数 / 体积 / 是否压缩过；文件还在就能直接重新分享。
+class _HistoryCard extends ConsumerWidget {
+  const _HistoryCard({
+    required this.projectId,
+    required this.currentDeliveryId,
+    required this.onShare,
+  });
+
+  final String projectId;
+
+  /// 本次运行里刚打的包 —— 打上「刚打的」标记，避免和上面的完成卡片混。
+  final String? currentDeliveryId;
+
+  final ValueChanged<DeliveryHistoryItem> onShare;
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final items = ref.watch(deliveryHistoryProvider(projectId)).valueOrNull;
+    if (items == null || items.isEmpty) return const SizedBox.shrink();
+    return Padding(
+      padding: const EdgeInsets.only(top: 12),
+      child: Card(
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(14, 12, 8, 6),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
+                children: [
+                  const Text(
+                    '历史交付包',
+                    style: TextStyle(
+                      fontSize: 13,
+                      fontWeight: FontWeight.w700,
+                      color: AppTheme.navy,
+                    ),
+                  ),
+                  const SizedBox(width: 6),
+                  Text(
+                    '最近 ${items.length} 次',
+                    style: const TextStyle(
+                        fontSize: 12, color: AppTheme.textMuted),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 2),
+              for (final it in items)
+                _HistoryRow(
+                  item: it,
+                  isCurrent: it.id == currentDeliveryId,
+                  onShare: () => onShare(it),
+                ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _HistoryRow extends StatelessWidget {
+  const _HistoryRow({
+    required this.item,
+    required this.isCurrent,
+    required this.onShare,
+  });
+
+  final DeliveryHistoryItem item;
+  final bool isCurrent;
+  final VoidCallback onShare;
+
+  @override
+  Widget build(BuildContext context) {
+    final t = item.createdAt;
+    final time = '${t.month.toString().padLeft(2, '0')}-'
+        '${t.day.toString().padLeft(2, '0')} '
+        '${t.hour.toString().padLeft(2, '0')}:'
+        '${t.minute.toString().padLeft(2, '0')}';
+    final size = item.bytes >= 1024 * 1024
+        ? '${(item.bytes / (1024 * 1024)).toStringAsFixed(1)} MB'
+        : '${(item.bytes / 1024).toStringAsFixed(0)} KB';
+    final parts = <String>[
+      time,
+      '${item.photoCount} 张',
+      size,
+      if (item.isSplit) '${item.volumePaths.length} 卷',
+      if (item.compressed) '压缩过',
+      if (item.missing) '文件已清理',
+    ];
+    return Row(
+      children: [
+        Expanded(
+          child: Padding(
+            padding: const EdgeInsets.symmetric(vertical: 8),
+            child: Row(
+              children: [
+                Flexible(
+                  child: Text(
+                    parts.join(' · '),
+                    style: TextStyle(
+                      fontSize: 12.5,
+                      color:
+                          item.missing ? AppTheme.textMuted : AppTheme.navy,
+                    ),
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                ),
+                if (isCurrent) ...[
+                  const SizedBox(width: 6),
+                  const Text(
+                    '刚打的',
+                    style: TextStyle(fontSize: 11, color: AppTheme.green),
+                  ),
+                ],
+              ],
+            ),
+          ),
+        ),
+        if (item.missing)
+          const Padding(
+            padding: EdgeInsets.only(right: 14),
+            child: Icon(Icons.link_off, size: 18, color: AppTheme.textMuted),
+          )
+        else
+          IconButton(
+            tooltip: '重新分享',
+            visualDensity: VisualDensity.compact,
+            icon: const Icon(Icons.share_outlined, size: 19),
+            onPressed: onShare,
+          ),
+      ],
     );
   }
 }

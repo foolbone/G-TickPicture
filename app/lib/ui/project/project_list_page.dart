@@ -204,10 +204,19 @@ class _ProjectListPageState extends ConsumerState<ProjectListPage> {
             // 按编码搜历史照片（2026-10-15 v0.24.0，全局跨项目）。
             // 放主页是因为"找照片"这件事的起点总是"我记不清在哪个项目
             // 拍的了" —— 让人先猜项目再进去翻，等于让人自己找。
-            IconButton(
-              tooltip: '按编码搜照片',
+            //
+            // 2026-10-20 老板：「把项目里的按编码搜索操作放到外面」——
+            // 项目页那个入口已删，这里升格成**带文字的常驻按钮**
+            // （原来只是个二维码小图标，现场没人发现）。
+            TextButton.icon(
               onPressed: () => context.push(AppRoutes.search),
-              icon: const Icon(Icons.qr_code_2_outlined),
+              icon: const Icon(Icons.qr_code_2_outlined, size: 19),
+              label: const Text('按编码搜照片'),
+              style: TextButton.styleFrom(
+                foregroundColor: Colors.white,
+                padding: const EdgeInsets.symmetric(horizontal: 8),
+                visualDensity: VisualDensity.compact,
+              ),
             ),
             IconButton(
               tooltip: '刷新',
@@ -286,7 +295,11 @@ class _ProjectListPageState extends ConsumerState<ProjectListPage> {
               summary: s,
               selected: _selected.contains(s.id),
               selecting: _selected.isNotEmpty,
-              onTap: () => context.go('${AppRoutes.project}/${s.id}'),
+              // ⚠️ 必须 push 不能 go（2026-10-20 老板反馈「按返回直接退出
+              // APP」）：`go` 是**替换**导航栈，项目页栈里就只剩它自己，
+              // 系统返回键没有上一页可退 → 直接退出应用。push 才有
+              // 「列表 → 项目」的层级，返回键回到列表。
+              onTap: () => context.push('${AppRoutes.project}/${s.id}'),
               onLongPress: () => _toggle(s.id),
               onSelect: () => _toggle(s.id),
             );
@@ -343,7 +356,11 @@ class _ProjectListPageState extends ConsumerState<ProjectListPage> {
                       selected: false,
                       selecting: false,
                       dimmed: true,
-                      onTap: () => context.go('${AppRoutes.project}/${s.id}'),
+                      // ⚠️ 必须 push 不能 go（2026-10-20 老板反馈「按返回直接退出
+              // APP」）：`go` 是**替换**导航栈，项目页栈里就只剩它自己，
+              // 系统返回键没有上一页可退 → 直接退出应用。push 才有
+              // 「列表 → 项目」的层级，返回键回到列表。
+              onTap: () => context.push('${AppRoutes.project}/${s.id}'),
                     ),
                   ),
               ],
@@ -367,8 +384,8 @@ class _ProjectListPageState extends ConsumerState<ProjectListPage> {
     final id = await repo.create(name: created.name, client: created.client);
 
     if (!context.mounted) return;
-    // 建完直接进工作台 —— 少一次点击。
-    context.go('${AppRoutes.project}/$id');
+    // 建完直接进工作台 —— 少一次点击。同样用 push：返回键要能回列表。
+    context.push('${AppRoutes.project}/$id');
   }
 }
 

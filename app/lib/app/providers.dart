@@ -12,6 +12,7 @@ import '../data/db/integrity_checks.dart';
 import '../data/fs/project_paths.dart';
 import '../data/fs/storage_service.dart';
 import '../data/repo/capture_repository.dart';
+import '../data/repo/delivery_repository.dart';
 import '../data/repo/item_repository.dart';
 import '../data/repo/organize_repository.dart';
 import '../data/repo/project_repository.dart';
@@ -24,6 +25,7 @@ import '../domain/capture/gallery_meta_service.dart';
 import '../domain/capture/gallery_service.dart';
 import '../domain/capture/native_gallery_service.dart';
 import '../domain/capture/system_camera_service.dart';
+import '../domain/export/delivery_history.dart';
 import '../domain/export/delivery_plan_builder.dart';
 import '../domain/export/export_service.dart';
 import '../domain/export/export_service_impl.dart';
@@ -561,6 +563,21 @@ final deliveryReadinessProvider =
 
 final exportServiceProvider = Provider<ExportService>(
   (ref) => ExportServiceImpl(ref.watch(appDatabaseProvider)),
+);
+
+/// 交付记录读取（2026-10-20 v0.24.8，交付页「历史交付包」用）。
+final deliveryRepositoryProvider = Provider<DeliveryRepository>(
+  (ref) => DeliveryRepository(ref.watch(appDatabaseProvider)),
+);
+
+/// 本项目最近的交付包（新的在前）。
+///
+/// 打包完成后要 invalidate 它 —— 否则刚打的包不会出现在历史里
+/// （交付页只在 initState/手动刷新时读）。
+final deliveryHistoryProvider = FutureProvider.autoDispose
+    .family<List<DeliveryHistoryItem>, String>(
+  (ref, projectId) =>
+      ref.watch(deliveryRepositoryProvider).recentByProject(projectId),
 );
 
 /// 交付计划（文件名、缺口统计都在它里面算好）。

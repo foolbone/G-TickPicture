@@ -186,8 +186,11 @@ class _PhotoSearchPageState extends ConsumerState<PhotoSearchPage> {
   }
 
   /// 跳到照片所在项目的照片页。
+  ///
+  /// ⚠️ 用 push 不能用 go（2026-10-20）：go 会把搜索页从栈里替换掉，
+  /// 项目页按返回就直接退出 App。push 后返回能回到搜索结果，继续看别的。
   void _locateInProject(PhotoSearchHit hit) {
-    context.go('${AppRoutes.project}/${hit.projectId}?tab=0');
+    context.push('${AppRoutes.project}/${hit.projectId}?tab=0');
   }
 }
 

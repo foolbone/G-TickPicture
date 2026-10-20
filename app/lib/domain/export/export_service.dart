@@ -38,7 +38,7 @@ class ExportOptions {
     this.includeManifest = true,
     this.includeUnused = false,
     this.groupByCarton = true,
-    this.compressPhotos = true,
+    this.compressPhotos = false,
     this.splitVolumes = true,
     this.volumeLimitBytes = defaultVolumeLimitBytes,
   });
@@ -63,12 +63,15 @@ class ExportOptions {
   /// 不负责兜底。清掉箱号的旧清单照常出平铺包。
   final bool groupByCarton;
 
-  /// 压缩交付照片（老板 2026-09-30 拍板，适配微信 1GB 单文件上限）。
+  /// 压缩交付照片。
   ///
-  /// 默认**开**：长边 2560px / JPEG 质量 85 —— 压到「标签、箱号文字
-  /// 依然清晰」的程度（老板 09-30 补充拍板：压缩不能丢关键信息）。
-  /// 原图长边不超目标时**原图直出**（零画质损失）；压缩失败的单张
-  /// 回退复制原图。**App 内的原图永远不被改动**，压坏了随时重打。
+  /// **默认关**（2026-10-20 老板拍板：交付默认不要压缩画质）—— 交付包
+  /// 直接带原图，取证画质优先；需要发微信、嫌包大时才手动打开。
+  ///
+  /// 打开后：长边 2560px / JPEG 质量 85 —— 压到「标签、箱号文字依然
+  /// 清晰」的程度（老板 09-30 拍板：压缩不能丢关键信息）。原图长边不超
+  /// 目标时**原图直出**（零画质损失）；压缩失败的单张回退复制原图。
+  /// **App 内的原图永远不被改动**，压坏了随时重打。
   final bool compressPhotos;
 
   /// 超过单卷上限自动分卷（老板 2026-09-30 拍板：可选开关，默认开）。
