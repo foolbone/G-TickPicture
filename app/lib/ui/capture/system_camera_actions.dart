@@ -18,6 +18,7 @@ import '../../core/logger.dart';
 import '../../domain/capture/camera_capture_service.dart';
 import '../../domain/capture/camera_preferences.dart';
 import '../../domain/capture/capture_service.dart';
+import '../../domain/capture/system_camera_service.dart';
 import 'import_actions.dart' show requestGalleryPermission;
 
 /// 一次系统相机拍照的结局。
@@ -177,6 +178,117 @@ Future<(SystemShotOutcome?, List<String>, int)> openSystemCameraDirect({
   return runSystemCameraSession(ref: ref, projectId: projectId);
 }
 
+/// 会话收图入库（v0.24.9 从 [runSystemCameraSession] 抽出，恢复路径复用）。
+///
+/// 前置开批次（防并发 startSession 的 `_nextSeq` 竞态，v0.24.4）→
+/// 上限 3 并发逐张复制入库 → 返回入库 id（顺序与 [shots] 对齐）。
+Future<List<String>> ingestSessionShots({
+  required WidgetRef ref,
+  required String projectId,
+  required List<SystemSessionShot> shots,
+  required CaptureService svc,
+}) async {
+  // 会话 ingest 前置开批次（v0.24.4）：并发 ingest 时，多张可能
+  // 同时看到 _sessionId 为空、都去 startSession —— 两个
+  // startSession 并发完成会把 _nextSeq 回写成旧值（后完成的
+  // 覆盖先完成的），seq 就有重复风险。这里先开一次（幂等：
+  // 命中当前 open 批次，与采集页同批），循环内全部命中
+  // _sessionId，无竞态。
+  await svc.startSession(projectId);
+  // flow analysis 的非空提升不穿透闭包 —— 落一个非空局部给
+  // 下面的并发闭包用。
+  final CaptureService target = svc;
+  // 并发 ingest（v0.24.4，老板反馈「一次拍多张，很久才进 App」）：
+  // 串行 copy N 张大图是会话收图的主要耗时；上限 3 并发 ——
+  // 现代机 IO 队列吃得下，又不至于把低配机打满。ids 按 shots
+  // 顺序回填（与 seq 解耦：seq 保证唯一，先后由 takenAt 说话）。
+  final gate = AsyncLimiter(3);
+  final ids = List<String?>.filled(shots.length, null);
+  await Future.wait([
+    for (var i = 0; i < shots.length; i++)
+      gate.run(() async {
+        final s = shots[i];
+        try {
+          final id = await target.captureFromFile(
+            projectId,
+            s.path,
+            takenAtOverride: s.takenAt,
+            move: false,
+            galleryMirror: false,
+          );
+          if (id.isNotEmpty) ids[i] = id;
+        } catch (e) {
+          // 单张失败不上报整批：继续收剩下的（错误已由
+          // captureFromFile 内部走 errorStream 上报）。
+          Log.w('Capture', 'session shot failed: ${s.path} :: $e');
+        }
+      }),
+  ]);
+  final out = ids.whereType<String>().toList();
+  if (out.length != shots.length) {
+    Log.w('Capture', 'session ingest incomplete: '
+        'native=${shots.length} stored=${out.length}');
+  }
+  return out;
+}
+
+/// 进程被杀后的连拍会话恢复（v0.24.9）。
+///
+/// 现象（老板 10-20）：拍照期间 App 在系统相机的后台被杀，按返回回到
+/// App 时 Flutter 重启 —— 回到项目列表页、照片也没入库。
+///
+/// 两份持久化让恢复成为可能：原生记着收图三要素（媒体库基线/起点/
+/// 目录集合），Dart 记着这次会话归属哪个项目。恢复 = 原生把收图原样
+/// 再跑一遍（照片最终一定在相机目录里，文件系统轮询不依赖内存状态），
+/// Dart 走同一条 ingest 链。
+///
+/// 单张降级路径被杀时原生没有上下文 —— 扫临时目录兜底（EXTRA_OUTPUT
+/// 的文件在 gt_temp/，正常往返会移走，留在那儿的都是没入库的）。
+Future<void> recoverPendingCameraSession(
+  WidgetRef ref,
+  String projectId,
+  DateTime launchedAt,
+) async {
+  try {
+    final recovery = await ref.read(systemCameraServiceProvider).recoverSession();
+    if (recovery.diag.isNotEmpty) {
+      try {
+        await ref.read(cameraPreferencesProvider).saveSessionDiag(recovery.diag);
+      } catch (_) {}
+    }
+    var shots = recovery.shots;
+    if (shots.isEmpty && !recovery.hasContext) {
+      shots = await ref
+          .read(systemCameraServiceProvider)
+          .recentTempShots(launchedAt);
+    }
+    if (shots.isEmpty) return;
+    final svc = CameraCaptureService(
+      ref.read(captureRepositoryProvider),
+      gallery: ref.read(galleryServiceProvider),
+      prefs: ref.read(cameraPreferencesProvider),
+    );
+    try {
+      final ids = await ingestSessionShots(
+        ref: ref,
+        projectId: projectId,
+        shots: shots,
+        svc: svc,
+      );
+      if (ids.isNotEmpty) {
+        Log.i('Capture', 'recovered ${ids.length}/${shots.length} shot(s) '
+            'after process death into $projectId');
+      }
+    } finally {
+      try {
+        await svc.dispose(awaitDerived: false);
+      } catch (_) {}
+    }
+  } catch (e) {
+    Log.w('Capture', 'pending session recovery failed :: $e');
+  }
+}
+
 /// 连拍会话（2026-10-15 v0.24.2，老板反馈"拍完一张就退出来系统相机"）。
 ///
 ///   拉起系统相机（普通模式，想拍多少拍多少）→ 用户按返回 →
@@ -223,6 +335,12 @@ Future<(SystemShotOutcome, List<String>, int)> runSystemCameraSession({
     }
 
     try {
+      // ⚠️ 挂起标记**先写**（v0.24.9）：invoke 的 future 要等收图完成才
+      // 回来，被杀发生在等的窗口里 —— 写晚了就等于没写。原生侧同时在
+      // launchSession 成功时持久化收图三要素，两边合起来才可恢复。
+      try {
+        await ref.read(cameraPreferencesProvider).savePendingSession(projectId);
+      } catch (_) {}
       final (shots, diag) =
           await ref.read(systemCameraServiceProvider).launchSession();
       // 诊断留存：现场再出现「少存」，用户截图「关于」面板即可定位，
@@ -237,47 +355,15 @@ Future<(SystemShotOutcome, List<String>, int)> runSystemCameraSession({
         // 静默收场，不建批次（空批次会在 5 分钟窗里被续上，添乱）。
         return (SystemShotOutcome.cancelled, const <String>[], 0);
       }
-      // 会话 ingest 前置开批次（v0.24.4）：并发 ingest 时，多张可能
-      // 同时看到 _sessionId 为空、都去 startSession —— 两个
-      // startSession 并发完成会把 _nextSeq 回写成旧值（后完成的
-      // 覆盖先完成的），seq 就有重复风险。这里先开一次（幂等：
-      // 命中当前 open 批次，与采集页同批），循环内全部命中
-      // _sessionId，无竞态。
-      await svc.startSession(projectId);
-      // flow analysis 的非空提升不穿透闭包 —— 落一个非空局部给
-      // 下面的并发闭包用。
+      // ingest 抽成 [ingestSessionShots]（v0.24.9）：进程被杀的恢复路径
+      // 要走同一条链，不能有两份「前置开批次 + 并发收图」各改各的。
       final CaptureService target = svc;
-      // 并发 ingest（v0.24.4，老板反馈「一次拍多张，很久才进 App」）：
-      // 串行 copy N 张大图是会话收图的主要耗时；上限 3 并发 ——
-      // 现代机 IO 队列吃得下，又不至于把低配机打满。ids 按 shots
-      // 顺序回填（与 seq 解耦：seq 保证唯一，先后由 takenAt 说话）。
-      final gate = AsyncLimiter(3);
-      final ids = List<String?>.filled(shots.length, null);
-      await Future.wait([
-        for (var i = 0; i < shots.length; i++)
-          gate.run(() async {
-            final s = shots[i];
-            try {
-              final id = await target.captureFromFile(
-                projectId,
-                s.path,
-                takenAtOverride: s.takenAt,
-                move: false,
-                galleryMirror: false,
-              );
-              if (id.isNotEmpty) ids[i] = id;
-            } catch (e) {
-              // 单张失败不上报整批：继续收剩下的（错误已由
-              // captureFromFile 内部走 errorStream 上报）。
-              Log.w('Capture', 'session shot failed: ${s.path} :: $e');
-            }
-          }),
-      ]);
-      final out = ids.whereType<String>().toList();
-      if (out.length != shots.length) {
-        Log.w('Capture', 'session ingest incomplete: '
-            'native=${shots.length} stored=${out.length}');
-      }
+      final out = await ingestSessionShots(
+        ref: ref,
+        projectId: projectId,
+        shots: shots,
+        svc: target,
+      );
       return (
         out.isEmpty ? SystemShotOutcome.cancelled : SystemShotOutcome.shot,
         out,
@@ -304,6 +390,11 @@ Future<(SystemShotOutcome, List<String>, int)> runSystemCameraSession({
         await owned.dispose(awaitDerived: false);
       } catch (_) {}
     }
+    // 正常走完（拍了、没拍、降级、失败）都清挂起标记 —— 只有「收图中途
+    // 进程被杀」时它才留着，给启动恢复用（v0.24.9）。
+    try {
+      await ref.read(cameraPreferencesProvider).clearPendingSession();
+    } catch (_) {}
   }
 }
 

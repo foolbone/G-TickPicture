@@ -30,6 +30,34 @@ class SystemCameraService {
     return '${dir.path}/gt_shot_${DateTime.now().millisecondsSinceEpoch}.jpg';
   }
 
+  /// 扫临时目录里 [since] 前后落盘的图片（v0.24.9 单张降级路径的补救）。
+  ///
+  /// 场景：单张往返（无读权限时的降级）期间进程被杀 —— EXTRA_OUTPUT
+  /// 的文件留在 gt_temp/ 没人收。正常往返会把它 ingest 并移走，所以
+  /// 这里能扫到的都是「拍了没入库」的。mtime 给 1 分钟容差（写入时间
+  /// 与挂起时刻的钟差/顺序抖动）。
+  Future<List<SystemSessionShot>> recentTempShots(DateTime since) async {
+    final root = await ProjectPaths.filesRoot();
+    final dir = Directory('${root.path}/gt_temp');
+    if (!dir.existsSync()) return const [];
+    final out = <SystemSessionShot>[];
+    for (final e in dir.listSync()) {
+      if (e is! File) continue;
+      if (!e.path.toLowerCase().endsWith('.jpg')) continue;
+      try {
+        if (e.lengthSync() <= 0) continue;
+        final mtime = e.lastModifiedSync();
+        if (mtime.isBefore(since.subtract(const Duration(minutes: 1)))) {
+          continue;
+        }
+        out.add(SystemSessionShot(path: e.path, takenAt: mtime));
+      } catch (_) {}
+    }
+    out.sort((a, b) => (a.takenAt ?? DateTime.fromMillisecondsSinceEpoch(0))
+        .compareTo(b.takenAt ?? DateTime.fromMillisecondsSinceEpoch(0)));
+    return out;
+  }
+
   /// 拉起系统相机，等用户拍完（或取消/返回）后返回。
   ///
   /// [tempPath] 临时文件**绝对路径**（App 外部私有目录 gt_temp 下）——
@@ -82,6 +110,38 @@ class SystemCameraService {
     final diag = res?['diag'];
     return (shots, diag is String ? diag : '');
   }
+
+  /// 恢复被中断的连拍会话（2026-10-20 v0.24.9）。
+  ///
+  /// 场景：拍照期间 App 进程被系统杀掉（相机在前台，App 在后台），
+  /// 用户按返回回到 App 时 Flutter 重启——内存里的收图上下文全丢，
+  /// 表现为「回到项目列表页、照片没入库」。原生在 [launchSession] 成功
+  /// 时已把收图三要素（媒体库基线 / 会话起点 / 相机目录集合）写进
+  /// 持久化存储，这里用它把收图原样再跑一遍。
+  ///
+  /// `hasContext == false` = 没有可恢复的会话（正常收完过 / 从没拍过）。
+  Future<SessionRecovery> recoverSession() async {
+    final res = await _channel.invokeMethod<Map<Object?, Object?>>(
+      'recoverSession',
+    );
+    if (res == null) {
+      return const SessionRecovery(shots: [], hasContext: false);
+    }
+    final raw = res['shots'];
+    final shots = <SystemSessionShot>[];
+    if (raw is List) {
+      for (final item in raw) {
+        final s = SystemSessionShot.fromMap(item);
+        if (s != null) shots.add(s);
+      }
+    }
+    final diag = res['diag'];
+    return SessionRecovery(
+      shots: shots,
+      hasContext: true,
+      diag: diag is String ? diag : '',
+    );
+  }
 }
 
 /// 连拍会话收回的一张新图（2026-10-15 v0.24.2）。
@@ -112,4 +172,22 @@ class SystemSessionShot {
           : null,
     );
   }
+}
+
+/// 一次被中断的连拍会话的恢复结果（v0.24.9）。
+class SessionRecovery {
+  const SessionRecovery({
+    required this.shots,
+    required this.hasContext,
+    this.diag = '',
+  });
+
+  /// 恢复收到的图（可能为空 —— 原生收图窗口跑完没找到新文件）。
+  final List<SystemSessionShot> shots;
+
+  /// 是否存在被中断的会话上下文。false = 没有可恢复的（正常完成过）。
+  final bool hasContext;
+
+  /// 收图诊断摘要（「关于」面板展示用）。
+  final String diag;
 }

@@ -27,12 +27,14 @@ import 'package:g_tick_picture/data/repo/capture_repository.dart';
 import 'package:g_tick_picture/data/repo/organize_repository.dart';
 import 'package:g_tick_picture/data/repo/project_repository.dart';
 import 'package:g_tick_picture/domain/capture/camera_capture_service.dart';
+import 'package:g_tick_picture/domain/capture/camera_preferences.dart';
 import 'package:g_tick_picture/domain/capture/gallery_service.dart';
 import 'package:g_tick_picture/domain/capture/system_camera_service.dart';
 import 'package:g_tick_picture/domain/model/gallery_photo.dart';
 import 'package:g_tick_picture/ui/capture/system_camera_actions.dart';
 import 'package:image/image.dart' as img;
 import 'package:path/path.dart' as p;
+import 'package:shared_preferences/shared_preferences.dart';
 
 /// 假系统相机服务：返回预置 shots（模拟原生收图，含索引重试后的结果）。
 ///
@@ -42,10 +44,23 @@ class _FakeSystemCamera extends SystemCameraService {
   List<SystemSessionShot> shots = const [];
   int sessionCalls = 0;
 
+  /// recoverSession 的预置返回。null = 原生没有挂起上下文（默认）。
+  List<SystemSessionShot>? recoveryShots;
+
   @override
   Future<(List<SystemSessionShot>, String)> launchSession() async {
     sessionCalls++;
     return (shots, '测试桩：媒体库 ${shots.length} 张');
+  }
+
+  @override
+  Future<SessionRecovery> recoverSession() async {
+    final r = recoveryShots;
+    return SessionRecovery(
+      shots: r ?? const [],
+      hasContext: r != null,
+      diag: r == null ? '' : '测试桩：恢复 ${r.length} 张',
+    );
   }
 }
 
@@ -370,6 +385,87 @@ void main() {
       final after = await capture.getPhoto(ids.single);
       expect(after!.thumbPath, isNotNull,
           reason: 'dispose 放手后派生必须继续跑完落库');
+    });
+  });
+
+  testWidgets('进程被杀恢复：pending 存在 → 补收入库 → 标记消费掉', (tester) async {
+    // 老板 10-20「拍照后回到项目列表页、没看到照片」：拍照期间进程被
+    // 杀，重启后靠 Dart 侧的项目归属 + 原生侧的收图三要素补收。
+    // 这里钉 Dart 侧闭环：恢复收图 → 入库到**正确的项目** → 标记消费。
+    SharedPreferences.setMockInitialValues({});
+    final prefs = CameraPreferences();
+    await prefs.savePendingSession(projectId);
+    // 恢复路径内部要读 db/gallery 两个 provider —— 用与真实装配一致的
+    // override（fake 相机 + 测试库 + 假相册）。
+    late WidgetRef got;
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [
+          systemCameraServiceProvider.overrideWithValue(fake),
+          appDatabaseProvider.overrideWithValue(db),
+          galleryServiceProvider.overrideWithValue(gallery),
+        ],
+        child: Consumer(
+          builder: (context, r, _) {
+            got = r;
+            return const SizedBox.shrink();
+          },
+        ),
+      ),
+    );
+    await tester.runAsync(() async {
+      fake.recoveryShots = [
+        SystemSessionShot(
+          path: (await makeShot('recovered.jpg')).path,
+          takenAt: DateTime(2026, 10, 20, 11, 0, 0),
+        ),
+      ];
+
+      // app.dart 启动流程：先消费 pending（读后即清），再把归属交给恢复。
+      final pending = await prefs.takePendingSession();
+      expect(pending, isNotNull);
+      await recoverPendingCameraSession(
+        got,
+        pending!.projectId,
+        pending.launchedAt,
+      );
+
+      final rows = await db.select(db.photos).get();
+      expect(rows, hasLength(1), reason: '被杀会话的照片必须补收入库');
+      expect(
+        DateTime.fromMillisecondsSinceEpoch(rows.single.takenAt),
+        DateTime(2026, 10, 20, 11, 0, 0),
+      );
+      // 「读后即清」：恢复只发生一次，不会被下一次启动重复触发。
+      expect(await prefs.takePendingSession(), isNull);
+    });
+  });
+
+  testWidgets('正常会话收完图：挂起标记不残留', (tester) async {
+    // 补收机制的反面：正常收尾必须把标记清掉，否则下次启动会对同一个
+    // 项目重复补收（照片重复）。
+    SharedPreferences.setMockInitialValues({});
+    final prefs = CameraPreferences();
+    final ref = await warmRef(tester);
+    await tester.runAsync(() async {
+      final shot = await makeShot('normal.jpg');
+      fake.shots = [
+        SystemSessionShot(
+          path: shot.path,
+          takenAt: DateTime(2026, 10, 20, 11, 5, 0),
+        ),
+      ];
+
+      final (outcome, ids, shotCount) = await runSystemCameraSession(
+        ref: ref,
+        projectId: projectId,
+        svc: svc,
+      );
+      expect(outcome, SystemShotOutcome.shot);
+      expect(ids, hasLength(1));
+      expect(shotCount, 1);
+      expect(await prefs.takePendingSession(), isNull,
+          reason: '正常收尾必须清挂起标记（v0.24.9）');
     });
   });
 }

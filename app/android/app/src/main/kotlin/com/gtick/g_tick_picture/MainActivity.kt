@@ -104,6 +104,9 @@ class MainActivity : FlutterActivity() {
                     }
                     // 连拍会话（v0.24.2）：不带 EXTRA_OUTPUT，收图靠媒体库增量
                     "launchSession" -> sysCam.launchSession(result)
+                    // 进程被杀后的会话恢复（v0.24.9）：用持久化的收图上下文
+                    // 重跑一遍收图，照片照样进 App。
+                    "recoverSession" -> sysCam.recoverSession(result)
                     else -> result.notImplemented()
                 }
             }

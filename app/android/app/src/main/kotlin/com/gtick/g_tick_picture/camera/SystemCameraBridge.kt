@@ -3,6 +3,7 @@ package com.gtick.g_tick_picture.camera
 import android.app.Activity
 import android.content.ActivityNotFoundException
 import android.content.Intent
+import android.content.Context
 import android.net.Uri
 import android.os.Environment
 import android.provider.MediaStore
@@ -140,11 +141,96 @@ class SystemCameraBridge(private val activity: Activity) {
         val intent = Intent(MediaStore.INTENT_ACTION_STILL_IMAGE_CAMERA)
         try {
             activity.startActivityForResult(intent, REQUEST_SESSION_CODE)
+            // ⚠️ 会话上下文立即落盘（v0.24.9）：拍照期间 App 在系统相机
+            // 的后台，低内存设备随时可能杀掉进程 —— 重启后靠这份持久化
+            // 上下文恢复收图（recoverSession），否则基线丢失、照片永远
+            // 收不进来（老板 10-20：「拍完返回回到项目列表，没看到照片」）。
+            savePendingSession(baseline, pendingSessionStartMs, pendingDirs)
         } catch (e: ActivityNotFoundException) {
             pendingResult = null
             pendingBaseline = -1L
             result.error("NO_CAMERA_APP", "no app can handle still image camera intent", null)
         }
+    }
+
+    // ── 会话上下文持久化（v0.24.9）────────────────────────────
+    //
+    // 收图的三要素（基线 / 起点 / 目录集合）原本只在内存 —— 进程被杀
+    // 就全丢。存到本 App 自己的 SharedPreferences（与 Dart 的
+    // shared_preferences 不是同一份文件，互不干扰）。Dart 侧同时记着
+    // 「这次会话属于哪个项目」（camera.pending_session），两边合起来
+    // 才能完成「重启 → 补收 → 入库到正确项目」。
+
+    private fun savePendingSession(baseline: Long, startMs: Long, dirs: Set<String>) {
+        try {
+            activity.getSharedPreferences(PENDING_SP, Context.MODE_PRIVATE)
+                .edit()
+                .putLong("baseline", baseline)
+                .putLong("startMs", startMs)
+                .putString("dirs", dirs.joinToString("\u0001"))
+                .putLong("at", System.currentTimeMillis())
+                .apply()
+        } catch (e: Exception) {
+            Log.w(TAG, "save pending session failed: ${e.message}")
+        }
+    }
+
+    private fun clearPendingSession() {
+        try {
+            activity.getSharedPreferences(PENDING_SP, Context.MODE_PRIVATE)
+                .edit().clear().apply()
+        } catch (e: Exception) {
+            Log.w(TAG, "clear pending session failed: ${e.message}")
+        }
+    }
+
+    private class PendingSessionContext(
+        val baseline: Long,
+        val startMs: Long,
+        val dirs: Set<String>,
+    )
+
+    private fun readPendingSession(): PendingSessionContext? {
+        return try {
+            val sp = activity.getSharedPreferences(PENDING_SP, Context.MODE_PRIVATE)
+            val baseline = sp.getLong("baseline", -1L)
+            if (baseline < 0L) return null
+            PendingSessionContext(
+                baseline = baseline,
+                startMs = sp.getLong("startMs", 0L),
+                dirs = (sp.getString("dirs", "") ?: "")
+                    .split('\u0001')
+                    .filter { it.isNotBlank() }
+                    .toSet(),
+            )
+        } catch (e: Exception) {
+            null
+        }
+    }
+
+    /**
+     * 进程被杀后的会话恢复（v0.24.9）。
+     *
+     * 前提：[launchSession] 成功时把收图三要素写进了 SharedPreferences，
+     * 且正常收图完成时会清掉 —— 所以这里**读得到 = 上次会话没收完**。
+     * 恢复动作就是用持久化的三要素把 [collectNewImages] 原样再跑一遍：
+     * 照片最终一定在相机目录里，文件系统轮询不依赖任何内存状态。
+     *
+     * 无 pending（正常收完 / 从没拍过）→ success(null)。
+     */
+    fun recoverSession(result: MethodChannel.Result) {
+        val ctx = readPendingSession() ?: run {
+            result.success(null)
+            return
+        }
+        clearPendingSession()
+        Thread {
+            val shots = collectNewImages(ctx.baseline, ctx.startMs, ctx.dirs)
+            val diag = lastDiag
+            activity.runOnUiThread {
+                result.success(mapOf("shots" to shots, "diag" to diag))
+            }
+        }.start()
     }
 
     /**
@@ -569,6 +655,9 @@ class SystemCameraBridge(private val activity: Activity) {
                 activity.runOnUiThread {
                     result.success(mapOf("shots" to shots, "diag" to diag))
                 }
+                // 收完图清掉持久化上下文：正常收图 = 恢复通道不再触发。
+                // （清在 success 之后无所谓——恢复读取有「读到即清」的原子性。）
+                clearPendingSession()
             }.start()
         }
     }
@@ -582,6 +671,9 @@ class SystemCameraBridge(private val activity: Activity) {
 
         /// adb logcat 过滤标签（`adb logcat -s SystemCamera` 看收图过程）。
         private const val TAG = "SystemCamera"
+
+        /// 会话上下文持久化的 SharedPreferences 文件名（v0.24.9）。
+        private const val PENDING_SP = "syscam_pending"
 
         /// 首查为空时的短确认窗口（ms）：区分「真没拍」与「索引还没来」。
         private val EMPTY_POLL_MS = longArrayOf(400L, 500L)

@@ -1,3 +1,5 @@
+import 'dart:convert';
+
 import 'package:camera/camera.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -154,5 +156,78 @@ class CameraPreferences {
 
   Future<void> setReviewAfterShot(bool value) async {
     await (await _prefs).setBool(_kReview, value);
+  }
+
+  // ── 进程被杀的恢复（v0.24.9）──────────────────────────────
+  //
+  // 拍照期间 App 在系统相机的后台，低内存设备随时可能杀掉进程。重启后
+  // 内存全丢：内存里的导航栈（回到项目列表页）、连拍会话的归属（照片
+  // 没入库）都靠这两组持久化键找回来。原生侧同时持久化了收图三要素
+  // （媒体库基线/起点/目录，SharedPreferences "syscam_pending"）。
+
+  static const _kPendingSession = 'camera.pending_session';
+  static const _kLastLocation = 'ui.last_location';
+  static const _kLastLocationAt = 'ui.last_location_at';
+
+  /// 记下「一次连拍会话已挂起、归属某项目」。
+  ///
+  /// 在 invoke `launchSession` **之前**写：invoke 的 future 要等收图完成
+  /// 才回来，而被杀发生在等的那段窗口里 —— 写晚了就等于没写。
+  Future<void> savePendingSession(String projectId) async {
+    await (await _prefs).setString(
+      _kPendingSession,
+      jsonEncode({
+        'projectId': projectId,
+        'at': DateTime.now().millisecondsSinceEpoch,
+      }),
+    );
+  }
+
+  /// 取走未完结的会话（读后即清，防重复恢复）。无则 null。
+  Future<({String projectId, DateTime launchedAt})?> takePendingSession() async {
+    final prefs = await _prefs;
+    final raw = prefs.getString(_kPendingSession);
+    if (raw == null) return null;
+    await prefs.remove(_kPendingSession);
+    try {
+      final m = jsonDecode(raw);
+      if (m is! Map) return null;
+      final pid = m['projectId'];
+      final at = m['at'];
+      if (pid is! String || pid.isEmpty || at is! int) return null;
+      return (
+        projectId: pid,
+        launchedAt: DateTime.fromMillisecondsSinceEpoch(at),
+      );
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// 直接清挂起标记（正常流程收尾用 —— 拍了/没拍/降级/失败都算「完结」）。
+  Future<void> clearPendingSession() async {
+    await (await _prefs).remove(_kPendingSession);
+  }
+
+  /// 记「最后在用的项目页路由」+ 时间。
+  Future<void> saveLastLocation(String location) async {
+    final prefs = await _prefs;
+    await prefs.setString(_kLastLocation, location);
+    await prefs.setInt(_kLastLocationAt, DateTime.now().millisecondsSinceEpoch);
+  }
+
+  Future<void> clearLastLocation() async {
+    final prefs = await _prefs;
+    await prefs.remove(_kLastLocation);
+    await prefs.remove(_kLastLocationAt);
+  }
+
+  /// 最后在用的项目页路由；null = 没有（或太久远，由调用方定时效）。
+  Future<(String location, DateTime at)?> lastLocation() async {
+    final prefs = await _prefs;
+    final loc = prefs.getString(_kLastLocation);
+    final at = prefs.getInt(_kLastLocationAt);
+    if (loc == null || loc.isEmpty || at == null) return null;
+    return (loc, DateTime.fromMillisecondsSinceEpoch(at));
   }
 }
