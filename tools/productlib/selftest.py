@@ -101,8 +101,12 @@ def main():
        (pr['added'], pr['stats']['total_files'], pr['stats']['dup_files'],
         pr['stats']['group_count']))
     ok('S2b 重复文件被标记而非丢弃', n_dup > 0, 'is_dup=%d' % n_dup)
-    missing = [p['file'] for p in con.execute('SELECT file,path FROM photos')
-               if not os.path.exists(p['path'])]
+    # ⚠️ 必须走 store.resolve_photo_path：2026-10-18 便携化把 photos.path 改成
+    #    「相对导入根」形态（origin/PIDU.../xxx.jpg），裸 os.path.exists 会相对
+    #    CWD 解析 → 249 张全判缺失（假红）。产品自己读图走的就是这个解析。
+    missing = [p['file'] for p in con.execute('SELECT id,file,path FROM photos')
+               if not os.path.exists(store.resolve_photo_path(
+                   con, p['id'], p['path']))]
     ok('S2c 所有照片在磁盘上存在', not missing, '缺失 %d 张 %s' % (len(missing), missing[:2]))
 
     # ── 治理（降级路径）──────────────────────────────────────
@@ -202,7 +206,9 @@ def main():
     row = con.execute('SELECT code_norm FROM products WHERE photo_count>0 LIMIT 1').fetchone()
     if row:
         shots = store.product_photos(con, row['code_norm'])
-        exist = sum(1 for s in shots if os.path.exists(s['path']))
+        exist = sum(1 for s in shots
+                    if os.path.exists(store.resolve_photo_path(
+                        con, s['id'], s['path'])))
         ok('S10a 能列出某产品的全部照片', len(shots) > 0,
            '%s → %d 张' % (row['code_norm'], len(shots)))
         ok('S10b 列出的照片都在磁盘上', exist == len(shots),

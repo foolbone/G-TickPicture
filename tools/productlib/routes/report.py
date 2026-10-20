@@ -193,6 +193,9 @@ def api_loading_docx(payload: dict):
         d = store.loading_report_data(
             c, cid, reverse_checks=bool(payload.get('reverse', True)),
             picks=payload.get('picks') or None)
+        # 照片相对路径的基准根（= **这个库**文件所在目录）。必须在 close 之前
+        # 取，且不能用 paths.data_dir()：多库/便携化场景下库不一定在默认 data 根。
+        photo_root = store._data_root(c)
     except store.ContainerError as e:
         raise HTTPException(400, str(e))
     finally:
@@ -212,7 +215,8 @@ def api_loading_docx(payload: dict):
                                               .replace(',', ''))
     out = os.path.join(REPORT_DIR, fname)
     try:
-        r = report_gen.build_loading_report(d, out, template=tpl, long_edge=long_edge)
+        r = report_gen.build_loading_report(d, out, template=tpl, long_edge=long_edge,
+                                            photo_root=photo_root)
     except PermissionError:
         # 到这里还没成，说明连「加时分秒另存」都失败（目录权限/磁盘满）
         raise HTTPException(500, '报告生成失败：无法写入 %s —— 关闭占用它的程序，'

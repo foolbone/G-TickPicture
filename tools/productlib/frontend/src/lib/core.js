@@ -50,6 +50,7 @@ export function fmtTaken(taken, opt) {
   if (!m) return s.replace('T', ' ')
   const d = m[1] + '-' + m[2] + '-' + m[3]
   const t = m[4] + ':' + m[5] + ':' + (m[6] || '00')
+  if (o.date) return d
   if (o.full) return d + ' ' + t
   if (o.clock) return t
   return m[2] + '-' + m[3] + ' ' + t
@@ -85,7 +86,11 @@ export function fmtDur(sec) {
  *  两端共用一份，别在各组件里各写一遍。 */
 export function workRange(w) {
   if (!w || !w.from || !w.to) return ''
-  return fmtTaken(w.from) + ' ~ ' + fmtTaken(w.to)
+  // 🔴 跨年必须带年份：只显示 MM-DD 会把「2021-08-31 → 2026-10-13」读成
+  //    同一年的 8 月到 10 月（真实库那柜跨 5 年，验收时才发现）。
+  const y1 = String(w.from).slice(0, 4), y2 = String(w.to).slice(0, 4)
+  const o = y1 !== y2 ? { date: true } : null
+  return fmtTaken(w.from, o) + ' ~ ' + fmtTaken(w.to, o)
 }
 
 /** 柜作业时长（后端 work 汇总）→ 时长文案。

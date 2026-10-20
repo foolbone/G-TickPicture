@@ -2,8 +2,9 @@
 """打包版实测（pl-v0.10.0 发版铁律：源码全绿 != 打包版能跑）。
 
 隔离 PL_HOME + 端口 8795 起 exe，验证：
-  · /api/ping version=0.18.0 mode=frozen
+  · /api/ping version=0.18.1 mode=frozen
   · 本轮新端点 /api/govern/stop（0.12.0 时不存在，404 即旧代码）
+  · 版本 0.18.1：报告照片路径便携化修复
   · 版本 0.18.0：柜作业时长（/api/containers 的 work + 详情的 work_segments）
   · 版本 0.17.0：分类多选 IN / sort 排序 / 抽屉合并候选 / 联想 / regovern mode
   · 本轮新端点 POST /api/photos/ignore（0.13.0 时不存在，404 即旧代码）
@@ -19,7 +20,7 @@ import tempfile
 import time
 import urllib.request
 
-EXE = r'D:\G-TickPicture\dist\20261020_114243\集刻产品库\集刻产品库.exe'
+EXE = r'D:\G-TickPicture\dist\20261020_193953\集刻产品库\集刻产品库.exe'
 PORT = 8795
 DBHOME = os.environ.get('PL_PKG_DB') or os.path.join(tempfile.gettempdir(), 'pl_pkgA_db')
 REPO = r'D:\G-TickPicture'
@@ -102,7 +103,7 @@ def post_file(path, fields, files, timeout=900):
 try:
     ping = http_json('/api/ping')
     chk('1 打包版起来了 /api/ping', ping is not None, ping)
-    chk('2 version=0.18.0', (ping or {}).get('version') == '0.18.0',
+    chk('2 version=0.18.1', (ping or {}).get('version') == '0.18.1',
         (ping or {}).get('version'))
     chk('3 mode=frozen（PyInstaller 模式）', (ping or {}).get('mode') == 'frozen',
         (ping or {}).get('mode'))
@@ -239,6 +240,17 @@ try:
         chk('9 docx 纸型 = A4（11909x16834）',
             m is not None and m.group(1) == '11909' and m.group(2) == '16834',
             (m.group(0) if m else 'no pgSz'))
+
+        # 🔴 报告里**必须真有图**（2026-10-20 事故的护栏）：便携化后
+        #    photos.path 是相对形态，打包版 exe 的 CWD 不在数据根上，
+        #    report_gen 原来用裸 os.path.exists → 满屏 Not provided，
+        #    但接口照样 200、docx 照样生成（0 张图），所有老断言全绿。
+        #    数 word/media/ 是成本最低的黑盒探针，别删。
+        with zipfile.ZipFile(docx) as z:
+            n_media = len([f for f in z.namelist()
+                           if f.startswith('word/media/')])
+        chk('9b 🔴 报告里真的嵌了图片（不是满屏 Not provided）',
+            n_media > 0, '%d 张图' % n_media)
 finally:
     srv.terminate()
     try:

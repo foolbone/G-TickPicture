@@ -53,6 +53,9 @@ from docx.shared import Inches, Pt, RGBColor
 # 用同一个解析口径 —— 各写一份必然漂（铁律 23：数字同源）。
 from tools.productlib.schema import fmt_int as _fmt_int  # noqa: E402
 from tools.productlib.schema import to_number as to_num  # noqa: E402
+# 照片路径归一（便携化读侧的纯函数，不连库）。store 不反向 import 本模块，
+# 无循环依赖；且 server 启动时 store 早已加载，无额外成本。
+from tools.productlib.store import photo_rel_path as _photo_rel_path  # noqa: E402
 
 # ── 版式常量（全部来自样例实测）──────────────────────────────────
 PAGE_W_IN = 8.27            # A4 宽
@@ -409,6 +412,45 @@ def _as_caption_lines(caption):
     return [dict(x) for x in caption if (x or {}).get('text')]
 
 
+_PHOTO_ROOT = None
+
+
+def set_photo_root(root):
+    """设置照片**相对路径的基准根**（= 库文件所在目录 data/）。
+
+    必须在 build_*_report 之前调用；为空时退回原 path（老行为）。
+    """
+    global _PHOTO_ROOT
+    _PHOTO_ROOT = root or None
+
+
+def _resolve_photo_path(path):
+    """把 photos.path 解析成本机可用的绝对路径（便携化读侧）。
+
+    🔴 2026-10-20 事故（老板报「报告里图片显示不出来」）：便携化改造后
+    `photos.path` 是「相对导入根」形态（`origin/GAOU.../xxx.jpg`），而这里
+    原来直接 `os.path.exists(path)` —— 相对路径按 **exe 的当前工作目录**解析，
+    于是全部判「不存在」，报告里满屏 `Not provided`。源码跑不复现（CWD 恰好
+    在仓库根），打包版搬到别的目录必现。
+
+    口径与 store.resolve_photo_path 一致：绝对且存在 → 原样；
+    否则归一出相对段、拼 `_PHOTO_ROOT`；仍不行 → 返回原值（上层写 missing）。
+    这里不惰性回写库（报告生成是只读路径）。
+    """
+    p = str(path or '')
+    if not p:
+        return p
+    if os.path.isabs(p) and os.path.exists(p):
+        return p
+    if not _PHOTO_ROOT:
+        return p
+    rel = _photo_rel_path(p)
+    if not rel:
+        return p
+    full = os.path.join(_PHOTO_ROOT, *rel.split('/'))
+    return full if os.path.exists(full) else p
+
+
 def _add_photo(cell, path, caption=None, missing_text='Not provided',
                size=8, cap_size=7.5, box_h=None, frame=False, new_para=False):
     """单元格里放一张照片 + 可选图注。照片缺失时写 missing_text（不抛异常）。
@@ -422,12 +464,13 @@ def _add_photo(cell, path, caption=None, missing_text='Not provided',
     [new_para] True = 新起一段落放图（同格多张时用；False 会并排在同一行，
         2026-10-18 柜况多选实测 bug）
     """
-    if not path or not os.path.exists(path):
+    full = _resolve_photo_path(path)
+    if not full or not os.path.exists(full):
         _cell_text(cell, missing_text, size=size, align=WD_ALIGN_PARAGRAPH.CENTER,
                    color=(0x99, 0x99, 0x99))
         return False
     try:
-        buf, w, h = _prep_photo(path, frame=frame)
+        buf, w, h = _prep_photo(full, frame=frame)
     except Exception as e:  # noqa: BLE001 —— 单张图坏掉不能毁掉整份报告
         _cell_text(cell, 'Photo error: %s' % str(e)[:60], size=size,
                    align=WD_ALIGN_PARAGRAPH.CENTER, color=(0xCC, 0x00, 0x00))
@@ -588,7 +631,8 @@ def _save_report(doc, out_path):
         return alt, True
 
 
-def build_loading_report(data, out_path, template=None, long_edge=PHOTO_LONG_EDGE):
+def build_loading_report(data, out_path, template=None, long_edge=PHOTO_LONG_EDGE,
+                         photo_root=None):
     """生成装柜报告 docx。
 
     [data] 全部数据由 store.loading_report_data 组装（**报告页与柜详情页
@@ -598,7 +642,12 @@ def build_loading_report(data, out_path, template=None, long_edge=PHOTO_LONG_EDG
 
     ⚠️ 数量列**照抄清单原文**（'12.0' 就写 '12.0'），只在 TOTAL 行求和；
     解析不出数字的行计入 qty_unparsed，由报告页提示，**不静默当 0**。
+
+    [photo_root] 照片相对路径的基准根（= 库文件所在目录 data/）。不传就按
+    原 path 用 —— 源码跑通常没事（CWD 恰好是仓库根），但**打包版搬到别的
+    目录后相对路径全部失效，报告会满屏 Not provided**（2026-10-20 事故）。
     """
+    set_photo_root(photo_root)
     tpl = dict(DEFAULT_TEMPLATE)
     if template:
         tpl.update(template or {})
