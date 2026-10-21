@@ -84,6 +84,15 @@ Future<(SystemShotOutcome, String)> _launchAndIngest(
     final f = File(tempPath);
     if (!f.existsSync() || f.lengthSync() == 0) {
       Log.w('Capture', 'system camera returned no image: $tempPath');
+      // 诊断留存（v0.24.10）：华为鸿蒙 + 卓易通等兼容层上，相机桥写不进
+      // App 私有目录是典型失败 —— 用户看到的是「拍完确认后照片消失」。
+      // 把结果写进「关于」面板的收图诊断，截图即可定位，不用抓日志。
+      try {
+        await ref
+            .read(cameraPreferencesProvider)
+            .saveSessionDiag('单张直拍：相机确认后没有落盘（兼容层写不进'
+                'App 目录的典型表现）· 建议改用普通 Android 手机拍');
+      } catch (_) {}
       return (SystemShotOutcome.noImage, '');
     }
 

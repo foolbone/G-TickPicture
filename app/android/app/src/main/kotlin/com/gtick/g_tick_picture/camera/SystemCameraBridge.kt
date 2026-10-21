@@ -125,32 +125,52 @@ class SystemCameraBridge(private val activity: Activity) {
             result.error("ALREADY_RUNNING", "system camera is already running", null)
             return
         }
-        val baseline = queryMaxImageId()
-        if (baseline < 0) {
-            result.error("MEDIA_QUERY_FAILED", "cannot read MediaStore images", null)
-            return
-        }
-        pendingResult = result
-        pendingBaseline = baseline
-        // 会话起点与「相机在用的目录」清单 —— 文件系统兜底扫描用（见
-        // scanCandidates / collectByFilesystem）。目录必须在**会话开始时**收集：那时这些
-        // 目录里已有旧照片，是相机 App 真实在用的落点（各家 ROM 不同：
-        // DCIM/Camera、DCIM/100APP、DCIM/… 都有）。
-        pendingSessionStartMs = System.currentTimeMillis()
-        pendingDirs = collectCameraDirs()
-        val intent = Intent(MediaStore.INTENT_ACTION_STILL_IMAGE_CAMERA)
-        try {
-            activity.startActivityForResult(intent, REQUEST_SESSION_CODE)
-            // ⚠️ 会话上下文立即落盘（v0.24.9）：拍照期间 App 在系统相机
-            // 的后台，低内存设备随时可能杀掉进程 —— 重启后靠这份持久化
-            // 上下文恢复收图（recoverSession），否则基线丢失、照片永远
-            // 收不进来（老板 10-20：「拍完返回回到项目列表，没看到照片」）。
-            savePendingSession(baseline, pendingSessionStartMs, pendingDirs)
-        } catch (e: ActivityNotFoundException) {
-            pendingResult = null
-            pendingBaseline = -1L
-            result.error("NO_CAMERA_APP", "no app can handle still image camera intent", null)
-        }
+        // ⚠️ 准备工作全程后台线程（v0.24.10）：collectCameraDirs 要**全表
+        // 扫媒体库**（几千张照片时秒级），主线程跑会卡死 UI / ANR ——
+        // 鸿蒙真机「点拍照没反应、App 进不去」就是它：点击 → 主线程冻结
+        // → 系统弹无响应或用户以为坏了。查完回主线程再拉相机。
+        Thread {
+            val baseline = queryMaxImageId()
+            if (baseline < 0) {
+                activity.runOnUiThread {
+                    result.error("MEDIA_QUERY_FAILED", "cannot read MediaStore images", null)
+                }
+                return@Thread
+            }
+            // 会话起点与「相机在用的目录」清单 —— 文件系统兜底扫描用
+            // （见 scanCandidates / collectByFilesystem）。目录必须在
+            // **会话开始时**收集：那时这些目录里已有旧照片，是相机 App
+            // 真实在用的落点（各家 ROM 不同：DCIM/Camera、DCIM/100APP
+            // 都有）。
+            val startMs = System.currentTimeMillis()
+            val dirs = collectCameraDirs()
+            activity.runOnUiThread {
+                // 竞态防御：后台准备期间用户又点了一次快门 —— 第二次
+                // 调用在主线程会先看到 pendingResult==null 也起线程，
+                // 回到这里时第一个已占位。拒绝后者（error 掉）。
+                if (pendingResult != null) {
+                    result.error("ALREADY_RUNNING", "system camera is already running", null)
+                    return@runOnUiThread
+                }
+                pendingResult = result
+                pendingBaseline = baseline
+                pendingSessionStartMs = startMs
+                pendingDirs = dirs
+                val intent = Intent(MediaStore.INTENT_ACTION_STILL_IMAGE_CAMERA)
+                try {
+                    activity.startActivityForResult(intent, REQUEST_SESSION_CODE)
+                    // ⚠️ 会话上下文立即落盘（v0.24.9）：拍照期间 App 在系统
+                    // 相机的后台，低内存设备随时可能杀掉进程 —— 重启后靠
+                    // 这份持久化上下文恢复收图（recoverSession），否则基线
+                    // 丢失、照片永远收不进来。
+                    savePendingSession(baseline, startMs, dirs)
+                } catch (e: ActivityNotFoundException) {
+                    pendingResult = null
+                    pendingBaseline = -1L
+                    result.error("NO_CAMERA_APP", "no app can handle still image camera intent", null)
+                }
+            }
+        }.start()
     }
 
     // ── 会话上下文持久化（v0.24.9）────────────────────────────
