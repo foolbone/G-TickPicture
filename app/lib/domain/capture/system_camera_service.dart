@@ -39,6 +39,28 @@ class SystemCameraService {
 
   static Stream<SystemLateShots> get lateShots => _lateCtrl.stream;
 
+  /// 入库实测进度（v0.24.15）。
+  ///
+  /// 与 [lateShots] 的区别：lateShots 是原生「**推**了几张」，这条是
+  /// Dart「**真正入库**了几张」（账本口径去重、失败单独计数）。用户看到
+  /// 的张数与少片对账必须用这一条 —— 复制失败 / 磁盘满时，推送数会把
+  /// 失败算成已收下，让「相机 N 张 · 只存下 M 张」永远不触发。
+  ///
+  /// 由 `handleLateShots`（唯一知道会话归属的地方）在每批 ingest 后与
+  /// 收尾时广播；UI 按 sessionId 过滤，只处理自己那一场。
+  static final StreamController<SystemSessionProgress> _progCtrl =
+      StreamController<SystemSessionProgress>.broadcast();
+
+  static Stream<SystemSessionProgress> get sessionProgress => _progCtrl.stream;
+
+  /// native→Dart 推送的入口（内部 + 测试桩共用）。
+  static void emitSessionProgress(SystemSessionProgress progress) =>
+      _progCtrl.add(progress);
+
+  @visibleForTesting
+  static void debugEmitSessionProgress(SystemSessionProgress progress) =>
+      _progCtrl.add(progress);
+
   /// 测试入口：模拟原生推送（native→Dart 调用在单测里无法真的发生，
   /// 没有原生引擎；fake 子类与协调器测试都走这里）。
   @visibleForTesting
@@ -305,4 +327,30 @@ class SystemLateShots {
   /// 拿它对账会漏报"相机 5 张、只入库 4 张"。收尾批带上总看到数，
   /// UI 才能拿它和实际入库数比对。null = 旧原生没回传。
   final int? totalSeen;
+}
+
+/// 一场会话的**入库实测进度**（v0.24.15）。
+///
+/// 真源 = 账本/内存登记的去重结果，不是原生推送张数：
+///  · [stored]：本场已真正入库（落到 photos 行）的唯一原图数；
+///  · [failed]：本场入库失败的唯一原图数（复制失败 / 磁盘满 / DB 写失败）；
+///  · [totalSeen]：原生收尾回传的"看到过多少张唯一原图"；
+///  · [isFinal]：本场收尾（此后不会再有本场的进度）。
+///
+/// UI 用 `stored` 做「已收下 N 张」，用 `totalSeen - stored` 判断少片。
+/// 用推送张数代替它会把失败伪装成成功（v0.24.14 走查 P0-A）。
+class SystemSessionProgress {
+  const SystemSessionProgress({
+    required this.sessionId,
+    required this.stored,
+    this.failed = 0,
+    this.totalSeen,
+    this.isFinal = false,
+  });
+
+  final String sessionId;
+  final int stored;
+  final int failed;
+  final int? totalSeen;
+  final bool isFinal;
 }

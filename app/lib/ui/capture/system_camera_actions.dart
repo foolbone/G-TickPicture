@@ -97,6 +97,13 @@ class _SystemSessionState {
 
   /// 原图路径 → 照片 id。sweep 推 changed=true 时走修复而不是再插一行。
   final Map<String, String> ingested = {};
+
+  /// 入库失败的唯一原图路径（v0.24.15）。
+  ///
+  /// 与 [ingested] 一起构成「入库实测」：UI 的收尾对账只说真话 ——
+  /// 推送了 5 张、失败 2 张，就必须提示「只存下 3 张」，
+  /// 而不是拿推送数冒充入库数（走查 P0-A）。重试成功后从集合里移除。
+  final Set<String> failed = {};
 }
 
 /// sessionId → 会话状态。sweep 收尾时只移除自己那一场。
@@ -124,6 +131,25 @@ String? _keyOfSession(_SystemSessionState state) {
     if (identical(e.value, state)) return e.key;
   }
   return null;
+}
+
+/// 广播一场会话的**入库实测进度**（v0.24.15）。
+///
+/// 只在 [handleLateShots] 里调 —— 它是唯一知道 sessionId 归属的地方。
+/// UI 订阅后按 sessionId 过滤：既要真数据，也不能把旧场的照片算进新场。
+void _emitProgress(
+  _SystemSessionState state, {
+  required bool isFinal,
+  int? totalSeen,
+}) {
+  final sid = _keyOfSession(state) ?? '';
+  SystemCameraService.emitSessionProgress(SystemSessionProgress(
+    sessionId: sid,
+    stored: state.ingested.length,
+    failed: state.failed.length,
+    totalSeen: totalSeen,
+    isFinal: isFinal,
+  ));
 }
 
 /// 会话 ingest 的串行链（首批与所有晚批共用一条）。
@@ -169,6 +195,25 @@ Future<void> handleLateShots(WidgetRef ref, SystemLateShots late) async {
           '${late.sessionId}');
       return;
     }
+    // v0.24.15：收尾前用账本复核失败集 —— 失败的那张可能已被另一路
+    // （旧场晚到 / 恢复 / in-flight 让路后对方写成功）补上，不能误报少片。
+    if (state.failed.isNotEmpty) {
+      for (final p in state.failed.toList()) {
+        try {
+          final id = await ref
+              .read(captureRepositoryProvider)
+              .systemShotPhotoId(projectId: state.projectId, sourcePath: p);
+          if (id != null) {
+            state.ingested[p] = id;
+            state.failed.remove(p);
+          }
+        } catch (_) {}
+      }
+    }
+    // v0.24.15：收尾的入库实测进度必须在**移除状态之前**播出去
+    // （_emitProgress 要靠 _sessions 里的 key 找到 sessionId）。
+    // UI 用它做「相机 N 张 · 只存下 M 张」的真对账（走查 P0-A）。
+    _emitProgress(state, isFinal: true, totalSeen: late.totalSeen);
     if (key != null) _sessions.remove(key);
     final groupId = state.groupId;
     if (groupId != null) {
@@ -215,6 +260,8 @@ Future<void> handleLateShots(WidgetRef ref, SystemLateShots late) async {
     return;
   }
   await _enqueueIngest(() => _ingestLateBatch(ref, state, late.shots));
+  // 每收完一批就播一次实测进度（UI 的「已收下 N 张」用这个数，不是推送数）。
+  _emitProgress(state, isFinal: false);
 }
 
 /// 晚批 ingest（v0.24.11）：新建的/大小变了的两类分开处理。
@@ -253,8 +300,10 @@ Future<void> _ingestLateBatch(
         // 修复：首批交回后 sweep 发现大小变了 —— 重拷覆盖 + 重算派生。
         try {
           await svc.recopyPhoto(projectId, known, s.path);
+          state.failed.remove(s.path);
           Log.i('Capture', 'late repair: $known <- ${s.path}');
         } catch (e) {
+          state.failed.add(s.path);
           Log.w('Capture', 'late repair failed: ${s.path} :: $e');
         }
         continue;
@@ -278,11 +327,17 @@ Future<void> _ingestLateBatch(
         );
         if (id.isNotEmpty) {
           state.ingested[s.path] = id;
+          state.failed.remove(s.path);
           if (state.groupId != null) newIds.add(id);
           // 持久化去重已由 captureFromFile 写 system_capture_shots 账本，
           // 不再往 SP 塞路径集合（读改写并发会丢更新）。
+        } else {
+          // 入库失败（复制失败 / 磁盘满 / DB 写失败）：记进失败集，
+          // 收尾对账才能说真话「只存下 M 张」而不是按推送数报成功。
+          state.failed.add(s.path);
         }
       } catch (e) {
+        state.failed.add(s.path);
         Log.w('Capture', 'late shot failed: ${s.path} :: $e');
       }
     }
@@ -400,6 +455,8 @@ Future<(SystemShotOutcome?, List<String>, int)> openSystemCameraDirect({
   required String projectId,
   void Function(int ingested, int total)? onProgress,
   String? intoGroupId,
+  /// 会话身份回调（v0.24.15），见 [runSystemCameraSession]。
+  void Function(String sessionId)? onSessionStart,
 }) async {
   // 模式分流：内置相机的用户照旧走全屏采集页。
   final mode = await _resolveCaptureMode(ref);
@@ -439,6 +496,7 @@ Future<(SystemShotOutcome?, List<String>, int)> openSystemCameraDirect({
     projectId: projectId,
     onProgress: onProgress,
     intoGroupId: intoGroupId,
+    onSessionStart: onSessionStart,
   );
 }
 
@@ -548,10 +606,16 @@ Future<List<String>> _ingestBatch({
             // 登记原路径 → 照片 id：sweep 若推「大小变了」的同一条
             // 路径，走修复（重拷）而不是再插一行（v0.24.11）。
             state?.ingested[s.path] = id;
+            state?.failed.remove(s.path);
+          } else {
+            // 空 id：复制/入库失败，或另一路正在收（in-flight）。
+            // 先记失败，收尾时用账本复核（可能已被另一路补上）。
+            state?.failed.add(s.path);
           }
         } catch (e) {
           // 单张失败不上报整批：继续收剩下的（错误已由
           // captureFromFile 内部走 errorStream 上报）。
+          state?.failed.add(s.path);
           Log.w('Capture', 'session shot failed: ${s.path} :: $e');
         } finally {
           // finally 里计数：失败的也往前走，进度条不会卡在 N-1。
@@ -702,6 +766,11 @@ Future<(SystemShotOutcome, List<String>, int)> runSystemCameraSession({
   CaptureService? svc,
   void Function(int ingested, int total)? onProgress,
   String? intoGroupId,
+  /// 会话身份回调（v0.24.15）：拿到本次会话 id 后立即回调。
+  ///
+  /// UI 层需要它来**过滤推送**：连续补拍两场时，旧场的晚到也会推过来，
+  /// 不按 id 过滤就会顶掉新场的首批、把提示报成「晚到」（走查 P0-B）。
+  void Function(String sessionId)? onSessionStart,
 }) async {
   CameraCaptureService? owned;
   if (svc == null) {
@@ -762,6 +831,8 @@ Future<(SystemShotOutcome, List<String>, int)> runSystemCameraSession({
           : sessionId;
       state = _SystemSessionState(projectId, groupId: intoGroupId);
       _sessions[sessionKey] = state;
+      // 会话身份回传（v0.24.15）：UI 用它过滤推送 / 只认自己的实测进度。
+      onSessionStart?.call(sessionKey);
       if (intoGroupId != null) {
         // 补拍目标组保护到 final（页面那层会先释放；计数保护互不干扰）。
         ref.read(organizeRepositoryProvider).protectGroupFromRegroup(
@@ -945,11 +1016,13 @@ Future<(SystemShotOutcome?, List<String>, int)> runSystemCameraWithProgress({
   }
   var ingested = 0;
   var total = 0;
-  var lateCount = 0;
-  // v0.24.14：首批也走推送（v0.24.12 起），第一次推送就是首批本身 ——
-  // 不算晚到、不弹「又收下」，否则用户会以为同一批照片收了两遍
-  // （真机反馈：拍 5 张 → 「又收下 5 张」→ 收尾又「又收下 5 张晚到」）。
-  var batchCount = 0;
+  // 本场会话 id（v0.24.15）：推送与进度都按它过滤 —— 连续补拍两场时
+  // 旧场的晚到也会推过来，不过滤就会顶掉新场首批、把提示报成「晚到」
+  // （走查 P0-B）。
+  var mySid = '';
+
+  /// 这条推送是不是**本场**的（旧场 / 未知 id 都不算；空 id 兼容旧原生）。
+  bool isMine(String sid) => mySid.isEmpty || sid.isEmpty || sid == mySid;
   var phase = _ProgressPhase.opening;
   var keepLate = false;
   final state = ValueNotifier<(String, int, int)>(
@@ -967,46 +1040,30 @@ Future<(SystemShotOutcome?, List<String>, int)> runSystemCameraWithProgress({
   // ⚠️ 2026-10-21：订阅**不能**在首批返回时就取消 —— sweep 的晚到推送
   // 绝大多数发生在首批之后。这里让它活到 final（或 30s 兜底）。
   StreamSubscription<SystemLateShots>? lateSub;
+  StreamSubscription<SystemSessionProgress>? progSub;
   Timer? lateKill;
   var lateDone = false;
+  var firstPushSeen = false;
   final lateSubLocal = SystemCameraService.lateShots.listen((l) {
+    if (!isMine(l.sessionId)) return;
     if (l.isFinal) {
+      // 收尾的**结论**交给 sessionProgress（入库实测）—— 这里只停订阅。
+      // 用推送张数下结论会把「复制失败」说成「已收下」（走查 P0-A）。
       lateDone = true;
       lateKill?.cancel();
       unawaited(lateSub?.cancel());
-      if (lateCount > 0) {
-        try {
-          messenger.showSnackBar(
-            SnackBar(
-              content: Text('又收下 $lateCount 张晚到的照片'),
-              duration: const Duration(seconds: 2),
-            ),
-          );
-        } catch (_) {}
-      } else if (batchCount > 0) {
-        // 首批之后真没有晚到：给一句收尾确认，别让「正在收图」悬着。
-        try {
-          messenger.showSnackBar(
-            SnackBar(
-              content: Text('已收下 $batchCount 张照片'),
-              duration: const Duration(seconds: 2),
-            ),
-          );
-        } catch (_) {}
-      }
       return;
     }
     if (l.shots.isEmpty) return;
     // 只把**新照片**算进"晚到张数"；changed=true 是对已入库照片的修复，
     // 算进去会让"已收下 N 张"虚高，掩盖真正的少片。
     final newShots = l.shots.where((s) => !s.changed).length;
-    if (batchCount == 0 && newShots > 0) {
+    if (!firstPushSeen) {
       // 第一批推送 = 首批（v0.24.12 起首批经推送交付）：照片列表本身
       // 就是反馈，不再弹「又收下」。
-      batchCount = newShots;
+      firstPushSeen = true;
       return;
     }
-    lateCount += newShots;
     if (newShots > 0) {
       try {
         messenger.showSnackBar(
@@ -1020,6 +1077,35 @@ Future<(SystemShotOutcome?, List<String>, int)> runSystemCameraWithProgress({
     // 全是修复（changed=true）的批：静默 —— 修复不打扰用户。
   });
   lateSub = lateSubLocal;
+
+  /// 入库实测进度（v0.24.15）：收尾用它说真话。
+  ///
+  /// 为什么不能用推送张数：`captureFromFile` 复制/入库失败会返回空，
+  /// 推送照样算一张 —— 拿推送数对账，「相机 5 张 · 只存下 3 张」永远
+  /// 不触发，少片被伪装成成功（走查 P0-A）。
+  progSub = SystemCameraService.sessionProgress.listen((p) {
+    if (!isMine(p.sessionId)) return;
+    if (!p.isFinal) return;
+    lateDone = true;
+    lateKill?.cancel();
+    unawaited(lateSub?.cancel());
+    unawaited(progSub?.cancel());
+    final seen = p.totalSeen;
+    final short = seen != null && p.stored < seen;
+    if (!short && p.stored == 0) return;
+    final msg = short
+        ? '相机 $seen 张 · 只存下 ${p.stored} 张'
+            ' · 缺的可在照片库用「从相册导入」补收'
+        : '已收下 ${p.stored} 张照片';
+    try {
+      messenger.showSnackBar(
+        SnackBar(
+          content: Text(msg),
+          duration: Duration(seconds: short ? 6 : 2),
+        ),
+      );
+    } catch (_) {}
+  });
 
   // 阶段文案定时器：与采集页 HUD 同款时机（2s 提示按返回、5s 明说
   // 相机保存可能偏慢）—— 用户看不到收图过程时，唯一的安抚就是这行字。
@@ -1086,6 +1172,8 @@ Future<(SystemShotOutcome?, List<String>, int)> runSystemCameraWithProgress({
       ref: ref,
       projectId: projectId,
       intoGroupId: intoGroupId,
+      // v0.24.15：拿到本场 sessionId —— 推送与实测进度都按它过滤。
+      onSessionStart: (sid) => mySid = sid,
       onProgress: (i, t) {
         ingested = i;
         total = t;
@@ -1106,9 +1194,11 @@ Future<(SystemShotOutcome?, List<String>, int)> runSystemCameraWithProgress({
       // sweep 上限 30s；到点强制收订阅（final 通常更早到）。
       lateKill = Timer(const Duration(seconds: 30), () {
         unawaited(lateSubLocal.cancel());
+        unawaited(progSub?.cancel());
       });
     } else {
       unawaited(lateSubLocal.cancel());
+      unawaited(progSub.cancel());
     }
     state.dispose();
     // 撤卡。页面可能在等待期间被销毁（极端情况）—— 防御式 try。

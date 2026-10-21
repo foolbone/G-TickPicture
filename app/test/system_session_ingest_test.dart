@@ -883,7 +883,7 @@ void main() {
         projectId: projectId,
       );
       expect(outcome, SystemShotOutcome.collecting);
-      expect(ids, isEmpty);
+      expect(ids, isEmpty, reason: '首批经推送交付，这里不该有同步 ids');
       expect(shotCount, 0);
 
       // 首批推送（2 张）。生产里 app.dart 的常驻订阅负责 ingest，进度层
@@ -909,6 +909,139 @@ void main() {
         reason: '收尾给一句确认，别让「正在收图」悬着');
     expect(find.textContaining('又收下'), findsNothing,
         reason: '首批不是晚到 —— 不许出现「又收下 N 张」');
+  });
+
+  testWidgets('入库实测对账：推送 3 张只存下 2 张，必须报少片',
+      (tester) async {
+    // v0.24.15 走查 P0-A：旧口径拿「推送张数」冒充「入库张数」，
+    // 复制失败会被算成已收下，「相机 N 张 · 只存下 M 张」永远不触发。
+    SharedPreferences.setMockInitialValues({});
+    late WidgetRef got;
+    BuildContext? ctx;
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [
+          systemCameraServiceProvider.overrideWithValue(fake),
+          appDatabaseProvider.overrideWithValue(db),
+          galleryServiceProvider.overrideWithValue(gallery),
+        ],
+        child: MaterialApp(
+          home: Scaffold(
+            body: Builder(
+              builder: (context) {
+                ctx = context;
+                return Consumer(
+                  builder: (context, r, _) {
+                    got = r;
+                    return const SizedBox.shrink();
+                  },
+                );
+              },
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.runAsync(() async {
+      final a = await makeShot('short_a.jpg');
+      final b = await makeShot('short_b.jpg');
+      fake.shots = const [];
+      fake.sweeping = true;
+      final (outcome, ids, _) = await runSystemCameraWithProgress(
+        context: ctx!,
+        ref: got,
+        projectId: projectId,
+      );
+      expect(outcome, SystemShotOutcome.collecting);
+      expect(ids, isEmpty, reason: '首批经推送交付，这里不该有同步 ids');
+
+      // 原生推了 3 张，其中 c 这张磁盘上根本不存在（复制必失败）。
+      final batch = SystemLateShots(shots: [
+        SystemSessionShot(
+            path: a.path, takenAt: DateTime(2026, 10, 21, 10, 1, 1)),
+        SystemSessionShot(
+            path: b.path, takenAt: DateTime(2026, 10, 21, 10, 1, 2)),
+        SystemSessionShot(
+            path: '${tempDir.path}/short_missing.jpg',
+            takenAt: DateTime(2026, 10, 21, 10, 1, 3)),
+      ]);
+      SystemCameraService.debugPushLateShots(batch);
+      await handleLateShots(got, batch);
+
+      const finalPush =
+          SystemLateShots(shots: [], isFinal: true, totalSeen: 3);
+      SystemCameraService.debugPushLateShots(finalPush);
+      await handleLateShots(got, finalPush);
+
+      expect(await db.select(db.photos).get(), hasLength(2));
+    });
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 400));
+    expect(
+      find.text('相机 3 张 · 只存下 2 张 · 缺的可在照片库用「从相册导入」补收'),
+      findsOneWidget,
+      reason: '失败的 1 张必须报出来 —— 拿推送数对账就会说「已收下 3 张」',
+    );
+  });
+
+  testWidgets('旧场晚到不许干扰本场：提示按 sessionId 过滤', (tester) async {
+    // v0.24.15 走查 P0-B：连续补拍两场时，旧场 sweep 的晚到会推过来；
+    // 提示层不过滤就会把它当成本场首批，反过来把本场首批报成「晚到」。
+    SharedPreferences.setMockInitialValues({});
+    late WidgetRef got;
+    BuildContext? ctx;
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [
+          systemCameraServiceProvider.overrideWithValue(fake),
+          appDatabaseProvider.overrideWithValue(db),
+          galleryServiceProvider.overrideWithValue(gallery),
+        ],
+        child: MaterialApp(
+          home: Scaffold(
+            body: Builder(
+              builder: (context) {
+                ctx = context;
+                return Consumer(
+                  builder: (context, r, _) {
+                    got = r;
+                    return const SizedBox.shrink();
+                  },
+                );
+              },
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.runAsync(() async {
+      fake.shots = const [];
+      fake.sweeping = true;
+      final (outcome, ids, _) = await runSystemCameraWithProgress(
+        context: ctx!,
+        ref: got,
+        projectId: projectId,
+      );
+      expect(outcome, SystemShotOutcome.collecting);
+      expect(ids, isEmpty, reason: '首批经推送交付，这里不该有同步 ids');
+
+      // 旧场（other-session）的晚到照片推过来 —— 本场提示层必须无视。
+      SystemCameraService.debugPushLateShots(const SystemLateShots(
+        shots: [SystemSessionShot(path: '/nowhere/old_session.jpg')],
+        sessionId: 'other-session',
+      ));
+      await tester.pump();
+
+      // 本场收尾（0 张）。
+      const finalPush = SystemLateShots(
+          shots: [], isFinal: true, totalSeen: 0, sessionId: 'test-session');
+      SystemCameraService.debugPushLateShots(finalPush);
+      await handleLateShots(got, finalPush);
+    });
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 400));
+    expect(find.textContaining('又收下'), findsNothing,
+        reason: '别的会话的照片不许报成本场「晚到」');
   });
 
   // ═══════════════════════════════════════════════════════════════
