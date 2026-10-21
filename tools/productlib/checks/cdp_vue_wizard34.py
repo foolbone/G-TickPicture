@@ -298,6 +298,11 @@ async def main():
         # ════ ③ 首屏 ════
         print('[DBG] body=', str(await js('document.body.innerText'))[:600], flush=True)
         print('[DBG] path=', await js('location.pathname+location.search'), flush=True)
+        # ⚠️ 治理面板 2026-10-21 起搬进了**抽屉**（Wizard 持有 el-drawer，
+        #    GovPanel 是 v-if="govOpen"）—— 不开抽屉直接查 .gov 必然是 null
+        #    （断言 1/4 曾因此长期假红）。先点「照片治理」开抽屉。
+        await click_text('button', '照片治理')
+        await wait("!!document.querySelector('.gov')", True)
         chk('1 ③面板已渲染（治理面板 + 照片树）',
             await js("!!document.querySelector('.gov')&&document.querySelectorAll('.ptree-i').length>0") is True)
         n = await wait("document.querySelectorAll('.w-photos .shot').length", N)
@@ -314,6 +319,10 @@ async def main():
         chk('4 治理面板显示待治理计数',
             '待治理' in str(await js("document.querySelector('.gov').innerText")),
             await js("document.querySelector('.gov').innerText"))
+        # 关掉抽屉（点遮罩）—— 别挡住后面网格/树上的点击断言
+        await js("""(()=>{const m=document.querySelector('.el-overlay');
+            if(m) m.click();})()""")
+        await wait("!!document.querySelector('.gov')", False)
 
         # 树：用途计数 + 待确认细分维度
         usage_counts = await js("""(()=>{const out={};

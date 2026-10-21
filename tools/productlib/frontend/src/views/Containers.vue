@@ -39,6 +39,8 @@
         <div v-loading="busy">
           <el-table :data="items" stripe
                     :default-sort="{ prop: 'container_no', order: 'ascending' }">
+            <!-- 序号（2026-10-20 老板）：跟随当前排序与筛选，纯视觉定位用 -->
+            <el-table-column type="index" label="序号" width="64" align="center" />
             <el-table-column prop="container_no" label="柜号" min-width="150">
               <template #default="{ row }">
                 <a v-if="!row.is_uncategorized" class="clink" @click="enterWizard(row)">
@@ -311,7 +313,7 @@ onMounted(load)
 </script>
 
 <style scoped>
-.ct-page { max-width: 1400px; margin: 0 auto; }
+.ct-page { max-width: 100%; margin: 0 auto; }
 .phead { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .phead h2 { margin: 0; font-size: 17px; }
 .phead .sub { margin-left: 10px; font-size: 12px; font-weight: normal;

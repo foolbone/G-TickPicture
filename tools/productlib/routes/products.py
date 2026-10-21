@@ -269,14 +269,23 @@ def api_product_photos(code: str):
         if not p:
             raise HTTPException(404, '产品不存在')
         rows, batches, missing = store.product_photos_grouped(c, p['code_norm'])
-        # G1：该产品做过标准图的「源照片」id 集 —— 前端照片卡据此打「标」角标
+        # G1：该产品做过标准图的「源照片」id 集 —— 前端照片卡据此打「标」角标。
+        # 只算裁剪来源：上传的标准图 src_photo_id 是哨兵值（_UPLOADED_，表约束
+        # NOT NULL 塞的占位），不是真实照片 id，混进来会让「N 张标准图」虚高。
         std_ids = [r['src_photo_id'] for r in c.execute(
-            'SELECT DISTINCT src_photo_id FROM standard_images WHERE code_norm=?',
+            "SELECT DISTINCT src_photo_id FROM standard_images"
+            " WHERE code_norm=? AND IFNULL(origin,'crop')='crop'",
             (p['code_norm'],)).fetchall()]
+        # 标准图总数（裁剪 + 上传）—— 标题区「N 张标准图」用它：一个源照片可以
+        # 存多个版本，上传的也不挂照片，std_ids 的个数不是标准图张数。
+        std_count = c.execute(
+            'SELECT COUNT(*) FROM standard_images WHERE code_norm=?',
+            (p['code_norm'],)).fetchone()[0]
         return {
             'code': p['code_norm'],
             'items': [_photo_out(c, r) for r in rows],
             'standard_photo_ids': std_ids,
+            'standard_count': std_count,
             # 批次视角：右栏按批次分组 + 列出「哪些批次没图」
             'batches': batches,
             'missing_batches': missing,

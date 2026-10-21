@@ -330,8 +330,25 @@ function showGovErrors(r){
 
 /* ── 预检批次表 ── */
 /* ── 照片批次抽屉：主线只留「导入 → 治理 → 浏览」，批次单独呼出 ── */
-function openBatches(){ $('#bDrawer').classList.add('on'); $('#bMask').classList.add('on'); loadBatches(); }
-function closeBatches(){ $('#bDrawer').classList.remove('on'); $('#bMask').classList.remove('on'); }
+/* 「照片批次」按钮 (#bOpen) 就在治理抽屉 (#govPanel) 顶部 —— 从治理面板
+   呼出的批次抽屉必须**叠在治理抽屉之上**，否则整块被 z-index 70 的
+   #wizGovWrap 压住、里面一行都点不到（真机鼠标命中测试证实）。
+   治理抽屉开着时把批次抽屉提到 75，关闭时复位到 CSS 里的 60。
+   遮罩 #bMask 保持 55（不提到治理层之上）：否则点遮罩会先把治理抽屉
+   整块压暗，而治理抽屉自己的「点外面关闭」已经能兜底。 */
+function _govDrawerOpen(){
+  const gw = $('#wizGovWrap');
+  return !!(gw && gw.style.display !== 'none');
+}
+function openBatches(){
+  $('#bDrawer').classList.add('on'); $('#bMask').classList.add('on');
+  if(_govDrawerOpen()) $('#bDrawer').style.zIndex = '75';
+  loadBatches();
+}
+function closeBatches(){
+  $('#bDrawer').classList.remove('on'); $('#bMask').classList.remove('on');
+  $('#bDrawer').style.zIndex = '';
+}
 $('#bOpen').onclick       = openBatches;
 $('#bReload').onclick     = loadBatches;
 $('#bClose').onclick      = closeBatches;

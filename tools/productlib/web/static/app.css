@@ -61,6 +61,15 @@ section.on{display:block}
 .panel .phead{display:flex;align-items:center;gap:10px;margin-bottom:var(--sp3);flex-wrap:wrap}
 .panel .phead h3{margin:0}
 .row{display:flex;gap:10px;align-items:center;flex-wrap:wrap}
+/* 页码分页（2026-10-20 老板：不要「加载更多」，普通翻页、一屏一页） */
+.pager-row{display:flex;align-items:center;gap:6px;flex-wrap:wrap;font-size:12px}
+.pager-row .pgb{border:1px solid var(--line-2);background:var(--card,#fff);
+  color:var(--text);cursor:pointer;font-size:12px;line-height:1;
+  padding:5px 9px;border-radius:5px;min-width:28px}
+.pager-row .pgb:hover{border-color:var(--brand);color:var(--brand)}
+.pager-row .pgb.on{background:var(--brand);border-color:var(--brand);color:#fff}
+.pager-row .pgb.off,.pager-row .pgb[disabled]{opacity:.42;cursor:not-allowed}
+.pager-row .pgb[disabled]:hover{border-color:var(--line-2);color:var(--text)}
 .row+.row{margin-top:10px}
 input[type=text],input[type=password],select,textarea{
   border:1px solid var(--line);border-radius:var(--radius-sm);padding:8px 11px;
@@ -188,11 +197,13 @@ td.code{font-family:ui-monospace,Consolas,monospace;font-size:12px}
 .kdot.k-scene{background:var(--k-scene)}
 
 /* ── 照片网格 ── */
-.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(160px,1fr));gap:12px}
+/* 2026-10-21 老板布局调整：照片网格紧凑化 —— 一屏显示更多行。
+   原 160px/160px/gap 12px → 130px/120px/gap 8px，列数从 ~6 增到 ~8，行高压缩。 */
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(130px,1fr));gap:8px}
 .shot{background:var(--panel);border:1px solid var(--line);border-radius:8px;
   overflow:hidden;position:relative;cursor:pointer}
-.shot img{width:100%;height:160px;object-fit:cover;display:block;background:var(--line-2)}
-.shot .meta{padding:6px 8px;font-size:11px;color:var(--muted);
+.shot img{width:100%;height:120px;object-fit:cover;display:block;background:var(--line-2)}
+.shot .meta{padding:4px 6px;font-size:11px;color:var(--muted);
   white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .shot .badge{position:absolute;left:6px;top:6px;background:rgba(0,0,0,.6);
   color:#fff;font-size:10px;padding:1px 6px;border-radius:4px}
@@ -423,7 +434,7 @@ td.code{font-family:ui-monospace,Consolas,monospace;font-size:12px}
    空白全落在图片下方。改成 block 容器，容器高度直接等于图片高度。 */
 .dw-left .dw-imgwrap{flex:0 0 auto;display:block;line-height:0}
 .dw-left .dw-imgwrap img{max-width:100%;width:auto;height:auto;
-  max-height:56vh;margin:0 auto;object-fit:contain}
+  max-height:70vh;margin:0 auto;object-fit:contain}
 /* 左栏「同产品编码的其他图片」（2026-10-20 老板：小一点、只放最近几个、
    可展开）。小卡片只留「图 + 时间」，文件名进 title —— 缩到 84px 宽再塞
    文件名会糊成一片，反而看不清。 */
@@ -459,12 +470,12 @@ td.code{font-family:ui-monospace,Consolas,monospace;font-size:12px}
   .dw-cols{flex-direction:column;max-height:none}
   .dw-left{position:static;width:100%;max-height:none}
   .dw-right{max-height:none;overflow:visible}
-  .dw-left .dw-imgwrap img{height:auto;max-height:52vh}
+  .dw-left .dw-imgwrap img{height:auto;max-height:60vh}
 }
 
 .dw-main{margin-bottom:10px}
 .dw-imgwrap{position:relative;display:inline-block;width:100%}
-.dw-imgwrap img{width:100%;max-height:52vh;object-fit:contain;background:var(--line-2)}
+.dw-imgwrap img{width:100%;max-height:70vh;object-fit:contain;background:var(--line-2)}
 .dw-zoomhint{position:absolute;right:8px;bottom:8px;background:rgba(17,24,39,.72);
   color:#fff;font-size:11px;padding:3px 8px;border-radius:4px;pointer-events:none}
 .dw-src{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-top:7px;font-size:12px}
@@ -564,7 +575,9 @@ td.code{font-family:ui-monospace,Consolas,monospace;font-size:12px}
 #busy .d{font-size:12px;color:var(--muted);margin-top:4px}
 
 /* ── 标准图编辑器 ── */
-#stdEd{position:fixed;inset:0;background:rgba(15,18,22,.94);z-index:80;
+/* z-index 100：必须压过照片详情抽屉 #drawer(65) / 大图 #mask(70) / 治理抽屉 #wizGovWrap(70)。
+   原来 80 实测仍被抽屉挡住（用户 2026-10-21 反馈"只能看到黑色区域"），提到 100 保险。 */
+#stdEd{position:fixed;inset:0;background:rgba(15,18,22,.92);z-index:100;
   display:none;flex-direction:column}
 #stdEd.on{display:flex}
 .std-top,.std-bottom{display:flex;align-items:center;gap:10px;padding:10px 16px;
@@ -703,11 +716,11 @@ td.code{font-family:ui-monospace,Consolas,monospace;font-size:12px}
 /* ── 五档分组选项卡（10-07 第二轮：全部/已关联/未关联/待确认关联/新产品确认）──
    用选项卡而不是上下分段：五个集合**互相重叠**（待确认、新产品都是「未关联」
    的子集），分段必须两两互斥做不到；而分段还会把照片区竖向撑开。 */
-.ptabs{display:flex;gap:2px;flex-wrap:wrap;margin-top:8px;
+.ptabs{display:flex;gap:2px;flex-wrap:nowrap;margin-top:2px;overflow-x:auto;
   border-bottom:1px solid var(--line);padding-bottom:0}
 .ptabs button{border:0;background:none;cursor:pointer;font-size:13px;
-  color:var(--muted);padding:7px 12px;border-bottom:2px solid transparent;
-  margin-bottom:-1px;display:inline-flex;align-items:center;gap:5px}
+  color:var(--muted);padding:4px 10px;border-bottom:2px solid transparent;
+  margin-bottom:-1px;display:inline-flex;align-items:center;gap:5px;white-space:nowrap}
 .ptabs button:hover{color:var(--text)}
 .ptabs button.on{color:var(--brand-ink);border-bottom-color:var(--brand);
   font-weight:600}
@@ -865,7 +878,9 @@ td.code{font-family:ui-monospace,Consolas,monospace;font-size:12px}
 #wizWarn .wi{color:var(--warn);font-weight:700;flex-shrink:0}
 #wizWarn span:nth-child(2){flex:1;min-width:0}
 #wizWarn button{flex-shrink:0}
-.wizbar{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+/* 2026-10-20 老板：顶部太占地方，一页照片太少 —— 顶栏/步骤条/工具条一律
+   不折行（窄屏折一行就吃掉一整行照片的高度）。内容超出时各控件自行省略。 */
+.wizbar{display:flex;align-items:center;gap:10px;flex-wrap:nowrap;min-width:0}
 .wizttl{font-size:13px;font-weight:600;color:var(--muted);white-space:nowrap}
 /* ── 建柜后的「快速进入柜作业」条（2026-10-08）──
    常驻在柜列表顶部：toast 3 秒就没，人还没点进去它先消失了。
@@ -880,10 +895,12 @@ td.code{font-family:ui-monospace,Consolas,monospace;font-size:12px}
 /* ── 步骤条：节点做成 pill，编号+名称+关键数字**同一行** ──
    原来是三行竖排的方块（编号 / 名称 / 数字各占一行），5 个节点竖着吃掉
    近 120px；改成 pill 后整条高度约 30px。 */
-.wstepbar{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
-.wstep{display:flex;align-items:center;gap:6px;padding:4px 10px;border-radius:999px;
+.wstepbar{display:flex;align-items:center;gap:6px;flex-wrap:nowrap;min-width:0;
+  overflow:hidden}
+.wstep{display:flex;align-items:center;gap:5px;padding:3px 8px;border-radius:999px;
   border:1px solid var(--line);background:var(--panel-2);cursor:pointer;
   font-size:12px;white-space:nowrap;user-select:none;
+  flex:0 1 auto;min-width:0;
   transition:border-color .15s,background .15s}
 .wstep:hover{border-color:var(--brand)}
 .wstep .wn{font-weight:700;color:var(--muted)}
@@ -897,8 +914,8 @@ td.code{font-family:ui-monospace,Consolas,monospace;font-size:12px}
 .wsep{flex:0 0 9px;height:1px;background:var(--line)}
 
 /* ── 节点结果详情（每个节点下方显示该步的真实结果）── */
-.wdetail{border:1px solid var(--line);border-radius:8px;padding:10px 12px;
-  margin-bottom:12px;background:var(--panel-2)}
+.wdetail{border:1px solid var(--line);border-radius:8px;padding:6px 10px;
+  margin-bottom:4px;background:var(--panel-2)}
 .wdetail .wdh{font-size:12px;font-weight:600;color:var(--muted);margin-bottom:8px;
   display:flex;align-items:center;gap:8px;flex-wrap:wrap}
 .wdtab{width:100%;border-collapse:collapse;font-size:12px}
@@ -915,14 +932,23 @@ td.code{font-family:ui-monospace,Consolas,monospace;font-size:12px}
 
 /* ── 步骤卡片：说明 + 本步状态 + 主操作（固定底部左）+ 反向链接 ── */
 .wcard{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);
-  padding:var(--sp4);box-shadow:var(--shadow);margin-bottom:var(--sp4)}
-.wcard-h{display:flex;align-items:center;gap:10px;margin-bottom:8px}
-.wcard-h b{font-size:15px}
+  padding:8px 12px;box-shadow:var(--shadow);margin-bottom:8px}
+.wcard-h{display:flex;align-items:center;gap:10px;margin-bottom:6px;min-width:0}
+.wcard-h b{font-size:15px;flex:none}
+/* 步骤说明（2026-10-20）：并进标题行，超宽省略号（全文挂 title） */
+.whint{font-size:12px;color:var(--muted);flex:0 1 auto;min-width:0;
+  overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+/* 统计 tag 与步骤操作钮（2026-10-20 老板：都并进标题行，不再各占一行）。
+   wstat-inline 保持压缩让位；wbtns 是操作区，不许压缩。 */
+.wstat-inline{display:flex;gap:6px;flex-wrap:nowrap;align-items:center;
+  margin-left:auto;font-size:12px;overflow:hidden;flex:0 1 auto;min-width:0}
+.wbtns{display:flex;gap:6px;align-items:center;flex:none;white-space:nowrap}
 .wcard-h .wnum{width:26px;height:26px;border-radius:50%;background:var(--brand-soft);
-  color:var(--brand);font-size:13px;font-weight:700;display:flex;align-items:center;justify-content:center}
+  color:var(--brand);font-size:13px;font-weight:700;display:flex;align-items:center;justify-content:center;flex:none}
 .wdesc{margin:0 0 10px;font-size:13px;color:var(--muted);line-height:1.6}
-.wstatus{display:flex;gap:8px;flex-wrap:wrap;align-items:center;padding:10px 12px;
-  background:var(--panel-2);border:1px solid var(--line);border-radius:8px;margin-bottom:12px}
+/* 状态条（2026-10-20）：从「pad 10/12 + 边框底色的独立块」压成紧凑一行 */
+.wstatus{display:flex;gap:6px;flex-wrap:wrap;align-items:center;padding:0;
+  margin-bottom:4px;font-size:12px}
 .wactions{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
 .revlink{margin-top:12px;font-size:12px}
 .warnbox{margin-top:8px;padding:8px 10px;border-radius:8px;font-size:12px;
@@ -974,14 +1000,31 @@ td.code{font-family:ui-monospace,Consolas,monospace;font-size:12px}
 .wmeta .wdirty{color:var(--warn);font-size:12px}
 
 /* ════ v6：② 清单内容表（可编辑） ════ */
-.wclbar{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:8px}
+.wclbar{display:flex;align-items:center;gap:8px;flex-wrap:nowrap;margin-bottom:4px;
+  min-width:0}
 .wclbar select{max-width:320px}
 .wclbar .wdirty{color:var(--warn);font-size:12px}
+/* ── 治理面板改右侧抽屉（2026-10-20 老板：一个按钮呼出，不占下方高度）──
+   面板本体还在 #wizGovWrap/#govPanel（batches.js 按 id 绑死 handler，
+   「同一份实现复用，不是复制」），这里只把容器改成抽屉定位。 */
+#wizGovWrap{position:fixed;top:0;right:0;bottom:0;width:min(560px,94vw);z-index:70;
+  background:var(--panel);border-left:1px solid var(--line);
+  box-shadow:-10px 0 30px rgba(0,0,0,.24);
+  display:none;flex-direction:column;padding:12px;overflow:auto}
+#wizGovWrap.on{display:flex}
+#wizGovWrap .panel{border:0;box-shadow:none;padding:0;background:none}
+#wizGovWrap .foldbody{display:block !important;padding-top:8px}
+/* 抽屉里顶部加一条返回提示：点遮罩或按钮都能关 */
+#wizGovWrap .gov-drawer-hint{font-size:12px;color:var(--muted);
+  padding:2px 0 8px;border-bottom:1px solid var(--line);margin-bottom:8px;
+  display:flex;align-items:center;gap:8px}
+#wizGovWrap .gov-drawer-hint .spacer{flex:1}
 /* ── ③ 工具条分区（2026-10-15）：查询区 / 工具区 ──
    原来 10 个控件平铺一行，查询条件与动作工具混排；现在分组排放，低频
    工具（清理/重复图片）收进「更多 ▾」。spacer 把工具区推到右侧。 */
-.wclbar .tgrp{display:inline-flex;align-items:center;gap:8px;flex-wrap:wrap}
-.wclbar .tgrp-tool{gap:6px}
+.wclbar .tgrp{display:inline-flex;align-items:center;gap:6px;flex-wrap:nowrap;
+  min-width:0}
+.wclbar .tgrp-tool{gap:6px;flex:none}
 /* 带图标的按钮：图标与文字对齐（查询=放大镜，工具=专用图形 —— 与纯
    文字筛选控件一眼区分，不再是一排分不清用途的 ghost 按钮） */
 .wclbar .btn{display:inline-flex;align-items:center;gap:5px}
@@ -1050,9 +1093,15 @@ td.code{font-family:ui-monospace,Consolas,monospace;font-size:12px}
 /* 柜作业③照片网格（2026-10-19 老板需求「缩略图要大些」）：
    96px/72px → 150px/112px —— 与照片库卡片观感一致，连拍细节能看清。
    pending 视图本来就大（215px），保持。 */
-.wshots .grid{grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:8px}
-.wshots .shot img{height:112px}
-.wshots .shot .meta{display:none}
+.wshots .grid{grid-template-columns:repeat(auto-fill,minmax(220px,1fr));gap:10px}
+.wshots .shot img{height:140px}
+/* 2026-10-21 老板：卡片放大，文件名 + 时间/关联状态两行叠在图片底部，
+   字号加大，一眼能看出这张图关联没、什么时候拍的。 */
+.wshots .shot .meta{display:block;position:absolute;left:0;right:0;bottom:0;
+  padding:4px 6px;font-size:12px;line-height:1.45;
+  background:rgba(0,0,0,.62);color:#fff;border-radius:0;
+  white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.wshots .shot .meta.faint{color:#e2e8f0;font-size:11px}
 
 /* ── 清单/包装清理 & 重复图片确认模态（2026-10-15 需求2/3）── */
 .dupgrid,.duplist{display:flex;flex-direction:column;gap:8px;margin-top:8px}
@@ -1065,17 +1114,18 @@ td.code{font-family:ui-monospace,Consolas,monospace;font-size:12px}
 .dupcell .tag{font-size:10px;padding:1px 6px}
 
 /* ── 抽屉「同组连拍 · 可能的全景图」（2026-10-18 两块合并为一块）── */.dw-pano{display:flex;flex-direction:column;gap:10px}
-.pano-item{display:flex;gap:10px;align-items:center;
-  border:1px solid var(--line);border-radius:8px;padding:8px}
-.pano-item img{width:168px;height:126px;object-fit:cover;border-radius:6px;
+.pano-item{display:flex;gap:12px;align-items:center;
+  border:1px solid var(--line);border-radius:8px;padding:10px}
+.pano-item img{width:220px;height:165px;object-fit:cover;border-radius:6px;
   border:1px solid var(--line);cursor:pointer;flex:0 0 auto}
 /* 文件名 / 时间拆成两行：文件名长、时间短，挤一行时间必然被截断。
    文件名最多两行换行（clamp），不再用 ellipsis —— 截掉的恰好是 _838.jpg
-   这类后缀，看不清就白显示了。 */
-.pano-file{font-size:12px;line-height:1.45;margin-top:2px;font-weight:600;
+   这类后缀，看不清就白显示了。
+   2026-10-21 老板：缩略图放大、文件名和时间加粗加大突出。 */
+.pano-file{font-size:13px;line-height:1.5;margin-top:2px;font-weight:700;color:var(--ink,#111827);
   display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;
   overflow:hidden;word-break:break-all}
-.pano-sub{font-size:12px;line-height:1.45;margin-top:1px;word-break:break-all}
+.pano-sub{font-size:13px;line-height:1.5;margin-top:1px;font-weight:600;color:var(--text);word-break:break-all}
 /* 推荐依据（2026-10-19）：「凭什么推这张」写在脸上，老板一眼能判该不该确认。
    用主色而不是灰 —— 它是判断依据，不是附属信息。 */
 .pano-why{font-size:11px;line-height:1.4;margin-top:2px;word-break:break-all;

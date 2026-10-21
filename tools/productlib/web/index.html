@@ -128,6 +128,7 @@
       <div class="scroller" style="max-height:calc(100vh - 300px)">
         <table>
           <thead><tr>
+            <th style="width:52px">序号</th>
             <th style="width:190px">柜号</th><th style="width:150px">封条号</th>
             <th style="width:130px">清单行（未核对）</th><th style="width:120px">照片/监装</th>
             <th style="width:110px">批次</th><th style="width:240px">作业时长</th><th style="width:200px">操作</th>
@@ -175,6 +176,20 @@
               而 batches.js 在模块加载时就按 id 绑好了这些控件的 handler，
               搬进来等于「同一份实现复用」，不是复制。 -->
     <div id="wizGovWrap" style="display:none">
+      <!-- 抽屉顶栏（2026-10-21 老板报「打开了关闭不了」）：
+           抽屉是 fixed 右侧 560px / z-index 70，**它自己把标题行右端的开关
+           按钮盖住了** —— 原来唯一的关闭入口（再点一次「照片治理」）在真实
+           鼠标下根本点不到（程序化 .click() 绕过命中测试，所以一直没测出来）。
+           这里补一条顶栏：× 关闭按钮 + 提示「Esc / 点面板外也能关」。
+           ⚠️ 顶栏在 #govPanel **外面** —— 面板本体是 batches.js 绑定的同一份实现，
+              别把按钮塞进 .foldbody（那里 display 由 batches.js 管）。 -->
+      <div class="gov-drawer-hint">
+        <b>照片治理</b>
+        <span class="faint">分类 → 读码 → 关联</span>
+        <span class="spacer"></span>
+        <span class="faint">Esc 或点面板外可关闭</span>
+        <button class="btn ghost sm" id="gGovClose" title="关闭治理抽屉（Esc 也可关）">✕ 关闭</button>
+      </div>
       <div class="panel fold" id="govPanel">
         <div class="phead" id="govHead" style="cursor:pointer;user-select:none">
           <span class="farrow" id="govArrow">▶</span>
@@ -281,34 +296,8 @@
 
   <!-- ════ 预检照片入库 ════ -->
   <section id="tab-batches">
-    <!-- ① 标题区：导入照片是「写」—— 主操作开模态（与向导③同一个实现，
-         柜取自全局锚点）。原来「输入（目录/文件/柜）」与「结果（照片网格）」
-         混在一屏，这里按统一骨架拆开：标题区放动作，筛选条放显示。 -->
-    <!-- 一行标题 + 可展开说明（10-07 第二轮：原来「照片资产说明」+「治理指引」
-         两块 panel 常驻，纵向吃掉约 190px，把照片网格挤到折叠线以下。
-         说明是**用得到才查**的内容 —— 收进标题行的「说明」按钮，默认收起；
-         导入照片与去向导③治理两个入口提到标题行，常驻不藏。
-         ⚠️ 治理面板本体在向导③（#govPanel，batches.js 同一份 handler），这里
-            只留跳转 —— 不复制第二份实现。 -->
-    <div class="panel">
-      <div class="phead page-head">
-        <h2>照片库<span class="sub">按柜 / 批次浏览与打标；导入与治理在「柜作业③」</span></h2>
-        <span class="spacer"></span>
-        <button class="btn sm" id="fImport">＋ 导入照片</button>
-        <button class="btn ghost sm" id="bGovGo">治理在向导③ →</button>
-        <button class="btn ghost sm" id="fIntroToggle" aria-expanded="false"
-                title="导入格式说明（默认收起，点这里展开）">说明 ▾</button>
-      </div>
-      <div class="faint" id="fIntro" style="display:none;margin-top:6px">
-        导入时自动识别两种格式：① 标准采集格式 <code>.../预检/{箱号}/照片.jpg</code>
-        → 记录箱号、按照片目录分批次；② 普通照片目录 → 整目录一个批次。
-        两者都做 MD5 去重、按 EXIF 时间分组。
-        <br><b>柜号一律以「当前柜」为准</b>（在「柜作业」右上角切换），照片目录叫什么名字不影响归属
-        （程序不会拿目录名当柜号，也不会自动建柜）。
-        <br>导入照片、按批次跑治理、查看本柜照片，都在
-        <b>「柜作业 → ③ 照片」</b>这一步里完成；这里专注浏览与逐条打标。
-      </div>
-    </div>
+    <!-- 照片库页头（2026-10-21 老板布局调整）：
+         原「照片库」标题行整块删掉（冗余说明）；导入按钮移到筛选栏右侧。 -->
 
     <!-- 左右两栏：左树右图（2026-10-14）。树和照片网格必须在同一个 flex
          容器里 —— 上一版把网格留在了容器外，树孤零零缩在面板顶上。 -->
@@ -319,15 +308,12 @@
       <div class="ptree" id="phTree"></div>
       <div class="pmain">
     <div class="panel">
-      <div class="phead"><h3>照片浏览<span class="sub">左侧按用途 / 分类筛选，计数与列表同源</span></h3></div>
       <div class="toolbar">
         <!-- 按柜筛选：这是**筛选**，不是全局柜锚点（锚点在柜作业/报告①里设） -->
         <select id="fContainer" style="width:170px" title="按柜筛选照片（筛选归筛选，当前柜归锚点）">
           <option value="">全部柜</option>
         </select>
-        <!-- 2026-10-11 老板要求：去掉「只看当前柜」（顶部全局选择器已删，
-             这个按钮跟着失去了意义；按柜筛选仍保留在上面下拉里） -->
-        <select id="fBatch" style="min-width:200px"><option value="">全部批次</option></select>
+        <select id="fBatch" style="display:none"><option value="">全部批次</option></select>
         <select id="fState">
           <option value="">全部状态</option>
           <option value="pending">待治理</option>
@@ -353,7 +339,8 @@
           <option value="预检">预检照片</option>
           <option value="其他">其他照片</option>
           <option value="_unset">未分类</option>
-        </select>        <!-- 无效照片筛选（2026-10-12）：默认排除 —— 拍糊/误拍的图不该占着工作队列；
+        </select>
+        <!-- 无效照片筛选（2026-10-12）：默认排除 —— 拍糊/误拍的图不该占着工作队列；
              「仅看无效」是标记的查看/撤销入口 -->
         <select id="fInvalid" title="无效照片：拍糊/误拍/与作业无关，批量标记后默认不再出现在各工作队列">
           <option value="hide">排除无效</option>
@@ -361,9 +348,7 @@
           <option value="all">含无效全部</option>
         </select>
         <label class="faint"><input type="checkbox" id="fUnlinked"> 只看待关联</label>
-        <!-- 关联待办进查询条件（2026-10-15 需求3）：与树/分类/状态自由组合 ——
-             选项卡只给快速入口，组合筛选靠这里 -->
-        <select id="fCand" title="关联待办：照片里读出了编码、等人工确认的那部分">
+        <select id="fCand" style="display:none" title="关联待办：照片里读出了编码、等人工确认的那部分">
           <option value="">全部待办</option>
           <option value="cand">待确认关联</option>
           <option value="newprod">新产品确认</option>
@@ -372,6 +357,8 @@
                title="同时搜四处：文件名、大模型描述、大模型提取的编码、已关联的产品编码">
         <button class="btn" id="fSearch">筛选</button>
         <span class="spacer"></span>
+        <button class="btn sm" id="fImport">＋ 导入照片</button>
+        <button class="btn ghost sm" id="bGovGo">治理在向导③ →</button>
         <span class="faint" id="fTotal"></span>
         <button class="btn ghost sm" id="selBtn" title="批量选择：勾选后可批量标记无效照片">批量选择</button>
         <span class="seg" id="shotView"
@@ -395,9 +382,7 @@
       <div class="es">在左侧树里换个用途 / 分类，或放宽上面的筛选再试</div>
       <div class="eb"><button class="btn sm ghost" data-go="batches">去导入照片</button></div>
     </div>
-    <div class="row" style="margin-top:14px">
-      <button class="btn ghost" id="moreBtn" style="display:none">加载更多</button>
-    </div>
+    <div class="row pager-row" id="moreBtn" style="display:none;margin-top:14px"></div>
     <!-- 批量选择操作条（2026-10-12）：只在选择模式下出现 -->
     <div class="selbar" id="selBar" style="display:none">
       <span class="faint">已选 <b id="selN">0</b> 张</span>
@@ -644,6 +629,8 @@
     <button class="btn ghost sm" id="dwNext" title="下一张（→ 键）">下一张 ›</button>
     <span class="faint" id="dwPos"></span>
     <span class="spacer"></span>
+    <!-- 2026-10-21 老板：OCR/大模型/忽略/无效 四个按钮从右栏挪到顶部导航行 -->
+    <span id="dwTopActions" style="display:none;gap:6px;align-items:center"></span>
     <span class="faint" id="dwFile"></span>
     <span class="x" id="dwClose">&times;</span>
   </div>

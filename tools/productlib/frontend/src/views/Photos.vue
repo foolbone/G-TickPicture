@@ -146,7 +146,7 @@
         </el-card>
 
         <!-- 网格 / 分组 -->
-        <div v-loading="loading" class="grid-body">
+        <div ref="gridEl" v-loading="loading" class="grid-body">
           <template v-if="view !== 'group'">
             <div class="shot-grid" :class="{ compact: view === 'compact' }">
               <PhotoCard v-for="p in items" :key="p.id" :photo="p"
@@ -190,9 +190,17 @@
                     description="没有符合条件的照片 —— 在左侧树里换个用途 / 分类，或放宽上面的筛选再试" />
         </div>
 
-        <div class="more-row">
-          <el-button v-if="shown < totalCount" :loading="loading" @click="loadMore">加载更多</el-button>
-          <span v-else-if="shown" class="faint">已显示全部 {{ shown }} 张</span>
+        <!-- 页码分页（2026-10-20 老板）：不要「加载更多」，一屏一页，翻页时页面不往下滚 -->
+        <div v-if="totalCount" class="more-row pager-row">
+          <el-pagination
+            layout="total, prev, pager, next, jumper"
+            :total="totalCount"
+            :page-size="limitNow()"
+            :current-page="page"
+            :pager-count="7"
+            background
+            small
+            @current-change="goPage" />
         </div>
       </div>
     </div>
@@ -243,7 +251,7 @@
  *
  * ⚠️ 五档的「待确认 / 新产品」角标不在列表请求里（冷缓存 6.6s），
  *    渲染后异步补 /api/photo-flags；没到之前不显示（不显示 ≠ 没有）。 */
-import { ref, computed, onMounted, watch, nextTick } from 'vue'
+import { ref, computed, onMounted, onBeforeUnmount, watch, nextTick } from 'vue'
 import { useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { api, post } from '../api.js'
@@ -288,7 +296,40 @@ const introOpen = ref(false)
 const importVisible = ref(false)
 const bulkKind = ref('')
 const seq = ref(0)
-const off = ref(0)
+/* 页码分页（2026-10-20 老板：不要「加载更多」，用普通翻页，一屏装下不纵滚）。
+   page 是当前页码；pageSize 由 measurePageSize() 按网格容器尺寸算出来，
+   PAGE 只是量不到时的兜底。抽屉改完内容重载时 page 必须保住（需求10）。 */
+const page = ref(1)
+const pageSize = ref(PAGE)
+const gridEl = ref(null)
+
+/** 当前视图的每页条数：分组视图按「组」算，其余按张。 */
+function limitNow() {
+  return view.value === 'group' ? GROUP_PAGE : pageSize.value
+}
+/** 页码 → offset（后端 /api/photos 与 /api/photos/groups 都吃 offset）。 */
+function offsetNow() {
+  return (page.value - 1) * limitNow()
+}
+
+/** 按网格容器可用高度 / 一张卡片的实际高度算「一屏能放几张」。
+ *  容器没渲染出来时退回兜底值，不猜 CSS 常量（卡片高度随缩放/主题变）。 */
+function measurePageSize() {
+  const el = gridEl.value
+  if (!el || !el.clientWidth) return
+  const gap = 10                                    // 与 .shot-grid 的 gap 一致
+  // 可用高度 = 视口 - 网格容器顶边 - 底部页码行/边距。
+  // 别用 el.clientHeight：.grid-body 只有 min-height:200，量不出「还能放几行」。
+  const availH = Math.max(200,
+    window.innerHeight - el.getBoundingClientRect().top - 96)
+  const card = el.querySelector('.shot, .gcard, .pcard')
+  const cardH = card ? card.getBoundingClientRect().height : 170
+  if (!cardH) return
+  const cols = Math.max(1, Math.floor((el.clientWidth + gap) / (150 + gap)))
+  const rows = Math.max(2, Math.floor((availH + gap) / (cardH + gap)))
+  const n = cols * rows
+  if (n > 0 && n !== pageSize.value) pageSize.value = n
+}
 
 try { view.value = localStorage.getItem('shotView') || 'full' } catch { view.value = 'full' }
 watch(view, (v) => {
@@ -455,7 +496,7 @@ function baseQs() {
 
 /* 关联视图的档位参数：无效/已忽略档把「排除」翻成「只看」。 */
 function tabQs() {
-  const p = Object.assign({}, baseQs(), { flag: tab.value, limit: PAGE, offset: off.value })
+  const p = Object.assign({}, baseQs(), { flag: tab.value, limit: PAGE, offset: offsetNow() })
   if (tab.value === 'invalid') p.invalid = 'only'
   if (tab.value === 'ignored') p.ignored = 'only'
   return p
@@ -478,7 +519,7 @@ function flagIds() {
 
 async function load(reset) {
   const mySeq = ++seq.value
-  if (reset) off.value = 0
+  if (reset) page.value = Math.max(1, page.value)   // 页码由调用方决定，这里不重置
   loading.value = true
   /* ① 徽章与网格并行，徽章只重排选项卡 */
   const pCounts = loadCounts(mySeq)
@@ -487,7 +528,7 @@ async function load(reset) {
     const path = view.value === 'group' ? '/api/photos/groups' : '/api/photos'
     const params = view.value === 'link' ? tabQs()
       : Object.assign({}, baseQs(), {
-        limit: view.value === 'group' ? GROUP_PAGE : PAGE, offset: off.value,
+        limit: limitNow(), offset: offsetNow(),
       })
     d = await api(path + '?' + qs(params))
   } catch (e) {
@@ -498,13 +539,20 @@ async function load(reset) {
   if (mySeq !== seq.value) return          // 已有更新的请求，这份旧响应丢弃
   const incoming = d.items || []
   if (view.value === 'group') {
-    groups.value = reset ? incoming : groups.value.concat(incoming)
-    openGroups.value = reset ? incoming.slice(0, 3).map((g) => g.key) : openGroups.value
+    groups.value = incoming        // 页码分页：每次只取一页，不再追加
+    openGroups.value = incoming.slice(0, 3).map((g) => g.key)
   } else {
-    items.value = reset ? incoming : items.value.concat(incoming)
-    off.value += incoming.length
+    items.value = incoming
   }
   totalCount.value = d.total || 0
+  // 末页越界保护：照片被删/标无效后，原页码可能已经空了 → 退到最后一页，
+  // 否则用户停在一片空白上（需求10 的连带场景）。
+  const maxPage = Math.max(1, Math.ceil(totalCount.value / limitNow()))
+  if (page.value > maxPage) {
+    page.value = maxPage
+    loading.value = false
+    return load(true)
+  }
   loading.value = false
   await nextTick()
   loadFlags()
@@ -526,11 +574,20 @@ function loadFlags() {
 }
 
 function reload() { load(true) }
-function loadMore() {
-  off.value += view.value === 'group' ? GROUP_PAGE : PAGE
-  load(false)
+/** 跳页（1 起）。超出范围自动夹住 —— 删照片后末页可能空了。 */
+async function goPage(n) {
+  const total = totalCount.value || 0
+  const maxPage = Math.max(1, Math.ceil(total / limitNow()))
+  const target = Math.min(Math.max(1, n | 0), maxPage)
+  if (target === page.value && items.value.length) return
+  page.value = target
+  items.value = []
+  groups.value = []
+  await load(true)
+  // 翻页后回到顶部：否则新一页从中间开始，看着像没换
+  try { document.querySelector('.grid-body')?.scrollIntoView({ block: 'start' }) } catch { /* 忽略 */ }
 }
-function onTabChange() { off.value = 0; items.value = []; groups.value = []; load(true) }
+function onTabChange() { page.value = 1; items.value = []; groups.value = []; load(true) }
 
 /* 批次治理启动 → 跳柜作业③：进度条要留在用户眼前，
    进度藏在看不见的地方，主观上等于卡死。 */
@@ -542,7 +599,7 @@ function onBatchView() {
   pv.value = 'photos'
   view.value = 'full'
   tab.value = ''
-  off.value = 0
+  page.value = 1
   items.value = []
   groups.value = []
   load(true)
@@ -646,11 +703,25 @@ async function onImported() {
 
 /* 抽屉里改判/关联/忽略后：列表 + 树 + 徽章统一重算（数字同源）。
  * ⚠️ 不发 wizard:refresh —— 它带 advance 语义，会把柜作业③推到④（旧版教训）。 */
-bus.on('photos:changed', () => { reload() })
+const offChanged = bus.on('photos:changed', () => { reload() })
+
+function onResize() { measurePageSize() }
 
 onMounted(async () => {
   await loadAllOptions()
   await load(true)
+  await nextTick()
+  // 首屏卡片渲染完后按真实卡片高度校准「一屏几张」；变了就重取这一页，
+  // 否则按兜底 60 张取回来会撑出滚动条（老板要「一屏装下不往下滚」）。
+  const before = pageSize.value
+  measurePageSize()
+  if (pageSize.value !== before) await load(true)
+  window.addEventListener('resize', onResize)
+})
+
+onBeforeUnmount(() => {
+  window.removeEventListener('resize', onResize)
+  offChanged()
 })
 </script>
 

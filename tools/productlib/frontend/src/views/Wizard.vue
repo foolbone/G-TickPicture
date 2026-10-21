@@ -68,6 +68,12 @@
            占掉三四行高度，真正要操作的区域被挤到屏幕下方）。
            说明文字超宽就省略号截断（全文挂 title，鼠标悬停可见）。 -->
       <div v-else class="wcard">
+        <!-- 治理抽屉（2026-10-21）：由 Wizard 直接持有 —— 放进 StepPhotos 里用
+             prop 传 v-model 时点击打不开（DOM 在但宽高 0）。 -->
+        <el-drawer v-model="govOpen" title="照片治理（分类 → 读码 → 关联）"
+                   size="min(620px, 92vw)" direction="rtl">
+          <GovPanel v-if="govOpen" :cid="cid" @done="onPhotosChanged" />
+        </el-drawer>
         <div class="whead" :title="META[active].desc">
           <span class="wnum">{{ META[active].n }}</span>
           <b class="wtitle">{{ META[active].name }}</b>
@@ -109,6 +115,13 @@
             <template v-else-if="active === 'report'">
               <el-tag size="small">{{ S.report.summary }}</el-tag>
             </template>
+            </span>
+          <!-- 2026-10-20 老板：步骤操作钮全部并进标题行末尾（导入照片 / 治理 / 资产库），
+               原来要么散落在内容区上方、要么没有，白占一整行高度。 -->
+          <span v-if="active === 'photos'" class="wbtns">
+            <el-button size="small" @click="govOpen = true" type="warning"
+                       title="照片治理（分类 → 读码 → 关联），点开右侧抽屉">照片治理</el-button>
+            <el-button size="small" type="primary" @click="impPhVisible = true">＋ 导入照片</el-button>
           </span>
         </div>
 
@@ -127,26 +140,13 @@
         </div>
 
         <div class="wactions">
-          <template v-if="active === 'container'">
-            <el-button type="primary" @click="newVisible = true">＋ 新建柜</el-button>
-            <el-button size="small" text @click="switching = true">切换柜（右上角选择器）</el-button>
-            <div class="wrecent">
-              <span class="faint">最近柜（点一下切换）：</span>
-              <el-button v-for="c in recent" :key="c.id" size="small" text
-                         @click="switchTo(c.id)">
-                {{ c.container_no }}{{ c.checklist_rows ? (' · ' + c.checklist_rows + ' 行') : '' }}
-              </el-button>
-              <span v-if="!recent.length" class="faint">还没有其它柜。</span>
-            </div>
-          </template>
-          <template v-else-if="active === 'checklist'">
+          <!-- 2026-10-21 老板：①建柜步骤底部的「新建柜/切换柜/最近柜」整行删掉
+               （新建柜走柜列表入口，切换柜走右上角下拉）；
+               ③照片步骤底部的「导入照片/查看资产」也删掉（顶部已有）。 -->
+          <template v-if="active === 'checklist'">
             <el-button type="primary" @click="impClVisible = true">选择 Excel 导入</el-button>
             <el-button size="small" tag="a" href="/api/products/template" target="_blank">下载模板</el-button>
             <div class="revlink"><a href="#" @click.prevent="$router.push('/products')">查看资产 → 产品库</a></div>
-          </template>
-          <template v-else-if="active === 'photos'">
-            <el-button type="primary" @click="impPhVisible = true">＋ 导入照片</el-button>
-            <div class="revlink"><a href="#" @click.prevent="$router.push('/photos')">查看资产 → 照片库</a></div>
           </template>
           <template v-else-if="active === 'picks'">
             <el-button v-if="S.checklist.row_total === 0" disabled type="primary">先完成②导入清单</el-button>
@@ -223,6 +223,7 @@ import StepChecklist from '../components/wizard/StepChecklist.vue'
 import StepPhotos from '../components/wizard/StepPhotos.vue'
 import StepPicks from '../components/wizard/StepPicks.vue'
 import StepReport from '../components/wizard/StepReport.vue'
+import GovPanel from '../components/wizard/GovPanel.vue'
 import ImportPhotosDialog from '../components/ImportPhotosDialog.vue'
 import ImportChecklistDialog from '../components/ImportChecklistDialog.vue'
 
@@ -244,6 +245,9 @@ const newVisible = ref(false)
 const creating = ref(false)
 const impClVisible = ref(false)
 const impPhVisible = ref(false)
+/* 治理抽屉（2026-10-20 老板）：治理面板不再占③内容区，改成右侧抽屉，
+   由标题行「照片治理」按钮呼出。 */
+const govOpen = ref(false)
 const nc = reactive({
   container_no: '', seal_no: '', client_name: '', inspector: '',
   location: '', arrival_at: '', departure_at: '',
@@ -418,7 +422,12 @@ defineEmits(['back-to-list'])
 </script>
 
 <style scoped>
-.wizard-page { max-width: 1400px; margin: 0 auto; }
+.wizard-page { max-width: 100%; margin: 0 auto; }
+/* 标题栏压低（2026-10-21 老板标注「降低这行高度，把空间留给下方图片区域」）：
+   el-card 的 header 默认 18px 上下内边距 → 6px，一行少约 24px。
+   卡片本体（内容区）内边距不动 —— 那是照片区的可用宽度。 */
+.wizard-page :deep(.el-card__header) { padding: 6px 12px; }
+.wdetail { border-top: 1px dashed var(--pl-line); padding-top: 12px; }
 .anchor-warn { margin-bottom: 10px; }
 /* 顶栏**逐项对标旧版**（web/static/app.css .wizbar/.wstepbar/.wstep，
    老板 2026-10-19 直接给了旧版截图）：一行不折、13px、全圆角 pill、
@@ -433,14 +442,16 @@ defineEmits(['back-to-list'])
   white-space: nowrap; flex: none;
 }
 .wiz-cid { width: 230px; flex: none; }
-/* 就绪度胶囊：旧版是全圆角的浅灰底小胶囊 */
+/* 就绪度胶囊：旧版是全圆角的浅灰底小胶囊（2026-10-21 竖向 padding 收窄） */
 .pill {
   font-size: 12px; background: var(--pl-line-2); color: var(--pl-muted);
-  border-radius: 999px; padding: 4px 10px; white-space: nowrap; flex: none;
+  border-radius: 999px; padding: 2px 10px; white-space: nowrap; flex: none;
 }
 .wstepbar { display: flex; align-items: center; gap: 5px; flex: 0 1 auto; min-width: 0; }
+/* 步骤胶囊竖向 padding 4px → 2px：13px 字号不变（旧版对标不能动），
+   只把胶囊本身压扁 */
 .wstep {
-  display: flex; align-items: center; gap: 6px; padding: 4px 9px;
+  display: flex; align-items: center; gap: 6px; padding: 2px 9px;
   border-radius: 999px; cursor: pointer;
   border: 1px solid var(--pl-line); background: var(--pl-panel-2);
   font-size: 13px; white-space: nowrap; user-select: none;
@@ -472,14 +483,17 @@ defineEmits(['back-to-list'])
 .wcard { padding: 4px 2px; }
 .wcard.err { border: 1px solid var(--pl-err); border-radius: 8px; padding: 14px; }
 /* 步骤头部：编号 + 名称 + 状态 + 说明 + 数据摘要 全部并到一条横向流。
-   宽屏一行放下；放不下时 flex-wrap 折成两行，也不再纵向堆三四层。 */
-.whead { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 10px; }
-.wtitle { font-size: 15px; flex: none; }
+   2026-10-21 老板：「③照片 · 待办 · 说明文字」这行太高 ——
+   ① 强制 nowrap（原来 flex-wrap 在窄屏把摘要折成第二行，整行翻倍到 ~72px）；
+   ② 编号 24→20px、标题 15→14px、外间距 6/4 → 2/0。 */
+.whead { display: flex; align-items: center; gap: 8px; flex-wrap: nowrap;
+  margin-bottom: 2px; padding-bottom: 0; }
+.wtitle { font-size: 14px; flex: none; }
 /* 编号是淡蓝圆底，不是裸文字 —— 原来只有个「③」，标题行看着像缺了什么 */
 .wnum {
-  width: 24px; height: 24px; border-radius: 50%;
+  width: 20px; height: 20px; border-radius: 50%;
   background: var(--pl-brand-soft); color: var(--pl-brand);
-  font-size: 13px; font-weight: 700;
+  font-size: 12px; font-weight: 700;
   display: flex; align-items: center; justify-content: center; flex: none;
 }
 /* 说明文字：单行 + 省略号（全文在 whead 的 title 上）。原来独占一整行、
@@ -488,9 +502,18 @@ defineEmits(['back-to-list'])
   font-size: 12px; color: var(--pl-muted); min-width: 0;
   flex: 0 1 auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
-/* 数据摘要：跟在说明后面同一行，不再单独占一块带边框的灰底 */
-.wstatus { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; min-width: 0; }
-.wdetail { border-top: 1px dashed var(--pl-line); padding-top: 12px; }
+/* 数据摘要：跟在说明后面同一行，不再单独占一块带边框的灰底。
+   nowrap + min-width:0 —— 窄屏让摘要自己压缩省略，不许把整行顶成两行 */
+.wstatus { display: flex; align-items: center; gap: 6px; flex-wrap: nowrap;
+  min-width: 0; overflow: hidden; }
+/* 2026-10-21：标题行与内容区之间的分隔留白 12 → 6px，一并还给图片区 */
+.wdetail { border-top: 1px dashed var(--pl-line); padding-top: 6px;
+  flex: 1; min-height: 0; display: flex; flex-direction: column; }
+/* 步骤操作按钮推到标题行最右边。
+   2026-10-21：默认按钮 32px 高把整行顶起来 —— 压到 26px（仍好点），
+   标题行总高 36 → 26px 一档。 */
+.wbtns { margin-left: auto; flex: none; display: flex; gap: 8px; }
+.wbtns :deep(.el-button) { height: 26px; padding: 0 10px; font-size: 13px; }
 .wactions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-top: 14px;
   padding-top: 12px; border-top: 1px dashed var(--pl-line); }
 .wrecent { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; width: 100%; }

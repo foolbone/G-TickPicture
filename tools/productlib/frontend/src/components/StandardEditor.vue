@@ -355,7 +355,7 @@ async function save() {
 
 <style scoped>
 .stdEd {
-  position: fixed; inset: 0; background: rgba(15, 18, 22, .94); z-index: 80;
+  position: fixed; inset: 0; background: rgba(15, 18, 22, .92); z-index: 100;
   display: flex; flex-direction: column; color: #fff;
 }
 .std-top, .std-bottom {

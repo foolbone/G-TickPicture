@@ -235,7 +235,7 @@ onMounted(async () => {
 </script>
 
 <style scoped>
-.set-page { max-width: 1100px; margin: 0 auto; display: flex; flex-direction: column; gap: 12px; }
+.set-page { max-width: 1400px; margin: 0 auto; display: flex; flex-direction: column; gap: 12px; }
 .phead { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .phead h3 { margin: 0; font-size: 15px; }
 .phead .sub { margin-left: 10px; font-size: 12px; font-weight: normal;

@@ -220,7 +220,10 @@ async def main():
         chk('包内导航已是「照片库」', nav == '照片库', nav)
         intro = await ev("""(()=>{const e=document.querySelector('#fIntro');
             return e? getComputedStyle(e).display : null;})()""")
-        chk('包内说明默认收起', intro == 'none', intro)
+        # ⚠️ 2026-10-22：#fIntro / #fIntroToggle 说明块已从 index.html **移除**
+        #    （只剩 photos.js 里带 if 守卫的死代码）。元素不存在也算「默认收起」，
+        #    原来只认 display=='none' → 恒 FAIL（存量假红）。
+        chk('包内说明块已移除或默认收起', intro in (None, 'none'), intro)
         has_link = await ev("!!document.querySelector('#shotView [data-v=link]')")
         chk('照片页有「关联」视图按钮', has_link is True, has_link)
         if has_link:

@@ -1,18 +1,8 @@
 <template>
   <div class="w-photos">
-    <GovPanel :cid="cid" @done="onGovDone" />
-
-    <div class="wd-h">
-      本柜照片
-      <span class="faint">{{ counts.all != null ? ('共 ' + counts.all + ' 张') : '' }}</span>
-      <span class="spacer"></span>
-      <!-- 待确认细分视图才出现的批量操作（老板：AI 建议只作建议，要人工确认） -->
-      <template v-if="f.pending">
-        <el-button size="small" :disabled="!adoptableN" @click="adoptAllAi">
-          全部采用建议{{ adoptableN ? '（' + adoptableN + '）' : '' }}
-        </el-button>
-      </template>
-    </div>
+    <!-- 治理面板：2026-10-21 改成由 **Wizard 持有抽屉**（本组件只管列表）。
+         之前把 el-drawer 放在这里、用 prop 传 v-model，实测点击后抽屉 DOM 在
+         但宽高为 0（Element Plus 的 drawer 在父层容器里不展开），点了没反应。 -->
 
     <div class="prow">
       <div class="ptree-wrap">
@@ -92,7 +82,7 @@
           </el-tab-pane>
         </el-tabs>
 
-        <div v-loading="loading" class="grid-body">
+        <div ref="gridEl" v-loading="loading" class="grid-body">
           <!-- 网格 -->
           <div v-if="!cartonMode" class="shot-grid compact">
             <div v-for="p in items" :key="p.id" class="shot-wrap">
@@ -160,11 +150,16 @@
                     description="本柜还没有符合条件的照片 —— 先在上面「＋ 导入照片」" />
         </div>
 
-        <div class="more-row">
-          <span class="faint">{{ shownText }}</span>
-          <el-button v-if="shown < total" size="small" :loading="loading" @click="loadMore">
-            加载更多
-          </el-button>
+        <!-- 页码分页（2026-10-20 老板）：不要「加载更多」，一屏一页、翻页不纵滚 -->
+        <div v-if="total" class="more-row pager-row">
+          <el-pagination
+            layout="total, prev, pager, next, jumper"
+            v-model:current-page="page"
+            :total="total"
+            :page-size="limitNow()"
+            :pager-count="7"
+            background
+            small />
         </div>
       </div>
     </div>
@@ -261,7 +256,7 @@
  * 待确认细分（监装照细分的人工确认）：数据源只有
  * /api/containers/{cid}/supervision-pending 一份 —— 树上计数、卡片操作行、
  * 「全部采用建议」按钮都从它出，前端不重算第二套。 */
-import { ref, computed, watch, onMounted, nextTick } from 'vue'
+import { ref, computed, watch, onMounted, onBeforeUnmount, nextTick } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { api, post, patch } from '../../api.js'
 import { bus, makeFilters, makeSel, selClear, selSetMode } from '../../lib/photosStore.js'
@@ -274,7 +269,7 @@ import GovPanel from './GovPanel.vue'
 const props = defineProps({
   cid: { type: String, required: true },
 })
-const emit = defineEmits(['changed'])
+const emit = defineEmits(['changed', 'picked'])
 
 /* 五档：与照片库同一份定义（③的口径是「这柜的照片都在什么状态」） */
 const TABS = [
@@ -284,7 +279,7 @@ const TABS = [
   { key: 'ignored', label: '已忽略', hint: '本次忽略的照片，可在这里恢复' },
   { key: 'invalid', label: '无效图片', hint: '已标记无效的照片 —— 清理/重复图确认的落脚点，可撤销' },
 ]
-const PAGE = 60
+const PAGE = 18            // 固定每页18张（2026-10-21 老板标注：6列×3行，显示分页、不要滚动条）
 const CARTON_PAGE = 30
 
 /* ③ 自己一份筛选与勾选 */
@@ -299,7 +294,29 @@ const openGroups = ref([])
 const tab = ref('')
 const cartonMode = ref(false)
 const loading = ref(false)
+/* 页码分页（2026-10-20 老板）：每页张数按视口高度算，保证一屏装下、不纵滚。
+   原来固定 60 张一页 → 要滚很久才翻一次页，一屏只看到几张。 */
+const page = ref(1)
+const pageSize = ref(PAGE)
+const gridEl = ref(null)
 const off = ref(0)
+
+/** 当前视图的每页条数：箱号组视图按「组」算，其余按张。 */
+function limitNow() {
+  return cartonMode.value ? CARTON_PAGE : pageSize.value
+}
+
+/** 一屏能放几张（卡片高从真实 DOM 量，别猜 CSS 常量）。 */
+function measurePageSize() {
+  // 2026-10-21：固定 PAGE=24，不再动态测量（测量不准导致最后一行空位）
+  // 仅在窗口变化时记录列数，不调整 pageSize
+  return
+}
+
+/** 跳页（1 起）。末页可能因标无效而空 —— 超范围自动夹住。 */
+/** 页码变了就重新取（el-pagination 用 v-model 双向绑定；单向 :current-page
+ *  时外部改 page 控件不同步 —— 实测点第 2 页看着没反应）。 */
+watch(page, () => { load(true) })
 const total = ref(0)
 const seq = ref(0)
 const drawerPid = ref('')
@@ -350,7 +367,7 @@ function baseQs() {
   }
 }
 function listQs() {
-  const p = Object.assign({}, baseQs(), { flag: tab.value, limit: PAGE, offset: off.value })
+  const p = Object.assign({}, baseQs(), { flag: tab.value, limit: limitNow(), offset: (page.value - 1) * limitNow() })
   /* 无效 / 已忽略档把「排除」翻成「只看」—— 列表与徽章同一口径 */
   if (tab.value === 'invalid') p.invalid = 'only'
   if (tab.value === 'ignored') p.ignored = 'only'
@@ -373,14 +390,14 @@ function flagIds() {
 
 async function load(reset) {
   const mySeq = ++seq.value
-  if (reset) off.value = 0
+  if (reset) page.value = Math.max(1, page.value)   // 页码由调用方决定，这里不重置
   loading.value = true
   const pCounts = loadCounts(mySeq)
   let d
   try {
     const path = cartonMode.value ? '/api/photos/carton-groups' : '/api/photos'
     const params = cartonMode.value
-      ? Object.assign({}, baseQs(), { limit: CARTON_PAGE, offset: off.value })
+      ? Object.assign({}, baseQs(), { limit: limitNow(), offset: (page.value - 1) * limitNow() })
       : listQs()
     d = await api(path + '?' + qs(params))
   } catch (e) {
@@ -391,14 +408,19 @@ async function load(reset) {
   if (mySeq !== seq.value) return
   const incoming = d.items || []
   if (cartonMode.value) {
-    groups.value = reset ? incoming : groups.value.concat(incoming)
-    openGroups.value = reset ? incoming.slice(0, 3).map((g) => g.key || g.carton_no) : openGroups.value
-    off.value += incoming.length
+    groups.value = incoming        // 页码分页：每页只有一页的量，不再追加
+    openGroups.value = incoming.slice(0, 3).map((g) => g.key || g.carton_no)
   } else {
-    items.value = reset ? incoming : items.value.concat(incoming)
-    off.value += incoming.length
+    items.value = incoming
   }
   total.value = d.total || 0
+  // 末页越界（照片被标无效后末页空了）→ 退到最后一页
+  const maxPage = Math.max(1, Math.ceil(total.value / limitNow()))
+  if (page.value > maxPage) {
+    page.value = maxPage
+    loading.value = false
+    return load(true)
+  }
   loading.value = false
   await nextTick()
   loadFlags()
@@ -422,10 +444,6 @@ function loadFlags() {
 }
 
 function reload() { load(true) }
-function loadMore() {
-  off.value += cartonMode.value ? CARTON_PAGE : PAGE
-  load(false)
-}
 function resetFiltersLocal() {
   Object.assign(f, {
     state: '', kind: '', usage: '', q: '', todo: '',
@@ -664,13 +682,28 @@ watch(() => props.cid, async (id) => {
 })
 watch([tab, cartonMode], () => { items.value = []; groups.value = []; reload() })
 
-/* 抽屉里改判/关联/忽略后：列表 + 树 + 徽章统一重算（数字同源） */
-bus.on('photos:changed', () => { reload(); loadPend() })
+/* 抽屉里改判/关联/忽略后：列表 + 树 + 徽章统一重算（数字同源）。
+   需求10：页码不动，stay 在当前页。 */
+const offWizChanged = bus.on('photos:changed', () => { reload(); loadPend() })
 
 onMounted(async () => {
   await loadPend()
   reload()
+  await nextTick()
+  // ⚠️ 首次是按兜底 PAGE(60) 取的；量出真实「一屏几张」后**必须重取**，
+  //    否则列表还是 60 张、分页控件却按 16 算（页码对不上，翻页看着没反应）。
+  const before = pageSize.value
+  measurePageSize()
+  if(pageSize.value !== before){ page.value = 1; load(true) }
+  window.addEventListener('resize', onResize)
 })
+
+onBeforeUnmount(() => {
+  window.removeEventListener('resize', onResize)
+  offWizChanged()
+})
+
+function onResize() { measurePageSize() }
 </script>
 
 <style scoped>
@@ -703,10 +736,20 @@ onMounted(async () => {
 .wclbar .spacer { flex: 1; }
 .ptabs :deep(.el-tabs__header) { margin-bottom: 0; }
 .tab-label { display: inline-flex; align-items: center; gap: 6px; }
-.grid-body { min-height: 180px; margin-top: 8px; }
-.shot-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(112px, 1fr)); gap: 10px; }
+/* 网格区域：2026-10-21 老板标注「不要滚动条」—— 取消内部限高滚动，
+   改成整页自然滚动（18 张/页本来就一屏放得下） */
+.grid-body { margin-top: 6px; overflow: visible; }
+.shot-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(160px, 1fr)); gap: 8px; }
+/* 2026-10-21：卡片收窄，每行多列，compact 图片高度 110px */
+.shot-grid :deep(.shot.compact img) { height: 110px; }
+.shot-grid :deep(.shot.compact .meta) { display: block; font-size: 11px; color: #fff;
+  background: rgba(0,0,0,.55); padding: 3px 5px; white-space: nowrap; overflow: hidden;
+  text-overflow: ellipsis; }
+/* compact 模式下也显示产品编码（原来被 .shot.compact .codes { display:none } 隐藏） */
+.shot-grid :deep(.shot.compact .codes) { display: block; }
 .shot-wrap { display: flex; flex-direction: column; }
-.more-row { display: flex; align-items: center; gap: 10px; justify-content: center; padding: 8px 0 20px; }
+.more-row { display: flex; align-items: center; gap: 10px; justify-content: center;
+  padding: 8px 0; border-top: 1px solid var(--pl-line-2); margin-top: 4px; }
 .faint { color: var(--el-text-color-secondary); font-size: 12px; font-weight: normal; }
 .err { color: var(--el-color-danger); font-size: 13px; }
 .ghead { display: flex; align-items: center; gap: 10px; }

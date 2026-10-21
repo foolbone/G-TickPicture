@@ -243,10 +243,16 @@ async def main():
         #    类名随之一并更新。
         sibs = await js("(()=>[...document.querySelectorAll('#dwSibs .dw-sib')]"
                         ".map(e=>e.innerText.replace(/\\s+/g,' ').trim()))()")
-        head = await js("(()=>{const e=document.querySelector('#dwSibs');"
-                        "return e? e.innerText.split('\\n')[0]:''})()")
+        # ⚠️ 2026-10-21：标题「同编码其他照片」在 2026-10-20 改小卡片时被移进
+        #    #dwSibsSec 的 h4，#dwSibs 首行现在是「最近 N/M 张」计数行。
+        #    老断言读 #dwSibs 首行找「其他照片」，从改版那天起就必然假红。
+        head = await js("(()=>{const e=document.querySelector('#dwSibsSec h4');"
+                        "return e? e.innerText:''})()")
+        cnt = await js("(()=>{const e=document.querySelector('#dwSibs');"
+                       "return e? e.innerText.split('\\n')[0]:''})()")
         chk('5 关联后出现「同产品编码的其他照片」参考块',
-            bool(sibs) and '其他照片' in (head or ''), (head or '')[:70])
+            bool(sibs) and '其他照片' in (head or ''),
+            ((head or '')[:40] + ' | ' + (cnt or '')[:30]))
         chk('5 参考块每张也带文件名与时间',
             bool(sibs) and all(SEC.search(s) for s in sibs), (sibs or [])[:3])
 

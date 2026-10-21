@@ -187,6 +187,11 @@ async def main():
                        for e in events
                        if e.get('method') == 'Log.entryAdded'
                        and e['params'].get('entry', {}).get('level') == 'error']
+        # 过滤浏览器扩展噪音：headless Edge 里预装扩展的 messaging 报错
+        # （`Unchecked runtime.lastError: The message port closed...`）
+        # 来自扩展后台页，不是页面代码 —— 混进来会让每次跑都假红。
+        console_err = [x for x in console_err
+                       if 'runtime.lastError' not in x and 'message port closed' not in x.lower()]
         chk('D1 侧栏九个入口都在（无 disabled 的「待迁移」）',
             '待迁移' not in str(await ev('document.body.innerText')),
             await ev("""(()=>{const it=[...document.querySelectorAll('.app-aside li')];

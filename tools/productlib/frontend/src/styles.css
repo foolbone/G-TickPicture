@@ -119,8 +119,13 @@ body {
    （实测滚 460px 左树仍上移 86px）。
    把 overflow 挪到无高度约束的 .app-scroll，sticky 才有正常的滚动上下文。
    padding 也放这里 —— 滚动容器带 padding 会让 sticky top 差一截。 */
-.app-main { background: var(--pl-bg); overflow: hidden; }
-.app-scroll { height: 100%; overflow: auto; padding: 16px; }
+.app-main { background: var(--pl-bg); overflow: hidden; padding: 0; }
+/* 2026-10-21 老板：「页面距导航和顶部的边距太大」——
+   原来 EP 的 .el-main 默认 20px padding **叠在**这里 16px 之上，
+   实际空出 36px。现在 el-main 归零，这一层收到 10px。 */
+.app-scroll { height: 100%; overflow: auto; padding: 10px; }
+/* 2026-10-21：所有页面容器撑满宽度，不再居中限宽 */
+.app-scroll > * { max-width: 100% !important; width: 100%; }
 /* 🔴 EP 2.7 给 `.el-card__body` 写了 `overflow:auto`。这会在页面里造出一个
    「嵌套滚动容器」：卡片里的 position:sticky 会被绑到这个 body 上，而 body 是
    被内容撑高的（scrollHeight == clientHeight，自己根本不滚）→ sticky 彻底失效，
@@ -129,7 +134,7 @@ body {
    top 从 6 掉到 -392）。向导里的卡片一律不裁剪，滚动统一交给 .app-scroll。 */
 .wizard-page .el-card,
 .wizard-page .el-card__body { overflow: visible; }
-.page-card { max-width: 1400px; margin: 0 auto; }
+.page-card { max-width: 100%; margin: 0 auto; }
 /* 页面内多张卡片之间的呼吸间距（旧版 main 是 16px 上下留白） */
 .page-card > .el-card + .el-card { margin-top: 16px; }
 
@@ -177,10 +182,12 @@ body {
   box-shadow: var(--pl-shadow);
 }
 .el-card__header {
-  padding: 12px 16px;
+  padding: 10px 14px;
   border-bottom-color: var(--pl-line-2);
   font-weight: 600;
 }
+/* 卡片内容内边距：EP 默认 20px 偏松（2026-10-21 老板要求整体更紧凑） */
+.el-card__body { padding: 14px; }
 
 /* ── 表格：旧版表头是浅灰底 + 12px 中灰字，比 EP 默认的粗黑表头安静 ── */
 .el-table th.el-table__cell { background: var(--pl-panel-2) !important; }

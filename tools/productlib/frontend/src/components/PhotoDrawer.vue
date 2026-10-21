@@ -5,6 +5,21 @@
       <div class="dw-head">
         <span class="faint file">{{ photo.file || '读取中…' }}</span>
         <span class="spacer"></span>
+        <!-- 2026-10-21 老板：OCR/大模型/忽略/无效 按钮从右栏挪到顶部导航行 -->
+        <template v-if="photo.id">
+          <el-tag v-if="photo.is_invalid" type="danger" size="small">已无效</el-tag>
+          <el-tag v-if="photo.photo_ignored" type="warning" size="small">已忽略</el-tag>
+          <el-button size="small" :loading="regovBusy === 'ocr'" :disabled="regovBusy !== ''"
+                     @click="regovern('ocr')"
+                     title="按当前分类强制重跑本地 OCR + 编码匹配（不花多模态额度）">OCR 识别</el-button>
+          <el-button size="small" :loading="regovBusy === 'full'" :disabled="regovBusy !== ''"
+                     @click="regovern('full')"
+                     title="按当前分类跑完整识别链路（花多模态额度）">大模型识别</el-button>
+          <el-button size="small" :type="photo.photo_ignored ? '' : 'info'" @click="toggleIgnore">
+            {{ photo.photo_ignored ? '恢复忽略' : '本次忽略' }}</el-button>
+          <el-button size="small" :type="photo.is_invalid ? 'info' : 'warning'" @click="toggleInvalid">
+            {{ photo.is_invalid ? '取消无效标记' : '标记为无效' }}</el-button>
+        </template>
         <el-button v-if="has" size="small" :disabled="idx <= 0" @click="$emit('step', -1)">← 上一张</el-button>
         <span v-if="has" class="faint">{{ idx + 1 }} / {{ listLen }}</span>
         <el-button v-if="has" size="small" :disabled="idx < 0 || idx >= listLen - 1" @click="$emit('step', 1)">下一张 →</el-button>
@@ -38,8 +53,8 @@
               <div v-for="s in sibHead" :key="s.photo_id" class="dw-sib"
                    :title="s.file" @click="viewOther(s)">
                 <el-tag size="small" class="dw-sibkind">{{ kindName(s.photo_kind) }}</el-tag>
-                <el-tag v-if="hasStd" size="small" type="success" class="dw-sibstd"
-                        title="该产品已制作标准图，导出报告时采用">标准图</el-tag>
+                <el-tag v-if="stdSrcIds.has(s.photo_id)" size="small" type="success" class="dw-sibstd"
+                        title="这张照片已制作标准图，导出报告时采用">标准图</el-tag>
                 <img :src="s.thumb" />
                 <div class="gshot-t faint">{{ fmtTaken(s.taken_at) }}</div>
                 <div class="dw-sibf faint">{{ s.file }}</div>
@@ -51,6 +66,8 @@
                   <div v-for="s in sibRest" :key="s.photo_id" class="dw-sib"
                        :title="s.file" @click="viewOther(s)">
                     <el-tag size="small" class="dw-sibkind">{{ kindName(s.photo_kind) }}</el-tag>
+                    <el-tag v-if="stdSrcIds.has(s.photo_id)" size="small" type="success" class="dw-sibstd"
+                            title="这张照片已制作标准图，导出报告时采用">标准图</el-tag>
                     <img :src="s.thumb" />
                     <div class="gshot-t faint">{{ fmtTaken(s.taken_at) }}</div>
                     <div class="dw-sibf faint">{{ s.file }}</div>
@@ -102,24 +119,7 @@
             <span v-else class="faint">无模型建议</span>
           </div>
 
-          <!-- ② 就地操作（2026-10-20 从最上面挪下来）：这些是**处理动作**，
-               不是每天必点；先让人看清「这是什么、关联给谁」再给动作。 -->
-          <div class="dw-ops">
-            <el-tag v-if="photo.is_invalid" type="danger" size="small">已无效 —— 默认退出各工作队列</el-tag>
-            <el-tag v-if="photo.photo_ignored" type="warning" size="small">已忽略 —— 退出关联队列</el-tag>
-            <!-- 重新识别拆两档（老板 2026-10-19）：OCR 本地免费、大模型花多模态额度。
-                 两按钮互斥：一个在跑时另一个也不能点（并发重治会写乱 ocr_tokens）。 -->
-            <el-button size="small" :loading="regovBusy === 'ocr'" :disabled="regovBusy !== ''"
-                       @click="regovern('ocr')"
-                       title="按当前分类强制重跑本地 OCR + 编码匹配（清掉旧文字重新提，不花多模态额度）">OCR 识别</el-button>
-            <el-button size="small" :loading="regovBusy === 'full'" :disabled="regovBusy !== ''"
-                       @click="regovern('full')"
-                       title="按当前分类跑完整识别链路：本地 OCR + 大模型视觉读码与描述（花多模态额度，留给疑难图）">大模型识别</el-button>
-            <el-button size="small" :type="photo.photo_ignored ? '' : 'info'" @click="toggleIgnore">
-              {{ photo.photo_ignored ? '恢复忽略' : '本次忽略' }}</el-button>
-            <el-button size="small" :type="photo.is_invalid ? 'info' : 'warning'" @click="toggleInvalid">
-              {{ photo.is_invalid ? '取消无效标记' : '标记为无效' }}</el-button>
-          </div>
+          <!-- ② 就地操作按钮已挪到顶部导航行（2026-10-21 老板） -->
 
           <!-- ②' 关联产品（2026-10-20 老板：从置顶移到识别按钮下方 ——
                先看「这是什么、要不要处理」再给关联。手输 + 已关联 + 建议候选合成一块，
@@ -366,7 +366,14 @@ const sibSorted = computed(() => siblings.value.slice().sort(
   (a, b) => String(b.taken_at || '').localeCompare(String(a.taken_at || ''))))
 const sibHead = computed(() => sibSorted.value.slice(0, 8))
 const sibRest = computed(() => sibSorted.value.slice(8))
-const hasStd = computed(() => stdList.value.length > 0)
+// 标准图源照片 id 集（2026-10-21 老板反馈修正）：只给**真的被做成标准图的那张
+// 源照片**打徽标 —— 产品只有 1 张标准图时，原来按「产品有没有标准图」判断会把
+// 同编码所有照片全打上，误导。上传的标准图 src_photo_id 是哨兵值
+// （_UPLOADED_），匹配不上任何真实照片，天然被排除。
+const stdSrcIds = computed(() => new Set(
+  (stdList.value || [])
+    .filter((s) => (s.origin || 'crop') === 'crop' && s.src_photo_id)
+    .map((s) => s.src_photo_id)))
 const codes = computed(() => jparse(photo.value.vision_codes, []))
 const tokens = computed(() => (photo.value.tokens || []).filter((t) => (t.raw_text || '').length >= 3))
 const vmeta = computed(() => jparse(photo.value.vision_meta, {}))
@@ -669,7 +676,7 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onArrow))
 .dw-imgwrap { position: relative; cursor: zoom-in; flex: 0 0 auto;
   display: block; line-height: 0; }
 .dw-imgwrap img { max-width: 100%; width: auto; height: auto;
-  max-height: 56vh; margin: 0 auto;
+  max-height: 70vh; margin: 0 auto;
   object-fit: contain; border-radius: 6px; display: block; }
 .dw-zoomhint {
   position: absolute; right: 8px; bottom: 8px; background: rgba(0,0,0,.55);
@@ -696,12 +703,14 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onArrow))
 .linkrow .src { color: var(--el-text-color-secondary); font-size: 12px; }
 .cand-chip { cursor: pointer; }
 .dw-pano-bar { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; }
-.dw-pano { display: flex; flex-direction: column; gap: 6px; max-height: 320px; overflow: auto; }
-.pano-item { display: flex; align-items: center; gap: 8px; padding: 4px;
-  border: 1px solid var(--el-border-color-lighter); border-radius: 4px; }
-.pano-item img { width: 56px; height: 56px; object-fit: cover; border-radius: 4px; cursor: zoom-in; }
+.dw-pano { display: flex; flex-direction: column; gap: 10px; max-height: 480px; overflow: auto; }
+.pano-item { display: flex; align-items: center; gap: 12px; padding: 10px;
+  border: 1px solid var(--el-border-color-lighter); border-radius: 8px; }
+.pano-item img { width: 220px; height: 165px; object-fit: cover; border-radius: 6px;
+  border: 1px solid var(--el-border-color-lighter); cursor: zoom-in; flex: 0 0 auto; }
 .pano-info { flex: 1; min-width: 0; display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
-.pano-sub { width: 100%; font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pano-sub { width: 100%; font-size: 13px; font-weight: 600; color: var(--el-text-color-primary);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 /* 同产品编码参考图：小卡片（84px / 64px 高），最近几张 + 展开更早的 */
 .dw-sibs { margin-top: 8px; border-top: 1px solid var(--el-border-color-lighter); padding-top: 6px; }
 .dw-sibs .sib-h { font-size: 12px; margin-bottom: 4px; }

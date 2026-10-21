@@ -5031,6 +5031,44 @@ def _pick_ranks(items, meta, con, ref_hash, strategy):
     return None      # balanced：沿用既有打分顺序
 
 
+_CAM_NAME_RE2 = re.compile(r'^(?:IMG_|P_|DSC_)')
+
+
+def _dedup_same_shot(rows):
+    """同一快门的不同来源副本只留一张（相机原图优先）。
+
+    实测（2026-10-20 老板反馈选图里有重复图）：同一张货的照片会同时存在
+    `IMG_20260927_113549.jpg`（相机原图，历史图片批次）和
+    `20260927_113549_00447.jpg`（App 采集版，标准产品库导入时造的 `p_` 虚拟 id），
+    两者是**同一张图**、都关联了同一编码 → 选图页平铺就看成了"重复图片"。
+    照片库看不到是因为按组折叠。
+
+    🔴 判据必须同时满足「同目录 + 同一秒 + 一组有相机原图、另一组有 App 版」：
+      · App 自己的连拍（`..._00447` / `..._00448`，同秒）**都是 App 命名**，不动 ——
+        否则会误删真实连拍（第一版按"剥掉末尾序号"判重，实测就把这两张合并了）；
+      · 相机连拍（同秒多张 IMG_）也原样保留；
+      · 只有「同秒里既有 IMG_ 又有 App 版」才认定是同一快门的两种副本。
+    """
+    groups = {}
+    for r in rows:
+        key = (os.path.dirname(r['file'] or ''), (r['taken_at'] or '')[:19])
+        groups.setdefault(key, []).append(r)
+
+    def is_cam(r):
+        return bool(_CAM_NAME_RE2.match(os.path.basename(r['file'] or '')))
+
+    keep = set()
+    for _key, lst in groups.items():
+        cams = [r for r in lst if is_cam(r)]
+        apps = [r for r in lst if not is_cam(r)]
+        if cams and apps:
+            # 同一快门两种副本：只留原图里最大的那张（更清晰）
+            keep.add(max(cams, key=lambda r: r['bytes'] or 0)['id'])
+        else:
+            keep.update(r['id'] for r in lst)
+    return [r for r in rows if r['id'] in keep]
+
+
 def report_lookup(con, codes, batch_ids=None, per_code=24,
                   std_only=False, std_prefer=True, container_id=None,
                   strategy='balanced'):
@@ -5089,7 +5127,11 @@ def report_lookup(con, codes, batch_ids=None, per_code=24,
         #    两者必须分开算 —— 以前只算一个，导致「全库根本没有照片」和
         #    「照片在别的批次」都报成「所选批次内无照片」，老板据此以为数据丢了
         #    （实际标准产品页能看见，因为它从不按批次过滤）。10-05。
-        base = [r for r in product_photos(con, p['code_norm']) if not r['is_dup']]
+        # 同一快门的不同来源副本（相机原图 + App 采集版）在**最外层**就去重，
+        # 让 scoped / photo_count / in_container / container_n 全部同源 ——
+        # 只在 scoped 上去重会让「N 张可用」和「柜内 N 张」对不上。
+        base = _dedup_same_shot(
+            [r for r in product_photos(con, p['code_norm']) if not r['is_dup']])
         if std_only:
             base = [r for r in base if standard_for_photo(con, r['id'])]
         scoped = [r for r in base if r['batch_id'] in bset] if bset else base

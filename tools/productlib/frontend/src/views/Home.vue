@@ -202,7 +202,7 @@ onMounted(load)
 </script>
 
 <style scoped>
-.home-page { max-width: 1300px; margin: 0 auto; }
+.home-page { max-width: 100%; margin: 0 auto; }
 .mb { margin-bottom: 12px; }
 .mt { margin-top: 12px; }
 .ml { margin-left: 6px; }

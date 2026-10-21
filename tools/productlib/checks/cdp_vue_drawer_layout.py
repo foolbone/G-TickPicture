@@ -147,6 +147,19 @@ for i, pid in enumerate(pids):
 con.commit()
 con.close()
 
+# 2026-10-21：给 P-200 存 1 张裁剪标准图，源照片 = pids[4]（按时间倒序落在
+# 前 8 张里）—— 验「只有源照片带标准图徽标，兄弟照片不乱打」。
+import base64  # noqa: E402
+import io  # noqa: E402
+_b = io.BytesIO()
+Image.new('RGB', (1000, 1000), (240, 60, 60)).save(_b, format='JPEG')
+_sc, _r = _req('POST', '/api/standard-images',
+               {'code': CODE, 'photo_id': pids[4], 'kind': 'product',
+                'image': base64.b64encode(_b.getvalue()).decode('ascii'),
+                'width': 1000, 'height': 1000})
+chk('0d 存 1 张裁剪标准图（源=第5张）',
+    _sc == 200 and bool((_r or {}).get('id')), '%s %s' % (_sc, _r))
+
 edge = subprocess.Popen(
     [EDGE, '--headless=new', '--disable-gpu', '--no-sandbox',
      '--remote-debugging-port=%d' % CDP_PORT, '--user-data-dir=' + HOME,
@@ -237,6 +250,37 @@ async def run():
             if isinstance(n, int) and n > 0:
                 break
         await asyncio.sleep(1.0)
+
+        # 3z 标准图徽标只标源照片（2026-10-21 老板反馈修复）
+        #    Vue 卡里没有 data-pid，从 img src /thumb/<id> 反解照片 id。
+        r = await js("""(()=>{
+          const cards=[...document.querySelectorAll('.dw-sibs .dw-sibgrid .dw-sib')];
+          return JSON.stringify(cards.map(c=>{
+            const m=(c.querySelector('img')||{}).src||'';
+            const pid=(m.match(/\\/thumb\\/([^/?]+)/)||[])[1]||'';
+            return {pid:pid, std:!!c.querySelector('.dw-sibstd')};
+          }));})()""")
+        rr = json.loads(r) if isinstance(r, str) and r.startswith('[') else []
+        stdc = [c for c in rr if c.get('std')]
+        chk('3z1 前 8 张里只有源照片带「标准图」徽标',
+            len(stdc) == 1 and stdc[0].get('pid') == pids[4],
+            '%s | src=%s' % (r[:220], pids[4]))
+        # 展开「更早的」，折起来的块也不能乱打（模板与 head 同逻辑）
+        await js("""(()=>{const h=[...document.querySelectorAll(
+            '.dw-sibs .el-collapse-item__header')].pop(); if(h) h.click();})()""")
+        await asyncio.sleep(1.2)
+        r2 = await js("""(()=>{
+          const cards=[...document.querySelectorAll('.dw-sib')];
+          const all=cards.map(c=>{
+            const m=(c.querySelector('img')||{}).src||'';
+            const pid=(m.match(/\\/thumb\\/([^/?]+)/)||[])[1]||'';
+            return {pid:pid, std:!!c.querySelector('.dw-sibstd')};
+          });
+          return JSON.stringify({n:all.length,
+            std:all.filter(c=>c.std).map(c=>c.pid)});})()""")
+        rr2 = json.loads(r2) if isinstance(r2, str) and r2.startswith('{') else {}
+        chk('3z2 展开全部 11 张后仍只有源照片 1 个徽标',
+            rr2.get('n') == N_LINK - 1 and rr2.get('std') == [pids[4]], r2[:220])
 
         # 1 首屏不滚动（Vue3 抽屉体是 .el-drawer__body）
         m = await js("""(()=>{const b=document.querySelector('.el-drawer__body');

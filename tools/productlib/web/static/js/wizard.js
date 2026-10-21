@@ -7,7 +7,7 @@
 // 每张卡片统一五段：说明 → 本步状态 → **结果详情** → 主操作 → 反向链接。
 // 写动作落点：建柜 /products 导入 / 照片导入 三处模态与资产页共用同一份实现；
 // 治理面板是**从照片库整块搬进来的**（#govPanel，batches.js 同一份 handler，不是复制）。
-import { $, $$, api, post, patch, esc, toast, busy, go, onTab,
+import { $, $$, api, post, patch, esc, toast, busy, go, onTab, onEscape,
          getCid, setCid, onCidChange, KIND_LABELS, kindName,
          showWizView, inWizView } from './core.js';
 // ④选图的「看大图」复用照片页那个查看器（同一份实现，别各写一套）。
@@ -17,7 +17,7 @@ import { openModal } from './modal.js';
 import { loadContainerOptions, openContainerModal, loadContainers } from './containers.js';
 import { openImportChecklistModal } from './products.js';
 import { openImportPhotosModal, shotCard, bindShots,
-         loadPhotoTabs, tabsInit, PHOTO_TABS_WIZ } from './photos.js';
+         loadPhotoTabs, tabsInit, PHOTO_TABS_WIZ, pagerHtml } from './photos.js';
 import { loadPhotoTree } from './phototree.js';
 import { selReset, selSetMode, selBindBar, selSetIds, selAddIds,
          selOn, selIds, selSize, selClear, selUpdBar } from './selbatch.js';
@@ -30,7 +30,7 @@ const META = {
   checklist: { n: '②', name: '导入清单',
     desc: '把货品清单（Excel）导入到本柜，并在这里查看 / 修改清单内容（品名·规格·Loading·核对）。' },
   photos:    { n: '③', name: '照片',
-    desc: '导入照片 → 跑治理 → 浏览照片，三件事在这一步里做完。柜号以「当前柜」为准（右上角选择器）。' },
+    desc: '' },
   picks:     { n: '④', name: '选图',
     desc: '为报告挑用图：每件货的核对照（Quantity check），以及监装照片（柜况④每类一张、卡车⑦多选）。都不选也能出报告 —— 那时按编码/最新照片自动取。' },
   report:    { n: '⑤', name: '生成报告',
@@ -50,8 +50,56 @@ let _lastRp = null;               // ④ 最近一次检索结果（局部重绘
 let _anchorWarn = '';             // 脏柜锚点的持久提示（自愈后仍要看得到）
 let _lpFor = '';                  // ④ 已为哪个柜自动载过编码+检索过（避免每次进都重跑）
 let _clBatch = '', _clRows = [], _clPage = 0, _clFor = '';
-const CL_PAGE = 50;
+const CL_PAGE_MAX = 50;
+/** 清单每页行数：按视口高度算，保证「表格 + 页码」一屏装下（老板要「不要往下滚」）。
+ *  一页 50 行时表格比视口还高，页码被挤到下面，看着像没有翻页。 */
+function clPageSize(){
+  // 实测 17 行时页面还超 87px（一屏 900），按每行 34px 反推再留余量 → 约 12 行
+  const avail = window.innerHeight - 450;   // 导航+步骤条+工具栏+表头+页码+边距
+  return Math.max(6, Math.min(CL_PAGE_MAX, Math.floor(avail / 34)));
+}
 let _metaDraft = null;            // ① 柜信息已保存值快照（判「有没有未保存改动」）
+
+/* ── 治理抽屉开关（2026-10-21 老板报「旧版照片治理的抽屉，打开了关闭不了」）──
+   根因：抽屉是 position:fixed 右侧 560px、z-index 70，**它自己把唯一的关闭
+   入口盖住了** —— 开关按钮 #wGovToggle 在向导卡片标题行最右（.wstat-inline
+   的 margin-left:auto 把它推到卡片右缘），正好落在抽屉覆盖区下面；抽屉内
+   又没有 × 按钮、没有 Esc、没有点外面关闭。于是「打开」后没有任何一条能
+   走到关闭的路径。
+   ⚠️ 之前 cdp_old_wizard.py 的 8a/8b/8c 用**程序化 t.click()**，绕过命中
+      测试 —— 按钮被浮层盖住时照样触发 handler，所以这个缺陷一直测不出来。
+   现在补齐三条关闭路径（与 batches.js 批次抽屉同一套范式）：
+     ① 抽屉内顶栏的「✕ 关闭」按钮（#gGovClose，见 index.html）
+     ② Esc（onEscape 消费这次按键）
+     ③ 点抽屉外关闭（document mousedown 落在 #wizGovWrap 之外）
+   ③ 为什么不用全屏遮罩：遮罩 z-index 只能落在 55~69 区间才不压住批次
+      抽屉（#bDrawer 60 / #bMask 55），但那区间又低于治理抽屉自己(70)，
+      遮罩会盖在**治理面板内呼出的批次抽屉**上面（照片批次按钮就在治理
+      面板里）—— 层级打架。mousedown 判「点在面板外」不引入任何新层。
+   ⚠️ 抽屉状态记在 _govOpen 里：bindStep 每次重绘都会跑，若只用
+      style.display 表达状态，重绘时无法区分「用户开的」和「默认收的」。*/
+let _govOpen = false;
+
+function govDrawerIsOpen(){
+  const gw = $('#wizGovWrap');
+  return !!(gw && gw.style.display !== 'none');
+}
+function openGovDrawer(){
+  const gw = $('#wizGovWrap');
+  if(!gw) return;
+  _govOpen = true;
+  gw.style.display = 'flex';
+  // 抽屉内是同一份实现：展开时顺手把折叠体也展开，省一次点击
+  const gb = document.querySelector('#govPanel .foldbody');
+  if(gb) gb.style.display = '';
+}
+function closeGovDrawer(){
+  const gw = $('#wizGovWrap');
+  if(!gw) return;
+  _govOpen = false;
+  gw.style.display = 'none';
+}
+
 
 /* ④ 采用标记按柜存 —— 与报告中心同一口径，刷新 / 切步骤不丢 */
 const PICKS_KEY = cid => 'wizPicks:' + cid;
@@ -234,9 +282,6 @@ function renderBody(){
   const body = $('#wizBody');
   if(!body) return;
   const cid = getCid();
-  // 治理面板随③显示/隐藏（它在 #wizBody 外面，避免被重绘清空）
-  const gw = $('#wizGovWrap');
-  if(gw) gw.style.display = (_active === 'photos') ? '' : 'none';
 
   if(!cid){
     body.innerHTML =
@@ -349,16 +394,18 @@ function stepCard(key){
   const status = statusHtml(key);
   let actions = '', extra = '';
   if(key === 'container'){
-    actions = '<button class="btn" id="wNew">＋ 新建柜</button>' +
-      '<button class="btn ghost sm" id="wSwitch">切换柜（右上角选择器）</button>';
-    extra = '<div id="wRecent" class="wrecent"></div>';
+    // 2026-10-21 老板：步骤卡片底部的「＋ 新建柜 / 切换柜 / 最近柜」全部去掉 ——
+    // 新建柜走柜列表页入口，切换柜走右上角 wizCid 下拉，这里重复占一行。
+    actions = '';
+    extra = '';
   } else if(key === 'checklist'){
     actions = '<button class="btn" id="wImpCl">选择 Excel 导入</button>' +
       '<button class="btn ghost sm" id="wTmpl">下载模板</button>';
     extra = '<div class="revlink"><a href="#" id="wToProducts">查看资产 → 产品库</a></div>';
   } else if(key === 'photos'){
-    actions = '<button class="btn" id="wImpPh">＋ 导入照片</button>';
-    extra = '<div class="revlink"><a href="#" id="wToBatches">查看资产 → 照片库</a></div>';
+    // ③的「＋ 导入照片」已在标题行 stepBtns 里，这里必须留空 ——
+    // 留着会在内容区上方再画一个重复按钮（多占一行，还两个同名 id）。
+    actions = '';
   } else if(key === 'picks'){
     const blocked = _prog.steps.checklist.row_total === 0;
     actions = blocked ? blockedBtn('先完成②导入清单')
@@ -369,14 +416,34 @@ function stepCard(key){
     actions = ok ? '<button class="btn" id="wGen">生成 docx</button>' : blockedBtn(_genReason());
     extra = '<div class="revlink"><a href="#" id="wToReport">查看资产 → 报告档案</a></div>';
   }
+  /* ① 建柜 → ⑤ 报告 各步自己的操作钮（2026-10-20 老板：全部挪到标题行末尾，
+     原来占独立一行 .wactions/.revlink，白吃掉 40~50px）。 */
+  let stepBtns = '';
+  if(key === 'photos'){
+    // 按效果图只留这两个 —— 「查看资产 → 照片库」链接是多出来的，去掉
+    stepBtns = '<button class="btn ghost sm" id="wGovToggle" ' +
+        'title="照片治理（分类 → 读码 → 关联），点开右侧抽屉">照片治理</button>' +
+      '<button class="btn sm" id="wImpPh">＋ 导入照片</button>';
+  } else if(key === 'checklist'){
+    stepBtns = '<a class="btn ghost sm" id="wToProducts" href="#">查看资产 → 产品库</a>';
+  } else if(key === 'report'){
+    stepBtns = '<a class="btn ghost sm" id="wToReport" href="#">查看资产 → 报告档案</a>';
+  } else if(key === 'picks'){
+    stepBtns = '<a class="btn ghost sm" id="wToProducts2" href="#">查看资产 → 产品库</a>';
+  }
   return '<div class="wcard">' +
+    // 2026-10-20 老板：说明、统计、步骤操作钮全部并进标题行 —— 原来各自占一整行，
+    // 加起来吃掉 100 多 px，照片区就少一两行。
     '<div class="wcard-h"><span class="wnum">' + m.n + '</span><b>' + esc(m.name) + '</b>' +
-      (stepState(key).done ? '<span class="tag ok">已完成</span>' : '<span class="tag">待办</span>') + '</div>' +
-    '<p class="wdesc">' + esc(m.desc) + '</p>' +
-    '<div class="wstatus">' + status + '</div>' +
+      (stepState(key).done ? '<span class="tag ok">已完成</span>' : '<span class="tag">待办</span>') +
+      // 步骤说明文案已去掉（2026-10-20 老板：按效果图精简，多余文案别占行）
+      '<span class="wstat-inline">' + status + '</span>' +
+      '<span class="wbtns">' + stepBtns + '</span>' +
+    '</div>' +
     '<div class="wdetail" id="wDetail">' + detailHtml(key) + '</div>' +
-    '<div class="wactions">' + actions + '</div>' +
-    (extra || '') +
+    // ⚠️ actions 还有实质按钮（②导入清单 / ⑤生成 docx / ①新建柜），不能删；
+    //    只把「查看资产」链接挪进了标题行（stepBtns）。
+    (actions ? '<div class="wactions">' + actions + '</div>' : '') +
   '</div>';
 }
 
@@ -491,9 +558,10 @@ function detailChecklist(){
   const bs = (d.batches || []).filter(b => b.kind === 'checklist');
   if(!bs.length) return '<div class="faint">这个柜还没有清单批次 —— 在上面点「选择 Excel 导入」。</div>';
   const total = _clRows.length;
-  const pages = Math.max(1, Math.ceil(total / CL_PAGE));
+  const PS = clPageSize();          // 每页行数按视口算，保证表格+页码一屏装下
+  const pages = Math.max(1, Math.ceil(total / PS));
   if(_clPage > pages - 1) _clPage = pages - 1;
-  const slice = _clRows.slice(_clPage * CL_PAGE, _clPage * CL_PAGE + CL_PAGE);
+  const slice = _clRows.slice(_clPage * PS, _clPage * PS + PS);
   return '<div class="wclbar">' +
       '<select id="wClBatch" title="同柜多次导入会形成多个批次">' +
         bs.map(b=>'<option value="' + esc(b.id) + '"' + (b.id === _clBatch ? ' selected' : '') + '>' +
@@ -512,7 +580,7 @@ function detailChecklist(){
           '<th style="width:92px">核对</th>' +
         '</tr></thead><tbody id="wizClBody">' +
         slice.map((r, ri)=>{
-          const i = _clPage * CL_PAGE + ri;
+          const i = _clPage * PS + ri;
           const chk = (r.check_result != null && r.check_result !== '') ? r.check_result : '';
           const inp = (f, val, ph)=>'<input data-cl="' + f + '" data-i="' + i +
             '" value="' + esc(val || '') + '" placeholder="' + ph + '">';
@@ -687,7 +755,7 @@ function detailPhotos(){
       '<div class="ptabs" id="wShTabs"></div>' +
       '<div class="wshots"><div class="grid" id="wizShots"></div></div>' +
       '<div class="row" style="margin-top:8px">' +
-        '<button class="btn ghost sm" id="wShMore" style="display:none">加载更多</button>' +
+        '<div class="pager-row" id="wShMore" style="display:none"></div>' +
         '<span class="faint" id="wShotsShown"></span>' +
       '</div>' +
       // 批量选择操作条（与照片库同一份实现 selbatch.js）
@@ -873,7 +941,8 @@ async function _openDupModal(){
    进抽屉），开关与五档选项卡互斥显示。
    🔴 与五档共用一套筛选 baseQs（树/工具栏怎么筛，箱号分组就怎么算），
       pending（树上待确认细分）也照常生效。 */
-let _wCarton = {on: false, off: 0, n: 0, total: 0, html: ''};
+let _wCarton = {on: false, page: 1, n: 0, total: 0, html: ''};
+const CARTON_PAGE = 20;   // 箱号组视图每页组数（组卡片比照片卡高）
 function _wBaseQs(cid){
   const val = id => { const e = $('#'+id); return e ? (e.value || '') : ''; };
   return {
@@ -899,18 +968,17 @@ async function loadCartonGroups(cid, reset){
   const box = $('#wizShots');
   if(!box || !cid) return;
   if(reset){
-    _wCarton.off = 0; _wCarton.n = 0; _wCarton.total = 0; _wCarton.html = '';
+    _wCarton.page = 1; _wCarton.n = 0; _wCarton.total = 0; _wCarton.html = '';
     box.innerHTML = '<span class="faint">读取中…</span>';
   }
   const qs = new URLSearchParams(Object.assign({}, _wBaseQs(cid),
-    {limit: 30, offset: _wCarton.off}));
+    {limit: CARTON_PAGE, offset: (_wCarton.page - 1) * CARTON_PAGE}));
   let d;
   try{ d = await api('/api/photos/carton-groups?' + qs); }
   catch(e){ box.innerHTML = '<span class="faint">箱号分组读取失败：' + esc(e.message) + '</span>'; return; }
   const items = d.items || [];
-  _wCarton.html += items.map(cartonCardHtml).join('');
-  _wCarton.n += items.length;
-  _wCarton.off += items.length;
+  _wCarton.html = items.map(cartonCardHtml).join('');   // 页码分页：替换不累积
+  _wCarton.n = items.length;
   _wCarton.total = d.total || 0;
   box.innerHTML = _wCarton.html ||
     '<span class="faint">没有符合条件的照片</span>';
@@ -923,8 +991,22 @@ async function loadCartonGroups(cid, reset){
     };
   });
   bindShots('#wizShots');
+  // 箱号组视图页码（2026-10-20 老板：不要「加载更多」，普通翻页）
   const mb = $('#wShMore');
-  if(mb) mb.style.display = (_wCarton.n < _wCarton.total) ? '' : 'none';
+  if(mb){
+    mb.style.display = '';
+    mb.innerHTML = pagerHtml({page: _wCarton.page, size: CARTON_PAGE,
+                              total: _wCarton.total});
+    $$('[data-pg]', mb).forEach(b=>{
+      b.onclick = ()=>{
+        const p = parseInt(b.dataset.pg, 10);
+        if(!p || p === _wCarton.page) return;
+        _wCarton.page = p;
+        loadCartonGroups(cid, false);
+        try{ box.scrollIntoView({block:'start'}); }catch(e){}
+      };
+    });
+  }
   const shown = $('#wShotsShown');
   if(shown) shown.textContent = _wCarton.total
     ? ('共 ' + _wCarton.total + ' 个箱号 · 已显示 ' + _wCarton.n + ' 组') : '';
@@ -1520,7 +1602,24 @@ function bindStep(key){
   }
   if(key === 'photos'){
     const b = $('#wImpPh'); if(b) b.onclick = ()=>openImportPhotosModal(cid);
-    const tb = $('#wToBatches'); if(tb) tb.onclick = e=>{ e.preventDefault(); go('batches'); };
+    // 治理抽屉开关（2026-10-20 老板：从下方折叠面板改成右侧抽屉，不占高度）。
+    // ⚠️ 必须绑在 innerHTML 之后 —— 按钮是标题行的一部分，早于此是 null（点了没反应）。
+    // 🔴 必须设 **style.display**，不能只加 class：#wizGovWrap 在 index.html 里带
+    //    内联 style="display:none"，内联优先级高于 CSS 类 —— `.on{display:flex}`
+    //    会被压住，表现就是「class 加上了、display 仍是 none、点了没反应」（老板报的）。
+    // 🔴 2026-10-21：开关按钮**本身会被抽屉盖住**（抽屉 fixed 右侧 560px/z-index 70，
+    //    按钮在标题行最右缘），所以「再点一次开关关闭」这条路径在真实鼠标下不可用。
+    //    关闭改由三条独立路径承担：抽屉内 ✕ 按钮 / Esc / 点面板外（见文件头注释）。
+    //    开关按钮保留为「打开」入口（抽屉关着时它在最右缘、点得到）。
+    const gw = $('#wizGovWrap'), gt = $('#wGovToggle');
+    // 切到③时收起抽屉 —— 但**别把用户刚开的抽屉又关掉**：renderBody 会因
+    // 各种刷新（loadProgress / 治理轮询）重跑并再次 bindStep，若无条件
+    // display='none'，用户打开抽屉后下一次刷新就自己消失了。
+    // 判据用 _govOpen（本文件顶部的抽屉状态），不是读 style.display。
+    if(gw) gw.style.display = _govOpen ? 'flex' : 'none';
+    if(gt && gw) gt.onclick = ()=>{
+      if(_govOpen) closeGovDrawer(); else openGovDrawer();
+    };
     loadBatches(); loadGovernInfo();          // 治理面板在这一步里，随用随刷
     // 左侧树（用途/分类/监装待确认）+ 批量选择操作条（与照片库同款实现）
     selReset();                               // 别把照片库那边的勾选带进来
@@ -1634,10 +1733,8 @@ function bindStep(key){
       selAddIds(ids);
       toast('已选中当前筛选结果 ' + ids.length + ' 张（含未加载的页）', 'ok');
     };
-    const mb = $('#wShMore');
-    // 「加载更多」：翻的是**当前分组档/箱号组**，不是当前筛选 —— 必须带
-    // reset=false，否则会把已取到的追加内容清掉（铁律：追加与重建是两条路）。
-    if(mb) mb.onclick = ()=>_wReload(cid, false);
+    // ⚠️ 不再给 #wShMore 绑「加载更多」：它是页码容器，onclick 由 renderPager
+    //    逐页重绑。容器级 onclick 会被页码按钮冒泡触发 → 一次点击加载两遍。
   }
   if(key === 'picks'){
     bindPickTabs(); renderPickTabs(); bindStatsToggle();
@@ -1823,3 +1920,39 @@ $('#wizBack').onclick = backToContainers;
 
 export function gotoStep(key){ window.dispatchEvent(new CustomEvent('wizard:goto', { detail:{ step:key } })); }
 export { loadProgress, confirmLeave };
+
+/* ── 治理抽屉的三条关闭路径（2026-10-21 老板报「打开了关闭不了」）──
+   根因：抽屉 fixed 右侧 560px / z-index 70，把**唯一**的关闭入口（标题行
+   最右缘的开关按钮）盖住了 —— 真实鼠标点到的是抽屉本身，不是按钮。
+   （程序化 t.click() 绕过命中测试，所以老断言全绿、缺陷没被发现。）
+   现在关闭有三条独立路径，任何一条都能关：
+     ① 抽屉内顶栏「✕ 关闭」按钮（index.html #gGovClose）
+     ② Esc（onEscape，prio 5 —— 比批次抽屉(10)低，批次抽屉开着时 Esc 先关它）
+     ③ 点抽屉外关闭（document mousedown，不引入新遮罩层，避免层级打架）
+   ⚠️ 这段绑在**模块级**：bindStep 会随重绘反复跑，绑在那里会被覆盖/丢失。
+   ⚠️ 排除项很重要：
+     - #wGovToggle：mousedown 若把它当"外面"先关了，click 又按 _govOpen
+       重新打开 → 关不掉还反复弹。
+     - #bMask/#bDrawer：批次抽屉是从治理面板里呼出的（照片批次按钮就在面板
+       顶部），点它不该连带关掉治理抽屉。
+     - 其他浮层（产品抽屉/照片详情/大图/模态）：点它们是在跟下层交互。 */
+const _GOV_KEEP_OPEN = '#wGovToggle,#bMask,#bDrawer,#pDetail,#pMask,#drawer,#mask,#stdEd,.modal-overlay';
+(function bindGovDrawerClose(){
+  const cb = $('#gGovClose');
+  if(cb) cb.onclick = ()=>closeGovDrawer();
+  // Esc：只在自己开着时关，关了消费掉这次按键（别把下面开着的层也一起关了）
+  onEscape(()=>{
+    if(govDrawerIsOpen()){ closeGovDrawer(); return true; }
+  }, 5);
+  // 点抽屉外关闭
+  document.addEventListener('mousedown', e=>{
+    if(!_govOpen) return;
+    const gw = $('#wizGovWrap');
+    if(!gw) return;
+    const t = e.target;
+    if(!t) return;
+    if(gw.contains(t)) return;
+    if(t.closest && t.closest(_GOV_KEEP_OPEN)) return;
+    closeGovDrawer();
+  });
+})();

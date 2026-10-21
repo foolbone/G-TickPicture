@@ -9,7 +9,7 @@
           <span v-if="prod.name" class="muted">{{ prod.name }}</span>
           <span v-if="prod.spec" class="faint">{{ prod.spec }}</span>
           <el-tag v-if="photos.length" type="success" size="small">{{ photos.length }} 张照片</el-tag>
-          <el-tag v-if="stdSet.size" type="success" size="small">{{ stdSet.size }} 张标准图</el-tag>
+          <el-tag v-if="stdList.length" type="success" size="small">{{ stdList.length }} 张标准图</el-tag>
           <el-tag v-if="candTotal" type="warning" size="small">{{ candTotal }} 张待确认</el-tag>
         </div>
         <span class="spacer"></span>
@@ -289,7 +289,9 @@ const sibAll = computed(() => siblings.value.length > 0
 const candAll = computed(() => cands.value.length > 0
   && candChecked.value.length === cands.value.length)
 const stdUpN = computed(() => stdList.value.filter((s) => s.origin === 'upload').length)
-const stdSet = computed(() => new Set((stdList.value || []).map((s) => s.src_photo_id).filter(Boolean)))
+// 标题「N 张标准图」用 stdList.length（裁剪+上传总数）。不要再按
+// src_photo_id 聚集合数 —— 上传的 src_photo_id 是哨兵值 _UPLOADED_，
+// 且一个源照片可存多个版本，集合大小既不是张数也会虚高（2026-10-21）。
 const candTotal = computed(() => cands.value.length + siblings.value.length + panos.value.length)
 const originContainers = computed(() => {
   const cs = (prod.value.origins && prod.value.origins.containers) || []

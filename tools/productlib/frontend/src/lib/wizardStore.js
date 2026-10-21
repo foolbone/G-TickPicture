@@ -24,7 +24,7 @@ export const META = {
   },
   photos: {
     n: '③', name: '照片',
-    desc: '导入照片 → 跑治理 → 浏览照片，三件事在这一步里做完。柜号以「当前柜」为准（右上角选择器）。',
+    desc: '',
   },
   picks: {
     n: '④', name: '选图',
