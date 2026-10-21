@@ -7,6 +7,30 @@
 
 ---
 
+## [0.24.13] - 2026-10-21
+
+版本串 `0.24.13+49`。**真机事故修复**：v0.24.12 起「拍照入库一张照片
+都进不来」—— 返回 App 只看到「已拍好，正在收图…」提示，照片留在
+系统相册，App 里永远不出现。
+
+### 修复
+- **native→Dart 推送全部静默丢失（收图链路断）**：v0.24.12 把首批
+  收图也改走 sweep 推送后，`pushLateShots` 在 sweep/收图**后台线程**
+  直接调 `MethodChannel.invokeMethod` —— 它最终落到 FlutterJNI 的
+  `dispatchPlatformMessage`，第一行 `ensureRunningOnMainThread()` 就抛
+  RuntimeException，被 catch 吞掉只剩一行日志。首批、晚到、收尾
+  `final` 三类推送**全军覆没**，Dart 侧永远停在 `collecting`。
+  （v0.24.11 首批同步走 launchSession 结果所以照片能进，但晚到推送
+  同样受此影响 —— 同一根源。）现在统一 marshal 到主线程
+  （`runOnUiThread`，FIFO 保序）再 invoke。
+
+### 验证
+- `gradlew :app:compileReleaseKotlin` 通过（EXIT=0）。
+- 真机验收（RELEASE.md 第八节）：拍照返回 → 照片陆续出现 →
+  「又收下 N 张」SnackBar → final 后「相机 N 张 vs 入库 M 张」对账。
+
+---
+
 ## [0.24.12] - 2026-10-21
 
 版本串 `0.24.12+48`。系统相机链路第二轮：**返回即回 App、两场会话隔离、

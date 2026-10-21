@@ -1014,7 +1014,15 @@ class SystemCameraBridge(
      * native→Dart 推送晚到照片（v0.24.11 渐进式收图）。
      *
      * 走 MethodChannel 的反向调用（Dart 侧 handler 已注册）。
-     * [MethodChannel.invokeMethod] 线程安全，sweep 是后台线程，直接调。
+     *
+     * ⚠️ [MethodChannel.invokeMethod] **必须在主线程调用**：它最终落到
+     * `FlutterJNI.dispatchPlatformMessage`，第一行就是
+     * `ensureRunningOnMainThread()` —— 非主线程直接抛 RuntimeException。
+     * v0.24.12 真机事故（2026-10-21）：sweep/收图都跑在后台线程，直接
+     * invoke 时**每一批推送（含首批与收尾 final）都在引擎的线程断言上
+     * 抛掉**，被 catch 吞掉只剩一行 log —— Dart 侧永远停在 collecting，
+     * 一张照片都进不来。这里统一 marshal 到主线程；`runOnUiThread` 走
+     * 主线程 Looper 的 FIFO 队列，多批推送的先后顺序不会乱。
      */
     private fun pushLateShots(
         shots: List<Map<String, Any?>>,
@@ -1022,19 +1030,21 @@ class SystemCameraBridge(
         sessionId: String? = null,
         totalSeen: Int? = null,
     ) {
-        try {
-            val payload = mutableMapOf<String, Any?>(
-                "shots" to shots,
-                "final" to isFinal,
-            )
-            if (sessionId != null) payload["sessionId"] = sessionId
-            if (totalSeen != null) payload["totalSeen"] = totalSeen
-            pushChannel.invokeMethod("sessionLateShots", payload)
-        } catch (e: Exception) {
-            // 推送失败（Dart 侧没接住 / engine 正在拆）—— 丢晚到批次。
-            // 照片仍在相册里，用户可从「从相册导入」补收；持久化上下文
-            // 由 finally 的 clearPendingSession 兜底清掉。
-            Log.w(TAG, "push late shots failed: ${e.message}")
+        val payload = mutableMapOf<String, Any?>(
+            "shots" to shots,
+            "final" to isFinal,
+        )
+        if (sessionId != null) payload["sessionId"] = sessionId
+        if (totalSeen != null) payload["totalSeen"] = totalSeen
+        activity.runOnUiThread {
+            try {
+                pushChannel.invokeMethod("sessionLateShots", payload)
+            } catch (e: Exception) {
+                // 推送失败（Dart 侧没接住 / engine 正在拆）—— 丢晚到批次。
+                // 照片仍在相册里，用户可从「从相册导入」补收；持久化上下文
+                // 由 finally 的 clearPendingSession 兜底清掉。
+                Log.w(TAG, "push late shots failed: ${e.message}")
+            }
         }
     }
 
