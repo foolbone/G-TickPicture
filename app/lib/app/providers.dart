@@ -157,9 +157,12 @@ final cameraPreferencesProvider = Provider<CameraPreferences>(
   (ref) => CameraPreferences(),
 );
 
-/// 系统相机拍照通道（2026-10-14 v0.22.0）。纯无状态薄封装，单例即可。
+/// 系统相机拍照通道（2026-10-14 v0.22.0）。单例。
+///
+/// v0.24.11：构造时注册 native→Dart 的 handler（渐进式收图的晚到照片
+/// 推送），所以不能再是 `const` 常量构造 —— provider 里普通构造即可。
 final systemCameraServiceProvider = Provider<SystemCameraService>(
-  (ref) => const SystemCameraService(),
+  (ref) => SystemCameraService(),
 );
 
 /// App 版本号（「关于」面板用，2026-10-14 v0.23.0）。

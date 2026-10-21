@@ -17,6 +17,7 @@ import '../../domain/capture/camera_capture_service.dart';
 import '../../domain/capture/camera_preferences.dart';
 import '../../domain/capture/capture_service.dart';
 import '../../domain/capture/gallery_service.dart';
+import '../../domain/capture/system_camera_service.dart';
 import '../../domain/model/enums.dart';
 import '../../domain/model/project_summary.dart';
 import 'system_camera_actions.dart';
@@ -508,6 +509,11 @@ class _CapturePageState extends ConsumerState<CapturePage>
   /// 原子移动、入库、镜像、缩略图一环不少（存量管线全继承）。
   /// v0.24.2 起会话模式：相机普通模式拉起想拍多少拍多少，按返回一次性
   /// 收图；会话不可用时编排层自动退回单张往返，这里两种结局都按列表收。
+  ///
+  /// v0.24.11 渐进式收图：原生首批（文件稳定 800ms）交回即开始 ingest，
+  /// HUD 随张数走；相机还在写盘的部分由 sweep 后台推送（晚到），HUD 与
+  /// 胶片条跟着更新，**最终对账等 sweep 收尾**才下结论 —— 中途看到
+  /// 「只存下 M 张」可能是晚到照片还没到，不能提早吓人。
   Future<void> _onSystemShutter(CaptureService svc) async {
     // 忙态防抖：系统相机往返有几秒，这期间的再次点击静默忽略
     // （原生语义：上一张还没回来就不响应），给一次轻震动表示收到。
@@ -520,21 +526,49 @@ class _CapturePageState extends ConsumerState<CapturePage>
     // v0.24.4：HUD 改常驻 + 随收图进度刷新。原来「正在打开系统相机…」
     // 只显示 8 秒，多张 ingest 期间界面没有任何反馈 —— 老板反馈
     // 「一次拍多张，很久才进 App」，感知放大器就是这段静默。
-    // 系统相机前台期间这行字用户看不到；拍完返回后它接管成
-    // 「正在收图… 已 N 张」，ingest 完成再由结局分支收尾。
+    // v0.24.11：文案分阶段（打开相机 → 提示按返回 → 等相机保存 →
+    // 收图中已 N 张 → 晚到又收 N 张），用户任何时刻都知道在等什么。
     _showHud('正在打开系统相机…');
-    var ingested = 0;
+    var ingested = 0; // 首批已入库张数
+    var lateIngested = 0; // 晚到张数（sweep 推送的口径）
+    var expected = 0; // 原生收图张数（首批口径）
     final progressSub = svc.lastShotStream.listen((_) {
       ingested++;
       if (mounted) _showHud('正在收图… 已 $ingested 张');
     });
+    // v0.24.11：晚到照片（sweep 后台推送，app.dart 兜底 ingest）——
+    // HUD 坐实总张数、胶片条跟着刷；收尾时做「相机 N 张 vs App M 张」
+    // 的最终对账（只有真丢了才提示，晚到没到齐之前不吓人）。
+    final lateSub = SystemCameraService.lateShots.listen((l) {
+      if (!mounted) return;
+      if (l.isFinal) {
+        final stored = ingested + lateIngested;
+        if (expected > 0 && stored < expected) {
+          _showHudFor(
+            '相机 $expected 张 · 只存下 $stored 张 · 缺的可在相册里补收',
+            const Duration(seconds: 6),
+          );
+        } else if (lateIngested > 0) {
+          _showHudFor('已收下 $stored 张', const Duration(seconds: 2));
+        }
+        return;
+      }
+      lateIngested += l.shots.length;
+      _showHud('又收下 ${l.shots.length} 张 · 相机可能还有照片在保存');
+      unawaited(_refreshFrames());
+    });
     // v0.24.7：相机 App 是**在用户按返回之后**才把最后一张写完盘的
     // （4~8MB 大图 + 低端机，1~3 秒很常见），原生会等文件写完才交回。
     // 这期间 HUD 一直停在「正在打开系统相机…」会让人以为卡死了 ——
-    // 3 秒后若还没进入 ingest，就明说是「等相机保存」。
-    final saveHint = Timer(const Duration(seconds: 3), () {
+    // 2 秒时提示「按返回就收」，5 秒还没动静就明说「相机可能还在保存」。
+    final backHint = Timer(const Duration(seconds: 2), () {
       if (mounted && ingested == 0) {
-        _showHud('正在收照片，请稍候…（相机可能还在保存）');
+        _showHud('拍完请按返回键 · 照片会自动收进 App');
+      }
+    });
+    final saveHint = Timer(const Duration(seconds: 5), () {
+      if (mounted && ingested == 0) {
+        _showHud('正在收照片，请稍候…（相机保存有时偏慢）');
       }
     });
     try {
@@ -544,6 +578,7 @@ class _CapturePageState extends ConsumerState<CapturePage>
         svc: svc,
       );
       if (!mounted) return;
+      expected = shotCount;
       switch (outcome) {
         case SystemShotOutcome.shot:
           // 直接入库，不弹「保留/重拍」回看（2026-10-14 v0.22.1，老板
@@ -551,14 +586,13 @@ class _CapturePageState extends ConsumerState<CapturePage>
           // 拍糊了重拍一张就行 —— 删图入口在整理页，采集期不拦截。
           // 回看仍是内置路径的开关（那里取景与成片可能不一致，值得看）。
           if (widget.intoGroupId != null) _groupShots.addAll(ids);
-          if (shotCount > ids.length) {
+          final stored = ids.length + lateIngested;
+          if (shotCount > stored) {
             // ⚠️ v0.24.5：相机里有 N 张、App 里只有 M 张 —— 照片躺在系统
             // 相册而 App 里没有，现场等于白拍。必须明说 + 指下一步。
-            _showHudFor(
-              '相机 ${shotCount > 0 ? shotCount : ids.length} 张 · '
-              '只存下 ${ids.length} 张 · 缺的可在相册里补收',
-              const Duration(seconds: 6),
-            );
+            // v0.24.11：但 sweep 可能还在推晚到照片 —— 这里只说「可能
+            // 还有照片在保存」，最终对账等 late 收尾（见 lateSub）。
+            _showHud('已收下 $stored 张 · 相机可能还有照片在保存');
           } else if (ids.length > 1) {
             _showHudFor('已收下 ${ids.length} 张', const Duration(seconds: 2));
           } else {
@@ -579,8 +613,10 @@ class _CapturePageState extends ConsumerState<CapturePage>
           _showHudFor('拍照没成功 · 请再按一次快门', const Duration(seconds: 3));
       }
     } finally {
+      backHint.cancel();
       saveHint.cancel();
       await progressSub.cancel();
+      await lateSub.cancel();
       if (mounted) setState(() => _systemLaunching = false);
     }
   }

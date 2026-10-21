@@ -89,7 +89,9 @@ class MainActivity : FlutterActivity() {
 
         // 系统相机拍照（v0.22.0）：launch(path) 拉起相机，结果经
         // onActivityResult 回到桥里，由它完成挂起的 MethodChannel 调用。
-        val sysCam = SystemCameraBridge(this)
+        // v0.24.11：messenger 一并传入 —— 渐进式收图的晚到照片由原生侧
+        // 经同一条通道反向推给 Dart（sessionLateShots）。
+        val sysCam = SystemCameraBridge(this, flutterEngine.dartExecutor.binaryMessenger)
         systemCameraBridge = sysCam
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, SYSTEM_CAMERA_CHANNEL)
             .setMethodCallHandler { call, result ->

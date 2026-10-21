@@ -16,8 +16,8 @@ library;
 import 'dart:io';
 
 import 'package:drift/native.dart';
+import 'package:flutter/material.dart';
 import 'package:flutter/services.dart' show MethodChannel;
-import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:g_tick_picture/app/providers.dart';
@@ -133,6 +133,10 @@ void main() {
   }
 
   setUp(() async {
+    // 全文件统一 mock SP（v0.24.11 起 ingest 会登记已入库路径到 SP，
+    // 挂起标记的清理由 sweep 收尾接力 —— 没有这行 MissingPluginException
+    // 会把不关心 SP 的老用例一起炸掉）。
+    SharedPreferences.setMockInitialValues({});
     db = AppDatabase.forTesting(NativeDatabase.memory());
     capture = CaptureRepository(db);
     organize = OrganizeRepository(db);
@@ -165,8 +169,15 @@ void main() {
   });
 
   /// 造一张「相机 App 写进相册的」JPEG（会话原图，只复制不移动）。
-  Future<File> makeShot(String name) async {
-    final image = img.Image(width: 8, height: 8);
+  ///
+  /// [width]/[height] 用来造**内容不同**的图（v0.24.11 修复路径测试要
+  /// 断言「换成了新版字节」，同内容图分辨不出谁是谁）。
+  Future<File> makeShot(
+    String name, {
+    int width = 8,
+    int height = 8,
+  }) async {
+    final image = img.Image(width: width, height: height);
     final f = File('${tempDir.path}${Platform.pathSeparator}$name');
     await f.writeAsBytes(img.encodeJpg(image, quality: 80), flush: true);
     return f;
@@ -180,6 +191,28 @@ void main() {
     await tester.pumpWidget(
       ProviderScope(
         overrides: [systemCameraServiceProvider.overrideWithValue(fake)],
+        child: Consumer(
+          builder: (context, r, _) {
+            got = r;
+            return const SizedBox.shrink();
+          },
+        ),
+      ),
+    );
+    return got;
+  }
+
+  /// 晚批 ingest（[_ingestLateBatch]）与恢复路径自建一次性服务 —— 要读
+  /// db / gallery / prefs 三个 provider，override 必须与真实装配同构。
+  Future<WidgetRef> warmFullRef(WidgetTester tester) async {
+    late WidgetRef got;
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [
+          systemCameraServiceProvider.overrideWithValue(fake),
+          appDatabaseProvider.overrideWithValue(db),
+          galleryServiceProvider.overrideWithValue(gallery),
+        ],
         child: Consumer(
           builder: (context, r, _) {
             got = r;
@@ -441,10 +474,11 @@ void main() {
     });
   });
 
-  testWidgets('正常会话收完图：挂起标记不残留', (tester) async {
-    // 补收机制的反面：正常收尾必须把标记清掉，否则下次启动会对同一个
-    // 项目重复补收（照片重复）。
-    SharedPreferences.setMockInitialValues({});
+  testWidgets('正常会话收完图：挂起标记由 sweep 收尾清（被杀窗口内保留）',
+      (tester) async {
+    // v0.24.9 的反面 + v0.24.11 的新语义：sweep 在跑期间被杀风险窗口
+    // 还没关（相机可能还在写盘），挂起标记必须**保留**给恢复用；
+    // 收尾推送（isFinal）到达才算会话真正结束，此刻才清。
     final prefs = CameraPreferences();
     final ref = await warmRef(tester);
     await tester.runAsync(() async {
@@ -464,8 +498,289 @@ void main() {
       expect(outcome, SystemShotOutcome.shot);
       expect(ids, hasLength(1));
       expect(shotCount, 1);
+      expect(await prefs.takePendingSession(), isNotNull,
+          reason: 'sweep 窗口内挂起标记必须保留（收图中途被杀要靠它恢复）');
+
+      // sweep 收尾：挂起标记 + 已入库登记一起清
+      await handleLateShots(
+          ref, const SystemLateShots(shots: [], isFinal: true));
       expect(await prefs.takePendingSession(), isNull,
-          reason: '正常收尾必须清挂起标记（v0.24.9）');
+          reason: 'isFinal = 会话真正结束，挂起标记此刻才清');
     });
+  });
+
+  // ═══════════════════════════════════════════════════════════════
+  // v0.24.11 渐进式收图（首批快交 + sweep 晚到推送）
+  // ═══════════════════════════════════════════════════════════════
+
+  testWidgets('晚批 ingest：sweep 推送的照片进同一批次、seq 不撞、收尾清登记',
+      (tester) async {
+    // 渐进式收图的核心钉子：首批交回即开始入库，相机还在写的照片由
+    // sweep 推送进来。晚批服务是另建实例 —— seq 与批次必须和首批无缝。
+    SharedPreferences.setMockInitialValues({});
+    final prefs = CameraPreferences();
+    final ref = await warmFullRef(tester);
+    await tester.runAsync(() async {
+      final a = await makeShot('late_a.jpg');
+      final b = await makeShot('late_b.jpg');
+      fake.shots = [
+        SystemSessionShot(
+            path: a.path, takenAt: DateTime(2026, 10, 21, 9, 0, 1)),
+        SystemSessionShot(
+            path: b.path, takenAt: DateTime(2026, 10, 21, 9, 0, 2)),
+      ];
+      final (outcome, ids, shotCount) = await runSystemCameraSession(
+        ref: ref,
+        projectId: projectId,
+        svc: svc,
+      );
+      expect(outcome, SystemShotOutcome.shot);
+      expect(ids, hasLength(2));
+      expect(shotCount, 2);
+
+      // sweep 推送一批晚到照片（1 张新的）
+      final c = await makeShot('late_c.jpg', width: 16, height: 16);
+      await handleLateShots(
+        ref,
+        SystemLateShots(shots: [
+          SystemSessionShot(
+              path: c.path, takenAt: DateTime(2026, 10, 21, 9, 0, 3)),
+        ]),
+      );
+
+      final rows = await db.select(db.photos).get();
+      expect(rows, hasLength(3), reason: '晚到照片必须兜底入库');
+      expect(rows.map((p) => p.seq).toSet(), hasLength(3),
+          reason: '首批与晚批共用串行链，seq 不许撞');
+      expect(rows.map((p) => p.sessionId).toSet(), hasLength(1),
+          reason: '晚到照片进同一批次（5 分钟续接窗口）');
+      expect(
+        rows.map((p) => DateTime.fromMillisecondsSinceEpoch(p.takenAt)),
+        contains(DateTime(2026, 10, 21, 9, 0, 3)),
+        reason: '晚到照片的 DATE_TAKEN 覆盖要生效',
+      );
+
+      // 收尾推送（isFinal）：清会话归属 + 登记表
+      await handleLateShots(
+          ref, const SystemLateShots(shots: [], isFinal: true));
+      expect(await prefs.takeIngestedSessionPaths(), isEmpty,
+          reason: '收尾必须清已入库登记，否则恢复路径会对老照片误过滤');
+    });
+  });
+
+  testWidgets('修复路径：sweep 报大小变了 → 重拷覆盖，不重复入库', (tester) async {
+    // 渐进式收图唯一的数据风险：首批交早了，相机后来把这张补写完
+    // （文件变大）。修复 = 覆盖项目里的原图 + 修 bytes，绝不能再插一行。
+    SharedPreferences.setMockInitialValues({});
+    final ref = await warmFullRef(tester);
+    await tester.runAsync(() async {
+      final a = await makeShot('fix_a.jpg');
+      fake.shots = [
+        SystemSessionShot(
+            path: a.path, takenAt: DateTime(2026, 10, 21, 9, 5, 1)),
+      ];
+      final (outcome, ids, _) = await runSystemCameraSession(
+        ref: ref,
+        projectId: projectId,
+        svc: svc,
+      );
+      expect(outcome, SystemShotOutcome.shot);
+      expect(ids, hasLength(1));
+
+      // 相机把同一张补写完：源文件内容变大（模拟半成品 → 完整 JPEG）
+      final bigger = await makeShot('fix_a.jpg', width: 40, height: 40);
+      final newBytes = await bigger.readAsBytes();
+
+      await handleLateShots(
+        ref,
+        SystemLateShots(shots: [
+          SystemSessionShot(
+            path: a.path,
+            takenAt: DateTime(2026, 10, 21, 9, 5, 1),
+            changed: true,
+          ),
+        ]),
+      );
+
+      final rows = await db.select(db.photos).get();
+      expect(rows, hasLength(1), reason: '修复是覆盖不是再插一行');
+      expect(rows.single.id, ids.single);
+      final projBytes = await File(rows.single.filePath).readAsBytes();
+      expect(projBytes, newBytes, reason: '项目里的原图必须换成相机补写后的完整版');
+      expect(rows.single.bytes, newBytes.length, reason: '媒体信息 bytes 同步修正');
+    });
+  });
+
+  testWidgets('首批 ingest 进度回调：onProgress 逐张上报 (已处理, 总数)',
+      (tester) async {
+    // 照片页进度卡的数据源：没这个回调，卡片就只剩转圈没有数字。
+    final ref = await warmRef(tester);
+    await tester.runAsync(() async {
+      final a = await makeShot('prog_a.jpg');
+      final b = await makeShot('prog_b.jpg');
+      final c = await makeShot('prog_c.jpg');
+      fake.shots = [
+        SystemSessionShot(
+            path: a.path, takenAt: DateTime(2026, 10, 21, 9, 10, 1)),
+        SystemSessionShot(
+            path: b.path, takenAt: DateTime(2026, 10, 21, 9, 10, 2)),
+        SystemSessionShot(
+            path: c.path, takenAt: DateTime(2026, 10, 21, 9, 10, 3)),
+      ];
+      final records = <(int, int)>[];
+      final (outcome, ids, shotCount) = await runSystemCameraSession(
+        ref: ref,
+        projectId: projectId,
+        svc: svc,
+        onProgress: (ingested, total) => records.add((ingested, total)),
+      );
+      expect(outcome, SystemShotOutcome.shot);
+      expect(ids, hasLength(3));
+      expect(shotCount, 3);
+      expect(records, isNotEmpty, reason: '3 张的批次必须至少上报一次进度');
+      expect(records.every((r) => r.$2 == 3), isTrue,
+          reason: '总数恒等于原生收图张数');
+      expect(records.last.$1, 3, reason: '最后一次上报 = 全部处理完');
+      // 逐张递增（并发 ingest 完成有先后，但计数只增不减）
+      final ingestedSeq = records.map((r) => r.$1).toList();
+      expect(ingestedSeq, ingestedSeq.toList()..sort());
+    });
+  });
+
+  testWidgets('sweep 期间被杀：恢复按已入库路径过滤，不重复入库', (tester) async {
+    // 双保险钉子：首批已入库的路径持久化在 SP，恢复的全量重收要先滤掉
+    // 它们 —— 否则「收图中途被杀 → 重启恢复」会把早批照片存两遍。
+    SharedPreferences.setMockInitialValues({});
+    final ref = await warmFullRef(tester);
+    await tester.runAsync(() async {
+      final a = await makeShot('kill_a.jpg');
+      final c = await makeShot('kill_c.jpg', width: 16, height: 16);
+      fake.shots = [
+        SystemSessionShot(
+            path: a.path, takenAt: DateTime(2026, 10, 21, 9, 15, 1)),
+      ];
+      final (outcome, ids, _) = await runSystemCameraSession(
+        ref: ref,
+        projectId: projectId,
+        svc: svc,
+      );
+      expect(outcome, SystemShotOutcome.shot);
+      expect(ids, hasLength(1));
+      // unawaited 的 SP 登记要落盘（内存 mock，几十毫秒足够）
+      await Future<void>.delayed(const Duration(milliseconds: 150));
+
+      // 进程被杀重启：原生全量重收（含已入库的 a + 晚到的 c）
+      fake.recoveryShots = [
+        SystemSessionShot(
+            path: a.path, takenAt: DateTime(2026, 10, 21, 9, 15, 1)),
+        SystemSessionShot(
+            path: c.path, takenAt: DateTime(2026, 10, 21, 9, 15, 2)),
+      ];
+      final recovered = await recoverPendingCameraSession(
+        ref,
+        projectId,
+        DateTime.now(),
+      );
+
+      expect(recovered, 1, reason: '只有晚到的 c 需要补收');
+      final rows = await db.select(db.photos).get();
+      expect(rows, hasLength(2), reason: '已入库的 a 不得重复');
+      final takenAts =
+          rows.map((p) => DateTime.fromMillisecondsSinceEpoch(p.takenAt));
+      expect(takenAts, containsAll(<DateTime>[
+        DateTime(2026, 10, 21, 9, 15, 1),
+        DateTime(2026, 10, 21, 9, 15, 2),
+      ]));
+    });
+  });
+
+  testWidgets('照片页进度卡：内置相机模式不弹卡直接放行', (tester) async {
+    // 设置里选内置相机的用户照旧走全屏采集页 —— 进度卡弹了反而挡路。
+    SharedPreferences.setMockInitialValues({'camera.capture_mode': 'builtin'});
+    expect(await CameraPreferences().captureMode(), CameraCaptureMode.builtin);
+    late WidgetRef got;
+    BuildContext? ctx;
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [
+          systemCameraServiceProvider.overrideWithValue(fake),
+          appDatabaseProvider.overrideWithValue(db),
+          galleryServiceProvider.overrideWithValue(gallery),
+        ],
+        child: MaterialApp(
+          home: Builder(
+            builder: (context) {
+              ctx = context;
+              return Consumer(
+                builder: (context, r, _) {
+                  got = r;
+                  return const SizedBox.shrink();
+                },
+              );
+            },
+          ),
+        ),
+      ),
+    );
+    await tester.runAsync(() async {
+      final (outcome, ids, shotCount) = await runSystemCameraWithProgress(
+        context: ctx!,
+        ref: got,
+        projectId: projectId,
+      );
+      expect(outcome, isNull, reason: 'null = 交给调用方 push 全屏采集页');
+      expect(ids, isEmpty);
+      expect(shotCount, 0);
+    });
+    expect(fake.sessionCalls, 0, reason: '内置相机模式不能拉起系统相机会话');
+  });
+
+  testWidgets('照片页进度卡：系统模式全链收图，首批完成即撤卡', (tester) async {
+    SharedPreferences.setMockInitialValues({});
+    late WidgetRef got;
+    BuildContext? ctx;
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [
+          systemCameraServiceProvider.overrideWithValue(fake),
+          appDatabaseProvider.overrideWithValue(db),
+          galleryServiceProvider.overrideWithValue(gallery),
+        ],
+        child: MaterialApp(
+          home: Builder(
+            builder: (context) {
+              ctx = context;
+              return Consumer(
+                builder: (context, r, _) {
+                  got = r;
+                  return const SizedBox.shrink();
+                },
+              );
+            },
+          ),
+        ),
+      ),
+    );
+    await tester.runAsync(() async {
+      final a = await makeShot('card_a.jpg');
+      final b = await makeShot('card_b.jpg');
+      fake.shots = [
+        SystemSessionShot(
+            path: a.path, takenAt: DateTime(2026, 10, 21, 9, 20, 1)),
+        SystemSessionShot(
+            path: b.path, takenAt: DateTime(2026, 10, 21, 9, 20, 2)),
+      ];
+      final (outcome, ids, shotCount) = await runSystemCameraWithProgress(
+        context: ctx!,
+        ref: got,
+        projectId: projectId,
+      );
+      expect(outcome, SystemShotOutcome.shot);
+      expect(ids, hasLength(2));
+      expect(shotCount, 2);
+    });
+    await tester.pump();
+    expect(find.byType(Dialog), findsNothing,
+        reason: '首批 ingest 完必须撤卡（晚到照片用 SnackBar 补，不把人关在卡里）');
   });
 }

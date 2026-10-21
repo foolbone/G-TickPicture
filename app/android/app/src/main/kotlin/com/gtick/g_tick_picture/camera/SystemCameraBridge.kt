@@ -2,13 +2,14 @@ package com.gtick.g_tick_picture.camera
 
 import android.app.Activity
 import android.content.ActivityNotFoundException
-import android.content.Intent
 import android.content.Context
+import android.content.Intent
 import android.net.Uri
 import android.os.Environment
 import android.provider.MediaStore
 import android.util.Log
 import androidx.core.content.FileProvider
+import io.flutter.plugin.common.BinaryMessenger
 import io.flutter.plugin.common.MethodChannel
 import java.io.File
 
@@ -33,8 +34,22 @@ import java.io.File
  * pendingResult 随之消失 —— 那种情况下 Dart 侧重进采集页会按
  * 「待收照片」逻辑从磁盘上的临时文件补救（SystemCameraLaunch），
  * 不依赖本桥的记忆。
+ *
+ * ── 渐进式收图（2026-10-21 v0.24.11）────────────────────────
+ * 老板反馈「拍照后要等很长时间才能在 App 里看到照片」。收图原来是一
+ * 口闷等：文件系统轮询到**完全稳定**才一次性交回，ingest 串在其后
+ * —— 第一张照片也要等整批收完才露面。现在拆两段：
+ *   ① 首批：文件集合与大小连续两轮不变（800ms）即交回，ingest 立刻
+ *      开搬（页面同步显示「正在收图… 已 N 张」）；
+ *   ② 兜底 sweep：后台继续轮询最多 15s，**新出现**或**大小变了**的
+ *      文件经 [pushLateShots] 推给 Dart 补收。「大小变了」的那一张
+ *      走修复（重拷 + 重算指纹/缩略图）—— 渐进式的唯一数据风险是
+ *      「交回时相机其实还没写完」，sweep 就是把这个风险闭环掉。
  */
-class SystemCameraBridge(private val activity: Activity) {
+class SystemCameraBridge(
+    private val activity: Activity,
+    private val messenger: BinaryMessenger,
+) {
 
     private var pendingResult: MethodChannel.Result? = null
     private var pendingPath: String? = null
@@ -56,6 +71,21 @@ class SystemCameraBridge(private val activity: Activity) {
 
     /** 是否正等系统相机回来（防双启）。 */
     val isPending: Boolean get() = pendingResult != null
+
+    /**
+     * 会话代号（v0.24.11 防新旧会话重叠）：每次 [launchSession] 自增。
+     * sweep 线程记下自己属于哪一代，收尾时发现已被取代就**不推 isFinal、
+     * 不清持久化上下文** —— 那会把新会话的恢复上下文和 Dart 侧的收尾
+     * 状态一起毁掉。晚到批次照推（同一张会同时被新会话首批与旧 sweep
+     * 看到，Dart 侧按原图路径去重：已入库的直接复用 id）。
+     */
+    @Volatile private var sessionGen: Int = 0
+
+    /// native→Dart 晚到推送通道（v0.24.11）。与 Dart 侧 [SystemCameraService]
+    /// 注册 handler 的是同一条通道（双向：Dart→native 的调用由 MainActivity 接）。
+    private val pushChannel: MethodChannel by lazy {
+        MethodChannel(messenger, SYSTEM_CAMERA_CHANNEL)
+    }
 
     /**
      * 拉起系统相机。
@@ -125,11 +155,17 @@ class SystemCameraBridge(private val activity: Activity) {
             result.error("ALREADY_RUNNING", "system camera is already running", null)
             return
         }
-        // ⚠️ 准备工作全程后台线程（v0.24.10）：collectCameraDirs 要**全表
-        // 扫媒体库**（几千张照片时秒级），主线程跑会卡死 UI / ANR ——
-        // 鸿蒙真机「点拍照没反应、App 进不去」就是它：点击 → 主线程冻结
-        // → 系统弹无响应或用户以为坏了。查完回主线程再拉相机。
+        // ⚠️ 准备工作全程后台线程（v0.24.10）：collectCameraDirs 要扫媒体库
+        // （几千张照片时秒级），主线程跑会卡死 UI / ANR —— 鸿蒙真机
+        // 「点拍照没反应、App 进不去」就是它：点击 → 主线程冻结 → 系统
+        // 弹无响应或用户以为坏了。查完回主线程再拉相机。
+        // v0.24.11：collectCameraDirs 自身也改了取材（见其注释），大相册
+        // 不再全表扫，这里的后台线程是双保险。
         Thread {
+            // 会话代号自增：正在跑的旧 sweep 收尾时据此让位（见 startSweeper
+            // 的 finally）。放在准备线程最前面 —— 就算 MEDIA_QUERY_FAILED，
+            // 旧 sweep 也已经不该再代表「当前会话」收尾了。
+            sessionGen++
             val baseline = queryMaxImageId()
             if (baseline < 0) {
                 activity.runOnUiThread {
@@ -233,8 +269,13 @@ class SystemCameraBridge(private val activity: Activity) {
      *
      * 前提：[launchSession] 成功时把收图三要素写进了 SharedPreferences，
      * 且正常收图完成时会清掉 —— 所以这里**读得到 = 上次会话没收完**。
-     * 恢复动作就是用持久化的三要素把 [collectNewImages] 原样再跑一遍：
+     * 恢复动作就是用持久化的三要素把收图原样再跑一遍：
      * 照片最终一定在相机目录里，文件系统轮询不依赖任何内存状态。
+     *
+     * ⚠️ v0.24.11：恢复走**完整口径**（progressive=false，一轮交完）——
+     * 恢复发生在启动期，没有页面挂着等「首批先显示」，渐进式没有受益
+     * 人，反而多一条晚到通道要接。渐进式只服务于「用户正等着看照片」
+     * 的正常会话路径。
      *
      * 无 pending（正常收完 / 从没拍过）→ success(null)。
      */
@@ -245,7 +286,12 @@ class SystemCameraBridge(private val activity: Activity) {
         }
         clearPendingSession()
         Thread {
-            val shots = collectNewImages(ctx.baseline, ctx.startMs, ctx.dirs)
+            val shots = collectNewImages(
+                baselineId = ctx.baseline,
+                sessionStartMs = ctx.startMs,
+                dirs = ctx.dirs,
+                progressive = false,
+            )
             val diag = lastDiag
             activity.runOnUiThread {
                 result.success(mapOf("shots" to shots, "diag" to diag))
@@ -254,21 +300,48 @@ class SystemCameraBridge(private val activity: Activity) {
     }
 
     /**
-     * 会话开始时媒体库里的图片**父目录**去重 + DCIM/Pictures 根目录。
+     * 会话开始时相机在用的**父目录**集合（v0.24.11 改取材）。
      *
      * 这是「相机在用哪些落点」的唯一可靠来源（不猜路径 —— 各家 ROM
      * 的相机目录名五花八门）。会话结束后拿它去扫文件系统。
+     *
+     * v0.24.11 前的取法是**全表扫**（每张照片的 DATA 父目录去重）：
+     * 几千张的大相册上要 0.5~2s，且它跑在「点快门 → 相机打开」之间 ——
+     * 老板感知到的「打开相机慢」有一部分是它。现在三层取材：
+     *   ① 相册总量 < [FULL_SCAN_BELOW] 才全表扫（小相册扫全表本就便宜，
+     *       fidelity 最高）；
+     *   ② 大相册只取**最近 [RECENT_DIRS_LIMIT] 张**的父目录 —— 相机
+     *      几乎必然落在最近用过的目录里；
+     *   ③ 历史目录并集（[DIRS_SP] 持久化，跨会话累积，冷门目录第一次
+     *      漏了，之后每次会话都补上）+ 各存储卷的 DCIM/Pictures 兜底。
+     * 媒体库路径收图不依赖这个集合（那路查的是 _id 增量），这里只是
+     * 文件系统兜底的扫描范围 —— 漏一个冷门目录的代价是「退回旧的
+     * 媒体库可见性」，不是丢照片。
      */
     private fun collectCameraDirs(): Set<String> {
         val dirs = linkedSetOf<String>()
+        val total = queryImageCount()
+        val recentOnly = total >= FULL_SCAN_BELOW
         try {
-            activity.contentResolver.query(
-                MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
-                arrayOf(MediaStore.Images.Media.DATA),
-                null,
-                null,
-                null,
-            )?.use { cur ->
+            val uri = MediaStore.Images.Media.EXTERNAL_CONTENT_URI
+            val cursor = if (recentOnly) {
+                activity.contentResolver.query(
+                    uri,
+                    arrayOf(MediaStore.Images.Media.DATA),
+                    null,
+                    null,
+                    "${MediaStore.Images.Media._ID} DESC LIMIT $RECENT_DIRS_LIMIT",
+                )
+            } else {
+                activity.contentResolver.query(
+                    uri,
+                    arrayOf(MediaStore.Images.Media.DATA),
+                    null,
+                    null,
+                    null,
+                )
+            }
+            cursor?.use { cur ->
                 val iPath = cur.getColumnIndex(MediaStore.Images.Media.DATA)
                 if (iPath >= 0) {
                     while (cur.moveToNext()) {
@@ -281,6 +354,8 @@ class SystemCameraBridge(private val activity: Activity) {
         } catch (e: Exception) {
             // 查不到就用公共目录兜底（下面的 DCIM/Pictures）
         }
+        // 历史目录并集（跨会话累积，上限 MAX_PERSISTED_DIRS 条）
+        dirs.addAll(readPersistedDirs())
         @Suppress("DEPRECATION")
         try {
             dirs.add(
@@ -309,13 +384,58 @@ class SystemCameraBridge(private val activity: Activity) {
         } catch (e: Exception) {
             // 个别 ROM 不给 media 目录 —— 主卷兜底仍在
         }
-        Log.i(TAG, "session camera dirs(${dirs.size}): $dirs")
+        savePersistedDirs(dirs)
+        Log.i(
+            TAG,
+            "session camera dirs(${dirs.size}): total=$total recentOnly=$recentOnly dirs=$dirs"
+        )
         return dirs
     }
 
+    /** 媒体库图片总量（-1 = 查不到，按小相册处理：全表扫）。 */
+    private fun queryImageCount(): Int {
+        return try {
+            activity.contentResolver.query(
+                MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+                arrayOf(MediaStore.Images.Media._ID),
+                null,
+                null,
+                null,
+            )?.use { cur -> cur.count } ?: -1
+        } catch (e: Exception) {
+            -1
+        }
+    }
+
+    private fun readPersistedDirs(): Set<String> {
+        return try {
+            val sp = activity.getSharedPreferences(DIRS_SP, Context.MODE_PRIVATE)
+            (sp.getString("union", "") ?: "")
+                .split('\u0001')
+                .filter { it.isNotBlank() }
+                .toSet()
+        } catch (e: Exception) {
+            emptySet()
+        }
+    }
+
+    private fun savePersistedDirs(dirs: Set<String>) {
+        try {
+            val sp = activity.getSharedPreferences(DIRS_SP, Context.MODE_PRIVATE)
+            val old = sp.getString("union", "") ?: ""
+            val merged = linkedSetOf<String>()
+            merged.addAll(dirs)
+            merged.addAll(old.split('\u0001').filter { it.isNotBlank() })
+            val capped = merged.take(MAX_PERSISTED_DIRS)
+            sp.edit().putString("union", capped.joinToString("\u0001")).apply()
+        } catch (e: Exception) {
+            Log.w(TAG, "save persisted dirs failed: ${e.message}")
+        }
+    }
+
     /**
-     * **文件系统兜底**（v0.24.6 起；v0.24.7 改轮询到稳定）：扫会话期间
-     * 相机目录里新增/改动的图片。
+     * **文件系统兜底**（v0.24.6 起；v0.24.7 改轮询到稳定；v0.24.11 拆首批
+     * + sweep）：扫会话期间相机目录里新增/改动的图片。
      *
      * 为什么必须有这一步：MediaStore 的可见性是**相机 App 通知**出来的，
      * 何时通知、通知几张全看 ROM。v0.24.5 在真机上仍出现「拍 3 张只收
@@ -334,13 +454,17 @@ class SystemCameraBridge(private val activity: Activity) {
      * 失败不能影响 MediaStore 已经收到的部分。
      *
      * 线程约定：后台线程（内部会 sleep）。
+     *
+     * @param stableRounds 连续多少轮「集合 + 大小」不变才算稳定。
+     *   渐进式首批用 2（800ms，尽快让 ingest 开搬）；完整口径用 3。
      */
     private fun collectByFilesystem(
         sessionStartMs: Long,
         dirs: Set<String>,
         hasStoreEvidence: Boolean,
+        stableRounds: Int,
         diag: MutableList<String>,
-    ): List<Map<String, Any?>> {
+    ): List<FsHit> {
         if (sessionStartMs <= 0L || dirs.isEmpty()) return emptyList()
         // 「媒体库已经查到新图」= 用户确实拍了 → 给足等文件落盘的时间；
         // 媒体库也空则很可能是没拍，短等即收场（别让放弃拍照的用户干等）。
@@ -358,11 +482,13 @@ class SystemCameraBridge(private val activity: Activity) {
             val sig = hits.joinToString("|") { "${it.path}#${it.size}" }
             if (hits.isEmpty()) {
                 // 一个候选都没有：相机可能还在内存里憋着没落盘。
+                // ⚠️ 渐进式下「空」不能提前交卷 —— 交了 Dart 就按 cancelled
+                // 静默收场，用户真拍的照片就漏了。必须等满空窗口。
                 if (waited >= emptyWait) break
                 stable = 0
             } else if (sig == lastSig) {
                 // 集合与大小连续几轮不变 = 写完了、也不会再多出来
-                if (++stable >= FS_STABLE_ROUNDS) break
+                if (++stable >= stableRounds) break
             } else {
                 stable = 0
             }
@@ -378,9 +504,7 @@ class SystemCameraBridge(private val activity: Activity) {
             "fs collect: ${done.size} file(s), candidates=${hits.size}, " +
                 "rounds=$rounds waited=${waited}ms storeEvidence=$hasStoreEvidence"
         )
-        return done.map {
-            mapOf("path" to it.path, "dateTakenMs" to it.mtime)
-        }
+        return done
     }
 
     /** 一次目录扫描的候选（**含 size=0**：稳定性判据需要它）。 */
@@ -497,7 +621,7 @@ class SystemCameraBridge(private val activity: Activity) {
     }
 
     /**
-     * 收会话期间相机新落盘的图片（三代判据，教训都留在这里）。
+     * 收会话期间相机新落盘的图片（四代判据，教训都留在这里）。
      *
      * **v0.24.4 的错法**：只在「首查为空」时重试，一查到非空就交卷。
      * 相机 App 是逐张往 MediaStore 索引的，按返回瞬间往往只索引了最先
@@ -512,14 +636,17 @@ class SystemCameraBridge(private val activity: Activity) {
      * 文件 —— 用户「立刻返回」时最后一张还没写完盘，照样漏（老板 10-20
      * 「要等一下返回，照片才能进 App」）。
      *
-     * **v0.24.7（当前）**：文件系统改成**轮询到稳定**（[collectByFilesystem]：
-     * 文件集合与各文件大小连续两轮不变才算写完），并覆盖所有存储卷的
+     * **v0.24.7**：文件系统改成**轮询到稳定**（[collectByFilesystem]：
+     * 文件集合与各文件大小连续几轮不变才算写完），并覆盖所有存储卷的
      * DCIM/Pictures。MediaStore 只作两件事：前置快查（尽早确认有无新图）
      * 与后置补时刻（真 DATE_TAKEN 优先于 mtime）。
      *
-     * 代价与取舍：按返回后可能要等几秒（等待期间采集页 HUD 明写「正在
-     * 收照片…」）。宁可多等，也不能让照片留在相册而 App 里没有 ——
-     * 后者在现场等于「白拍」。
+     * **v0.24.11（当前）**：渐进式。首批 = 连续两轮稳定（800ms）即交回，
+     * ingest 立刻开搬；sweep 在后台继续盯**新出现/大小变了**的文件，
+     * 经 [pushLateShots] 推给 Dart 补收或修复。等待期间采集页 HUD
+     * 明写「正在收图… 已 N 张」—— 用户始终知道照片在进来。
+     * 宁可多等，也不能让照片留在相册而 App 里没有 —— 后者在现场等于
+     * 「白拍」。
      *
      * 线程约定：**只允许在后台线程调用**（内部 sleep；UI 线程调用会 ANR）。
      */
@@ -527,6 +654,7 @@ class SystemCameraBridge(private val activity: Activity) {
         baselineId: Long,
         sessionStartMs: Long,
         dirs: Set<String>,
+        progressive: Boolean,
     ): List<Map<String, Any?>> {
         val diag = mutableListOf<String>()
         val polls = mutableListOf<Int>()
@@ -543,7 +671,7 @@ class SystemCameraBridge(private val activity: Activity) {
             }
         }
 
-        // ② 文件系统轮询到「写完 + 收齐」—— 不依赖媒体库索引，按返回即开始。
+        // ② 文件系统轮询到「写完」—— 不依赖媒体库索引，按返回即开始。
         //
         // 「用户到底拍没拍」决定空窗口等多久：媒体库已经看到新图 → 拍了；
         // 媒体库一张都没有但**在相机里待了≥2.5 秒** → 大概率也拍了（索引
@@ -551,16 +679,17 @@ class SystemCameraBridge(private val activity: Activity) {
         val dwellMs = System.currentTimeMillis() - sessionStartMs
         val likelyShot = storeShots.isNotEmpty() || dwellMs >= SHOOT_DWELL_MS
         diag.add("停留 ${dwellMs}ms")
-        val fsShots = collectByFilesystem(
+        val fsHits = collectByFilesystem(
             sessionStartMs = sessionStartMs,
             dirs = dirs,
             hasStoreEvidence = likelyShot,
+            stableRounds = if (progressive) FS_STABLE_ROUNDS else FS_FULL_STABLE_ROUNDS,
             diag = diag,
         )
 
         // ③ 媒体库后置再查一次：此刻索引大概率也齐了，能把 fs 项的 mtime
         //    换成真 DATE_TAKEN（排序与分组更准）。
-        if (fsShots.isNotEmpty() || storeShots.isNotEmpty()) {
+        if (fsHits.isNotEmpty() || storeShots.isNotEmpty()) {
             val again = queryImagesAfter(baselineId)
             if (again.size > storeShots.size) {
                 polls.add(again.size)
@@ -568,15 +697,157 @@ class SystemCameraBridge(private val activity: Activity) {
             }
         }
 
+        val fsShots = fsHits.map {
+            mapOf("path" to it.path, "dateTakenMs" to it.mtime)
+        }
         val merged = mergeShots(storeShots, fsShots)
         Log.i(
             TAG,
             "session collect done: mediaStore=${storeShots.size} fs=${fsShots.size} " +
-                "merged=${merged.size} polls=$polls"
+                "merged=${merged.size} polls=$polls progressive=$progressive"
         )
         lastDiag = "媒体库 ${storeShots.size} 张 / 文件系统 ${fsShots.size} 张 " +
             "→ 合并 ${merged.size} 张；媒体库快照 $polls；${diag.joinToString("；")}"
+
+        // ④ 渐进式：首批交回后，sweep 继续在后台盯晚到/写了一半的文件。
+        //    delivered 记录「已交回 Dart 的路径 → 交回时的大小」，sweep
+        //    据此识别新文件（不在表里）与变了大的文件（大小不符）。
+        if (progressive && merged.isNotEmpty()) {
+            val delivered = LinkedHashMap<String, Long>()
+            for (h in fsHits) delivered[h.path] = h.size
+            for (s in storeShots) {
+                val p = s["path"] as? String ?: continue
+                if (!delivered.containsKey(p)) {
+                    // 媒体库有、首批没扫到磁盘的项：按「未跟踪」登记，
+                    // 之后若在磁盘上出现且大小 > 0，sweep 会当变更推过来。
+                    delivered[p] = -1L
+                }
+            }
+            startSweeper(baselineId, sessionStartMs, dirs, delivered)
+        }
         return merged
+    }
+
+    /**
+     * 渐进式收图的兜底 sweep（v0.24.11）：首批交回后，相机可能还在写盘
+     * （低端机 4~8MB 一张能写好几秒），或又有新文件落盘。
+     *
+     * 判据与首批同款（轮询到稳定），但盯的是**差异**：
+     *   · 新出现的路径 → `changed=false`，Dart 当新照片补收；
+     *   · 已交回路径大小变了 → `changed=true`，Dart 走修复（重拷 +
+     *     重算指纹/缩略图）。这是渐进式唯一的数据风险闭环：万一首批
+     *     交回时某张其实没写完，这里补救，而不是留一张截断的照片。
+     *
+     * 推送走 native→Dart 的 MethodChannel 反向调用（Dart 侧
+     * [SystemCameraService] 注册了 handler）。收尾一定推一条
+     * `final=true`（空列表也推）—— Dart 侧据此知道 sweep 结束、
+     * 可以收 HUD；持久化会话上下文也在这里清（正常收完的标志）。
+     */
+    private fun startSweeper(
+        baselineId: Long,
+        sessionStartMs: Long,
+        dirs: Set<String>,
+        delivered: LinkedHashMap<String, Long>,
+    ) {
+        val myGen = sessionGen
+        Thread {
+            var sig = ""
+            var stable = 0
+            var waited = 0L
+            var pushed = 0
+            try {
+                while (waited <= FS_MAX_WAIT_MS) {
+                    if (!sleepOrGiveUp(FS_POLL_MS)) break
+                    waited += FS_POLL_MS
+                    val hits = scanCandidates(sessionStartMs, dirs)
+                        .filter { it.size > 0L }
+                    val late = mutableListOf<Pair<FsHit, Boolean>>()
+                    for (h in hits) {
+                        val prev = delivered[h.path]
+                        if (prev == null) {
+                            delivered[h.path] = h.size
+                            late.add(h to false)
+                        } else if (prev != h.size) {
+                            // 大小变了：要么是首批交早了（写一半），要么是
+                            // 相机补写。两种都按「修复」推，Dart 重拷覆盖。
+                            delivered[h.path] = h.size
+                            late.add(h to true)
+                        }
+                    }
+                    if (late.isNotEmpty()) {
+                        // 一轮只查一次媒体库补真 DATE_TAKEN（逐个查是浪费）。
+                        val storeDates = queryImagesAfter(baselineId)
+                            .mapNotNull { s ->
+                                val p = s["path"] as? String
+                                val d = s["dateTakenMs"]
+                                if (p != null && d is Long && d > 0L) p to d else null
+                            }
+                            .toMap()
+                        val payload = late.map { (h, changed) ->
+                            mapOf(
+                                "path" to h.path,
+                                "dateTakenMs" to (storeDates[h.path] ?: h.mtime),
+                                "changed" to changed,
+                            )
+                        }
+                        pushed += payload.size
+                        pushLateShots(payload, isFinal = false)
+                        stable = 0
+                        sig = ""
+                    } else {
+                        val s = hits.joinToString("|") { "${it.path}#${it.size}" }
+                        if (s == sig) {
+                            if (++stable >= FS_SWEEP_STABLE_ROUNDS) break
+                        } else {
+                            stable = 0
+                        }
+                        sig = s
+                    }
+                }
+            } finally {
+                if (myGen == sessionGen) {
+                    pushLateShots(emptyList(), isFinal = true)
+                    clearPendingSession()
+                    Log.i(
+                        TAG,
+                        "sweep done: pushed=$pushed waited=${waited}ms"
+                    )
+                } else {
+                    // 会话已被更新（用户在旧 sweep 窗口内又开了一场）：
+                    // 收尾不许推 —— isFinal 会把新会话的 Dart 收尾状态
+                    // 清掉，clearPendingSession 会毁掉新会话的恢复上下文。
+                    // 晚到批次照推（上面循环里），Dart 按路径去重。
+                    Log.i(
+                        TAG,
+                        "sweep superseded (gen $myGen != $sessionGen), " +
+                            "skip final: pushed=$pushed"
+                    )
+                }
+            }
+        }.start()
+    }
+
+    /**
+     * native→Dart 推送晚到照片（v0.24.11 渐进式收图）。
+     *
+     * 走 MethodChannel 的反向调用（Dart 侧 handler 已注册）。
+     * [MethodChannel.invokeMethod] 线程安全，sweep 是后台线程，直接调。
+     */
+    private fun pushLateShots(
+        shots: List<Map<String, Any?>>,
+        isFinal: Boolean,
+    ) {
+        try {
+            pushChannel.invokeMethod(
+                "sessionLateShots",
+                mapOf("shots" to shots, "final" to isFinal),
+            )
+        } catch (e: Exception) {
+            // 推送失败（Dart 侧没接住 / engine 正在拆）—— 丢晚到批次。
+            // 照片仍在相册里，用户可从「从相册导入」补收；持久化上下文
+            // 由 finally 的 clearPendingSession 兜底清掉。
+            Log.w(TAG, "push late shots failed: ${e.message}")
+        }
     }
 
     /**
@@ -640,7 +911,7 @@ class SystemCameraBridge(private val activity: Activity) {
                 mapOf(
                     "ok" to (resultCode == Activity.RESULT_OK),
                     "path" to path,
-                ),
+                )
             )
             return
         }
@@ -658,26 +929,31 @@ class SystemCameraBridge(private val activity: Activity) {
             pendingBaseline = -1L
             pendingSessionStartMs = 0L
             pendingDirs = emptySet()
-            // ⚠️ 收图两路口径（v0.24.7 定稿）：
+            // ⚠️ 收图两路口径（v0.24.7 定稿，v0.24.11 渐进式）：
             //  ① 文件系统**轮询到稳定**（[collectByFilesystem]）：相机是
             //     在用户按返回之后才把最后一张写完盘的，「立刻返回」时
             //     文件还没写完 —— 只扫一次必然漏（老板 10-20 反馈「要等
             //     一下返回才能进 App」正是这个时间差）。判据=文件集合与
-            //     各文件大小连续两轮不变。
+            //     各文件大小连续两轮不变；首批交回后 sweep 继续兜底。
             //  ② MediaStore 只作前置快查与后置补时刻（真 DATE_TAKEN
             //     优先于文件 mtime）。
             // 查完回 UI 线程完成 Result（UI 线程 sleep 会 ANR）。
             // 两路都空 = 用户真的一张没拍就返回了 —— 空列表交回，
             // Dart 侧 cancelled 静默收场（反悔不是错误，不报错）。
             Thread {
-                val shots = collectNewImages(baseline, sessionStartMs, dirs)
+                val shots = collectNewImages(
+                    baselineId = baseline,
+                    sessionStartMs = sessionStartMs,
+                    dirs = dirs,
+                    progressive = true,
+                )
                 val diag = lastDiag
                 activity.runOnUiThread {
                     result.success(mapOf("shots" to shots, "diag" to diag))
                 }
-                // 收完图清掉持久化上下文：正常收图 = 恢复通道不再触发。
-                // （清在 success 之后无所谓——恢复读取有「读到即清」的原子性。）
-                clearPendingSession()
+                // ⚠️ 持久化上下文**不在这里清**（v0.24.11）：sweep 还在
+                // 后台跑，清了进程被杀就恢复不出晚到那部分。由 sweep 的
+                // finally 收尾时清（正常收完 = 恢复通道不再触发）。
             }.start()
         }
     }
@@ -695,15 +971,31 @@ class SystemCameraBridge(private val activity: Activity) {
         /// 会话上下文持久化的 SharedPreferences 文件名（v0.24.9）。
         private const val PENDING_SP = "syscam_pending"
 
+        /// 相机目录历史并集的持久化文件（v0.24.11，与会话上下文分开 ——
+        /// 会话上下文每次收完就清，目录并集要跨会话累积）。
+        private const val DIRS_SP = "syscam_dirs"
+
+        /// native→Dart 晚到推送的通道名（与 Dart 侧 [SystemCameraService] 同一个）。
+        private const val SYSTEM_CAMERA_CHANNEL = "gtick/system_camera"
+
         /// 首查为空时的短确认窗口（ms）：区分「真没拍」与「索引还没来」。
         private val EMPTY_POLL_MS = longArrayOf(400L, 500L)
 
-        /// 文件系统扫描的轮询间隔（ms）。
-        private const val FS_POLL_MS = 500L
+        /// 文件系统扫描的轮询间隔（ms）。v0.24.11：500→400，首批稳定窗口
+        /// 从 1.5s 缩到 0.8s（sweep 兜底 + 修复闭环补上稳定性）。
+        private const val FS_POLL_MS = 400L
 
-        /// 文件集合与各文件大小连续这么多轮不变 = 相机写完了、不会再多。
-        /// 取 3 轮（1.5s）：相机写大图偶有卡顿，2 轮容易把「写一半」误判成写完。
-        private const val FS_STABLE_ROUNDS = 3
+        /// 渐进式首批的稳定轮数：连续这么多轮「集合 + 大小」不变即交回。
+        /// v0.24.11 定 2（800ms）：ingest 尽早开搬是第一优先级，写一半的
+        /// 风险由 sweep 的「大小变了 → 修复」闭环兜底。
+        private const val FS_STABLE_ROUNDS = 2
+
+        /// 完整口径（恢复路径）的稳定轮数：一次性交回，没人等首批显示，
+        /// 稳一点更划算。
+        private const val FS_FULL_STABLE_ROUNDS = 3
+
+        /// sweep 连续这么多轮没有新文件/没有大小变化 = 收工。
+        private const val FS_SWEEP_STABLE_ROUNDS = 2
 
         /// 一个候选都没发现、且媒体库也没有新图时，等这么久就收场（ms）。
         /// 这种情况多半是用户进相机看了看没拍 —— 别让人干等。
@@ -714,11 +1006,22 @@ class SystemCameraBridge(private val activity: Activity) {
         /// 用户「拍完立刻返回」时最后一张可能几秒后才写完）。
         private const val FS_EMPTY_WAIT_WHILE_SHOOTING_MS = 8000L
 
-        /// 文件系统轮询的总上限（ms）—— 低端机写多张大图可能很慢，兜底用。
+        /// 文件系统轮询 / sweep 各自的总上限（ms）—— 低端机写多张大图
+        /// 可能很慢，兜底用。
         private const val FS_MAX_WAIT_MS = 15000L
 
         /// 在相机里停留超过这么久，就认为「用户大概率拍了」（即便媒体库
         /// 还一张都没索引到，也只是索引慢）。用于决定文件系统空窗口长度。
         private const val SHOOT_DWELL_MS = 2500L
+
+        /// 相册总量少于此值才全表扫目录（v0.24.11）；大相册只取最近
+        /// [RECENT_DIRS_LIMIT] 张的父目录 + 历史并集 + 公共目录兜底。
+        private const val FULL_SCAN_BELOW = 500
+
+        /// 大相册取最近多少张的父目录作为相机落点候选。
+        private const val RECENT_DIRS_LIMIT = 300
+
+        /// 目录历史并集的上限（条）—— 只作扫描范围提示，不是收图判据。
+        private const val MAX_PERSISTED_DIRS = 64
     }
 }

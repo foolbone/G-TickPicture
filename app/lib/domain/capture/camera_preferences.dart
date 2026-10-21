@@ -209,6 +209,36 @@ class CameraPreferences {
     await (await _prefs).remove(_kPendingSession);
   }
 
+  // ── 渐进式收图的已入库登记（v0.24.11）──────────────────────
+  //
+  // sweep 期间进程被杀 → 重启恢复走的是原生**全量**重收（恢复没有渐进
+  // 式可言），首批已入库的照片会被再收一遍 → 项目里出现重复行。
+  // 每入库一张就往这个集合里记一条原图路径，恢复时按集合过滤。
+
+  static const _kIngestedPaths = 'camera.ingested_paths';
+
+  /// 记一条「已入库的原图路径」（每张一次，SP 内存缓存，开销可忽略）。
+  Future<void> addIngestedSessionPath(String path) async {
+    final prefs = await _prefs;
+    final cur = prefs.getStringList(_kIngestedPaths)?.toSet() ?? <String>{};
+    if (cur.contains(path)) return;
+    cur.add(path);
+    await prefs.setStringList(_kIngestedPaths, cur.toList());
+  }
+
+  /// 取走已入库路径集合并清空（恢复过滤用，读后即清防跨会话串味）。
+  Future<Set<String>> takeIngestedSessionPaths() async {
+    final prefs = await _prefs;
+    final raw = prefs.getStringList(_kIngestedPaths);
+    if (raw == null) return const {};
+    await prefs.remove(_kIngestedPaths);
+    return raw.toSet();
+  }
+
+  Future<void> clearIngestedSessionPaths() async {
+    await (await _prefs).remove(_kIngestedPaths);
+  }
+
   /// 记「最后在用的项目页路由」+ 时间。
   Future<void> saveLastLocation(String location) async {
     final prefs = await _prefs;

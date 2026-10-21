@@ -343,7 +343,11 @@ class _OrganizePageState extends ConsumerState<OrganizePage> {
   /// 那条同样分流；这里是"往项目里加照片"的通用入口。
   Future<void> _openCamera() async {
     final projectId = widget.projectId;
-    final (outcome, shotIds, shotCount) = await openSystemCameraDirect(
+    // v0.24.11：系统相机收图 + ingest 那几秒原来**干等**，照片页毫无
+    // 反馈（老板：「等很久，以为拍照失败了」）。带进度卡的入口把这段
+    // 补齐 —— 卡片随 ingest 张数走，撤卡后晚到照片用 SnackBar 补。
+    final (outcome, shotIds, shotCount) = await runSystemCameraWithProgress(
+      context: context,
       ref: ref,
       projectId: projectId,
     );
@@ -463,7 +467,10 @@ class _OrganizePageState extends ConsumerState<OrganizePage> {
     // 内置相机模式照旧走全屏采集页带回整批。
     final messenger = ScaffoldMessenger.of(context);
     List<String>? shots;
-    final (outcome, shotIds, nativeCount) = await openSystemCameraDirect(
+    // v0.24.11：组内补拍同样带进度卡（与 _openCamera 同口径）——
+    // 补拍常是多张连拍，收图等待比单张更长，更不能没有反馈。
+    final (outcome, shotIds, nativeCount) = await runSystemCameraWithProgress(
+      context: context,
       ref: ref,
       projectId: projectId,
     );

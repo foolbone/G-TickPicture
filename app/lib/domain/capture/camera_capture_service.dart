@@ -1481,6 +1481,36 @@ class CameraCaptureService implements CaptureService {
     return photoId;
   }
 
+  /// 重拷一张**已入库**照片的原图（v0.24.11 渐进式收图的修复路径）。
+  ///
+  /// 场景：sweep 发现首批交回后文件大小变了（首批交早了 / 相机补写）——
+  /// 项目里那份可能是截断的，照片还在但取证上不合格。用原图重新覆盖
+  /// 拷贝、刷新字节数，缩略图/指纹按新文件重新派生。
+  ///
+  /// 与 [captureFromFile] 的分工：那个是「新收一张」（插行），这个只
+  /// 修不插 —— 重复插行会让项目里出现两张同一原图的照片。
+  ///
+  /// 返回 true = 修复完成（false = 照片行不存在 / 原图读不到，调用方
+  /// 只记日志：照片仍在相册，用户可自行补收）。
+  Future<bool> recopyPhoto(
+    String projectId,
+    String photoId,
+    String srcPath,
+  ) async {
+    if (_disposed) return false;
+    final photo = await _repo.getPhoto(photoId);
+    if (photo == null) return false;
+    await File(srcPath).copy(photo.filePath);
+    final size = await File(photo.filePath).length();
+    if (size <= 0) return false;
+    await _repo.patchMediaInfo(photoId, bytes: size);
+    _derive(() => _enrich(projectId, photoId, photo.filePath));
+    _derive(() => _hashOne(photoId, photo.filePath));
+    Log.i('Capture', 'photo repaired: $photoId '
+        '(${photo.bytes} -> $size bytes)');
+    return true;
+  }
+
   static String _ext(String path) {
     final dot = path.lastIndexOf('.');
     if (dot <= 0 || dot == path.length - 1) return 'jpg';

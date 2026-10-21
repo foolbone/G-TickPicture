@@ -1,5 +1,7 @@
+import 'dart:async';
 import 'dart:io';
 
+import 'package:flutter/foundation.dart' show visibleForTesting;
 import 'package:flutter/services.dart';
 
 import '../../data/fs/project_paths.dart';
@@ -11,10 +13,54 @@ import '../../data/fs/project_paths.dart';
 /// `ui/capture/system_camera_actions.dart`（UI 层，同 import_actions 分工）。
 ///
 /// 采集期零智能不受影响：本类只搬字节路径，不碰识别/网络。
+///
+/// ── v0.24.11 渐进式收图 ─────────────────────────────────────
+/// 原生侧（SystemCameraBridge）把收图拆成「首批 + 后台 sweep」：首批
+/// （文件稳定 800ms）由 [launchSession] 返回，晚到/写了一半的照片经
+/// 同一条通道反向推送（native→Dart 的 `sessionLateShots` 调用）。
+/// 本类构造时注册 handler，把推送转成进程级广播流 [lateShots] ——
+/// ingest 与 UI 提示都挂在这条流上（app.dart 常驻订阅兜底 ingest，
+/// 采集页/照片页订阅做进度提示）。
 class SystemCameraService {
-  const SystemCameraService();
+  SystemCameraService() {
+    // native→Dart 反向调用（晚到照片推送）。注册一次：
+    // 通道是进程级的，handler 后注册者覆盖先注册者 —— 生产里本类经
+    // provider 单例化，只注册一次；测试里的 fake 子类同理。
+    _channel.setMethodCallHandler(_onNativeCall);
+  }
 
   static const MethodChannel _channel = MethodChannel('gtick/system_camera');
+
+  /// 晚到照片的进程级广播（v0.24.11）。原生 sweep 每推一批（含收尾的
+  /// 空批 `isFinal=true`）都广播一次；订阅方：app.dart（兜底 ingest）、
+  /// 采集页 / 照片页（进度提示）。
+  static final StreamController<SystemLateShots> _lateCtrl =
+      StreamController<SystemLateShots>.broadcast();
+
+  static Stream<SystemLateShots> get lateShots => _lateCtrl.stream;
+
+  /// 测试入口：模拟原生推送（native→Dart 调用在单测里无法真的发生，
+  /// 没有原生引擎；fake 子类与协调器测试都走这里）。
+  @visibleForTesting
+  static void debugPushLateShots(SystemLateShots late) => _lateCtrl.add(late);
+
+  Future<dynamic> _onNativeCall(MethodCall call) async {
+    if (call.method != 'sessionLateShots') return null;
+    final args = call.arguments;
+    final raw = args is Map ? args['shots'] : null;
+    final shots = <SystemSessionShot>[];
+    if (raw is List) {
+      for (final item in raw) {
+        final s = SystemSessionShot.fromMap(item);
+        if (s != null) shots.add(s);
+      }
+    }
+    _lateCtrl.add(SystemLateShots(
+      shots: shots,
+      isFinal: args is Map && args['final'] == true,
+    ));
+    return null;
+  }
 
   /// 生成一张系统相机照片的临时落点（外部私有 files 的 gt_temp 下）。
   ///
@@ -150,13 +196,22 @@ class SystemCameraService {
 /// ingest 侧只复制、绝不移动/改名（「原始文件永不改名」的边界在
 /// 项目目录内；会话原图的主人是系统相册，动它等于偷用户的底片）。
 class SystemSessionShot {
-  const SystemSessionShot({required this.path, this.takenAt});
+  const SystemSessionShot({
+    required this.path,
+    this.takenAt,
+    this.changed = false,
+  });
 
   /// 媒体库 DATA 列给出的原图绝对路径。
   final String path;
 
   /// MediaStore DATE_TAKEN（快门时刻）。个别图没有 → null。
   final DateTime? takenAt;
+
+  /// v0.24.11 渐进式收图：true = 这张**已随首批交回并入库**，但 sweep
+  /// 发现它的大小变了（首批交早了 / 相机补写）—— Dart 侧走修复
+  /// （重拷覆盖 + 重算指纹/缩略图），而不是再插一行。
+  final bool changed;
 
   /// 原生回传项解析。path 缺失/为空的项静默丢弃（原生侧已过滤，
   /// 这里是第二道防：坏项扔掉，不能让一张脏数据炸掉整批收图）。
@@ -170,6 +225,7 @@ class SystemSessionShot {
       takenAt: ms is int && ms > 0
           ? DateTime.fromMillisecondsSinceEpoch(ms)
           : null,
+      changed: raw['changed'] == true,
     );
   }
 }
@@ -190,4 +246,18 @@ class SessionRecovery {
 
   /// 收图诊断摘要（「关于」面板展示用）。
   final String diag;
+}
+
+/// 原生 sweep 推送的一批晚到照片（v0.24.11 渐进式收图）。
+///
+/// [isFinal] = 推送流收尾（sweep 结束，可能一张新的都没有）——
+/// UI 据此把「相机还有照片在保存…」的挂起态收掉，把最终张数坐实。
+class SystemLateShots {
+  const SystemLateShots({required this.shots, this.isFinal = false});
+
+  /// 本批晚到的照片（[isFinal] 收尾批通常为空）。
+  final List<SystemSessionShot> shots;
+
+  /// 是否推送流收尾。
+  final bool isFinal;
 }
