@@ -386,6 +386,8 @@ class _OrganizePageState extends ConsumerState<OrganizePage> {
             ' · 缺的可在照片库用「从相册导入」补收',
       SystemShotOutcome.shot =>
         count > 1 ? '已收下 $count 张照片' : '已拍照入库',
+      SystemShotOutcome.collecting =>
+        '已拍好，正在收图… 照片会陆续出现（相机可能还在保存）',
       SystemShotOutcome.noImage =>
         '系统相机没有返回原图，这张没收下 · 可再拍一次，'
             '或在相机设置里改用内置相机',
@@ -473,6 +475,9 @@ class _OrganizePageState extends ConsumerState<OrganizePage> {
       context: context,
       ref: ref,
       projectId: projectId,
+      // 2026-10-21：系统相机返回即回 App，首批/晚到都走后台 ingest ——
+      // 目标组交给会话状态，收一张挂一张（页面拿不到 ids 了）。
+      intoGroupId: g.groupId,
     );
     if (outcome == null) {
       if (!mounted) return;

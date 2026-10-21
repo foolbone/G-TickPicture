@@ -34,6 +34,27 @@ class NewPhoto {
   final int? bytes;
 }
 
+/// 一次收图认领的结果（2026-10-21 系统相机账本）。
+///
+/// [photoId] 非空 = 这张原图**已经入库**（重收/晚到重叠），调用方直接
+/// 复用，不要再复制、再插行。
+class SystemShotClaim {
+  const SystemShotClaim({
+    this.photoId,
+    this.alreadyStored = false,
+    this.inFlight = false,
+  });
+
+  final String? photoId;
+  final bool alreadyStored;
+
+  /// true = 另一路正在收同一张（账本 state=ingesting 且很新）。
+  /// 调用方应跳过这一张，避免两路同时复制/插行。
+  final bool inFlight;
+
+  bool get reused => photoId != null;
+}
+
 /// 采集仓储。
 ///
 /// ⚠️ 本类**只增不改归属**。它绝不触碰 `photos.item_id` ——
@@ -166,6 +187,23 @@ class CaptureRepository {
       (_db.select(_db.captureSessions)..where((t) => t.id.equals(sessionId)))
           .getSingleOrNull();
 
+  /// 结束项目下当前未结束的**相机**批次，返回被结束的 id（没有则 null）。
+  ///
+  /// 系统相机直拍的收尾用（2026-10-21）：一批一组的前提是"批次会结束"。
+  /// 旧实现只在采集页 `_onFinish` 里结束，而系统直拍主入口根本不进采集页，
+  /// 于是首个 open 批次会被无限复用 —— 整个项目永远只有一组。
+  ///
+  /// 结束之后 5 分钟内再拍，[startSession] 会走 `findResumableSession`
+  /// 把同一批次复活，所以"拍一段、停下来看清单、再拍"仍是同一组。
+  ///
+  /// 只结束 camera 来源：album 批次由导入路径自己结束。
+  Future<String?> endOpenCameraSession(String projectId) async {
+    final id = await findOpenSession(projectId, source: CaptureSource.camera);
+    if (id == null) return null;
+    await endSession(id);
+    return id;
+  }
+
   /// 项目下全部批次（整理页按批次推进时用）。
   Stream<List<CaptureSession>> watchSessions(String projectId) =>
       (_db.select(_db.captureSessions)
@@ -232,7 +270,15 @@ class CaptureRepository {
 
   /// 回填尺寸与缩略图路径（缩略图是异步生成的，晚于入库）。
   ///
-  /// ⚠️ 只更新这三列。**不碰 item_id / state** —— 本类没有那个权限。
+  /// ⚠️ 只更新**传了值**的列。**不碰 item_id / state** —— 本类没有那个权限。
+  ///
+  /// 为什么 null 表示"不更新"而不是"清空"（2026-10-21 修复）：
+  /// 缩略图回填只关心 thumbPath/width/height，`bytes` 不传；
+  /// 修复路径（recopyPhoto）只关心 bytes，thumbPath/width/height 不传。
+  /// 旧实现统一 `Value(x)`，未传的列会被写成 NULL —— 缩略图回填把
+  /// `photos.bytes` 抹掉、修复又把 `thumbPath/width/height` 抹掉，
+  /// 都是静默的数据损坏。当前 3 个调用点都不需要"清空某列"；
+  /// 将来真要清空，再显式加 clear 参数，不要回到 Value(null)。
   Future<void> patchMediaInfo(
     String photoId, {
     int? width,
@@ -242,12 +288,161 @@ class CaptureRepository {
   }) async {
     await (_db.update(_db.photos)..where((t) => t.id.equals(photoId))).write(
       PhotosCompanion(
-        width: Value(width),
-        height: Value(height),
-        thumbPath: Value(thumbPath),
-        bytes: Value(bytes),
+        width: Value.absentIfNull(width),
+        height: Value.absentIfNull(height),
+        thumbPath: Value.absentIfNull(thumbPath),
+        bytes: Value.absentIfNull(bytes),
       ),
     );
+  }
+
+  /// 认领一张系统相机原图（幂等）。
+  ///
+  /// 账本 `system_capture_shots` 的 `(project_id, source_path)` 唯一：
+  ///  · 首次 → 插一行 state=ingesting，返回空 claim；
+  ///  · 已 stored 且照片行还在 → 返回 photoId（调用方复用）；
+  ///  · 之前失败/进行中 → 重置为 ingesting 再试。
+  ///
+  /// 为什么不用 `photos.source_key`：加列要重跑 drift codegen；账本是
+  /// raw SQL 表，不动 generated 代码，且能记失败原因。
+  Future<SystemShotClaim> claimSystemShot({
+    required String projectId,
+    required String sessionId,
+    required String sourcePath,
+    int? sourceSize,
+    int? sourceMtime,
+    int? takenAtMs,
+  }) async {
+    final now = DateTime.now().millisecondsSinceEpoch;
+    return _db.transaction(() async {
+      await _db.customInsert(
+        'INSERT OR IGNORE INTO system_capture_shots '
+        '(id, session_id, project_id, source_path, source_size, '
+        'source_mtime, taken_at, state, updated_at) '
+        'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+        variables: [
+          Variable.withString(_uuid.v4()),
+          Variable.withString(sessionId),
+          Variable.withString(projectId),
+          Variable.withString(sourcePath),
+          Variable<int>(sourceSize),
+          Variable<int>(sourceMtime),
+          Variable<int>(takenAtMs),
+          const Variable<String>('seen'),
+          Variable.withInt(now),
+        ],
+      );
+      final row = await _db.customSelect(
+        'SELECT state, photo_id, updated_at FROM system_capture_shots '
+        'WHERE project_id = ? AND source_path = ?',
+        variables: [
+          Variable.withString(projectId),
+          Variable.withString(sourcePath),
+        ],
+      ).getSingle();
+      final state = row.read<String>('state');
+      final photoId = row.read<String?>('photo_id');
+      if (state == 'stored' && photoId != null) {
+        final photo = await getPhoto(photoId);
+        if (photo != null) {
+          return SystemShotClaim(photoId: photoId, alreadyStored: true);
+        }
+        // 照片行被删了 —— 账本失效，重新收。
+      }
+      // 另一路正在收（例如旧场晚到与新场首批同时到）：不要抢，
+      // 让它把照片存下来；120s 是很宽松的在途窗口（复制 8MB 远小于它）。
+      final updatedAt = row.read<int?>('updated_at') ?? 0;
+      if (state == 'ingesting' && now - updatedAt < 120000) {
+        return const SystemShotClaim(inFlight: true);
+      }
+      await _db.customUpdate(
+        'UPDATE system_capture_shots SET session_id = ?, source_size = ?, '
+        'source_mtime = ?, taken_at = ?, state = ?, photo_id = NULL, '
+        'error = NULL, updated_at = ? '
+        'WHERE project_id = ? AND source_path = ?',
+        variables: [
+          Variable.withString(sessionId),
+          Variable<int>(sourceSize),
+          Variable<int>(sourceMtime),
+          Variable<int>(takenAtMs),
+          const Variable<String>('ingesting'),
+          Variable.withInt(now),
+          Variable.withString(projectId),
+          Variable.withString(sourcePath),
+        ],
+      );
+      return const SystemShotClaim();
+    });
+  }
+
+  /// 标记账本里的这张原图已入库。
+  Future<void> markSystemShotStored({
+    required String projectId,
+    required String sourcePath,
+    required String photoId,
+  }) async {
+    await _db.customUpdate(
+      'UPDATE system_capture_shots SET state = ?, photo_id = ?, error = NULL, '
+      'updated_at = ? WHERE project_id = ? AND source_path = ?',
+      variables: [
+        const Variable<String>('stored'),
+        Variable.withString(photoId),
+        Variable.withInt(DateTime.now().millisecondsSinceEpoch),
+        Variable.withString(projectId),
+        Variable.withString(sourcePath),
+      ],
+    );
+  }
+
+  /// 标记账本里的这张原图入库失败（保留原因，恢复/重试时可见）。
+  Future<void> markSystemShotFailed({
+    required String projectId,
+    required String sourcePath,
+    required String error,
+  }) async {
+    await _db.customUpdate(
+      'UPDATE system_capture_shots SET state = ?, error = ?, updated_at = ? '
+      'WHERE project_id = ? AND source_path = ?',
+      variables: [
+        const Variable<String>('failed'),
+        Variable.withString(error),
+        Variable.withInt(DateTime.now().millisecondsSinceEpoch),
+        Variable.withString(projectId),
+        Variable.withString(sourcePath),
+      ],
+    );
+  }
+
+  /// 项目内已经入库过的原图路径（恢复时过滤用）。
+  Future<Set<String>> storedSystemPaths(String projectId) async {
+    final rows = await _db.customSelect(
+      'SELECT s.source_path AS source_path FROM system_capture_shots s '
+      'JOIN photos p ON p.id = s.photo_id '
+      "WHERE s.project_id = ? AND s.state = 'stored'",
+      variables: [Variable.withString(projectId)],
+    ).get();
+    return {
+      for (final r in rows) r.read<String>('source_path'),
+    };
+  }
+
+  /// 账本里这张原图对应的照片 id（null = 没入库/已删除）。
+  ///
+  /// 用于「进程重启后 sweep 仍推 changed=true」的修复：内存登记丢了，
+  /// 但账本还记着 photo_id，仍然能重拷覆盖而不是再插一行。
+  Future<String?> systemShotPhotoId({
+    required String projectId,
+    required String sourcePath,
+  }) async {
+    final row = await _db.customSelect(
+      'SELECT photo_id FROM system_capture_shots '
+      "WHERE project_id = ? AND source_path = ? AND state = 'stored'",
+      variables: [
+        Variable.withString(projectId),
+        Variable.withString(sourcePath),
+      ],
+    ).getSingleOrNull();
+    return row?.read<String?>('photo_id');
   }
 
   /// 项目照片总数。

@@ -84,6 +84,42 @@ Future<int> readSearchIndexVersion(DatabaseConnectionUser db) async {
   return row.read<int>('v');
 }
 
+/// 系统相机收图账本（2026-10-21）。
+///
+/// 为什么用 raw SQL 而不是 drift 表：
+///  · 同步收图链路需要一个「项目 + 原图路径」唯一键做幂等，避免
+///    「进程被杀后恢复重收」/「晚到推送与新会话首批重叠」重复入库；
+///  · 加 drift 表要重新跑 build_runner 生成 database.g.dart，代价大；
+///  · 这张表只被 CaptureRepository 的几个方法读写，不参与 drift 流。
+///
+/// 新建库与老库都走 beforeOpen（幂等 CREATE IF NOT EXISTS），
+/// 所以不需要动 schemaVersion / 迁移分支。
+Future<void> ensureSystemCaptureLedger(DatabaseConnectionUser db) async {
+  await db.customStatement(
+    'CREATE TABLE IF NOT EXISTS system_capture_shots ('
+    'id TEXT NOT NULL PRIMARY KEY, '
+    'session_id TEXT NOT NULL, '
+    'project_id TEXT NOT NULL, '
+    'source_path TEXT NOT NULL, '
+    'source_size INTEGER, '
+    'source_mtime INTEGER, '
+    'taken_at INTEGER, '
+    'state TEXT NOT NULL DEFAULT \'seen\', '
+    'photo_id TEXT, '
+    'error TEXT, '
+    'updated_at INTEGER NOT NULL, '
+    'UNIQUE (project_id, source_path))',
+  );
+  await db.customStatement(
+    'CREATE INDEX IF NOT EXISTS system_capture_shots_state '
+    'ON system_capture_shots (project_id, state)',
+  );
+  await db.customStatement(
+    'CREATE INDEX IF NOT EXISTS system_capture_shots_session '
+    'ON system_capture_shots (session_id)',
+  );
+}
+
 /// 应用数据库。
 ///
 /// 只在 `lib/data/` 下被 import —— 由 tools/check_architecture.ps1 强制。
@@ -214,6 +250,8 @@ class AppDatabase extends _$AppDatabase {
           // 检索索引版本表 + 触发器（v0.24.1）：让搜索缓存能及时失效，
           // 又不逼任何仓储知道检索索引的存在。幂等，新老库同一路径。
           await ensureSearchIndexVersion(this);
+          // 系统相机收图账本（2026-10-21）：raw SQL 建表，幂等。
+          await ensureSystemCaptureLedger(this);
         },
       );
 }

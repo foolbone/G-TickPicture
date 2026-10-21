@@ -62,15 +62,30 @@ class OrganizeRepository {
   // 在进入/离开补拍流程时显式加解（[protectGroupFromRegroup] /
   // [unprotectGroup]）。进程被杀后保护自然失效 —— 那时补拍流程也不
   // 存在了，attach 不会被调用，无副作用。
-  final _protectedGroups = <String>{};
+  /// 保护计数而不是布尔集合（2026-10-21）：系统相机改成「返回即回 App，
+  /// 首批/晚到后台入库」后，补拍目标组要一直保护到 sweep 收尾；页面自己
+  /// 那层保护会先释放。计数让两层各自 acquire/release，谁先走都不会误删
+  /// 另一层的保护。
+  final _protectCounts = <String, int>{};
 
   /// 把 [groupId] 排除在 regroup 的单张组回收之外，直到调用
-  /// [unprotectGroup]。重复调用无害。
-  void protectGroupFromRegroup(String groupId) =>
-      _protectedGroups.add(groupId);
+  /// [unprotectGroup]。可重入：每次 acquire 都要对应一次 release。
+  void protectGroupFromRegroup(String groupId) {
+    _protectCounts[groupId] = (_protectCounts[groupId] ?? 0) + 1;
+  }
 
-  /// 解除 [protectGroupFromRegroup] 的保护。未保护过时调用无害。
-  void unprotectGroup(String groupId) => _protectedGroups.remove(groupId);
+  /// 解除一次保护。未保护过时调用无害。
+  void unprotectGroup(String groupId) {
+    final n = _protectCounts[groupId];
+    if (n == null) return;
+    if (n <= 1) {
+      _protectCounts.remove(groupId);
+    } else {
+      _protectCounts[groupId] = n - 1;
+    }
+  }
+
+  Iterable<String> get _protectedGroups => _protectCounts.keys;
 
   // ─────────────────────────────────────────────────────────
   // 按批次分组落库

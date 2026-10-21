@@ -173,14 +173,36 @@ class CameraPreferences {
   ///
   /// 在 invoke `launchSession` **之前**写：invoke 的 future 要等收图完成
   /// 才回来，而被杀发生在等的那段窗口里 —— 写晚了就等于没写。
-  Future<void> savePendingSession(String projectId) async {
+  Future<void> savePendingSession(String projectId, {String? sessionId}) async {
     await (await _prefs).setString(
       _kPendingSession,
       jsonEncode({
         'projectId': projectId,
         'at': DateTime.now().millisecondsSinceEpoch,
+        if (sessionId != null && sessionId.isNotEmpty) 'sessionId': sessionId,
       }),
     );
+  }
+
+  /// 只清**属于这一场**的挂起标记（2026-10-21）。
+  ///
+  /// 两场会话重叠时，旧场 final 不能清掉新场刚写下的标记 —— 用 sessionId
+  /// 比对。旧标记没有 id 时，只有调用方也拿不到 id（空串）才清。
+  Future<void> clearPendingSessionIfSession(String sessionId) async {
+    final prefs = await _prefs;
+    final raw = prefs.getString(_kPendingSession);
+    if (raw == null) return;
+    try {
+      final m = jsonDecode(raw);
+      final stored = m is Map ? m['sessionId'] : null;
+      final match = sessionId.isEmpty
+          ? (stored == null || stored == '')
+          : stored == sessionId;
+      if (match) await prefs.remove(_kPendingSession);
+    } catch (_) {
+      // 坏数据：拿不到归属，按「调用方没有 id」处理。
+      if (sessionId.isEmpty) await prefs.remove(_kPendingSession);
+    }
   }
 
   /// 取走未完结的会话（读后即清，防重复恢复）。无则 null。

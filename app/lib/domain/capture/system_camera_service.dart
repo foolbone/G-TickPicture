@@ -58,6 +58,12 @@ class SystemCameraService {
     _lateCtrl.add(SystemLateShots(
       shots: shots,
       isFinal: args is Map && args['final'] == true,
+      sessionId: args is Map && args['sessionId'] is String
+          ? args['sessionId'] as String
+          : '',
+      totalSeen: args is Map && args['totalSeen'] is int
+          ? args['totalSeen'] as int
+          : null,
     ));
     return null;
   }
@@ -133,15 +139,23 @@ class SystemCameraService {
   /// 可见性由相机 App 通知，几秒内不一定通知齐，真机出现过「拍 3 张只
   /// 收到 1 张」）。
   ///
-  /// 返回 `(新图列表, 诊断摘要)`：新图列表**可能为空** = 用户一张没拍就
-  /// 返回了；每项带拍摄时刻（MediaStore DATE_TAKEN，文件系统兜底项用
-  /// 文件 mtime 近似）。诊断摘要是「收了几张 / 轮询快照 / 等待多久」，
-  /// 现场出问题时在「关于」面板直接看，不用抓 logcat。
+  /// 返回 `(新图列表, 诊断摘要, 是否已启动后台 sweep, 会话 id)`：
+  ///  · 新图列表**可能为空** = 首批里没有可交回的照片（用户没拍，或
+  ///    相机还在写盘、首批文件尚未完整）；
+  ///  · 第三项 `sweeping=true` 表示原生已在后台继续扫（2026-10-21）——
+  ///    此时**空首批不等于没拍**，Dart 侧必须保留会话归属等晚到推送，
+  ///    不能按 cancelled 收场。恢复路径（progressive=false）恒为 false。
+  ///  · 第四项是本次会话的稳定身份（2026-10-21）：晚到推送/收尾都带它，
+  ///    Dart 才能把两场重叠会话的照片分开归属。旧原生/测试桩没有时为空串。
+  ///
+  /// 每项带拍摄时刻（MediaStore DATE_TAKEN，文件系统兜底项用文件 mtime
+  /// 近似）。诊断摘要是「收了几张 / 轮询快照 / 等待多久」，现场出问题时
+  /// 在「关于」面板直接看，不用抓 logcat。
   ///
   /// 抛 [PlatformException]：
   /// `NO_CAMERA_APP` / `ALREADY_RUNNING` / `MEDIA_QUERY_FAILED`
   /// （读不了媒体库 —— 调用方应退回单张 [launch] 模式）。
-  Future<(List<SystemSessionShot>, String)> launchSession() async {
+  Future<(List<SystemSessionShot>, String, bool, String)> launchSession() async {
     final res = await _channel.invokeMethod<Map<Object?, Object?>>(
       'launchSession',
     );
@@ -154,7 +168,13 @@ class SystemCameraService {
       }
     }
     final diag = res?['diag'];
-    return (shots, diag is String ? diag : '');
+    final sid = res?['sessionId'];
+    return (
+      shots,
+      diag is String ? diag : '',
+      res?['sweeping'] == true,
+      sid is String ? sid : '',
+    );
   }
 
   /// 恢复被中断的连拍会话（2026-10-20 v0.24.9）。
@@ -182,10 +202,12 @@ class SystemCameraService {
       }
     }
     final diag = res['diag'];
+    final sid = res['sessionId'];
     return SessionRecovery(
       shots: shots,
       hasContext: true,
       diag: diag is String ? diag : '',
+      sessionId: sid is String ? sid : '',
     );
   }
 }
@@ -236,6 +258,7 @@ class SessionRecovery {
     required this.shots,
     required this.hasContext,
     this.diag = '',
+    this.sessionId = '',
   });
 
   /// 恢复收到的图（可能为空 —— 原生收图窗口跑完没找到新文件）。
@@ -246,6 +269,10 @@ class SessionRecovery {
 
   /// 收图诊断摘要（「关于」面板展示用）。
   final String diag;
+
+  /// 被杀会话的 id（2026-10-21）。原生从持久化上下文读回；
+  /// 空串 = 旧版本没有该字段。
+  final String sessionId;
 }
 
 /// 原生 sweep 推送的一批晚到照片（v0.24.11 渐进式收图）。
@@ -253,11 +280,29 @@ class SessionRecovery {
 /// [isFinal] = 推送流收尾（sweep 结束，可能一张新的都没有）——
 /// UI 据此把「相机还有照片在保存…」的挂起态收掉，把最终张数坐实。
 class SystemLateShots {
-  const SystemLateShots({required this.shots, this.isFinal = false});
+  const SystemLateShots({
+    required this.shots,
+    this.isFinal = false,
+    this.totalSeen,
+    this.sessionId = '',
+  });
 
   /// 本批晚到的照片（[isFinal] 收尾批通常为空）。
   final List<SystemSessionShot> shots;
 
   /// 是否推送流收尾。
   final bool isFinal;
+
+  /// 这批属于哪一场会话（2026-10-21）。空串 = 旧原生没回传。
+  ///
+  /// 为什么必须有：用户 30 秒内连开两场时，旧场的晚到照片照样会推；
+  /// Dart 必须按这个 id 找回旧场的项目归属，而不是写进新场。
+  final String sessionId;
+
+  /// 收尾时原生看到过的**唯一原图路径总数**（2026-10-21）。
+  ///
+  /// 为什么需要：首批 `shotCount` 只是"首批几张"，晚到照片不在里面；
+  /// 拿它对账会漏报"相机 5 张、只入库 4 张"。收尾批带上总看到数，
+  /// UI 才能拿它和实际入库数比对。null = 旧原生没回传。
+  final int? totalSeen;
 }

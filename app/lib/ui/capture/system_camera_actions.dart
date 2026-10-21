@@ -9,6 +9,7 @@ library;
 import 'dart:async';
 import 'dart:io';
 
+// visibleForTesting 由 material.dart 转出（foundation 显式 import 是冗余）。
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart' show PlatformException;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -30,6 +31,13 @@ enum SystemShotOutcome {
   /// 用户在系统相机里返回/取消 —— **静默收场**：不建批次、不计错、
   /// 不提示（用户反悔不是错误，弹提示才是打扰）。
   cancelled,
+
+  /// 首批为空，但原生后台 sweep 已在跑（2026-10-21）。
+  ///
+  /// 与 [cancelled] 的区别：照片可能只是还没写完盘，晚到推送会继续入库。
+  /// 调用方必须**保留会话归属与挂起标记**，等 final 再下结论；界面应显示
+  /// 「正在收图…」而不是静默/失败。
+  collecting,
 
   /// 系统相机返回 OK 但没给原图（个别 ROM 不尊重 EXTRA_OUTPUT，
   /// 此时 intent 的 data 里只有一张缩略图，取证不够用，宁可不收）。
@@ -67,17 +75,56 @@ class SystemCameraLaunch {
 //      从 DB 读 MAX(seq)+1 —— 不排队会和还在插的首批撞号）。
 // 两者都是进程级的，放这个文件顶部由 app.dart 的常驻订阅驱动。
 
-/// 当前正在进行（sweep 还没收尾）的连拍会话归属的项目。
+/// 一场系统相机会话的进程级状态（2026-10-21）。
 ///
-/// 晚到推送只有路径没有归属 —— 项目 id 从这里取。sweep 的收尾推送
-/// （isFinal）或会话作废（没拍 / 没拉起来）时清空。
-String? _activeSessionProjectId;
+/// 为什么按 sessionId 分表：用户 30 秒内连开两场时，旧场的 sweep 还在推
+/// 晚到照片；单例 `_activeSessionProjectId` 会让它们写进新场（换项目时
+/// 直接串项目）。现在每场会话各自持有归属、已入库登记与 photo 批次 id。
+class _SystemSessionState {
+  _SystemSessionState(this.projectId, {this.groupId});
 
-/// 已入库照片的「原图路径 → 照片 id」登记（v0.24.11）。
+  final String projectId;
+
+  /// 组内补拍目标组（2026-10-21）：首批/晚到入库后都要挂回这个组。
+  /// null = 普通采集。
+  final String? groupId;
+
+  /// 创建时刻：用于清理「旧场被新场取代、永远等不到 final」的残留状态。
+  final DateTime createdAt = DateTime.now();
+
+  /// 这场会话在 DB 里的 capture_session id（首批/晚批 startSession 后填）。
+  String? captureSessionId;
+
+  /// 原图路径 → 照片 id。sweep 推 changed=true 时走修复而不是再插一行。
+  final Map<String, String> ingested = {};
+}
+
+/// sessionId → 会话状态。sweep 收尾时只移除自己那一场。
+final Map<String, _SystemSessionState> _sessions = {};
+
+/// 测试用：清掉进程级会话状态（单测之间必须隔离）。
+@visibleForTesting
+void debugResetSystemSessions() => _sessions.clear();
+
+/// 取会话状态；旧原生/测试桩没有 sessionId 时，若只有一场在跑就退给它。
 ///
-/// sweep 推「大小变了」的同一条路径时走**修复**（重拷覆盖）而不是
-/// 再插一行 —— 渐进式收图唯一的数据风险（首批交早了）由此闭环。
-final Map<String, String> _ingestedPaths = {};
+/// 生产路径（v0.24.12+ 原生）一定带 sessionId；兜底只服务旧版本/单测。
+_SystemSessionState? _resolveSession(String sessionId) {
+  final direct = _sessions[sessionId];
+  if (direct != null) return direct;
+  if (sessionId.isEmpty && _sessions.length == 1) {
+    return _sessions.values.first;
+  }
+  return null;
+}
+
+/// 反查状态对应的 key（收尾移除用）。
+String? _keyOfSession(_SystemSessionState state) {
+  for (final e in _sessions.entries) {
+    if (identical(e.value, state)) return e.key;
+  }
+  return null;
+}
 
 /// 会话 ingest 的串行链（首批与所有晚批共用一条）。
 ///
@@ -107,28 +154,67 @@ Future<void> _enqueueIngest(Future<void> Function() body) {
 /// 调用方要顺序性就 await 它。
 Future<void> handleLateShots(WidgetRef ref, SystemLateShots late) async {
   if (late.isFinal) {
-    _activeSessionProjectId = null;
-    _ingestedPaths.clear();
+    final state = _resolveSession(late.sessionId);
+    final key = state == null ? null : _keyOfSession(state);
+    // ⚠️ 2026-10-21：先把排队的晚批/修复跑完，再清登记。
+    // 否则 `changed=true` 的修复任务在登记清空之后才执行，
+    // 找不到已知 id → 退化成 captureFromFile 再插一行（重复照片）。
     try {
-      await ref.read(cameraPreferencesProvider).clearIngestedSessionPaths();
+      await _lateChain;
     } catch (_) {}
-    // sweep 收尾 = 被杀风险窗口关闭，挂起标记此时才清（sweep 在跑期间
-    // runSystemCameraSession 故意不清 —— 进程在收图中途被杀要靠它恢复）。
+    if (state == null) {
+      // 不认识这场会话（例如旧原生没带 id、或已被清理）：不动任何全局
+      // 状态 —— 宁可留一条挂起标记，也不许清掉新会话的恢复上下文。
+      Log.w('Capture', 'final for unknown session dropped: '
+          '${late.sessionId}');
+      return;
+    }
+    if (key != null) _sessions.remove(key);
+    final groupId = state.groupId;
+    if (groupId != null) {
+      ref.read(organizeRepositoryProvider).unprotectGroup(groupId);
+    }
+    // 只有**没有别的会话在跑**时才清 SP 登记；两场重叠时清掉等于毁掉
+    // 新会话的恢复链路。
+    if (_sessions.isEmpty) {
+      try {
+        await ref.read(cameraPreferencesProvider).clearIngestedSessionPaths();
+      } catch (_) {}
+    }
+    // 挂起标记按 sessionId 精确清：只清自己那场，绝不碰新场。
+    // 旧原生/测试桩的推送没带 id 时，用状态表里的 key 兜底（本地
+    // `local-` key 说明原生也没 id，按旧标记语义清）。
+    final clearId = late.sessionId.isNotEmpty
+        ? late.sessionId
+        : (key != null && !key.startsWith('local-') ? key : '');
     try {
-      await ref.read(cameraPreferencesProvider).clearPendingSession();
+      await ref
+          .read(cameraPreferencesProvider)
+          .clearPendingSessionIfSession(clearId);
     } catch (_) {}
+    // 只结束**这一场**的 capture_session；不碰可能正在进行的新场。
+    final sid = state.captureSessionId;
+    if (sid != null) {
+      try {
+        await ref.read(captureRepositoryProvider).endSession(sid);
+        Log.i('Capture', 'camera session ended: $sid (${state.projectId})');
+      } catch (e) {
+        // 结束失败不影响照片：下一拍 startSession 会续用 open 批次。
+        Log.w('Capture', 'end camera session failed :: $e');
+      }
+    }
     return;
   }
   if (late.shots.isEmpty) return;
-  final projectId = _activeSessionProjectId;
-  if (projectId == null) {
-    // 没有进行中的会话归属（异常态）—— 丢批。照片仍在相册里，
+  final state = _resolveSession(late.sessionId);
+  if (state == null) {
+    // 没有这场会话的归属（异常态）—— 丢批。照片仍在相册里，
     // 用户可从「从相册导入」补收。
-    Log.w('Capture', 'late shots dropped: no active session '
-        '(${late.shots.length} shot(s))');
+    Log.w('Capture', 'late shots dropped: unknown session '
+        '${late.sessionId} (${late.shots.length} shot(s))');
     return;
   }
-  await _enqueueIngest(() => _ingestLateBatch(ref, projectId, late.shots));
+  await _enqueueIngest(() => _ingestLateBatch(ref, state, late.shots));
 }
 
 /// 晚批 ingest（v0.24.11）：新建的/大小变了的两类分开处理。
@@ -137,9 +223,10 @@ Future<void> handleLateShots(WidgetRef ref, SystemLateShots late) async {
 /// 的串行性保证不撞首批。
 Future<void> _ingestLateBatch(
   WidgetRef ref,
-  String projectId,
+  _SystemSessionState state,
   List<SystemSessionShot> shots,
 ) async {
+  final projectId = state.projectId;
   final svc = CameraCaptureService(
     ref.read(captureRepositoryProvider),
     gallery: ref.read(galleryServiceProvider),
@@ -147,8 +234,21 @@ Future<void> _ingestLateBatch(
   );
   try {
     await svc.startSession(projectId);
+    state.captureSessionId ??= svc.activeSessionId;
+    final newIds = <String>[];
     for (final s in shots) {
-      final known = _ingestedPaths[s.path];
+      var known = state.ingested[s.path];
+      if (s.changed && known == null) {
+        // 进程重启后内存登记丢了，但账本还记着 photo_id —— 仍走修复。
+        try {
+          known = await ref
+              .read(captureRepositoryProvider)
+              .systemShotPhotoId(projectId: projectId, sourcePath: s.path);
+          if (known != null) state.ingested[s.path] = known;
+        } catch (e) {
+          Log.w('Capture', 'ledger lookup failed: ${s.path} :: $e');
+        }
+      }
       if (s.changed && known != null) {
         // 修复：首批交回后 sweep 发现大小变了 —— 重拷覆盖 + 重算派生。
         try {
@@ -164,6 +264,8 @@ Future<void> _ingestLateBatch(
         // 同一张也会出现在新会话首批里 —— 两路谁先到都只插一行，
         // 后到的复用已入库 id（原生收尾让位见 SystemCameraBridge 的 gen）。
         Log.i('Capture', 'late shot already ingested, reuse: ${s.path}');
+        // 组内补拍：已入库但可能还没挂组（进程重启后内存登记丢失）。
+        if (state.groupId != null) newIds.add(known);
         continue;
       }
       try {
@@ -175,16 +277,24 @@ Future<void> _ingestLateBatch(
           galleryMirror: false,
         );
         if (id.isNotEmpty) {
-          _ingestedPaths[s.path] = id;
-          // 防御性吞错（与 _ingestBatch 同理）：SP 不可用不许变成
-          // 未处理的 async 错误。
-          unawaited(ref
-              .read(cameraPreferencesProvider)
-              .addIngestedSessionPath(s.path)
-              .catchError((Object _) {}));
+          state.ingested[s.path] = id;
+          if (state.groupId != null) newIds.add(id);
+          // 持久化去重已由 captureFromFile 写 system_capture_shots 账本，
+          // 不再往 SP 塞路径集合（读改写并发会丢更新）。
         }
       } catch (e) {
         Log.w('Capture', 'late shot failed: ${s.path} :: $e');
+      }
+    }
+    // 组内补拍：晚到/首批照片收完统一挂组（2026-10-21）。
+    final groupId = state.groupId;
+    if (groupId != null && newIds.isNotEmpty) {
+      try {
+        await ref
+            .read(organizeRepositoryProvider)
+            .attachPhotosToGroup(projectId, groupId, newIds);
+      } catch (e) {
+        Log.w('Capture', 'attach late shots to group failed :: $e');
       }
     }
   } finally {
@@ -289,6 +399,7 @@ Future<(SystemShotOutcome?, List<String>, int)> openSystemCameraDirect({
   required WidgetRef ref,
   required String projectId,
   void Function(int ingested, int total)? onProgress,
+  String? intoGroupId,
 }) async {
   // 模式分流：内置相机的用户照旧走全屏采集页。
   final mode = await _resolveCaptureMode(ref);
@@ -327,6 +438,7 @@ Future<(SystemShotOutcome?, List<String>, int)> openSystemCameraDirect({
     ref: ref,
     projectId: projectId,
     onProgress: onProgress,
+    intoGroupId: intoGroupId,
   );
 }
 
@@ -338,12 +450,31 @@ Future<(SystemShotOutcome?, List<String>, int)> openSystemCameraDirect({
 ///
 /// [onIngested] 每处理完一张调一次 `(已处理张数, 总张数)` —— UI 的
 /// 「正在收图… 已 N 张」进度（v0.24.11：等待期间唯一的确定性反馈）。
+///
+/// 会话状态（[SystemSessionState]）走私有的 [_ingestSessionShots] 通道：
+/// 公开签名不暴露进程级内部类型（library_private_types_in_public_api）。
 Future<List<String>> ingestSessionShots({
   required WidgetRef ref,
   required String projectId,
   required List<SystemSessionShot> shots,
   required CaptureService svc,
   void Function(int ingested, int total)? onIngested,
+}) =>
+    _ingestSessionShots(
+      ref: ref,
+      projectId: projectId,
+      shots: shots,
+      svc: svc,
+      onIngested: onIngested,
+    );
+
+Future<List<String>> _ingestSessionShots({
+  required WidgetRef ref,
+  required String projectId,
+  required List<SystemSessionShot> shots,
+  required CaptureService svc,
+  void Function(int ingested, int total)? onIngested,
+  _SystemSessionState? state,
 }) async {
   // 整批挂进串行链（v0.24.11）：晚批要排在本批之后，否则 seq 相撞。
   // 本批失败只记日志不断链（_enqueueIngest 的语义），调用方照常看到错。
@@ -353,6 +484,7 @@ Future<List<String>> ingestSessionShots({
         shots: shots,
         svc: svc,
         onIngested: onIngested,
+        state: state,
       ));
   _lateChain = run.then((_) {}, onError: (Object e) {
     Log.w('Capture', 'session ingest chain step failed :: $e');
@@ -366,6 +498,7 @@ Future<List<String>> _ingestBatch({
   required List<SystemSessionShot> shots,
   required CaptureService svc,
   void Function(int ingested, int total)? onIngested,
+  _SystemSessionState? state,
 }) async {
   // 会话 ingest 前置开批次（v0.24.4）：并发 ingest 时，多张可能
   // 同时看到 _sessionId 为空、都去 startSession —— 两个
@@ -374,6 +507,7 @@ Future<List<String>> _ingestBatch({
   // 命中当前 open 批次，与采集页同批），循环内全部命中
   // _sessionId，无竞态。
   await svc.startSession(projectId);
+  state?.captureSessionId ??= svc.activeSessionId;
   // flow analysis 的非空提升不穿透闭包 —— 落一个非空局部给
   // 下面的并发闭包用。
   final CaptureService target = svc;
@@ -394,7 +528,7 @@ Future<List<String>> _ingestBatch({
           // —— 已登记过的路径**复用已入库的 id**，不重复插行；直接跳过
           // 会让 ids 缺员、UI 误报「只存下 M 张」。原生侧 launchSession
           // 会取消旧 sweep，这里是最后一道闸。
-          final known = _ingestedPaths[s.path];
+          final known = state?.ingested[s.path];
           if (known != null && !s.changed) {
             Log.i('Capture', 'session shot already ingested, reuse: ${s.path}');
             ids[i] = known;
@@ -413,15 +547,7 @@ Future<List<String>> _ingestBatch({
             ids[i] = id;
             // 登记原路径 → 照片 id：sweep 若推「大小变了」的同一条
             // 路径，走修复（重拷）而不是再插一行（v0.24.11）。
-            _ingestedPaths[s.path] = id;
-            // 落一份持久化：sweep 期间进程被杀 → 恢复的全量重收按
-            // 这个集合过滤，首批不会重复入库（见 recoverPendingCameraSession）。
-            // SP 理论上可能不可用（个别 ROM）——失败不能变成未处理的
-            // async 错误炸掉进程，吞掉即可（内存登记还在，防重叠不受影响）。
-            unawaited(ref
-                .read(cameraPreferencesProvider)
-                .addIngestedSessionPath(s.path)
-                .catchError((Object _) {}));
+            state?.ingested[s.path] = id;
           }
         } catch (e) {
           // 单张失败不上报整批：继续收剩下的（错误已由
@@ -438,6 +564,19 @@ Future<List<String>> _ingestBatch({
   if (out.length != shots.length) {
     Log.w('Capture', 'session ingest incomplete: '
         'native=${shots.length} stored=${out.length}');
+  }
+  // 组内补拍（2026-10-21）：收图入口不再把 ids 带回页面（返回即回 App），
+  // 所以首批也要在这里挂组；晚到照片由 _ingestLateBatch 挂。
+  final groupId = state?.groupId;
+  if (groupId != null && out.isNotEmpty) {
+    try {
+      await ref
+          .read(organizeRepositoryProvider)
+          .attachPhotosToGroup(projectId, groupId, out);
+    } catch (e) {
+      // 组被整理流程调整掉时照片仍在（按批次成组），只记日志。
+      Log.w('Capture', 'attach first batch to group failed :: $e');
+    }
   }
   return out;
 }
@@ -482,8 +621,11 @@ Future<int> recoverPendingCameraSession(
           .recentTempShots(launchedAt);
     }
     if (shots.isEmpty) return 0;
-    // v0.24.11：过滤已入库的（sweep 期间被杀 → 全量重收会重复）。
-    final done = await ref.read(cameraPreferencesProvider).takeIngestedSessionPaths();
+    // 2026-10-21：已入库过滤改走 DB 账本（旧的 SP 路径集合有读改写竞态，
+    // 且「先清后收」在恢复失败时会丢信息）。
+    final done = await ref
+        .read(captureRepositoryProvider)
+        .storedSystemPaths(projectId);
     if (done.isNotEmpty) {
       final before = shots.length;
       shots = shots.where((s) => !done.contains(s.path)).toList();
@@ -507,6 +649,13 @@ Future<int> recoverPendingCameraSession(
       if (ids.isNotEmpty) {
         Log.i('Capture', 'recovered ${ids.length}/${shots.length} shot(s) '
             'after process death into $projectId');
+      }
+      // 恢复 = 一次完整收尾：结束这次补收打开的批次（2026-10-21）。
+      // 下一拍 5 分钟内仍会 resumable 复活，分组语义不变。
+      try {
+        await svc.endSession();
+      } catch (e) {
+        Log.w('Capture', 'end recovered session failed :: $e');
       }
     } finally {
       try {
@@ -552,6 +701,7 @@ Future<(SystemShotOutcome, List<String>, int)> runSystemCameraSession({
   required String projectId,
   CaptureService? svc,
   void Function(int ingested, int total)? onProgress,
+  String? intoGroupId,
 }) async {
   CameraCaptureService? owned;
   if (svc == null) {
@@ -565,6 +715,8 @@ Future<(SystemShotOutcome, List<String>, int)> runSystemCameraSession({
   // sweep 是否在跑（v0.24.11）：跑了就不能清会话归属 —— 晚到推送
   // 还要靠它把照片送进这个项目。
   var sweepRunning = false;
+  _SystemSessionState? state;
+  String? sessionKey;
   try {
     // 会话收图的前提是能读媒体库。没有就退回单张 —— 单张走
     // EXTRA_OUTPUT 文件直收，不需要读权限，永远可用。
@@ -584,11 +736,17 @@ Future<(SystemShotOutcome, List<String>, int)> runSystemCameraSession({
       try {
         await ref.read(cameraPreferencesProvider).savePendingSession(projectId);
       } catch (_) {}
-      // 会话归属先记（v0.24.11）：sweep 的晚到推送只有路径，项目 id
-      // 从这取。launchSession 抛错（没拉起来）时下面 finally 清掉。
-      _activeSessionProjectId = projectId;
-      final (shots, diag) =
+      final (shots, diag, sweeping, sessionId) =
           await ref.read(systemCameraServiceProvider).launchSession();
+      // 会话 id 拿到后补写一次挂起标记（2026-10-21）：两场重叠时，
+      // 收尾只能清自己那场的标记，不能清掉新场刚写下的。
+      if (sessionId.isNotEmpty) {
+        try {
+          await ref
+              .read(cameraPreferencesProvider)
+              .savePendingSession(projectId, sessionId: sessionId);
+        } catch (_) {}
+      }
       // 诊断留存：现场再出现「少存」，用户截图「关于」面板即可定位，
       // 不用抓 logcat（这是 v0.24.4/0.24.5 两次返工换来的）。
       if (diag.isNotEmpty) {
@@ -596,31 +754,55 @@ Future<(SystemShotOutcome, List<String>, int)> runSystemCameraSession({
           await ref.read(cameraPreferencesProvider).saveSessionDiag(diag);
         } catch (_) {}
       }
+
+      // 会话身份（2026-10-21）：旧原生/测试桩可能为空，给一个本地 key
+      // 只为内存分表；真正的跨会话归因依赖原生回传的 id。
+      sessionKey = sessionId.isEmpty
+          ? 'local-${DateTime.now().microsecondsSinceEpoch}'
+          : sessionId;
+      state = _SystemSessionState(projectId, groupId: intoGroupId);
+      _sessions[sessionKey] = state;
+      if (intoGroupId != null) {
+        // 补拍目标组保护到 final（页面那层会先释放；计数保护互不干扰）。
+        ref.read(organizeRepositoryProvider).protectGroupFromRegroup(
+              intoGroupId,
+            );
+      }
+      _pruneStaleSessions(ref);
+
       if (shots.isEmpty) {
-        // 原生带收集窗口后仍为空 = 用户真的一张没拍就返回了 ——
-        // 静默收场，不建批次（空批次会在 5 分钟窗里被续上，添乱）。
-        // 没有 sweep 在跑，清掉会话归属。
-        _activeSessionProjectId = null;
+        if (sweeping) {
+          // 2026-10-21：首批为空但后台 sweep 在跑 —— 很可能是相机还在
+          // 写最后几张（或首批文件尚未完整）。**不能按 cancelled 收场**：
+          // 保留会话归属与挂起标记，等晚到推送/收尾对账。
+          sweepRunning = true;
+          return (SystemShotOutcome.collecting, const <String>[], 0);
+        }
+        // 没有 sweep：用户真的一张没拍就返回了 —— 静默收场，不建批次
+        // （空批次会在 5 分钟窗里被续上，添乱）。
+        _sessions.remove(sessionKey);
+        state = null;
+        sessionKey = null;
         return (SystemShotOutcome.cancelled, const <String>[], 0);
       }
-      // 首批非空 = 原生 sweep 已在后台启动（v0.24.11）—— 之后无论
-      // ingest 成败，晚到推送都要能进这个项目。
-      sweepRunning = true;
+      // 首批非空：原生通常会同时启动 sweep；以原生回传为准（v0.24.11）。
+      sweepRunning = sweeping;
       // ingest 抽成 [ingestSessionShots]（v0.24.9）：进程被杀的恢复路径
       // 要走同一条链，不能有两份「前置开批次 + 并发收图」各改各的。
       final CaptureService target = svc;
-      final out = await ingestSessionShots(
+      final out = await _ingestSessionShots(
         ref: ref,
         projectId: projectId,
         shots: shots,
         svc: target,
         onIngested: onProgress,
+        state: state,
       );
-      return (
-        out.isEmpty ? SystemShotOutcome.cancelled : SystemShotOutcome.shot,
-        out,
-        shots.length,
-      );
+      // ⚠️ 2026-10-21：有 shots 就返回 shot（哪怕 out 为空）。
+      // 旧实现 `out.isEmpty ? cancelled` 会把"3 张全部复制失败"伪装成
+      // "用户没拍" —— 照片页静默、没有下一步，现场等于白拍。
+      // 现在调用方能看到 shotCount=3 / ids=0，并按"只存下 0 张"提示。
+      return (SystemShotOutcome.shot, out, shots.length);
     } on PlatformException catch (e) {
       // 会话拉不起来（NO_CAMERA_APP / MEDIA_QUERY_FAILED / 双启）——
       // 退回单张往返，别让升级把人拍个精光。
@@ -642,19 +824,60 @@ Future<(SystemShotOutcome, List<String>, int)> runSystemCameraSession({
         await owned.dispose(awaitDerived: false);
       } catch (_) {}
     }
-    // 没有 sweep 在跑（没拍 / 没拉起来 / 权限就没给）才清会话归属；
-    // sweep 在跑时由收尾推送（isFinal）清 —— 提前清了晚到照片就丢归属。
-    if (!sweepRunning) _activeSessionProjectId = null;
-    // 正常走完（拍了、没拍、降级、失败）都清挂起标记 —— 只有「收图中途
-    // 进程被杀」时它才留着，给启动恢复用（v0.24.9）。
-    // ⚠️ v0.24.11：sweep 在跑时**不能**清原生侧的持久化上下文（清了进程
-    // 被杀就恢复不出晚到部分）—— 原生 sweep 收尾时自己会清，Dart 侧
-    // 提前清只会让「恢复」与「sweep」两头落空。所以这里也看 sweepRunning。
     if (!sweepRunning) {
-      try {
-        await ref.read(cameraPreferencesProvider).clearPendingSession();
-      } catch (_) {}
+      // 没有 sweep = 这次往返已经彻底收口（没拍/失败/降级单张）。
+      // 只移除**自己那一场**，并只结束自己的 capture_session；两场重叠时
+      // 不许碰新场的状态/批次。
+      if (sessionKey != null) _sessions.remove(sessionKey);
+      final groupId = state?.groupId;
+      if (groupId != null) {
+        ref.read(organizeRepositoryProvider).unprotectGroup(groupId);
+      }
+      if (_sessions.isEmpty) {
+        try {
+          await ref.read(cameraPreferencesProvider).clearPendingSession();
+        } catch (_) {}
+      }
+      final sid = state?.captureSessionId ??
+          (state != null ? svc.activeSessionId : null);
+      if (sid != null) {
+        try {
+          await ref.read(captureRepositoryProvider).endSession(sid);
+          Log.d('Capture', 'camera session closed after roundtrip: $sid');
+        } catch (e) {
+          Log.w('Capture', 'close camera session failed :: $e');
+        }
+      }
     }
+  }
+}
+
+/// 清掉「被新场取代、永远等不到 final」的残留会话（超过 2 分钟）。
+///
+/// 旧场 sweep 被 native gen 守卫抑制 final 后，Dart 侧不会再收到收尾 ——
+/// 不清理会一直留着归属和 capture_session。这里只做兜底，正常路径
+/// 仍然由 isFinal 精确收尾。
+void _pruneStaleSessions(WidgetRef ref) {
+  final cutoff = DateTime.now().subtract(const Duration(minutes: 2));
+  final stale = _sessions.entries
+      .where((e) => e.value.createdAt.isBefore(cutoff))
+      .toList();
+  for (final e in stale) {
+    _sessions.remove(e.key);
+    final groupId = e.value.groupId;
+    if (groupId != null) {
+      ref.read(organizeRepositoryProvider).unprotectGroup(groupId);
+    }
+    final sid = e.value.captureSessionId;
+    if (sid != null) {
+      unawaited(ref
+          .read(captureRepositoryProvider)
+          .endSession(sid)
+          .catchError((Object err) {
+        Log.w('Capture', 'prune stale session failed :: $err');
+      }));
+    }
+    Log.w('Capture', 'stale session pruned: ${e.key}');
   }
 }
 
@@ -706,6 +929,7 @@ Future<(SystemShotOutcome?, List<String>, int)> runSystemCameraWithProgress({
   required BuildContext context,
   required WidgetRef ref,
   required String projectId,
+  String? intoGroupId,
 }) async {
   // messenger 先取（模式判定是个 await，之后再用 context 会触发
   // use_build_context_synchronously）。
@@ -723,6 +947,7 @@ Future<(SystemShotOutcome?, List<String>, int)> runSystemCameraWithProgress({
   var total = 0;
   var lateCount = 0;
   var phase = _ProgressPhase.opening;
+  var keepLate = false;
   final state = ValueNotifier<(String, int, int)>(
     ('正在打开系统相机…', 0, 0),
   );
@@ -734,8 +959,17 @@ Future<(SystemShotOutcome?, List<String>, int)> runSystemCameraWithProgress({
   }
 
   // 晚到照片的 SnackBar 补充（进度卡撤了它们才到，见函数注释）。
-  final lateSub = SystemCameraService.lateShots.listen((l) {
+  //
+  // ⚠️ 2026-10-21：订阅**不能**在首批返回时就取消 —— sweep 的晚到推送
+  // 绝大多数发生在首批之后。这里让它活到 final（或 30s 兜底）。
+  StreamSubscription<SystemLateShots>? lateSub;
+  Timer? lateKill;
+  var lateDone = false;
+  final lateSubLocal = SystemCameraService.lateShots.listen((l) {
     if (l.isFinal) {
+      lateDone = true;
+      lateKill?.cancel();
+      unawaited(lateSub?.cancel());
       if (lateCount > 0) {
         try {
           messenger.showSnackBar(
@@ -748,7 +982,9 @@ Future<(SystemShotOutcome?, List<String>, int)> runSystemCameraWithProgress({
       }
       return;
     }
-    lateCount += l.shots.length;
+    // 只把**新照片**算进"晚到张数"；changed=true 是对已入库照片的修复，
+    // 算进去会让"已收下 N 张"虚高，掩盖真正的少片。
+    lateCount += l.shots.where((s) => !s.changed).length;
     try {
       messenger.showSnackBar(
         SnackBar(
@@ -758,6 +994,7 @@ Future<(SystemShotOutcome?, List<String>, int)> runSystemCameraWithProgress({
       );
     } catch (_) {}
   });
+  lateSub = lateSubLocal;
 
   // 阶段文案定时器：与采集页 HUD 同款时机（2s 提示按返回、5s 明说
   // 相机保存可能偏慢）—— 用户看不到收图过程时，唯一的安抚就是这行字。
@@ -820,9 +1057,10 @@ Future<(SystemShotOutcome?, List<String>, int)> runSystemCameraWithProgress({
   );
 
   try {
-    return await openSystemCameraDirect(
+    final result = await openSystemCameraDirect(
       ref: ref,
       projectId: projectId,
+      intoGroupId: intoGroupId,
       onProgress: (i, t) {
         ingested = i;
         total = t;
@@ -832,10 +1070,21 @@ Future<(SystemShotOutcome?, List<String>, int)> runSystemCameraWithProgress({
         refresh();
       },
     );
+    // 拍到了（或首批为空但 sweep 在跑）→ 晚到订阅继续活着，等 final。
+    keepLate = result.$1 == SystemShotOutcome.shot ||
+        result.$1 == SystemShotOutcome.collecting;
+    return result;
   } finally {
     tBack.cancel();
     tSlow.cancel();
-    unawaited(lateSub.cancel());
+    if (keepLate && !lateDone) {
+      // sweep 上限 30s；到点强制收订阅（final 通常更早到）。
+      lateKill = Timer(const Duration(seconds: 30), () {
+        unawaited(lateSubLocal.cancel());
+      });
+    } else {
+      unawaited(lateSubLocal.cancel());
+    }
     state.dispose();
     // 撤卡。页面可能在等待期间被销毁（极端情况）—— 防御式 try。
     try {

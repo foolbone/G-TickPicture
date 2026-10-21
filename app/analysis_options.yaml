@@ -35,6 +35,11 @@ analyzer:
     - "**/*.freezed.dart"
     - "build/**"
     - ".dart_tool/**"
+    # 进程内 analyzer 诊断脚本（agent 沙箱里 analysis_server 起不来时的
+    # 替代品）：直接 import package:analyzer，不进构建，独立运行
+    # （dart --packages=.dart_tool/package_config.json tool/_analyze_inprocess.dart ...）。
+    # 不为它加 pubspec 依赖，排除静态检查。
+    - "tool/_analyze_inprocess.dart"
 
 linter:
   rules:

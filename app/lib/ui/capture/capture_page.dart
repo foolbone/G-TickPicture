@@ -151,6 +151,14 @@ class _CapturePageState extends ConsumerState<CapturePage>
   StreamSubscription<CaptureHint>? _hintSub;
   StreamSubscription<Object?>? _volumeKeySub;
 
+  /// 系统相机会话的晚到推送订阅（2026-10-21）。
+  ///
+  /// 必须**活到 sweep 收尾**，不能跟着 `_onSystemShutter` 的 finally 走：
+  /// 那个 finally 在首批 ingest 完成时就执行，而晚到推送绝大多数在那之后。
+  /// 旧实现每次快门后在 finally 里取消，导致「最终对账」永远不触发。
+  StreamSubscription<SystemLateShots>? _sessionLateSub;
+  Timer? _sessionLateTimer;
+
   /// 画幅容器（预览区）的定位锚 —— 点击对焦按容器内坐标算。
   final GlobalKey _previewAreaKey = GlobalKey();
   var _sessionCount = 0;
@@ -179,6 +187,11 @@ class _CapturePageState extends ConsumerState<CapturePage>
     _thumbSub?.cancel();
     _errorSub?.cancel();
     _hintSub?.cancel();
+    // 晚到订阅/兜底定时器随页面释放（ingest 本身由 app.dart 常驻兜底）。
+    _sessionLateSub?.cancel();
+    _sessionLateSub = null;
+    _sessionLateTimer?.cancel();
+    _sessionLateTimer = null;
     // 音量键：cancel 触发原生 onCancel → 音量调节恢复
     _volumeKeySub?.cancel();
     // 加速度计随页面离开立刻停（常开是实打实的耗电，R1b 续航指标）。
@@ -530,31 +543,53 @@ class _CapturePageState extends ConsumerState<CapturePage>
     // 收图中已 N 张 → 晚到又收 N 张），用户任何时刻都知道在等什么。
     _showHud('正在打开系统相机…');
     var ingested = 0; // 首批已入库张数
-    var lateIngested = 0; // 晚到张数（sweep 推送的口径）
-    var expected = 0; // 原生收图张数（首批口径）
+    var lateIngested = 0; // 晚到推送张数（口径见下方注释）
+    var expected = 0; // 原生首批张数
+    var keepLate = false;
+    var lateDone = false;
     final progressSub = svc.lastShotStream.listen((_) {
       ingested++;
       if (mounted) _showHud('正在收图… 已 $ingested 张');
     });
     // v0.24.11：晚到照片（sweep 后台推送，app.dart 兜底 ingest）——
     // HUD 坐实总张数、胶片条跟着刷；收尾时做「相机 N 张 vs App M 张」
-    // 的最终对账（只有真丢了才提示，晚到没到齐之前不吓人）。
-    final lateSub = SystemCameraService.lateShots.listen((l) {
+    // 的最终对账。
+    //
+    // ⚠️ 2026-10-21：订阅必须活到 final。旧实现把 lateSub 放在
+    // `_onSystemShutter` 的 finally 里取消 —— 而那个 finally 在首批
+    // ingest 完成时就执行，晚到推送几乎全被丢掉，final 对账永远不触发。
+    _sessionLateSub?.cancel();
+    _sessionLateTimer?.cancel();
+    _sessionLateSub = SystemCameraService.lateShots.listen((l) {
       if (!mounted) return;
       if (l.isFinal) {
+        lateDone = true;
+        _sessionLateTimer?.cancel();
+        unawaited(_sessionLateSub?.cancel());
+        // 原生回传"看到过多少张唯一原图"（首批 + 晚到都算）；
+        // 旧原生没有该字段时退回首批张数。
+        final total = l.totalSeen ?? expected;
+        // 注意：lateIngested 是"推送张数"，不是"入库成功张数"——
+        // 全局 ingest 的结果没有回传通道。它只用于给用户一个进度感；
+        // 真正的少片判断看 total 与 stored 的差额。
         final stored = ingested + lateIngested;
-        if (expected > 0 && stored < expected) {
+        if (total > 0 && stored < total) {
           _showHudFor(
-            '相机 $expected 张 · 只存下 $stored 张 · 缺的可在相册里补收',
+            '相机 $total 张 · 只存下 $stored 张 · 缺的可在相册里补收',
             const Duration(seconds: 6),
           );
         } else if (lateIngested > 0) {
           _showHudFor('已收下 $stored 张', const Duration(seconds: 2));
+        } else {
+          _hudTimer?.cancel();
+          setState(() => _hudText = null);
         }
+        unawaited(_refreshFrames());
         return;
       }
-      lateIngested += l.shots.length;
-      _showHud('又收下 ${l.shots.length} 张 · 相机可能还有照片在保存');
+      lateIngested += l.shots.where((s) => !s.changed).length;
+      _showHudFor('又收下 ${l.shots.length} 张 · 相机可能还有照片在保存',
+          const Duration(seconds: 2));
       unawaited(_refreshFrames());
     });
     // v0.24.7：相机 App 是**在用户按返回之后**才把最后一张写完盘的
@@ -576,9 +611,12 @@ class _CapturePageState extends ConsumerState<CapturePage>
         ref: ref,
         projectId: widget.projectId,
         svc: svc,
+        intoGroupId: widget.intoGroupId,
       );
       if (!mounted) return;
       expected = shotCount;
+      keepLate = outcome == SystemShotOutcome.shot ||
+          outcome == SystemShotOutcome.collecting;
       switch (outcome) {
         case SystemShotOutcome.shot:
           // 直接入库，不弹「保留/重拍」回看（2026-10-14 v0.22.1，老板
@@ -588,10 +626,8 @@ class _CapturePageState extends ConsumerState<CapturePage>
           if (widget.intoGroupId != null) _groupShots.addAll(ids);
           final stored = ids.length + lateIngested;
           if (shotCount > stored) {
-            // ⚠️ v0.24.5：相机里有 N 张、App 里只有 M 张 —— 照片躺在系统
-            // 相册而 App 里没有，现场等于白拍。必须明说 + 指下一步。
-            // v0.24.11：但 sweep 可能还在推晚到照片 —— 这里只说「可能
-            // 还有照片在保存」，最终对账等 late 收尾（见 lateSub）。
+            // sweep 可能还在推晚到照片 —— 这里只说「可能还有」，最终
+            // 对账等 late 收尾。
             _showHud('已收下 $stored 张 · 相机可能还有照片在保存');
           } else if (ids.length > 1) {
             _showHudFor('已收下 ${ids.length} 张', const Duration(seconds: 2));
@@ -600,12 +636,15 @@ class _CapturePageState extends ConsumerState<CapturePage>
             _hudTimer?.cancel();
             setState(() => _hudText = null);
           }
+        case SystemShotOutcome.collecting:
+          // 首批为空但 sweep 在跑（相机还在写盘）—— 保留 HUD 等 final，
+          // 不许按「没拍」静默收场。
+          _showHud('已拍好，正在收图…（相机可能还在保存）');
         case SystemShotOutcome.cancelled:
           // 用户反悔（一张没拍就返回）—— 静默收场；清掉常驻 HUD，
           // 别把「正在打开系统相机…」留在屏幕上。
           _hudTimer?.cancel();
           setState(() => _hudText = null);
-          break;
         case SystemShotOutcome.noImage:
           _showHudFor('系统相机没有返回原图 · 可重试，或设置里改用内置相机',
               const Duration(seconds: 5));
@@ -616,7 +655,20 @@ class _CapturePageState extends ConsumerState<CapturePage>
       backHint.cancel();
       saveHint.cancel();
       await progressSub.cancel();
-      await lateSub.cancel();
+      if (keepLate && !lateDone) {
+        // 活到 final；30s 兜底（sweep 上限 30s），避免订阅/定时器泄漏。
+        _sessionLateTimer = Timer(const Duration(seconds: 30), () {
+          unawaited(_sessionLateSub?.cancel());
+          if (mounted) {
+            _hudTimer?.cancel();
+            setState(() => _hudText = null);
+          }
+        });
+      } else {
+        final sub = _sessionLateSub;
+        if (sub != null) await sub.cancel();
+        _sessionLateSub = null;
+      }
       if (mounted) setState(() => _systemLaunching = false);
     }
   }

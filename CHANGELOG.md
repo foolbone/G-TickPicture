@@ -7,6 +7,49 @@
 
 ---
 
+## [0.24.12] - 2026-10-21
+
+版本串 `0.24.12+48`。系统相机链路第二轮：**返回即回 App、两场会话隔离、
+收图账本幂等、组内补拍晚到自动挂组**。
+
+### 性能
+- **拍完按返回立即回 App**：`onActivityResult` 不再在 MethodChannel 上
+  等首批收图（原来 ≥0.8s，最长 15s），首批也改走后台 sweep 推送；
+  页面立刻可操作，照片随后陆续出现。
+- **sweep 生命周期修正**：最短存活 4s、静默 1.6s、上限 30s；0 字节/
+  未写完文件不计稳定。相机在返回后才写最后 1~2 张时不再提前收工。
+- **空首批不再等于没拍**：停留够久/媒体库有新图时也启动 sweep；Dart
+  新增 `collecting` 状态，保留会话归属等晚到照片。
+
+### 修复
+- **两场会话重叠串项目**：原生每次会话生成并持久化 `sessionId`，首批/
+  晚到/收尾都带它；Dart 按会话分表保存项目归属、photo 批次与已入库
+  登记。旧场晚到照片回旧项目，旧场收尾不再清新场的挂起标记/批次。
+- **重复入库**：新增 `system_capture_shots` 账本（raw SQL，`(project_id,
+  source_path)` 唯一），`captureFromFile` 先认领：已入库直接复用；在途
+  让路；失败可重试。恢复改按账本过滤已入库路径，不再依赖 SP 读改写集合。
+- **修复半成品可能写坏原图**：JPEG 完整性校验（头 `FFD8` + 尾部 EOI）+
+  临时文件校验后原子替换；只回填 bytes，不再抹掉 thumbPath/宽高。
+- **首批全失败被伪装成「没拍」**：有 shots 就返回 `shot`（ids 可为空），
+  照片页会提示「相机 N 张 · 只存下 0 张」，不再静默。
+- **批次永不结束**：sweep 收尾只结束本场的 capture_session；无 sweep 的
+  往返也收口。5 分钟内再拍仍走 resumable 复活，分组语义不变。
+- **组内补拍晚到照片不挂组**：目标组保护改成计数（页面与会话各自
+  acquire/release），首批/晚到入库后由会话自动 `attachPhotosToGroup`。
+- **晚到订阅过早取消**：采集页/照片页的晚到订阅活到 final（30s 兜底），
+  最终「相机 N 张 vs 入库 M 张」对账与 HUD 清理才真正生效。
+
+### 测试
+- 新增账本钉子（claim/stored/复用、并发 in-flight、失败重试）、跨会话
+  归属钉子、`intoGroupId` 首批自动挂组钉子。
+- 本机：Dart 进程内 analyzer（`package:analyzer`）覆盖 11 个改动文件
+  **0 error / 0 warning**；Kotlin 用 kotlinc + android.jar 解析无语法错误；
+  账本 DDL/DML 用 sqlite3 实跑验证。
+- ⚠️ 本机沙箱无法启动 analysis_server / Flutter test / Gradle，**全量
+  Flutter 测试与 release 构建需在正常终端补跑**（见 `RELEASE.md` 门禁）。
+
+---
+
 ## [0.24.11] - 2026-10-21
 
 版本串 `0.24.11+47`。老板反馈「**拍照后要等很长时间才能在 App 里看到

@@ -48,10 +48,17 @@ class _FakeSystemCamera extends SystemCameraService {
   List<SystemSessionShot>? recoveryShots;
 
   @override
-  Future<(List<SystemSessionShot>, String)> launchSession() async {
+  Future<(List<SystemSessionShot>, String, bool, String)> launchSession() async {
     sessionCalls++;
-    return (shots, '测试桩：媒体库 ${shots.length} 张');
+    return (shots, '测试桩：媒体库 ${shots.length} 张', sweeping, sessionId);
   }
+
+  /// 首批为空时原生是否已在后台 sweep（2026-10-21 collecting 钉子用）。
+  bool sweeping = false;
+
+  /// 会话身份（2026-10-21）。测试里固定一个，晚到推送默认不带 id 时
+  /// 协调器会在「只有一场会话」的情况下回退到它。
+  String sessionId = 'test-session';
 
   @override
   Future<SessionRecovery> recoverSession() async {
@@ -137,6 +144,8 @@ void main() {
     // 挂起标记的清理由 sweep 收尾接力 —— 没有这行 MissingPluginException
     // 会把不关心 SP 的老用例一起炸掉）。
     SharedPreferences.setMockInitialValues({});
+    // 进程级会话状态单测之间必须清（sweeping 的用例不都会收到 final）。
+    debugResetSystemSessions();
     db = AppDatabase.forTesting(NativeDatabase.memory());
     capture = CaptureRepository(db);
     organize = OrganizeRepository(db);
@@ -186,11 +195,18 @@ void main() {
   /// 挂上 provider override 的 WidgetRef（runSystemCameraSession 的 ref
   /// 只用于读 provider；权限确认在测试平台非 Android/iOS 直接放行，
   /// 无需 mock）。
+  ///
+  /// 2026-10-21：一并 override db/gallery —— 会话收尾会读
+  /// `captureRepositoryProvider` 结束批次，不能让它去开真库。
   Future<WidgetRef> warmRef(WidgetTester tester) async {
     late WidgetRef got;
     await tester.pumpWidget(
       ProviderScope(
-        overrides: [systemCameraServiceProvider.overrideWithValue(fake)],
+        overrides: [
+          systemCameraServiceProvider.overrideWithValue(fake),
+          appDatabaseProvider.overrideWithValue(db),
+          galleryServiceProvider.overrideWithValue(gallery),
+        ],
         child: Consumer(
           builder: (context, r, _) {
             got = r;
@@ -240,6 +256,7 @@ void main() {
             path: c.path, takenAt: DateTime(2026, 10, 15, 10, 0, 3)),
       ];
 
+      fake.sweeping = true; // 真实原生：首批非空即启动 sweep，批次保持 open
       final (outcome, ids, shotCount) = await runSystemCameraSession(
         ref: ref,
         projectId: projectId,
@@ -307,6 +324,34 @@ void main() {
       for (final r in rows) {
         expect(r.groupId, groupId, reason: '补拍照片必须挂进目标组');
       }
+    });
+  });
+
+  testWidgets('组内补拍：传 intoGroupId 时首批自动挂组（返回即回 App 路径）',
+      (tester) async {
+    // v0.24.12 起收图入口不再把 ids 带回页面（首批也走后台推送），
+    // 挂组必须由会话状态自己完成，否则组内补拍会变成"照片进了项目但没进组"。
+    final ref = await warmFullRef(tester);
+    await tester.runAsync(() async {
+      final sid = await capture.startSession(projectId);
+      final groupId = await organize.createGroup(projectId, sid);
+      final a = await makeShot('grp_auto.jpg');
+      fake.shots = [
+        SystemSessionShot(
+            path: a.path, takenAt: DateTime(2026, 10, 15, 10, 6, 1)),
+      ];
+      fake.sweeping = true;
+
+      final (outcome, ids, _) = await runSystemCameraSession(
+        ref: ref,
+        projectId: projectId,
+        svc: svc,
+        intoGroupId: groupId,
+      );
+      expect(outcome, SystemShotOutcome.shot);
+      expect(ids, hasLength(1));
+      final row = await capture.getPhoto(ids.single);
+      expect(row!.groupId, groupId, reason: '首批照片必须自动挂进目标组');
     });
   });
 
@@ -480,7 +525,9 @@ void main() {
     // 还没关（相机可能还在写盘），挂起标记必须**保留**给恢复用；
     // 收尾推送（isFinal）到达才算会话真正结束，此刻才清。
     final prefs = CameraPreferences();
-    final ref = await warmRef(tester);
+    // isFinal 会顺带结束相机批次（读 captureRepositoryProvider），
+    // 必须挂与真实装配同构的 override，否则会去开真库。
+    final ref = await warmFullRef(tester);
     await tester.runAsync(() async {
       final shot = await makeShot('normal.jpg');
       fake.shots = [
@@ -489,6 +536,8 @@ void main() {
           takenAt: DateTime(2026, 10, 20, 11, 5, 0),
         ),
       ];
+      // 真实 Native 首批非空即启动 sweep；测试桩要如实模拟。
+      fake.sweeping = true;
 
       final (outcome, ids, shotCount) = await runSystemCameraSession(
         ref: ref,
@@ -529,6 +578,7 @@ void main() {
         SystemSessionShot(
             path: b.path, takenAt: DateTime(2026, 10, 21, 9, 0, 2)),
       ];
+      fake.sweeping = true;
       final (outcome, ids, shotCount) = await runSystemCameraSession(
         ref: ref,
         projectId: projectId,
@@ -579,6 +629,7 @@ void main() {
         SystemSessionShot(
             path: a.path, takenAt: DateTime(2026, 10, 21, 9, 5, 1)),
       ];
+      fake.sweeping = true;
       final (outcome, ids, _) = await runSystemCameraSession(
         ref: ref,
         projectId: projectId,
@@ -779,8 +830,222 @@ void main() {
       expect(ids, hasLength(2));
       expect(shotCount, 2);
     });
+    // 收尾：让进度卡的晚到订阅与 30s 兜底定时器收掉。
+    SystemCameraService.debugPushLateShots(
+        const SystemLateShots(shots: [], isFinal: true));
     await tester.pump();
     expect(find.byType(Dialog), findsNothing,
         reason: '首批 ingest 完必须撤卡（晚到照片用 SnackBar 补，不把人关在卡里）');
+  });
+
+  // ═══════════════════════════════════════════════════════════════
+  // 2026-10-21：空首批 / 全失败 / 收尾顺序 / 半成品修复
+  // ═══════════════════════════════════════════════════════════════
+
+  testWidgets('首批为空但原生 sweep 在跑：collecting 不是 cancelled，晚到照常入库',
+      (tester) async {
+    SharedPreferences.setMockInitialValues({});
+    final prefs = CameraPreferences();
+    final ref = await warmFullRef(tester);
+    await tester.runAsync(() async {
+      fake.shots = const [];
+      fake.sweeping = true;
+
+      final (outcome, ids, shotCount) = await runSystemCameraSession(
+        ref: ref,
+        projectId: projectId,
+        svc: svc,
+      );
+      expect(outcome, SystemShotOutcome.collecting,
+          reason: '空首批 + sweep 在跑 ≠ 没拍；按 cancelled 会静默丢照片');
+      expect(ids, isEmpty);
+      expect(shotCount, 0);
+      expect(await prefs.takePendingSession(), isNotNull,
+          reason: 'sweep 窗口内挂起标记必须保留');
+
+      // sweep 推来一张晚到照片 —— 归属必须还在，能入库
+      final c = await makeShot('late_after_empty.jpg');
+      await handleLateShots(
+        ref,
+        SystemLateShots(shots: [
+          SystemSessionShot(
+              path: c.path, takenAt: DateTime(2026, 10, 21, 9, 30, 1)),
+        ]),
+      );
+      final rows = await db.select(db.photos).get();
+      expect(rows, hasLength(1), reason: '空首批的晚到照片必须兜底入库');
+
+      // 收尾：清标记 + 结束相机批次（一批一组的根基）
+      await handleLateShots(ref,
+          const SystemLateShots(shots: [], isFinal: true, totalSeen: 1));
+      expect(await prefs.takePendingSession(), isNull);
+      expect(await capture.findOpenSession(projectId), isNull,
+          reason: 'isFinal 必须结束相机批次，否则整个项目永远只有一组');
+
+      // 5 分钟内再拍 → 续接同一批次（不会裂成两组）
+      final resumed = await capture.startSession(projectId);
+      expect(resumed, rows.single.sessionId);
+    });
+  });
+
+  testWidgets('首批有照片但全部入库失败：必须报 shot，不许伪装成 cancelled',
+      (tester) async {
+    final ref = await warmRef(tester);
+    await tester.runAsync(() async {
+      fake.shots = [
+        SystemSessionShot(path: '${tempDir.path}/gone_missing.jpg'),
+      ];
+      final (outcome, ids, shotCount) = await runSystemCameraSession(
+        ref: ref,
+        projectId: projectId,
+        svc: svc,
+      );
+      expect(outcome, SystemShotOutcome.shot,
+          reason: '相机里确实有 1 张，只是没存下 —— 静默收场等于白拍');
+      expect(ids, isEmpty);
+      expect(shotCount, 1);
+      expect((await db.select(db.photos).get()), isEmpty);
+    });
+  });
+
+  testWidgets('收尾清理排在修复之后：changed 推送 + 立刻 final 不产生第二行',
+      (tester) async {
+    SharedPreferences.setMockInitialValues({});
+    final ref = await warmFullRef(tester);
+    await tester.runAsync(() async {
+      final shot = await makeShot('race_fix.jpg');
+      fake.shots = [
+        SystemSessionShot(
+            path: shot.path, takenAt: DateTime(2026, 10, 21, 9, 40, 1)),
+      ];
+      fake.sweeping = true;
+      final (outcome, ids, _) = await runSystemCameraSession(
+        ref: ref,
+        projectId: projectId,
+        svc: svc,
+      );
+      expect(outcome, SystemShotOutcome.shot);
+      expect(ids, hasLength(1));
+
+      // 相机把同一张补写完（内容更大、EOI 完整）
+      final bigger = await makeShot('race_fix.jpg', width: 40, height: 40);
+      final newBytes = await bigger.readAsBytes();
+
+      // 不 await 第一批，立刻推 final —— final 必须等修复跑完再清登记，
+      // 否则修复找不到 known id，会退化成再插一行。
+      final changed = handleLateShots(
+        ref,
+        SystemLateShots(shots: [
+          SystemSessionShot(
+            path: shot.path,
+            takenAt: DateTime(2026, 10, 21, 9, 40, 1),
+            changed: true,
+          ),
+        ]),
+      );
+      final fin = handleLateShots(ref,
+          const SystemLateShots(shots: [], isFinal: true, totalSeen: 1));
+      await Future.wait([changed, fin]);
+
+      final rows = await db.select(db.photos).get();
+      expect(rows, hasLength(1), reason: '修复是覆盖，不是再插一行');
+      expect(await File(rows.single.filePath).readAsBytes(), newBytes,
+          reason: '项目副本必须换成补写后的完整版');
+      expect(rows.single.bytes, newBytes.length);
+    });
+  });
+
+  testWidgets('修复拒绝半成品源：截断 JPEG 不许覆盖已入库的原图',
+      (tester) async {
+    final ref = await warmFullRef(tester);
+    await tester.runAsync(() async {
+      final shot = await makeShot('trunc_src.jpg');
+      fake.shots = [
+        SystemSessionShot(
+            path: shot.path, takenAt: DateTime(2026, 10, 21, 9, 45, 1)),
+      ];
+      final (outcome, ids, _) = await runSystemCameraSession(
+        ref: ref,
+        projectId: projectId,
+        svc: svc,
+      );
+      expect(outcome, SystemShotOutcome.shot);
+      final id = ids.single;
+      final before = await File((await capture.getPhoto(id))!.filePath)
+          .readAsBytes();
+
+      // 造一个"没写完"的源：JPEG 头 + 全零，末尾没有 FFD9
+      final truncated = File('${tempDir.path}/trunc_half.jpg');
+      await truncated.writeAsBytes(
+        const [0xFF, 0xD8, 0, 0, 0, 0, 0, 0],
+        flush: true,
+      );
+
+      final ok = await svc.recopyPhoto(projectId, id, truncated.path);
+      expect(ok, isFalse, reason: '源不完整时必须拒绝修复');
+      final after = await File((await capture.getPhoto(id))!.filePath)
+          .readAsBytes();
+      expect(after, before, reason: '拒绝修复时已入库的原图一个字节都不许动');
+    });
+  });
+
+  testWidgets('两场会话重叠：旧场晚到照片按 sessionId 归旧项目', (tester) async {
+    // 老板现场会「拍一轮 → 回 App 看 → 马上再拍一轮」。旧场 sweep 还在推
+    // 晚到照片时，新场可能已经换到另一个项目 —— 必须按 sessionId 归属，
+    // 不能写进新场。
+    final ref = await warmFullRef(tester);
+    await tester.runAsync(() async {
+      final projectB = await projects.create(name: '会话B项目');
+      final a = await makeShot('sess_a.jpg');
+      final b = await makeShot('sess_b.jpg');
+      final c = await makeShot('sess_c.jpg');
+
+      fake
+        ..sessionId = 'session-A'
+        ..sweeping = true
+        ..shots = [
+          SystemSessionShot(
+              path: a.path, takenAt: DateTime(2026, 10, 21, 10, 0, 1)),
+        ];
+      final (o1, ids1, _) = await runSystemCameraSession(
+        ref: ref,
+        projectId: projectId,
+        svc: svc,
+      );
+      expect(o1, SystemShotOutcome.shot);
+      expect(ids1, hasLength(1));
+
+      fake
+        ..sessionId = 'session-B'
+        ..shots = [
+          SystemSessionShot(
+              path: b.path, takenAt: DateTime(2026, 10, 21, 10, 1, 1)),
+        ];
+      final (o2, ids2, _) = await runSystemCameraSession(
+        ref: ref,
+        projectId: projectB,
+        svc: svc,
+      );
+      expect(o2, SystemShotOutcome.shot);
+      expect(ids2, hasLength(1));
+
+      // A 的晚到照片在 B 开始之后才推过来
+      await handleLateShots(
+        ref,
+        SystemLateShots(sessionId: 'session-A', shots: [
+          SystemSessionShot(
+              path: c.path, takenAt: DateTime(2026, 10, 21, 10, 0, 2)),
+        ]),
+      );
+
+      Future<List<Photo>> rowsOf(String pid) =>
+          (db.select(db.photos)..where((p) => p.projectId.equals(pid))).get();
+
+      final rowsA = await rowsOf(projectId);
+      final rowsB = await rowsOf(projectB);
+      expect(rowsA, hasLength(2), reason: 'A 的首批 + A 的晚到 = 2 张');
+      expect(rowsB, hasLength(1), reason: 'B 只有自己的首批，旧场晚到不许串进来');
+      expect(rowsB.single.id, ids2.single);
+    });
   });
 }

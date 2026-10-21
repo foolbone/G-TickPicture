@@ -438,6 +438,34 @@ void main() {
       expect(row?.thumbPath, isNull);
     });
 
+    test('patchMediaInfo 只更新传入列：回填缩略图不抹 bytes，修 bytes 不抹缩略图',
+        () async {
+      // 2026-10-21 修复：旧实现对未传字段也写 Value(null) ——
+      // 缩略图回填把 bytes 清空、修复路径又把 thumbPath/width/height 清空。
+      final s = await repo.startSession(projectId);
+      final id = (await repo.insertPhotos(projectId, [
+        photo(sessionId: s, seq: 1),
+      ]))
+          .first;
+
+      await repo.patchMediaInfo(
+        id,
+        thumbPath: '/tmp/t.jpg',
+        width: 100,
+        height: 80,
+      );
+      var row = await repo.getPhoto(id);
+      expect(row!.bytes, 1024, reason: '缩略图回填不能把 bytes 写成 NULL');
+      expect(row.thumbPath, '/tmp/t.jpg');
+      expect(row.width, 100);
+
+      await repo.patchMediaInfo(id, bytes: 2048);
+      row = await repo.getPhoto(id);
+      expect(row!.bytes, 2048);
+      expect(row.thumbPath, '/tmp/t.jpg', reason: '修复只改 bytes，缩略图路径必须保留');
+      expect(row.width, 100, reason: '修复只改 bytes，宽高必须保留');
+    });
+
     test('photosMissingThumb 只挑还没缩略图的那些', () async {
       final s = await repo.startSession(projectId);
       final ids = await repo.insertPhotos(projectId, [
@@ -501,6 +529,74 @@ void main() {
         photo(sessionId: s, seq: 2),
       ]);
       expect(await repo.totalPhotoBytes(projectId), 2048);
+    });
+  });
+
+  // ═══════════════════════════════════════════════════════════
+  // 系统相机收图账本（2026-10-21）
+  // ═══════════════════════════════════════════════════════════
+  group('系统相机收图账本', () {
+    const src = '/dcim/Camera/IMG_20261021_100000.jpg';
+
+    Future<SystemShotClaim> claim(String sessionId) => repo.claimSystemShot(
+          projectId: projectId,
+          sessionId: sessionId,
+          sourcePath: src,
+          sourceSize: 1024,
+          sourceMtime: 100,
+          takenAtMs: 200,
+        );
+
+    test('claim → stored → claim 复用同一 photoId，不重复插行', () async {
+      final s = await repo.startSession(projectId);
+      final id = (await repo.insertPhotos(projectId, [
+        photo(sessionId: s, seq: 1),
+      ]))
+          .single;
+
+      final first = await claim(s);
+      expect(first.reused, isFalse, reason: '首次认领不该返回照片 id');
+
+      // 同一瞬间第二路（旧场晚到 vs 新场首批）来认领：必须让路，
+      // 不许两路同时复制/插行。
+      final concurrent = await claim(s);
+      expect(concurrent.inFlight, isTrue);
+      expect(concurrent.reused, isFalse);
+
+      await repo.markSystemShotStored(
+        projectId: projectId,
+        sourcePath: src,
+        photoId: id,
+      );
+
+      final again = await claim(s);
+      expect(again.photoId, id, reason: '同一原图路径必须复用已入库的照片');
+      expect(again.alreadyStored, isTrue);
+      expect(await repo.storedSystemPaths(projectId), contains(src));
+      expect(
+        await repo.systemShotPhotoId(projectId: projectId, sourcePath: src),
+        id,
+      );
+
+      // 项目里仍然只有一行
+      expect(await repo.watchPhotoCount(projectId).first, 1);
+    });
+
+    test('失败后重试：状态回到 ingesting，stored 集合不命中', () async {
+      final s = await repo.startSession(projectId);
+      final first = await claim(s);
+      expect(first.reused, isFalse);
+
+      await repo.markSystemShotFailed(
+        projectId: projectId,
+        sourcePath: src,
+        error: 'copy failed',
+      );
+      expect(await repo.storedSystemPaths(projectId), isEmpty);
+
+      final retry = await claim(s);
+      expect(retry.reused, isFalse, reason: '失败的行要允许重新收');
+      expect(await repo.storedSystemPaths(projectId), isEmpty);
     });
   });
 }

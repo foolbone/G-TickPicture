@@ -1398,6 +1398,41 @@ class CameraCaptureService implements CaptureService {
     final takenAt =
         takenAtOverride ?? await PhotoExif.takenAt(filePath) ?? stat.modified;
 
+    // ③.5 账本幂等（2026-10-21）：同一张原图可能因「进程被杀恢复」、
+    // 「晚到推送与新会话首批重叠」被收两次。账本按 (项目, 原图路径)
+    // 唯一 —— 已入库的直接复用 photoId，不再复制、不再插行。
+    final claim = await _repo.claimSystemShot(
+      projectId: projectId,
+      sessionId: session,
+      sourcePath: filePath,
+      sourceSize: stat.size,
+      sourceMtime: stat.modified.millisecondsSinceEpoch,
+      takenAtMs: takenAt.millisecondsSinceEpoch,
+    );
+    final reused = claim.photoId;
+    if (reused != null) {
+      Log.i('Capture', 'system shot already stored, reuse: $reused');
+      return reused;
+    }
+    if (claim.inFlight) {
+      // 另一路正在收同一张（旧场晚到 vs 新场首批）。跳过，别抢；
+      // 它会写入账本/照片行，收尾对账能看到。
+      Log.i('Capture', 'system shot in flight elsewhere, skip: $filePath');
+      return '';
+    }
+
+    Future<void> markFailed(String reason) async {
+      try {
+        await _repo.markSystemShotFailed(
+          projectId: projectId,
+          sourcePath: filePath,
+          error: reason,
+        );
+      } catch (_) {
+        // 账本写失败不影响主流程（下次 recover 会按 ingesting 重试）。
+      }
+    }
+
     final seq = _nextSeq++;
     final ext = _ext(filePath);
     final dst = await ProjectPaths.importedFile(
@@ -1425,8 +1460,15 @@ class CameraCaptureService implements CaptureService {
         final moved = await File(filePath).rename(dst);
         bytes = await moved.length();
       } catch (_) {
-        await File(filePath).copy(dst);
-        bytes = await File(dst).length();
+        try {
+          await File(filePath).copy(dst);
+          bytes = await File(dst).length();
+        } catch (e) {
+          Log.e('Capture', 'system shot copy failed: $filePath', e);
+          await markFailed('copy failed: $e');
+          _reportError(CaptureErrorKind.write, '照片复制失败：$filePath');
+          return '';
+        }
       }
     } else {
       try {
@@ -1434,11 +1476,14 @@ class CameraCaptureService implements CaptureService {
         bytes = await File(dst).length();
       } catch (e) {
         Log.e('Capture', 'session shot copy failed: $filePath', e);
+        await markFailed('copy failed: $e');
         _reportError(CaptureErrorKind.write, '会话照片复制失败：$filePath');
         return '';
       }
     }
     if (bytes <= 0) {
+      await markFailed('not landed: $filePath');
+      await _deleteQuietly(File(dst));
       _reportError(CaptureErrorKind.write, 'system shot not landed: $filePath');
       return '';
     }
@@ -1458,10 +1503,24 @@ class CameraCaptureService implements CaptureService {
       ]);
     } catch (e) {
       Log.e('Capture', 'system shot insert failed: $filePath', e);
+      await markFailed('insert failed: $e');
+      // 行没插进去，落盘副本就是无主文件 —— 删掉，别留孤儿。
+      await _deleteQuietly(File(dst));
       _reportError(CaptureErrorKind.write, '$e');
       return '';
     }
     final photoId = ids.first;
+    try {
+      await _repo.markSystemShotStored(
+        projectId: projectId,
+        sourcePath: filePath,
+        photoId: photoId,
+      );
+    } catch (e) {
+      // 账本写失败不影响这张照片：主键已入库，重复收最多多一行
+      // （恢复时还能按路径再做一次判断）。
+      Log.w('Capture', 'ledger mark stored failed: $photoId :: $e');
+    }
 
     _sessionCount++;
     _emitCount();
@@ -1490,8 +1549,17 @@ class CameraCaptureService implements CaptureService {
   /// 与 [captureFromFile] 的分工：那个是「新收一张」（插行），这个只
   /// 修不插 —— 重复插行会让项目里出现两张同一原图的照片。
   ///
-  /// 返回 true = 修复完成（false = 照片行不存在 / 原图读不到，调用方
-  /// 只记日志：照片仍在相册，用户可自行补收）。
+  /// ⚠️ 三条安全线（2026-10-21）：
+  ///  1. **源必须完整**：JPEG 必须以 `FFD9` 收尾。相机可能还在写，半成品
+  ///     直接拒掉 —— sweep 会在写完后再推一次，绝不把截断图覆盖进去。
+  ///  2. **先写临时文件再原子替换**：`File.copy` 直接覆盖会先截断目标，
+  ///     中途失败/进程被杀会把项目里唯一的副本写坏。现在写 `.repair`
+  ///     临时文件、校验长度与尾标，再 rename 覆盖。
+  ///  3. **只更新 bytes**：不传宽高/缩略图，避免把它们清空（见
+  ///     [CaptureRepository.patchMediaInfo] 的 null 语义）。
+  ///
+  /// 返回 true = 修复完成（false = 照片行不存在 / 原图不完整或读不到 /
+  /// 复制校验失败；调用方只记日志：照片仍在相册，sweep 会再试）。
   Future<bool> recopyPhoto(
     String projectId,
     String photoId,
@@ -1500,15 +1568,99 @@ class CameraCaptureService implements CaptureService {
     if (_disposed) return false;
     final photo = await _repo.getPhoto(photoId);
     if (photo == null) return false;
-    await File(srcPath).copy(photo.filePath);
-    final size = await File(photo.filePath).length();
-    if (size <= 0) return false;
-    await _repo.patchMediaInfo(photoId, bytes: size);
+
+    final src = File(srcPath);
+    if (!await src.exists()) return false;
+    final srcLen = await src.length();
+    if (srcLen <= 0) return false;
+    if (!await isCompleteImage(src)) {
+      Log.w('Capture', 'repair skipped (source incomplete): $srcPath');
+      return false;
+    }
+
+    final target = File(photo.filePath);
+    final tmp = File('${photo.filePath}.repair');
+    try {
+      await src.copy(tmp.path);
+      if (await tmp.length() != srcLen) {
+        Log.w('Capture', 'repair aborted (copy size mismatch): $photoId');
+        await _deleteQuietly(tmp);
+        return false;
+      }
+      if (!await isCompleteImage(tmp)) {
+        Log.w('Capture', 'repair aborted (copy incomplete): $photoId');
+        await _deleteQuietly(tmp);
+        return false;
+      }
+      // Android 上同目录 rename 是原子替换；Windows 不允许覆盖同名文件，
+      // 回退「删旧再改名」（只影响桌面单测，现场走不到）。
+      try {
+        await tmp.rename(target.path);
+      } on FileSystemException {
+        if (!Platform.isWindows) rethrow; // 非"目标已存在"的失败：保留旧文件
+        await _deleteQuietly(target);
+        await tmp.rename(target.path);
+      }
+    } catch (e) {
+      await _deleteQuietly(tmp);
+      Log.w('Capture', 'repair failed: $photoId :: $e');
+      return false;
+    }
+
+    await _repo.patchMediaInfo(photoId, bytes: srcLen);
     _derive(() => _enrich(projectId, photoId, photo.filePath));
     _derive(() => _hashOne(photoId, photo.filePath));
     Log.i('Capture', 'photo repaired: $photoId '
-        '(${photo.bytes} -> $size bytes)');
+        '(${photo.bytes} -> $srcLen bytes)');
     return true;
+  }
+
+  /// 这张图是否已经写完整（供修复路径判断，2026-10-21）。
+  ///
+  /// JPEG 的权威判据：**头是 `FF D8`、尾是 `FF D9`**（SOI/EOI）。
+  /// 相机写盘时先出现文件、后补齐内容 —— 只看大小会把它当完整
+  /// （部分实现会预分配文件长度）。按文件头判断而不是扩展名，是为了
+  /// 让修复用的临时文件（`xxx.repair`）也能走同一套校验。
+  ///
+  /// HEIC/PNG/WebP 没有统一尾标，退化为"由调用方按大小/稳定轮询判断"，
+  /// 这里返回 true。读失败一律 false —— 宁可这次不修，也不能拿半成品
+  /// 覆盖原图。
+  @visibleForTesting
+  static Future<bool> isCompleteImage(File f) async {
+    RandomAccessFile? raf;
+    try {
+      final len = await f.length();
+      if (len < 4) return false;
+      raf = await f.open();
+      await raf.setPosition(0);
+      final head = await raf.read(2);
+      final isJpeg = head.length == 2 && head[0] == 0xFF && head[1] == 0xD8;
+      if (!isJpeg) return true;
+      // 末尾 16 字节内找 EOI：个别相机会在 FFD9 后补零/对齐字节，
+      // 只认"最后两字节"会把完整照片误判成半成品（照片收不进来）。
+      final tailLen = len < 16 ? len : 16;
+      await raf.setPosition(len - tailLen);
+      final tail = await raf.read(tailLen);
+      for (var i = 0; i + 1 < tail.length; i++) {
+        if (tail[i] == 0xFF && tail[i + 1] == 0xD9) return true;
+      }
+      return false;
+    } catch (_) {
+      return false;
+    } finally {
+      final file = raf;
+      if (file != null) {
+        try {
+          await file.close();
+        } catch (_) {}
+      }
+    }
+  }
+
+  static Future<void> _deleteQuietly(File f) async {
+    try {
+      if (await f.exists()) await f.delete();
+    } catch (_) {}
   }
 
   static String _ext(String path) {
