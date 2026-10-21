@@ -544,6 +544,11 @@ class _CapturePageState extends ConsumerState<CapturePage>
     _showHud('正在打开系统相机…');
     var ingested = 0; // 首批已入库张数
     var lateIngested = 0; // 晚到推送张数（口径见下方注释）
+    // v0.24.14：首批也走推送（v0.24.12 起），第一次推送就是首批本身 ——
+    // 不算晚到、不弹「又收下」（否则收尾对账把首批算两遍，且用户会以为
+    // 同一批照片收了两遍）。
+    var batchPushed = 0;
+    var firstPushSeen = false;
     var expected = 0; // 原生首批张数
     var keepLate = false;
     var lateDone = false;
@@ -569,16 +574,16 @@ class _CapturePageState extends ConsumerState<CapturePage>
         // 原生回传"看到过多少张唯一原图"（首批 + 晚到都算）；
         // 旧原生没有该字段时退回首批张数。
         final total = l.totalSeen ?? expected;
-        // 注意：lateIngested 是"推送张数"，不是"入库成功张数"——
-        // 全局 ingest 的结果没有回传通道。它只用于给用户一个进度感；
-        // 真正的少片判断看 total 与 stored 的差额。
-        final stored = ingested + lateIngested;
+        // 注意：lateIngested/batchPushed 是"推送张数"，不是"入库成功
+        // 张数"—— 全局 ingest 的结果没有回传通道。它只用于给用户一个
+        // 进度感；真正的少片判断看 total 与 stored 的差额。
+        final stored = ingested + batchPushed + lateIngested;
         if (total > 0 && stored < total) {
           _showHudFor(
             '相机 $total 张 · 只存下 $stored 张 · 缺的可在相册里补收',
             const Duration(seconds: 6),
           );
-        } else if (lateIngested > 0) {
+        } else if (stored > 0) {
           _showHudFor('已收下 $stored 张', const Duration(seconds: 2));
         } else {
           _hudTimer?.cancel();
@@ -587,9 +592,23 @@ class _CapturePageState extends ConsumerState<CapturePage>
         unawaited(_refreshFrames());
         return;
       }
-      lateIngested += l.shots.where((s) => !s.changed).length;
-      _showHudFor('又收下 ${l.shots.length} 张 · 相机可能还有照片在保存',
-          const Duration(seconds: 2));
+      if (l.shots.isEmpty) return;
+      // 只把**新照片**算进"晚到张数"；changed=true 是对已入库照片的修复。
+      final newShots = l.shots.where((s) => !s.changed).length;
+      if (!firstPushSeen && newShots > 0) {
+        // 第一批推送 = 首批（v0.24.12 起首批经推送交付）：算进度不算晚到。
+        firstPushSeen = true;
+        batchPushed = newShots;
+        _showHud('正在收图… 已 $batchPushed 张');
+        unawaited(_refreshFrames());
+        return;
+      }
+      lateIngested += newShots;
+      if (newShots > 0) {
+        _showHudFor('又收下 $newShots 张 · 相机可能还有照片在保存',
+            const Duration(seconds: 2));
+      }
+      // 全是修复（changed=true）的批：静默 —— 修复不打扰用户。
       unawaited(_refreshFrames());
     });
     // v0.24.7：相机 App 是**在用户按返回之后**才把最后一张写完盘的

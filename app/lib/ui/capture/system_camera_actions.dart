@@ -946,6 +946,10 @@ Future<(SystemShotOutcome?, List<String>, int)> runSystemCameraWithProgress({
   var ingested = 0;
   var total = 0;
   var lateCount = 0;
+  // v0.24.14：首批也走推送（v0.24.12 起），第一次推送就是首批本身 ——
+  // 不算晚到、不弹「又收下」，否则用户会以为同一批照片收了两遍
+  // （真机反馈：拍 5 张 → 「又收下 5 张」→ 收尾又「又收下 5 张晚到」）。
+  var batchCount = 0;
   var phase = _ProgressPhase.opening;
   var keepLate = false;
   final state = ValueNotifier<(String, int, int)>(
@@ -979,20 +983,41 @@ Future<(SystemShotOutcome?, List<String>, int)> runSystemCameraWithProgress({
             ),
           );
         } catch (_) {}
+      } else if (batchCount > 0) {
+        // 首批之后真没有晚到：给一句收尾确认，别让「正在收图」悬着。
+        try {
+          messenger.showSnackBar(
+            SnackBar(
+              content: Text('已收下 $batchCount 张照片'),
+              duration: const Duration(seconds: 2),
+            ),
+          );
+        } catch (_) {}
       }
       return;
     }
+    if (l.shots.isEmpty) return;
     // 只把**新照片**算进"晚到张数"；changed=true 是对已入库照片的修复，
     // 算进去会让"已收下 N 张"虚高，掩盖真正的少片。
-    lateCount += l.shots.where((s) => !s.changed).length;
-    try {
-      messenger.showSnackBar(
-        SnackBar(
-          content: Text('又收下 ${l.shots.length} 张 · 相机可能还有照片在保存'),
-          duration: const Duration(seconds: 2),
-        ),
-      );
-    } catch (_) {}
+    final newShots = l.shots.where((s) => !s.changed).length;
+    if (batchCount == 0 && newShots > 0) {
+      // 第一批推送 = 首批（v0.24.12 起首批经推送交付）：照片列表本身
+      // 就是反馈，不再弹「又收下」。
+      batchCount = newShots;
+      return;
+    }
+    lateCount += newShots;
+    if (newShots > 0) {
+      try {
+        messenger.showSnackBar(
+          SnackBar(
+            content: Text('又收下 $newShots 张 · 相机可能还有照片在保存'),
+            duration: const Duration(seconds: 2),
+          ),
+        );
+      } catch (_) {}
+    }
+    // 全是修复（changed=true）的批：静默 —— 修复不打扰用户。
   });
   lateSub = lateSubLocal;
 

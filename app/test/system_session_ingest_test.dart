@@ -838,6 +838,79 @@ void main() {
         reason: '首批 ingest 完必须撤卡（晚到照片用 SnackBar 补，不把人关在卡里）');
   });
 
+  testWidgets('照片页：首批推送不当「晚到」——收尾只给「已收下 N 张」确认',
+      (tester) async {
+    // v0.24.12 起首批也走推送：第一次推送就是首批本身。旧口径把这一批
+    // 又报一遍「又收下 N 张晚到」，用户以为同一批照片收了两遍（真机
+    // 反馈 2026-10-21：拍 5 张 → 「又收下 5 张」→ 收尾又「晚到 5 张」）。
+    SharedPreferences.setMockInitialValues({});
+    late WidgetRef got;
+    BuildContext? ctx;
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [
+          systemCameraServiceProvider.overrideWithValue(fake),
+          appDatabaseProvider.overrideWithValue(db),
+          galleryServiceProvider.overrideWithValue(gallery),
+        ],
+        child: MaterialApp(
+          // SnackBar 要有 Scaffold 才渲染 —— 进度层走 root messenger。
+          home: Scaffold(
+            body: Builder(
+              builder: (context) {
+                ctx = context;
+                return Consumer(
+                  builder: (context, r, _) {
+                    got = r;
+                    return const SizedBox.shrink();
+                  },
+                );
+              },
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.runAsync(() async {
+      final a = await makeShot('push_first_a.jpg');
+      final b = await makeShot('push_first_b.jpg');
+      fake.shots = const [];
+      fake.sweeping = true;
+
+      final (outcome, ids, shotCount) = await runSystemCameraWithProgress(
+        context: ctx!,
+        ref: got,
+        projectId: projectId,
+      );
+      expect(outcome, SystemShotOutcome.collecting);
+      expect(ids, isEmpty);
+      expect(shotCount, 0);
+
+      // 首批推送（2 张）。生产里 app.dart 的常驻订阅负责 ingest，进度层
+      // 只记账；测试里两路都驱动，与真实订阅拓扑一致。
+      final batch = SystemLateShots(shots: [
+        SystemSessionShot(
+            path: a.path, takenAt: DateTime(2026, 10, 21, 9, 50, 1)),
+        SystemSessionShot(
+            path: b.path, takenAt: DateTime(2026, 10, 21, 9, 50, 2)),
+      ]);
+      SystemCameraService.debugPushLateShots(batch);
+      await handleLateShots(got, batch);
+
+      // sweep 收尾（没有真晚到）。
+      const finalPush =
+          SystemLateShots(shots: [], isFinal: true, totalSeen: 2);
+      SystemCameraService.debugPushLateShots(finalPush);
+      await handleLateShots(got, finalPush);
+    });
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 400));
+    expect(find.text('已收下 2 张照片'), findsOneWidget,
+        reason: '收尾给一句确认，别让「正在收图」悬着');
+    expect(find.textContaining('又收下'), findsNothing,
+        reason: '首批不是晚到 —— 不许出现「又收下 N 张」');
+  });
+
   // ═══════════════════════════════════════════════════════════════
   // 2026-10-21：空首批 / 全失败 / 收尾顺序 / 半成品修复
   // ═══════════════════════════════════════════════════════════════
