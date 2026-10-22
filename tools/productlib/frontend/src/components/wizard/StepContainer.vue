@@ -1,27 +1,9 @@
 <template>
   <!-- ① 建柜 / 柜信息（可编辑）—— 视觉打磨版：
-       卡片化头部（状态 + 缺项提示）→ 柜号身份卡 → 双列字段网格 → 清爽页脚。
-       只改观感与结构，快照/dirty/保存逻辑一行不动。 -->
+       柜号身份卡 → 双列字段网格 → 清爽页脚。
+       （原「柜信息」卡片头已按现场需求删除：缺项提示在向导标题行 .whead
+        已有同内容标签，不在这里重复占一整块；快照/dirty/保存逻辑一行不动。） -->
   <div class="sc">
-    <!-- 头部：标题 + 状态 + 缺项提示 -->
-    <div class="sc-head">
-      <div class="sc-title">
-        <h3>柜信息</h3>
-        <span class="faint">柜号是全流程主线，下面的信息会进报告 General Information</span>
-        <span class="spacer"></span>
-        <el-tag v-if="!missing.length" type="success" effect="light" size="small">信息已齐 ✓</el-tag>
-        <el-tag v-else type="warning" effect="light" size="small">缺 {{ missing.length }} 项</el-tag>
-      </div>
-      <div v-if="missing.length" class="sc-missing">
-        <span class="lb">缺：</span>
-        <el-tag v-for="m in missing" :key="m" type="warning" effect="plain" size="small">{{ m }}</el-tag>
-        <span class="tip">补齐后报告 General Information 才完整</span>
-      </div>
-      <div v-else class="sc-missing ok">
-        <span class="lb">✓</span> 柜信息已齐，可出报告。
-      </div>
-    </div>
-
     <!-- 柜号：身份标识，独立强调 -->
     <div class="sc-id">
       <span class="id">{{ detail.container_no || '（未分柜）' }}</span>
@@ -93,10 +75,6 @@ const dirtyOf = (k) => (draft[k] || '') !== String(snapshot.value[k] || '')
 const dirtyCount = computed(() => META_FIELDS.filter(([k]) => dirtyOf(k)).length
   + (dirtyOf('remark') ? 1 : 0))
 
-/* 缺项：为空的元数据（柜号是身份标识，不算缺） */
-const missing = computed(() =>
-  META_FIELDS.filter(([k]) => !(draft[k] || '').trim()).map(([, lb]) => lb.replace(/（.*/, '')))
-
 function reset() { Object.assign(draft, snapshot.value) }
 
 async function save() {
@@ -136,25 +114,10 @@ defineExpose({ dirtyCount })
    的观感（老板在宽屏上反馈「页面一半是空的」）。窄屏由可用空间自然约束。 */
 .sc { width: 100%; max-width: 1100px; margin: 0 auto; }
 
-/* ── 头部 ── */
-.sc-head {
-  border: 1px solid var(--pl-line); border-radius: var(--pl-radius);
-  background: var(--pl-panel); padding: 14px 16px;
-  box-shadow: var(--pl-shadow);
-}
-.sc-title { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
-.sc-title h3 { margin: 0; font-size: 15px; font-weight: 600; }
-.sc-title .spacer { flex: 1; }
-.sc-missing { display: flex; align-items: center; gap: 6px; flex-wrap: wrap;
-  margin-top: 10px; font-size: 12px; }
-.sc-missing .lb { color: var(--pl-warn); font-weight: 600; }
-.sc-missing .tip { color: var(--pl-muted); }
-.sc-missing.ok .lb { color: var(--pl-ok); }
-
 /* ── 柜号身份卡 ── */
 .sc-id {
   display: flex; align-items: baseline; gap: 12px;
-  margin: 14px 0; padding: 14px 16px;
+  margin: 0 0 14px; padding: 14px 16px;
   background: linear-gradient(135deg, var(--pl-brand-soft), #f4f7ff);
   border: 1px solid #dbe7fd; border-radius: var(--pl-radius);
 }

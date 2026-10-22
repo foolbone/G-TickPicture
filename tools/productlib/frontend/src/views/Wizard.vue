@@ -488,7 +488,13 @@ defineEmits(['back-to-list'])
    ② 编号 24→20px、标题 15→14px、外间距 6/4 → 2/0。 */
 .whead { display: flex; align-items: center; gap: 8px; flex-wrap: nowrap;
   margin-bottom: 2px; padding-bottom: 0; }
-.wtitle { font-size: 14px; flex: none; }
+/* 2026-10-22 老板：「这个建柜标题的内容，需要垂直居中」。
+   行内五件套高度对齐策略：编号圆/el-tag 都是 20px 盒，
+   标题与说明原来靠继承 line-height（各字体度量不同，14px 标题盒 ≈17px、
+   12px 说明盒 ≈16px），flex 居中是「盒居中」，盒高不齐时肉眼仍能看出
+   文字与 pill 的视觉中心差 1~2px。显式给两者 line-height:20px，
+   全部子元素盒同高同芯，居中式不依赖字体度量。 */
+.wtitle { font-size: 14px; line-height: 20px; flex: none; }
 /* 编号是淡蓝圆底，不是裸文字 —— 原来只有个「③」，标题行看着像缺了什么 */
 .wnum {
   width: 20px; height: 20px; border-radius: 50%;
@@ -499,7 +505,7 @@ defineEmits(['back-to-list'])
 /* 说明文字：单行 + 省略号（全文在 whead 的 title 上）。原来独占一整行、
    还常常折行，白占两三行高度只为说一句话。 */
 .wdesc {
-  font-size: 12px; color: var(--pl-muted); min-width: 0;
+  font-size: 12px; line-height: 20px; color: var(--pl-muted); min-width: 0;
   flex: 0 1 auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
 /* 数据摘要：跟在说明后面同一行，不再单独占一块带边框的灰底。

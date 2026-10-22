@@ -304,9 +304,15 @@ async def main():
                 return l.trim();})()"""))
 
         # ════ ③ ①柜信息编辑 ════
+        # 2026-10-22 修：原断言找 .wd-h（旧版 DOM 类，Vue 迁移后①步就没有了，
+        #   这条从迁移后起一直是假红）。现行判据：标题行是①建柜 + 表单在位。
         chk('7 当前步是①（柜信息表单可见）',
-            await js("!!document.querySelector('.wd-h')&&"
-                     "document.querySelector('.wd-h').textContent.includes('柜信息')") is True)
+            await js("(()=>{const t=document.querySelector('.whead .wtitle');"
+                     "return !!t && t.textContent.trim()==='建柜'"
+                     " && !!document.querySelector('.sc-form');})()") is True,
+            await js("(()=>{const t=document.querySelector('.whead .wtitle');"
+                     "return (t?t.textContent.trim():'?')+' form='"
+                     "+!!document.querySelector('.sc-form');})()"))
         # 步骤头部必须并成一行（编号/名称/状态/说明/摘要同在一个 .whead 里）。
         # 曾经是三块竖排（标题行 + 说明段 + 带边框状态块），白占三四行高度，
         # 把真正要操作的区域挤到屏幕下方。
@@ -413,7 +419,10 @@ async def main():
                 out.push((e.innerText||'').trim().slice(0,20));});
             return JSON.stringify(out);})()""")
         chk('7h 步骤胶囊无内容裁切', cl == '[]', cl)
-        # 改「封条号」输入框（第 2 个：0 是只读柜号）
+        # 改「封条号」输入框。
+        # 2026-10-22 修：原注释「第 2 个：0 是只读柜号」是更旧版本的 DOM ——
+        #   现行①步柜号是 .sc-id 里的 span（不是 input），表单 input 索引：
+        #   0=封条号 1=客户 2=Inspector …（META_FIELDS 顺序）。
         async def set_input(idx, val):
             await js("""(()=>{const els=document.querySelectorAll('.wdetail input');
                 const el=els[%d]; if(!el) return;
@@ -424,22 +433,23 @@ async def main():
                      % (idx, json.dumps(val)))
             await asyncio.sleep(0.5)
 
-        await set_input(1, 'SEAL-VUE-1')
+        await set_input(0, 'SEAL-VUE-1')   # 0=封条号
+        # 2026-10-22 修：.wd-act 是旧版动作条类名，Vue 版脏计数在 .sc-foot .dirty-n
         chk('8 改字段 → 脏计数=1',
-            await js("document.querySelector('.wd-act').innerText.includes('1 处未保存')") is True,
-            await js("document.querySelector('.wd-act').innerText"))
-        await click_text('.wd-act button', '保存修改')
+            await js("document.querySelector('.sc-foot').innerText.includes('1 处未保存')") is True,
+            await js("document.querySelector('.sc-foot').innerText"))
+        await click_text('.sc-foot button', '保存修改')
         await asyncio.sleep(2.0)
         await drain()
         code, cd = _req('GET', '/api/containers/%s' % wid)
         chk('8b 柜信息落库（seal_no=SEAL-VUE-1）',
             (cd or {}).get('seal_no') == 'SEAL-VUE-1', (cd or {}).get('seal_no'))
         chk('8c 保存后脏计数归零',
-            await js("!document.querySelector('.wd-act').innerText.includes('未保存')") is True)
+            await js("!document.querySelector('.sc-foot').innerText.includes('未保存')") is True)
 
         # 未保存改动 → 点第②步应弹离开确认
         await set_input(2, '客户甲')
-        dirty_1 = await js("document.querySelector('.wd-act').innerText")
+        dirty_1 = await js("document.querySelector('.sc-foot').innerText")
         chk('8d 改客户 → 脏计数又变 1', '1 处未保存' in str(dirty_1), dirty_1)
         await js("document.querySelectorAll('.wstep')[1].click()")
         conf = await wait("!!document.querySelector('.el-message-box')", True, tries=12)
@@ -447,8 +457,9 @@ async def main():
         if conf is True:
             await click_text('.el-message-box__btns button', '继续编辑')
             await asyncio.sleep(1.0)
+            # 2026-10-22 修：留在①的判据从 .wd-h 换成 .sc-id（①步身份卡）
             chk('9b 选「继续编辑」→ 留在①',
-                await js("!!document.querySelector('.wd-h')") is True)
+                await js("!!document.querySelector('.sc-id')") is True)
             # 弹窗已关，要重新触发一次切步才能验「确定离开」这条分支
             await js("document.querySelectorAll('.wstep')[1].click()")
             conf2 = await wait("!!document.querySelector('.el-message-box')", True, tries=12)
@@ -540,8 +551,10 @@ async def main():
         await js("location.href='"+BASE+"/app/wizard?step=photos'")
         await asyncio.sleep(4.5)
         await drain()
+        # 2026-10-22 修：导入照片按钮 2026-10-20 就并进了标题行 .wbtns
+        #   （③底部那行已删），.wactions 里再也找不到它 —— 全页范围找。
         chk('16 ③已迁到 Vue 版（导入照片按钮在位）',
-            await js("""[...document.querySelectorAll('.wactions button')]
+            await js("""[...document.querySelectorAll('button')]
                 .some(b=>b.innerText.includes('导入照片'))""") is True)
         # ③④ 迁完后 UI 上不再有「到旧版N打开」按钮（唯一还挂着的入口已无调用点）
         chk('16b ③页不再有旧版入口按钮',
@@ -565,7 +578,15 @@ async def main():
         await asyncio.sleep(6.0)
         await drain()
         n_card = await js("document.querySelectorAll('.shot-grid > *').length")
-        chk('16d ③网格出图（可滚）', isinstance(n_card, int) and n_card >= 20, n_card)
+        # 2026-10-22 修：③网格 2026-10-21 起按老板要求改固定分页
+        #   （PAGE=18，6列×3行，显示分页控件、不要滚动条）——「一页全铺 60 张」
+        #   的旧判据（>=20）从此不成立。现行判据：首页恰好一页张数 + 分页控件在位
+        #   + 总页数 >=2（63 张 / 18 每页 = 4 页）。
+        npage = await js("document.querySelectorAll('.el-pagination .number').length"
+                         " + (document.querySelector('.el-pagination')?1:0)")
+        chk('16d ③网格出图（一页张数 + 分页控件）',
+            isinstance(n_card, int) and 0 < n_card <= 18 and npage >= 2,
+            'cards=%s pager=%s' % (n_card, npage))
         # 判据：连滚两段，第二次 top 必须**纹丝不动**。
         # 第一段是「吸附过程」（树被吸到 top:16），本来就会动。
         await js("(document.querySelector('.app-scroll')||document.body).scrollTop=300")
