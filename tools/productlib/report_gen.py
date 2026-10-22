@@ -791,8 +791,9 @@ def build_loading_report(data, out_path, template=None, long_edge=PHOTO_LONG_EDG
 
     # ── ⑤ Packing list ────────────────────────────────────────
     _page_break(doc)
-    _section_title(doc, 'Packing list data',
-                   '%d lines' % len(rows))
+    # 2026-10-22 老板：标题只留「Packing list data」，去掉右边的「N lines」
+    # （行数在清单区块已经表达过，标题带数字反而抢视线）。
+    _section_title(doc, 'Packing list data')
     headers5 = ['Part Number', 'DESCRIPTION', 'Package Number',
                 'Order Qty', 'Loading Qty', 'Quantity Check result']
     t5 = doc.add_table(rows=1, cols=6)
