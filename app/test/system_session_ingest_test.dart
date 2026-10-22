@@ -1044,6 +1044,70 @@ void main() {
         reason: '别的会话的照片不许报成本场「晚到」');
   });
 
+  testWidgets('静默零必须提示：大概率拍了但一张没收到', (tester) async {
+    // v0.24.16 走查：原生一轮什么都没收到（媒体库索引慢 / 目录没扫到）
+    // 时，旧口径 totalSeen=0 → UI 什么都不提示，用户以为照片进了 App
+    // （10-22 真机反馈「照片没进 App 且无任何提示」）。likely=true 时
+    // 必须明说「没收到照片」并指补收路径。
+    SharedPreferences.setMockInitialValues({});
+    late WidgetRef got;
+    BuildContext? ctx;
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [
+          systemCameraServiceProvider.overrideWithValue(fake),
+          appDatabaseProvider.overrideWithValue(db),
+          galleryServiceProvider.overrideWithValue(gallery),
+        ],
+        child: MaterialApp(
+          home: Scaffold(
+            body: Builder(
+              builder: (context) {
+                ctx = context;
+                return Consumer(
+                  builder: (context, r, _) {
+                    got = r;
+                    return const SizedBox.shrink();
+                  },
+                );
+              },
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.runAsync(() async {
+      fake.shots = const [];
+      fake.sweeping = true;
+      final (outcome, ids, _) = await runSystemCameraWithProgress(
+        context: ctx!,
+        ref: got,
+        projectId: projectId,
+      );
+      expect(outcome, SystemShotOutcome.collecting);
+      expect(ids, isEmpty);
+
+      // 原生收尾：什么都没看到，但停留时长判定「大概率拍了」。
+      const finalPush = SystemLateShots(
+        shots: [],
+        isFinal: true,
+        totalSeen: 0,
+        likelyShot: true,
+        diag: '媒体库 0/0 张 / 文件系统 0 张',
+        sessionId: 'test-session',
+      );
+      SystemCameraService.debugPushLateShots(finalPush);
+      await handleLateShots(got, finalPush);
+      // 诊断摘要进「关于」面板（正常路径原生 diag 从此不空）。
+      final prefs = CameraPreferences();
+      expect(await prefs.sessionDiag(), contains('文件系统 0 张'));
+    });
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 400));
+    expect(find.textContaining('没收到照片'), findsOneWidget,
+        reason: '大概率拍了却一张没收到 —— 静默等于让用户以为照片进了 App');
+  });
+
   // ═══════════════════════════════════════════════════════════════
   // 2026-10-21：空首批 / 全失败 / 收尾顺序 / 半成品修复
   // ═══════════════════════════════════════════════════════════════

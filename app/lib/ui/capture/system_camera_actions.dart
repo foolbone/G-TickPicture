@@ -141,6 +141,7 @@ void _emitProgress(
   _SystemSessionState state, {
   required bool isFinal,
   int? totalSeen,
+  bool likelyShot = false,
 }) {
   final sid = _keyOfSession(state) ?? '';
   SystemCameraService.emitSessionProgress(SystemSessionProgress(
@@ -149,6 +150,7 @@ void _emitProgress(
     failed: state.failed.length,
     totalSeen: totalSeen,
     isFinal: isFinal,
+    likelyShot: likelyShot,
   ));
 }
 
@@ -210,10 +212,18 @@ Future<void> handleLateShots(WidgetRef ref, SystemLateShots late) async {
         } catch (_) {}
       }
     }
+    // v0.24.16：收尾批的诊断摘要进「关于」面板 —— 正常路径原生 diag
+    // 从此不再恒空，现场「少收/没收」截图即可定位（走查 P1-B）。
+    if (late.diag.isNotEmpty) {
+      try {
+        await ref.read(cameraPreferencesProvider).saveSessionDiag(late.diag);
+      } catch (_) {}
+    }
     // v0.24.15：收尾的入库实测进度必须在**移除状态之前**播出去
     // （_emitProgress 要靠 _sessions 里的 key 找到 sessionId）。
     // UI 用它做「相机 N 张 · 只存下 M 张」的真对账（走查 P0-A）。
-    _emitProgress(state, isFinal: true, totalSeen: late.totalSeen);
+    _emitProgress(state,
+        isFinal: true, totalSeen: late.totalSeen, likelyShot: late.likelyShot);
     if (key != null) _sessions.remove(key);
     final groupId = state.groupId;
     if (groupId != null) {
@@ -1092,7 +1102,22 @@ Future<(SystemShotOutcome?, List<String>, int)> runSystemCameraWithProgress({
     unawaited(progSub?.cancel());
     final seen = p.totalSeen;
     final short = seen != null && p.stored < seen;
-    if (!short && p.stored == 0) return;
+    if (!short && p.stored == 0) {
+      // 静默零（v0.24.16）：原生判断「大概率拍了」但一张都没收到 ——
+      // 必须明说，不能让用户以为照片进了 App（10-22 真机反馈）。
+      if (p.likelyShot) {
+        try {
+          messenger.showSnackBar(
+            const SnackBar(
+              content: Text('没收到照片 · 相机里拍的照片仍在系统相册，'
+                  '可从「从相册导入」补收'),
+              duration: Duration(seconds: 6),
+            ),
+          );
+        } catch (_) {}
+      }
+      return;
+    }
     final msg = short
         ? '相机 $seen 张 · 只存下 ${p.stored} 张'
             ' · 缺的可在照片库用「从相册导入」补收'

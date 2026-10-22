@@ -779,6 +779,35 @@ class SystemCameraBridge(
             }
         }
 
+        // ①.5 v0.24.16：媒体库里**已完整**的照片立即交付，不等文件系统稳定。
+        //
+        // 真机反馈（10-22）：返回 App 后「要等一会才看到照片」。根因是
+        // 首批被 collectByFilesystem 的稳定窗口卡住 —— 相机返回后常继续
+        // 改写文件（补 EXIF/GPS/重命名），整套候选集连续几轮不稳定，首批
+        // 最坏被拖到 FS_MAX_WAIT_MS（15s）。而媒体库项在下面 isCompleteImage
+        // （JPEG EOI 校验）通过就是完整照片：先收先入库，照片一张张出现；
+        // 没索引到的交给 fs 轮询 + sweep。
+        val deliveredNow = LinkedHashMap<String, Long>()
+        if (progressive && deliverFirstBatch && storeShots.isNotEmpty()) {
+            val ready = storeShots.filter { s ->
+                val p = s["path"] as? String
+                p != null && isCompleteImage(File(p))
+            }
+            if (ready.isNotEmpty()) {
+                pushLateShots(ready, isFinal = false, sessionId = sessionId)
+                for (s in ready) {
+                    val p = s["path"] as? String ?: continue
+                    val len = try {
+                        File(p).length()
+                    } catch (e: Exception) {
+                        -1L
+                    }
+                    deliveredNow[p] = if (len > 0L) len else -1L
+                }
+                Log.i(TAG, "session immediate batch: ${ready.size} file(s)")
+            }
+        }
+
         // ② 文件系统轮询到「写完」—— 不依赖媒体库索引，按返回即开始。
         //
         // 「用户到底拍没拍」决定空窗口等多久：媒体库已经看到新图 → 拍了；
@@ -814,16 +843,22 @@ class SystemCameraBridge(
             val p = s["path"] as? String
             p != null && isCompleteImage(File(p))
         }
-        val merged = mergeShots(usableStore, fsShots)
+        val mergedAll = mergeShots(usableStore, fsShots)
+        // ①.5 已交付的不再进第二批（sweep 的 delivered 也要带上它们，
+        // 否则会被当成新文件重复推送、或大小不符触发多余修复）。
+        val merged = mergedAll.filter { m ->
+            val p = m["path"] as? String
+            p == null || !deliveredNow.containsKey(p)
+        }
         Log.i(
             TAG,
             "session collect done: mediaStore=${usableStore.size}/${storeShots.size} " +
-                "fs=${fsShots.size} merged=${merged.size} polls=$polls " +
-                "progressive=$progressive"
+                "fs=${fsShots.size} merged=${merged.size} immediate=${deliveredNow.size} " +
+                "polls=$polls progressive=$progressive"
         )
         lastDiag = "媒体库 ${usableStore.size}/${storeShots.size} 张 / " +
-            "文件系统 ${fsShots.size} 张 → 合并 ${merged.size} 张；" +
-            "媒体库快照 $polls；${diag.joinToString("；")}"
+            "文件系统 ${fsShots.size} 张 → 合并 ${merged.size} 张（已即时交付 " +
+            "${deliveredNow.size} 张）；媒体库快照 $polls；${diag.joinToString("；")}"
 
         // ④ 渐进式：首批交回后，sweep 继续在后台盯晚到/写了一半的文件。
         //    delivered 记录「已交回 Dart 的路径 → 交回时的大小」，sweep
@@ -835,7 +870,12 @@ class SystemCameraBridge(
         var sweepStarted = false
         if (progressive && (merged.isNotEmpty() || likelyShot)) {
             val delivered = LinkedHashMap<String, Long>()
-            for (h in fsHits) delivered[h.path] = h.size
+            // 已即时交付的先入表（大小用当时读到的；-1 = 没读到，sweep
+            // 后续看到完整大小会按 changed=true 推一次修复，无害）。
+            delivered.putAll(deliveredNow)
+            for (h in fsHits) {
+                if (!delivered.containsKey(h.path)) delivered[h.path] = h.size
+            }
             for (s in usableStore) {
                 val p = s["path"] as? String ?: continue
                 if (!delivered.containsKey(p)) {
@@ -862,16 +902,20 @@ class SystemCameraBridge(
                 }
                 pushLateShots(payload, isFinal = false, sessionId = sessionId)
             }
-            startSweeper(baselineId, sessionStartMs, dirs, delivered, sessionId)
+            startSweeper(baselineId, sessionStartMs, dirs, delivered, sessionId, likelyShot)
             sweepStarted = true
         } else if (progressive && deliverFirstBatch) {
             // 没拍/没候选：也必须给 Dart 一个收尾 —— 否则它会一直停在
             // collecting，状态与挂起标记都清不掉。
+            // v0.24.16：带上 likely（Dart 据此判断要不要提示「没收到
+            // 照片」）与 diag（关于面板的现场排障入口，此前正常路径恒空）。
             pushLateShots(
                 emptyList(),
                 isFinal = true,
                 sessionId = sessionId,
-                totalSeen = merged.size,
+                totalSeen = deliveredNow.size,
+                likelyShot = likelyShot,
+                diag = lastDiag,
             )
             clearPendingSession()
         }
@@ -899,6 +943,7 @@ class SystemCameraBridge(
         dirs: Set<String>,
         delivered: LinkedHashMap<String, Long>,
         sessionId: String,
+        likelyShot: Boolean,
     ) {
         val myGen = sessionGen
         val seen = delivered.keys.toMutableSet()
@@ -989,6 +1034,8 @@ class SystemCameraBridge(
                         isFinal = true,
                         sessionId = sessionId,
                         totalSeen = seen.size,
+                        likelyShot = likelyShot,
+                        diag = lastDiag,
                     )
                     clearPendingSession()
                     Log.i(
@@ -996,14 +1043,27 @@ class SystemCameraBridge(
                         "sweep done: pushed=$pushed seen=${seen.size} waited=${waited}ms"
                     )
                 } else {
-                    // 会话已被更新（用户在旧 sweep 窗口内又开了一场）：
-                    // 收尾不许推 —— isFinal 会把新会话的 Dart 收尾状态
-                    // 清掉，clearPendingSession 会毁掉新会话的恢复上下文。
-                    // 晚到批次照推（上面循环里），Dart 按路径去重。
+                    // 会话已被新场取代（用户在旧 sweep 窗口内又开了一场）。
+                    // v0.24.16：**旧场也要推 final** —— Dart 自 v0.24.12 起
+                    // 按 sessionId 分表，旧场的收尾只清旧场（结束旧场的
+                    // capture_session、释放旧场的组保护、只清旧场的挂起
+                    // 标记），不会再踩到新场。不推的话旧场永远收不了口：
+                    // 批次不结束、组保护泄漏、挂起标记留着 —— 真机 10-22
+                    // 反馈的「照片分成两组 / 收不齐」正是这个泄漏链。
+                    // ⚠️ 唯独不能 clearPendingSession：SP 里此刻是**新场**
+                    // 的恢复上下文（Dart 侧按 sessionId 比对也不会清错）。
+                    pushLateShots(
+                        emptyList(),
+                        isFinal = true,
+                        sessionId = sessionId,
+                        totalSeen = seen.size,
+                        likelyShot = likelyShot,
+                        diag = lastDiag,
+                    )
                     Log.i(
                         TAG,
                         "sweep superseded (gen $myGen != $sessionGen), " +
-                            "skip final: pushed=$pushed"
+                            "old session finalized: pushed=$pushed seen=${seen.size}"
                     )
                 }
             }
@@ -1029,6 +1089,8 @@ class SystemCameraBridge(
         isFinal: Boolean,
         sessionId: String? = null,
         totalSeen: Int? = null,
+        likelyShot: Boolean? = null,
+        diag: String? = null,
     ) {
         val payload = mutableMapOf<String, Any?>(
             "shots" to shots,
@@ -1036,6 +1098,8 @@ class SystemCameraBridge(
         )
         if (sessionId != null) payload["sessionId"] = sessionId
         if (totalSeen != null) payload["totalSeen"] = totalSeen
+        if (likelyShot != null) payload["likely"] = likelyShot
+        if (diag != null) payload["diag"] = diag
         activity.runOnUiThread {
             try {
                 pushChannel.invokeMethod("sessionLateShots", payload)
@@ -1168,6 +1232,10 @@ class SystemCameraBridge(
                         isFinal = true,
                         sessionId = sessionId,
                         totalSeen = 0,
+                        // 异常路径大概率拍了（用户刚从相机回来）—— 让 UI
+                        // 明说「没收到照片」，而不是静默。
+                        likelyShot = true,
+                        diag = "收图线程异常：${e.message}",
                     )
                     clearPendingSession()
                 }

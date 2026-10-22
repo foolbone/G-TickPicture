@@ -615,6 +615,12 @@ class _CapturePageState extends ConsumerState<CapturePage>
         );
       } else if (stored > 0) {
         _showHudFor('已收下 $stored 张', const Duration(seconds: 2));
+      } else if (p.likelyShot) {
+        // 静默零（v0.24.16）：大概率拍了但一张都没收到 —— 必须明说。
+        _showHudFor(
+          '没收到照片 · 相机里拍的照片仍在系统相册，可从「从相册导入」补收',
+          const Duration(seconds: 6),
+        );
       } else {
         _hudTimer?.cancel();
         setState(() => _hudText = null);

@@ -86,6 +86,15 @@ class SystemCameraService {
       totalSeen: args is Map && args['totalSeen'] is int
           ? args['totalSeen'] as int
           : null,
+      // v0.24.16：收尾批的「大概率拍了」（停留 ≥2.5s / 媒体库有新图）。
+      // totalSeen=0 且 stored=0 且 likely=true 时，UI 必须明说「没收到
+      // 照片」—— 10-22 真机反馈「照片没进 App 且无任何提示」正是这个
+      // 静默零分支。
+      likelyShot: args is Map && args['likely'] == true,
+      // v0.24.16：收尾批带收图诊断（媒体库几张/文件系统几张/等了多久）。
+      // 原来正常路径 diag 恒空，「关于」面板只剩恢复路径的旧值，现场
+      // 排障只能抓 logcat。
+      diag: args is Map && args['diag'] is String ? args['diag'] as String : '',
     ));
     return null;
   }
@@ -307,6 +316,8 @@ class SystemLateShots {
     this.isFinal = false,
     this.totalSeen,
     this.sessionId = '',
+    this.likelyShot = false,
+    this.diag = '',
   });
 
   /// 本批晚到的照片（[isFinal] 收尾批通常为空）。
@@ -327,6 +338,16 @@ class SystemLateShots {
   /// 拿它对账会漏报"相机 5 张、只入库 4 张"。收尾批带上总看到数，
   /// UI 才能拿它和实际入库数比对。null = 旧原生没回传。
   final int? totalSeen;
+
+  /// 收尾时原生对「用户大概率拍了」的判断（v0.24.16）。
+  ///
+  /// 依据 = 在相机里停留 ≥2.5s 或媒体库查到新图。totalSeen=0 且
+  /// stored=0 且本字段为 true 时，UI 必须提示「没收到照片」—— 静默零
+  /// 会让用户以为照片进了 App（10-22 真机反馈）。
+  final bool likelyShot;
+
+  /// 收尾批携带的收图诊断摘要（v0.24.16，进「关于」面板）。
+  final String diag;
 }
 
 /// 一场会话的**入库实测进度**（v0.24.15）。
@@ -346,6 +367,7 @@ class SystemSessionProgress {
     this.failed = 0,
     this.totalSeen,
     this.isFinal = false,
+    this.likelyShot = false,
   });
 
   final String sessionId;
@@ -353,4 +375,8 @@ class SystemSessionProgress {
   final int failed;
   final int? totalSeen;
   final bool isFinal;
+
+  /// 收尾时原生对「用户大概率拍了」的判断（v0.24.16，见
+  /// [SystemLateShots.likelyShot]）—— 静默零时 UI 据此决定要不要提示。
+  final bool likelyShot;
 }
