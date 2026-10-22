@@ -4,7 +4,11 @@ import android.app.ActivityManager
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Canvas
+import android.graphics.Color
 import android.graphics.Matrix
+import android.graphics.Paint
+import android.graphics.RectF
 import android.media.ExifInterface
 import android.os.Build
 import android.os.Handler
@@ -321,16 +325,29 @@ class PerfBridge(private val context: Context) : MethodChannel.MethodCallHandler
             val dst = j["dst"] as? String
             val px = (j["px"] as? Number)?.toInt() ?: 2560
             val quality = (j["quality"] as? Number)?.toInt() ?: 85
+            val watermark = j["watermark"] as? String
             if (src == null || dst == null) {
                 out.add(fail())
                 continue
             }
-            out.add(compressPhoto(src, dst, px.coerceAtLeast(640), quality.coerceIn(50, 95)))
+            out.add(compressPhoto(
+                src,
+                dst,
+                px.coerceAtLeast(640),
+                quality.coerceIn(50, 95),
+                watermark,
+            ))
         }
         return out
     }
 
-    private fun compressPhoto(src: String, dst: String, maxEdge: Int, quality: Int): Map<String, Any?> {
+    private fun compressPhoto(
+        src: String,
+        dst: String,
+        maxEdge: Int,
+        quality: Int,
+        watermark: String? = null,
+    ): Map<String, Any?> {
         var bmp: Bitmap? = null
         var scaled: Bitmap? = null
         try {
@@ -344,7 +361,7 @@ class PerfBridge(private val context: Context) : MethodChannel.MethodCallHandler
             // ② 原图长边已不超目标 → 不动它，原图直出（零画质损失）。
             //    Dart 侧见 skipped=true 会走复制原图路径。
             val longEdge = max(ow, oh)
-            if (longEdge <= maxEdge) {
+            if (longEdge <= maxEdge && watermark.isNullOrBlank()) {
                 return mapOf(
                     "ok" to true, "skipped" to true,
                     "w" to ow, "h" to oh, "bytes" to File(src).length(),
@@ -358,6 +375,7 @@ class PerfBridge(private val context: Context) : MethodChannel.MethodCallHandler
 
             val opts = BitmapFactory.Options().apply {
                 inSampleSize = sample
+                inMutable = true
                 // 交付照片用 ARGB_8888：RGB_565 是 16 位色，标签/箱号
                 // 这类文字边缘可能出现色带 —— 画质优先。
                 inPreferredConfig = Bitmap.Config.ARGB_8888
@@ -380,6 +398,8 @@ class PerfBridge(private val context: Context) : MethodChannel.MethodCallHandler
             }
             val tw = scaled.width
             val th = scaled.height
+
+            if (!watermark.isNullOrBlank()) drawWatermark(scaled, watermark)
 
             val dir = File(dst).parentFile
             if (dir != null && !dir.exists() && !dir.mkdirs()) return fail()
@@ -404,6 +424,50 @@ class PerfBridge(private val context: Context) : MethodChannel.MethodCallHandler
                 bmp?.recycle()
             } catch (_: Throwable) {
             }
+        }
+    }
+
+    private fun drawWatermark(bitmap: Bitmap, text: String) {
+        val lines = text.lines().take(3)
+        if (lines.isEmpty()) return
+        val pad = (minOf(bitmap.width, bitmap.height) * 0.018f).coerceAtLeast(12f)
+        val textSize = (minOf(bitmap.width, bitmap.height) * 0.032f).coerceIn(22f, 54f)
+        val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.WHITE
+            this.textSize = textSize
+            typeface = android.graphics.Typeface.create(
+                android.graphics.Typeface.DEFAULT,
+                android.graphics.Typeface.BOLD,
+            )
+        }
+        val lineHeight = textSize * 1.25f
+        val shown = lines.map { line ->
+            var value = line
+            val maxWidth = bitmap.width - pad * 2
+            while (value.isNotEmpty() && paint.measureText(value) > maxWidth) {
+                value = value.drop(1)
+            }
+            value
+        }
+        val boxHeight = shown.size * lineHeight + pad * 1.5f
+        val box = RectF(
+            pad * 0.45f,
+            bitmap.height - boxHeight - pad * 0.45f,
+            pad * 0.45f + bitmap.width * 0.78f,
+            bitmap.height - pad * 0.45f,
+        )
+        val canvas = Canvas(bitmap)
+        val background = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.argb(150, 0, 0, 0)
+        }
+        canvas.drawRoundRect(box, pad * 0.35f, pad * 0.35f, background)
+        shown.forEachIndexed { index, line ->
+            canvas.drawText(
+                line,
+                box.left + pad,
+                box.top + pad + textSize + index * lineHeight,
+                paint,
+            )
         }
     }
 

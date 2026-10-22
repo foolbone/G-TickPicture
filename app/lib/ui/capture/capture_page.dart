@@ -47,6 +47,7 @@ class CapturePage extends ConsumerStatefulWidget {
     this.summary,
     this.intoGroupId,
     this.groupSeq,
+    this.category = PhotoCategory.precheck,
   });
 
   final String projectId;
@@ -64,6 +65,9 @@ class CapturePage extends ConsumerStatefulWidget {
 
   /// 补拍目标的组序号，仅用于顶部横幅文案。
   final int? groupSeq;
+
+  /// 监装页直拍时直接写入监装墙，不经过预检分组。
+  final PhotoCategory category;
 
   @override
   ConsumerState<CapturePage> createState() => _CapturePageState();
@@ -261,6 +265,7 @@ class _CapturePageState extends ConsumerState<CapturePage>
         ref.read(captureRepositoryProvider),
         gallery: ref.read(galleryServiceProvider),
         prefs: ref.read(cameraPreferencesProvider),
+        category: widget.category,
       );
       // 内置路径才开控制器；系统相机路径取景是系统相机的事，服务只为
       // ingest 与批次而存在（不 initialize 也能 startSession / captureFromFile）。
@@ -276,7 +281,11 @@ class _CapturePageState extends ConsumerState<CapturePage>
       _wireService(svc);
 
       // 续接或新开批次（两条路径同口径：5 分钟窗内回到采集页 = 同一批）
-      await svc.startSession(widget.projectId);
+      await svc.startSession(
+        widget.projectId,
+        // 显式打开相机代表开始新一组；本组补拍通过卡片入口进入并续接当前组。
+        newBatch: widget.intoGroupId == null,
+      );
       _sessionStartedAt = DateTime.now();
 
       var review = true;
@@ -558,6 +567,7 @@ class _CapturePageState extends ConsumerState<CapturePage>
         projectId: widget.projectId,
         svc: svc,
         intoGroupId: widget.intoGroupId,
+        category: widget.category,
       );
       if (!mounted) return;
       switch (outcome) {

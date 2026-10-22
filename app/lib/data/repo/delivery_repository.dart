@@ -105,8 +105,13 @@ class DeliveryRepository {
   bool _compressedOf(String optionsJson) {
     try {
       final m = jsonDecode(optionsJson);
-      if (m is Map && m['compressPhotos'] is bool) {
-        return m['compressPhotos'] as bool;
+      if (m is Map) {
+        final compress = m['compressPhotos'];
+        // Old records without the key were written when compression was the
+        // default. Preserve that historic interpretation; watermark alone
+        // also requires a transformed delivery copy.
+        return (compress is bool ? compress : true) ||
+            m['includeWatermark'] == true;
       }
     } catch (_) {}
     // 2026-10-20 之前默认压缩；解析失败按「当时可能压缩过」展示更保守

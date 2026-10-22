@@ -17,6 +17,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:permission_handler/permission_handler.dart';
 
 import '../../app/providers.dart';
+import '../../domain/model/enums.dart';
 import '../../domain/model/native_gallery_photo.dart';
 import 'gallery_picker_page.dart';
 
@@ -71,6 +72,7 @@ Future<List<String>> importPaths(
   List<DateTime?>? takenAts,
   String? intoGroupId,
   String? groupLabel,
+  PhotoCategory category = PhotoCategory.precheck,
 }) async {
   final messenger = ScaffoldMessenger.of(context);
   final svc = ref.read(captureServiceProvider);
@@ -100,6 +102,7 @@ Future<List<String>> importPaths(
     paths,
     note: note,
     takenAts: takenAts,
+    category: category,
     onProgress: (done, _) => progress.value = done,
   );
   final n = ids.length;
@@ -202,6 +205,7 @@ Future<void> runGalleryImport(
   String projectId, {
   String? intoGroupId,
   String? groupLabel,
+  PhotoCategory category = PhotoCategory.precheck,
 }) async {
   final ok = await requestGalleryPermission(ref);
   if (!ok) {
@@ -216,7 +220,8 @@ Future<void> runGalleryImport(
   }
 
   if (!context.mounted) return;
-  final picked = await Navigator.of(context).push<List<NativeGalleryReadResult>>(
+  final picked =
+      await Navigator.of(context).push<List<NativeGalleryReadResult>>(
     MaterialPageRoute(
       builder: (_) => GalleryPickerPage(projectId: projectId),
     ),
@@ -235,6 +240,7 @@ Future<void> runGalleryImport(
     takenAts: [for (final p in picked) p.dateTaken],
     intoGroupId: intoGroupId,
     groupLabel: groupLabel,
+    category: category,
   );
 
   // 导入完成即清临时副本（已复制进项目私有目录，缓存不再需要）

@@ -53,6 +53,7 @@ void main() {
     String? zipPath,
     int? bytes,
     bool compress = false,
+    bool watermark = false,
     int photoCount = 3,
   }) async {
     await db.into(db.deliveries).insert(
@@ -60,7 +61,10 @@ void main() {
             id: id,
             projectId: projectId,
             createdAt: createdAt,
-            optionsJson: jsonEncode({'compressPhotos': compress}),
+            optionsJson: jsonEncode({
+              'compressPhotos': compress,
+              'includeWatermark': watermark,
+            }),
             zipPath: Value(zipPath),
             bytes: Value(bytes),
             itemCount: const Value(1),
@@ -70,9 +74,12 @@ void main() {
   }
 
   test('按项目取最近交付：新的在前，limit 生效', () async {
-    await insertDelivery(id: 'a', createdAt: 1000, zipPath: await makeZip('a.zip'));
-    await insertDelivery(id: 'b', createdAt: 3000, zipPath: await makeZip('b.zip'));
-    await insertDelivery(id: 'c', createdAt: 2000, zipPath: await makeZip('c.zip'));
+    await insertDelivery(
+        id: 'a', createdAt: 1000, zipPath: await makeZip('a.zip'));
+    await insertDelivery(
+        id: 'b', createdAt: 3000, zipPath: await makeZip('b.zip'));
+    await insertDelivery(
+        id: 'c', createdAt: 2000, zipPath: await makeZip('c.zip'));
 
     final all = await repo.recentByProject(projectId);
     expect(all.map((e) => e.id).toList(), ['b', 'c', 'a'],
@@ -92,7 +99,8 @@ void main() {
             optionsJson: jsonEncode({'compressPhotos': false}),
           ),
         );
-    await insertDelivery(id: 'mine', createdAt: 1000, zipPath: await makeZip('m.zip'));
+    await insertDelivery(
+        id: 'mine', createdAt: 1000, zipPath: await makeZip('m.zip'));
 
     final mine = await repo.recentByProject(projectId);
     expect(mine.map((e) => e.id).toList(), ['mine']);
@@ -109,8 +117,7 @@ void main() {
 
     await File(zip).delete();
     final after = await repo.recentByProject(projectId);
-    expect(after.single.missing, isTrue,
-        reason: '文件被清理后不能给分享面板一个死路径');
+    expect(after.single.missing, isTrue, reason: '文件被清理后不能给分享面板一个死路径');
   });
 
   test('多卷：从文件名还原全部卷，缺哪卷就少哪卷', () async {
@@ -132,9 +139,21 @@ void main() {
 
   test('压缩标记从 optionsJson 还原（老记录缺键 → 按当时默认开处理）', () async {
     await insertDelivery(
-        id: 'raw', createdAt: 1000, zipPath: await makeZip('r.zip'), compress: false);
+        id: 'raw',
+        createdAt: 1000,
+        zipPath: await makeZip('r.zip'),
+        compress: false);
     await insertDelivery(
-        id: 'cmp', createdAt: 2000, zipPath: await makeZip('c.zip'), compress: true);
+        id: 'cmp',
+        createdAt: 2000,
+        zipPath: await makeZip('c.zip'),
+        compress: true);
+    await insertDelivery(
+      id: 'watermarked',
+      createdAt: 2500,
+      zipPath: await makeZip('w.zip'),
+      watermark: true,
+    );
     // 老记录：optionsJson 里没有 compressPhotos 键
     await db.into(db.deliveries).insert(
           DeliveriesCompanion.insert(
@@ -149,14 +168,14 @@ void main() {
     final byId = {for (final e in items) e.id: e};
     expect(byId['raw']!.compressed, isFalse);
     expect(byId['cmp']!.compressed, isTrue);
+    expect(byId['watermarked']!.compressed, isTrue);
     expect(byId['legacy']!.compressed, isTrue,
         reason: '2026-10-20 之前默认压缩，缺键按「可能压过」展示');
   });
 
   test('交付默认不压缩画质（2026-10-20 老板拍板）', () {
     const o = ExportOptions();
-    expect(o.compressPhotos, isFalse,
-        reason: '默认交付原图；要发微信才手动打开压缩');
+    expect(o.compressPhotos, isFalse, reason: '默认交付原图；要发微信才手动打开压缩');
     // 其余默认值保持不变（别在改一个开关时顺手动了别的）
     expect(o.includeRaw, isTrue);
     expect(o.includeManifest, isTrue);

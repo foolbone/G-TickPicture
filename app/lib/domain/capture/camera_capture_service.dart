@@ -48,9 +48,13 @@ class CameraCaptureService implements CaptureService {
   ///
   /// [prefs] 同理可空：null = 全部用默认值且不持久化（单测/老路径）。
   CameraCaptureService(this._repo,
-      {GalleryService? gallery, CameraPreferences? prefs})
+      {GalleryService? gallery,
+      CameraPreferences? prefs,
+      this.category = PhotoCategory.precheck})
       : _gallery = gallery,
         _prefs = prefs;
+
+  final PhotoCategory category;
 
   final CaptureRepository _repo;
 
@@ -440,11 +444,11 @@ class CameraCaptureService implements CaptureService {
   Stream<int> get photoCountStream => _countController.stream;
 
   @override
-  Future<String> startSession(String projectId) async {
+  Future<String> startSession(String projectId, {bool newBatch = false}) async {
     // 续接语义（APP 被杀续接 / 「退出对照清单 20 秒再进」的批次续接窗口）
     // 全部在仓储 [CaptureRepository.startSession] 里 —— 服务层只委托并
     // 恢复会话计数。photoCount > 0 即说明是续上的旧批次。
-    final id = await _repo.startSession(projectId);
+    final id = await _repo.startSession(projectId, newBatch: newBatch);
     _sessionId = id;
     final s = await _repo.getSession(id);
     _sessionCount = s?.photoCount ?? 0;
@@ -629,6 +633,7 @@ class CameraCaptureService implements CaptureService {
           seq: seq,
           takenAt: takenAt,
           bytes: w.bytes,
+          category: category,
         ),
       ]);
     } catch (error) {
@@ -1233,6 +1238,7 @@ class CameraCaptureService implements CaptureService {
     String? note,
     List<DateTime?>? takenAts,
     ImportProgress? onProgress,
+    PhotoCategory? category,
   }) async {
     if (filePaths.isEmpty) return const [];
 
@@ -1308,6 +1314,7 @@ class CameraCaptureService implements CaptureService {
         seq: seq,
         takenAt: takenAt,
         bytes: bytes,
+        category: category ?? this.category,
       ));
       onProgress?.call(i + 1, filePaths.length);
     }
@@ -1381,6 +1388,7 @@ class CameraCaptureService implements CaptureService {
     DateTime? takenAtOverride,
     bool move = true,
     bool galleryMirror = true,
+    PhotoCategory? category,
   }) async {
     if (_disposed) return '';
     final session = _sessionId ?? await startSession(projectId);
@@ -1502,6 +1510,7 @@ class CameraCaptureService implements CaptureService {
           seq: seq,
           takenAt: takenAt,
           bytes: bytes,
+          category: category ?? this.category,
         ),
       );
       if (move) await _deleteQuietly(File(filePath));

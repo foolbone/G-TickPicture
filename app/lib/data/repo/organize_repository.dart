@@ -473,6 +473,72 @@ class OrganizeRepository {
     });
   }
 
+  /// 从指定照片起，将同组后续照片一次性拆到新组。
+  Future<int> splitGroupFromPhoto(
+    String projectId,
+    String photoId,
+  ) async {
+    return _db.transaction(() async {
+      final photo = await (_db.select(_db.photos)
+            ..where((t) => t.id.equals(photoId) & t.projectId.equals(projectId)))
+          .getSingleOrNull();
+      final groupId = photo?.groupId;
+      if (photo == null || groupId == null) return 0;
+      if (photo.itemId != null || photo.state == PhotoState.confirmed.code) {
+        throw StateError('已确认归属的照片不允许拆分');
+      }
+      final group = await (_db.select(_db.photoGroups)
+            ..where((t) => t.id.equals(groupId) & t.projectId.equals(projectId)))
+          .getSingleOrNull();
+      if (group == null || group.category != PhotoCategory.precheck.code) {
+        throw StateError('只能拆分预检照片组');
+      }
+      if (group.itemId != null) throw StateError('已确认归属的照片组不允许拆分');
+
+      final photos = await (_db.select(_db.photos)
+            ..where((t) => t.groupId.equals(groupId))
+            ..orderBy([
+              (t) => OrderingTerm.asc(t.takenAt),
+              (t) => OrderingTerm.asc(t.seq),
+            ]))
+          .get();
+      final start = photos.indexWhere((p) => p.id == photoId);
+      if (start <= 0) return 0;
+      final moved = photos.sublist(start);
+      if (moved.any((p) =>
+          p.itemId != null || p.state == PhotoState.confirmed.code)) {
+        throw StateError('拆分范围包含已确认归属的照片');
+      }
+
+      final newGroupId = _uuid.v4();
+      final now = DateTime.now().millisecondsSinceEpoch;
+      final nextSeq = await _maxGroupSeq(projectId) + 1;
+      await _db.into(_db.photoGroups).insert(
+            PhotoGroupsCompanion.insert(
+              id: newGroupId,
+              projectId: projectId,
+              sessionId: group.sessionId,
+              seq: nextSeq,
+              coverPhotoId: Value(moved.first.id),
+              photoCount: Value(moved.length),
+              origin: Value(GroupOrigin.manual.code),
+              category: Value(PhotoCategory.precheck.code),
+              createdAt: now,
+            ),
+          );
+      await (_db.update(_db.photos)..where((t) => t.id.isIn(moved.map((p) => p.id).toList())))
+          .write(PhotosCompanion(groupId: Value(newGroupId)));
+
+      final remaining = photos.take(start).toList();
+      await (_db.update(_db.photoGroups)..where((t) => t.id.equals(groupId)))
+          .write(PhotoGroupsCompanion(
+        photoCount: Value(remaining.length),
+        coverPhotoId: Value(remaining.first.id),
+      ));
+      return moved.length;
+    });
+  }
+
   Future<int> _countPhotos(String groupId) async {
     final row = await _db.customSelect(
       'SELECT COUNT(*) AS c FROM photos WHERE group_id = ?',

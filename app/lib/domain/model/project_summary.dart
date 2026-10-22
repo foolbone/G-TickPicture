@@ -10,6 +10,7 @@ class ProjectSummary {
     required this.name,
     required this.client,
     required this.createdAt,
+    this.lastActiveAt,
     required this.status,
     required this.itemTotal,
     required this.itemDone,
@@ -24,6 +25,8 @@ class ProjectSummary {
   final String name;
   final String? client;
   final DateTime createdAt;
+  /// 最近一次照片实际入库时间；无照片时回落到项目创建时间。
+  final DateTime? lastActiveAt;
   final ProjectStatus status;
 
   /// 清单货品总数

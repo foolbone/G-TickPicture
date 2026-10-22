@@ -1,8 +1,11 @@
+import 'dart:async';
+import 'dart:convert';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 import 'package:share_plus/share_plus.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 import '../../app/providers.dart';
 import '../../app/router.dart';
@@ -18,6 +21,16 @@ import '../../domain/model/project_summary.dart';
 import '../organize/organize_page.dart';
 import '../widgets/stage_progress.dart';
 import 'about_sheet.dart';
+
+String _formatBytes(int bytes) {
+  if (bytes >= 1024 * 1024 * 1024) {
+    return '${(bytes / (1024 * 1024 * 1024)).toStringAsFixed(1)} GB';
+  }
+  if (bytes >= 1024 * 1024) {
+    return '${(bytes / (1024 * 1024)).toStringAsFixed(0)} MB';
+  }
+  return '${(bytes / 1024).toStringAsFixed(0)} KB';
+}
 
 /// P2 · 项目工作台。
 ///
@@ -308,7 +321,7 @@ class _ProjectConsolePageState extends ConsumerState<ProjectConsolePage> {
                 projectId: widget.projectId,
                 summary: summary,
               ),
-              _DeliverTab(projectId: widget.projectId),
+              _DeliverTab(projectId: widget.projectId, active: _tab == 1),
             ],
           ),
           bottomNavigationBar: NavigationBar(
@@ -363,9 +376,8 @@ class _BackToListButton extends StatelessWidget {
     return IconButton(
       icon: const Icon(Icons.arrow_back, color: Colors.white),
       tooltip: '所有项目',
-      onPressed: () => context.canPop()
-          ? context.pop()
-          : context.go(AppRoutes.projects),
+      onPressed: () =>
+          context.canPop() ? context.pop() : context.go(AppRoutes.projects),
     );
   }
 }
@@ -396,9 +408,10 @@ void _openGalleryMirror(BuildContext context, String projectId) {
 // ═══════════════════════════════════════════════════════════════
 
 class _DeliverTab extends ConsumerStatefulWidget {
-  const _DeliverTab({required this.projectId});
+  const _DeliverTab({required this.projectId, required this.active});
 
   final String projectId;
+  final bool active;
 
   @override
   ConsumerState<_DeliverTab> createState() => _DeliverTabState();
@@ -406,6 +419,101 @@ class _DeliverTab extends ConsumerStatefulWidget {
 
 class _DeliverTabState extends ConsumerState<_DeliverTab> {
   ExportOptions _options = const ExportOptions();
+  ExportEstimate? _estimate;
+  var _estimateRevision = 0;
+
+  String get _optionsKey => 'delivery.options.${widget.projectId}';
+
+  @override
+  void initState() {
+    super.initState();
+    _cancelledFlag = false;
+    unawaited(_restoreOptions());
+    if (widget.active) unawaited(_refreshEstimate());
+    // share_plus 10.x 的 API 是静态 `Share.shareXFiles`。
+    // （11.x 改成了 `SharePlus.instance.share(ShareParams(...))`，
+    //  本工程钉在 pubspec 的 `^10.0.2`，别按 11 的写法改。）
+    _sharer = DeliverySharer((paths, {required subject, required text}) async {
+      await Share.shareXFiles(
+        [for (final path in paths) XFile(path)],
+        subject: subject,
+        text: text,
+      );
+    });
+  }
+
+  @override
+  void didUpdateWidget(covariant _DeliverTab oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (!oldWidget.active && widget.active) unawaited(_refreshEstimate());
+  }
+
+  Future<void> _restoreOptions() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final raw = prefs.getString(_optionsKey);
+      if (raw == null) return;
+      final decoded = jsonDecode(raw);
+      if (decoded is! Map) return;
+      const defaults = ExportOptions();
+      final restored = ExportOptions(
+        includeRaw: decoded['includeRaw'] is bool
+            ? decoded['includeRaw'] as bool
+            : defaults.includeRaw,
+        includeManifest: decoded['includeManifest'] is bool
+            ? decoded['includeManifest'] as bool
+            : defaults.includeManifest,
+        includeUnused: decoded['includeUnused'] is bool
+            ? decoded['includeUnused'] as bool
+            : defaults.includeUnused,
+        groupByCarton: decoded['groupByCarton'] is bool
+            ? decoded['groupByCarton'] as bool
+            : defaults.groupByCarton,
+        compressPhotos: decoded['compressPhotos'] is bool
+            ? decoded['compressPhotos'] as bool
+            : defaults.compressPhotos,
+        includeWatermark: decoded['includeWatermark'] is bool
+            ? decoded['includeWatermark'] as bool
+            : defaults.includeWatermark,
+        splitVolumes: decoded['splitVolumes'] is bool
+            ? decoded['splitVolumes'] as bool
+            : defaults.splitVolumes,
+      );
+      if (!mounted) return;
+      setState(() => _options = restored);
+      if (widget.active) await _refreshEstimate();
+    } catch (_) {
+      // Malformed local preference safely falls back to defaults.
+    }
+  }
+
+  void _updateOptions(ExportOptions options) {
+    setState(() => _options = options);
+    unawaited(_persistOptions());
+    if (widget.active) unawaited(_refreshEstimate());
+  }
+
+  Future<void> _persistOptions() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setString(_optionsKey, jsonEncode(_options.toJson()));
+    } catch (_) {}
+  }
+
+  Future<void> _refreshEstimate() async {
+    final revision = ++_estimateRevision;
+    try {
+      final estimate = await ref.read(exportServiceProvider).estimate(
+            widget.projectId,
+            _options,
+          );
+      if (!mounted || revision != _estimateRevision) return;
+      setState(() => _estimate = estimate);
+    } catch (_) {
+      if (!mounted || revision != _estimateRevision) return;
+      setState(() => _estimate = null);
+    }
+  }
 
   /// 「交付内容」明细是否展开。默认收起 —— 老板 2026-10-01：说明太多占屏。
   bool _showDetail = false;
@@ -490,13 +598,11 @@ class _DeliverTabState extends ConsumerState<_DeliverTab> {
                     IconButton(
                       tooltip: '展开明细',
                       visualDensity: VisualDensity.compact,
-                      constraints: const BoxConstraints(
-                          minWidth: 32, minHeight: 32),
+                      constraints:
+                          const BoxConstraints(minWidth: 32, minHeight: 32),
                       padding: EdgeInsets.zero,
                       icon: Icon(
-                        _showDetail
-                            ? Icons.expand_less
-                            : Icons.expand_more,
+                        _showDetail ? Icons.expand_less : Icons.expand_more,
                         size: 20,
                         color: AppTheme.textMuted,
                       ),
@@ -505,20 +611,19 @@ class _DeliverTabState extends ConsumerState<_DeliverTab> {
                     ),
                   ],
                 ),
-                    if (_showDetail) ...[
-                      const SizedBox(height: 8),
-                      const Divider(height: 1),
-                      const SizedBox(height: 6),
-                      _Line('预检照片', '$precheckTotal 张'),
-                      _Line('监装照片', '$supervision 张'),
-                      _Line('标记不用的照片', '${r.photoUnused} 张'),
-                      const SizedBox(height: 4),
-                      const Text(
-                        '原件不会被改名或移动 —— 包里放的一直是副本。',
-                        style: TextStyle(
-                            fontSize: 11.5, color: AppTheme.textMuted),
-                      ),
-                      planAsync.maybeWhen(
+                if (_showDetail) ...[
+                  const SizedBox(height: 8),
+                  const Divider(height: 1),
+                  const SizedBox(height: 6),
+                  _Line('预检照片', '$precheckTotal 张'),
+                  _Line('监装照片', '$supervision 张'),
+                  _Line('标记不用的照片', '${r.photoUnused} 张'),
+                  const SizedBox(height: 4),
+                  const Text(
+                    '原件不会被改名或移动 —— 包里放的一直是副本。',
+                    style: TextStyle(fontSize: 11.5, color: AppTheme.textMuted),
+                  ),
+                  planAsync.maybeWhen(
                     data: (plan) => _PackageLayoutCard(
                       plan: plan,
                       groupByCarton: _options.groupByCarton,
@@ -550,9 +655,7 @@ class _DeliverTabState extends ConsumerState<_DeliverTab> {
                   value: _options.includeRaw,
                   enabled: packing == null,
                   hint: '交付按「预检 / 监装」分开的照片本身。关掉就只剩清单文件。',
-                  onChanged: (v) => setState(
-                    () => _options = _copyOptions(includeRaw: v),
-                  ),
+                  onChanged: (v) => _updateOptions(_copyOptions(includeRaw: v)),
                 ),
                 if (_options.includeRaw)
                   _OptionSwitch(
@@ -562,9 +665,8 @@ class _DeliverTabState extends ConsumerState<_DeliverTab> {
                     enabled: packing == null,
                     indent: true,
                     hint: '按整理时你指定的箱号分文件夹；没指定箱号的进「_未分箱」。',
-                    onChanged: (v) => setState(
-                      () => _options = _copyOptions(groupByCarton: v),
-                    ),
+                    onChanged: (v) =>
+                        _updateOptions(_copyOptions(groupByCarton: v)),
                   ),
                 _OptionSwitch(
                   title: '照片清单文件',
@@ -572,9 +674,8 @@ class _DeliverTabState extends ConsumerState<_DeliverTab> {
                   value: _options.includeManifest,
                   enabled: packing == null,
                   hint: '给程序读的完整记录（manifest.json），不用于人工核对。',
-                  onChanged: (v) => setState(
-                    () => _options = _copyOptions(includeManifest: v),
-                  ),
+                  onChanged: (v) =>
+                      _updateOptions(_copyOptions(includeManifest: v)),
                 ),
                 _OptionSwitch(
                   title: '含未使用照片',
@@ -582,9 +683,8 @@ class _DeliverTabState extends ConsumerState<_DeliverTab> {
                   value: _options.includeUnused,
                   enabled: packing == null,
                   hint: '标记为「这张不用」的照片，放进「_未使用」文件夹。',
-                  onChanged: (v) => setState(
-                    () => _options = _copyOptions(includeUnused: v),
-                  ),
+                  onChanged: (v) =>
+                      _updateOptions(_copyOptions(includeUnused: v)),
                 ),
                 _OptionSwitch(
                   title: '压缩画质（微信传输）',
@@ -596,8 +696,18 @@ class _DeliverTabState extends ConsumerState<_DeliverTab> {
                   hint: '默认关闭：交付原图，画质零损失。'
                       '打开后长边压到 2560 / 质量 85，适合发微信；'
                       'App 内的原图始终不会被改动。',
-                  onChanged: (v) => setState(
-                    () => _options = _copyOptions(compressPhotos: v),
+                  onChanged: (v) =>
+                      _updateOptions(_copyOptions(compressPhotos: v)),
+                ),
+                _OptionSwitch(
+                  title: '导出副本添加取证水印',
+                  subtitle: null,
+                  value: _options.includeWatermark,
+                  enabled: packing == null,
+                  hint: '仅交付副本添加项目名、箱号/部类和拍摄时间；副本长边限制为 2560 像素。'
+                      'App 内原图完全不变。',
+                  onChanged: (v) => _updateOptions(
+                    _copyOptions(includeWatermark: v),
                   ),
                 ),
                 _OptionSwitch(
@@ -612,9 +722,8 @@ class _DeliverTabState extends ConsumerState<_DeliverTab> {
                   hint: '超过 500MB 自动拆成多个 ZIP（每卷都能独立解压），'
                       '适配微信单文件 1GB 上限；关掉就出单个包（走网盘用）。'
                       '注意：分卷后要逐卷发送，微信不收一次多文件。',
-                  onChanged: (v) => setState(
-                    () => _options = _copyOptions(splitVolumes: v),
-                  ),
+                  onChanged: (v) =>
+                      _updateOptions(_copyOptions(splitVolumes: v)),
                 ),
               ],
             ),
@@ -622,6 +731,17 @@ class _DeliverTabState extends ConsumerState<_DeliverTab> {
         ),
 
         const SizedBox(height: 12),
+
+        if (_estimate != null)
+          Padding(
+            padding: const EdgeInsets.fromLTRB(4, 0, 4, 10),
+            child: Text(
+              '预计 ${_formatBytes(_estimate!.totalBytes)}'
+              '${_options.compressPhotos || _options.includeWatermark ? '（处理后副本）' : '（原图约 ${_formatBytes(_estimate!.rawBytes)}）'}'
+              '${_estimate!.shouldPreferWebdav ? ' · 文件较大，建议压缩或分卷' : ''}',
+              style: const TextStyle(fontSize: 12, color: AppTheme.textMuted),
+            ),
+          ),
 
         // ── 主按钮 / 进度 ──
         // 老板 09-27 拍板：交付不设检查 —— 点了就打包，没有任何确认框。
@@ -635,32 +755,42 @@ class _DeliverTabState extends ConsumerState<_DeliverTab> {
             icon: const Icon(Icons.inventory_2_outlined, size: 19),
             label: const Text('生成交付包'),
           ),
+          const SizedBox(height: 8),
+          OutlinedButton.icon(
+            onPressed: _estimate != null &&
+                    _estimate!.totalBytes <=
+                        ExportOptions.defaultVolumeLimitBytes
+                ? () => _startPack(shareWhenReady: true)
+                : null,
+            icon: const Icon(Icons.send_outlined, size: 18),
+            label: Text(_estimate == null ? '正在估算包大小…' : '生成并分享（单卷）'),
+          ),
         ] else
           _PackingPanel(
             progress: packing,
             onCancel: _cancelPack,
           ),
 
-              // ── 上一次的产物 ──
-              if (_lastResult != null) ...[
-                const SizedBox(height: 12),
-                _DoneCard(
-                  result: _lastResult!,
-                  sentVolumes: _sentVolumes,
-                  onShareVolume: _shareVolume,
-                  onShareAll: _shareAllVolumes,
-                ),
-              ],
+        // ── 上一次的产物 ──
+        if (_lastResult != null) ...[
+          const SizedBox(height: 12),
+          _DoneCard(
+            result: _lastResult!,
+            sentVolumes: _sentVolumes,
+            onShareVolume: _shareVolume,
+            onShareAll: _shareAllVolumes,
+          ),
+        ],
 
-              // ── 历史交付包（2026-10-20 v0.24.8）──
-              // 「已经交付打包，退出重进看不到前面打的包」：记录早就落库了
-              // （deliveries 表），只是一直没人读。现在把本项目最近几个包
-              // 列出来，退出重进、杀进程重开都还在，且能直接重新分享。
-              _HistoryCard(
-                projectId: widget.projectId,
-                currentDeliveryId: _lastResult?.deliveryId,
-                onShare: _shareHistoryItem,
-              ),
+        // ── 历史交付包（2026-10-20 v0.24.8）──
+        // 「已经交付打包，退出重进看不到前面打的包」：记录早就落库了
+        // （deliveries 表），只是一直没人读。现在把本项目最近几个包
+        // 列出来，退出重进、杀进程重开都还在，且能直接重新分享。
+        _HistoryCard(
+          projectId: widget.projectId,
+          currentDeliveryId: _lastResult?.deliveryId,
+          onShare: _shareHistoryItem,
+        ),
       ],
     );
   }
@@ -673,6 +803,7 @@ class _DeliverTabState extends ConsumerState<_DeliverTab> {
     bool? includeUnused,
     bool? groupByCarton,
     bool? compressPhotos,
+    bool? includeWatermark,
     bool? splitVolumes,
   }) =>
       ExportOptions(
@@ -681,10 +812,11 @@ class _DeliverTabState extends ConsumerState<_DeliverTab> {
         includeUnused: includeUnused ?? _options.includeUnused,
         groupByCarton: groupByCarton ?? _options.groupByCarton,
         compressPhotos: compressPhotos ?? _options.compressPhotos,
+        includeWatermark: includeWatermark ?? _options.includeWatermark,
         splitVolumes: splitVolumes ?? _options.splitVolumes,
       );
 
-  Future<void> _startPack() async {
+  Future<void> _startPack({bool shareWhenReady = false}) async {
     // 老板 2026-09-27 拍板：交付时去掉原来的检查，直接按分组打包。
     // 所以这里不再有任何前置校验与确认框 —— 点了就出包。
     _cancelledFlag = false;
@@ -717,6 +849,13 @@ class _DeliverTabState extends ConsumerState<_DeliverTab> {
       // 新包已落库 —— 刷新「历史交付包」，否则列表里还是打之前那几个
       // （v0.24.8：交付记录要退出重进也看得到）。
       ref.invalidate(deliveryHistoryProvider(widget.projectId));
+      if (shareWhenReady) {
+        if (result.volumes.length == 1) {
+          await _shareVolume(result.volumes.single);
+        } else {
+          _toast('交付包分成 ${result.volumes.length} 卷，请在下方逐卷分享');
+        }
+      }
     } on ExportCancelled {
       if (!mounted) return;
       setState(() => _packing = null);
@@ -738,22 +877,6 @@ class _DeliverTabState extends ConsumerState<_DeliverTab> {
   }
 
   bool _cancelledFlag = false;
-
-  @override
-  void initState() {
-    super.initState();
-    _cancelledFlag = false;
-    // share_plus 10.x 的 API 是静态 `Share.shareXFiles`。
-    // （11.x 改成了 `SharePlus.instance.share(ShareParams(...))`，
-    //  本工程钉在 pubspec 的 `^10.0.2`，别按 11 的写法改。）
-    _sharer = DeliverySharer((paths, {required subject, required text}) async {
-      await Share.shareXFiles(
-        [for (final path in paths) XFile(path)],
-        subject: subject,
-        text: text,
-      );
-    });
-  }
 
   // ═══════════════════════════════════════════════════════════
   // 分享
@@ -1185,8 +1308,7 @@ class _HistoryRow extends StatelessWidget {
                     parts.join(' · '),
                     style: TextStyle(
                       fontSize: 12.5,
-                      color:
-                          item.missing ? AppTheme.textMuted : AppTheme.navy,
+                      color: item.missing ? AppTheme.textMuted : AppTheme.navy,
                     ),
                     overflow: TextOverflow.ellipsis,
                   ),
@@ -1287,7 +1409,8 @@ class _DoneCard extends StatelessWidget {
                   onPressed: () => onShareVolume(
                     volumes.isEmpty
                         // 兼容旧记录（v0.11 只存单个 zip 路径）
-                        ? DeliveryVolume(path: result.zipPath, bytes: result.bytes)
+                        ? DeliveryVolume(
+                            path: result.zipPath, bytes: result.bytes)
                         : volumes.first,
                   ),
                   style: FilledButton.styleFrom(
@@ -1311,14 +1434,17 @@ class _DoneCard extends StatelessWidget {
                 ),
                 child: const Row(
                   children: [
-                    Icon(Icons.info_outline, size: 15, color: AppTheme.textMuted),
+                    Icon(Icons.info_outline,
+                        size: 15, color: AppTheme.textMuted),
                     SizedBox(width: 7),
                     Expanded(
                       child: Text(
                         '微信一次只收一个文件，请逐卷发送。'
                         '每一卷都能独立解压。',
                         style: TextStyle(
-                            fontSize: 11.5, color: AppTheme.textMain, height: 1.5),
+                            fontSize: 11.5,
+                            color: AppTheme.textMain,
+                            height: 1.5),
                       ),
                     ),
                   ],
@@ -1338,7 +1464,8 @@ class _DoneCard extends StatelessWidget {
                 alignment: Alignment.centerLeft,
                 child: TextButton.icon(
                   onPressed: onShareAll,
-                  icon: const Icon(Icons.drive_folder_upload_outlined, size: 17),
+                  icon:
+                      const Icon(Icons.drive_folder_upload_outlined, size: 17),
                   label: const Text('一次发送全部（走网盘 / 邮件，不含微信）',
                       style: TextStyle(fontSize: 12)),
                 ),
@@ -1400,8 +1527,8 @@ class _VolumeRow extends StatelessWidget {
                 ),
                 Text(
                   '第 $index / $total 卷 · ${mb.toStringAsFixed(1)} MB',
-                  style: const TextStyle(
-                      fontSize: 11, color: AppTheme.textMuted),
+                  style:
+                      const TextStyle(fontSize: 11, color: AppTheme.textMuted),
                 ),
               ],
             ),
@@ -1412,8 +1539,7 @@ class _VolumeRow extends StatelessWidget {
                 ? OutlinedButton.icon(
                     onPressed: onShare,
                     icon: const Icon(Icons.replay, size: 15),
-                    label: const Text('已发送',
-                        style: TextStyle(fontSize: 12)),
+                    label: const Text('已发送', style: TextStyle(fontSize: 12)),
                   )
                 : FilledButton.icon(
                     onPressed: onShare,
@@ -1450,8 +1576,8 @@ class _Line extends StatelessWidget {
         children: [
           Expanded(
             child: Text(label,
-                style: const TextStyle(
-                    fontSize: 13, color: AppTheme.textMuted)),
+                style:
+                    const TextStyle(fontSize: 13, color: AppTheme.textMuted)),
           ),
           Text(
             value,
@@ -1570,8 +1696,7 @@ class _MiniChip extends StatelessWidget {
         ),
         child: Text(
           text,
-          style:
-              const TextStyle(fontSize: 11, color: AppTheme.textMuted),
+          style: const TextStyle(fontSize: 11, color: AppTheme.textMuted),
         ),
       );
 }
@@ -1660,8 +1785,8 @@ class _GalleryCardState extends ConsumerState<_GalleryCard> {
     try {
       final repo = ref.read(captureRepositoryProvider);
       final gallery = ref.read(galleryServiceProvider);
-      final album =
-          GalleryService.safeFolderName(await repo.projectName(widget.projectId));
+      final album = GalleryService.safeFolderName(
+          await repo.projectName(widget.projectId));
       final photos = await repo.capturedPhotos(widget.projectId);
 
       for (final ph in photos) {
@@ -1736,8 +1861,7 @@ class _GalleryCardState extends ConsumerState<_GalleryCard> {
                     ),
                   ),
                 ),
-                if (enabled != null)
-                  Switch(value: enabled, onChanged: _toggle),
+                if (enabled != null) Switch(value: enabled, onChanged: _toggle),
               ],
             ),
             const SizedBox(height: 6),
@@ -1765,8 +1889,8 @@ class _GalleryCardState extends ConsumerState<_GalleryCard> {
               const SizedBox(height: 6),
               Text(
                 '存入中 $_done 张…',
-                style: const TextStyle(
-                    fontSize: 11.5, color: AppTheme.textMuted),
+                style:
+                    const TextStyle(fontSize: 11.5, color: AppTheme.textMuted),
               ),
             ] else if (enabled == true && _captured != null) ...[
               if (_captured! > 0) ...[

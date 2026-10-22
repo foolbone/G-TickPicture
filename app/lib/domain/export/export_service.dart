@@ -39,6 +39,7 @@ class ExportOptions {
     this.includeUnused = false,
     this.groupByCarton = true,
     this.compressPhotos = false,
+    this.includeWatermark = false,
     this.splitVolumes = true,
     this.volumeLimitBytes = defaultVolumeLimitBytes,
   });
@@ -74,6 +75,9 @@ class ExportOptions {
   /// **App 内的原图永远不被改动**，压坏了随时重打。
   final bool compressPhotos;
 
+  /// 在交付副本上标注项目、箱号/部类和拍摄时间；原始照片不变。
+  final bool includeWatermark;
+
   /// 超过单卷上限自动分卷（老板 2026-09-30 拍板：可选开关，默认开）。
   ///
   /// 每卷都是**独立可解压**的完整 ZIP（含 manifest.json），卷内按交付
@@ -91,6 +95,7 @@ class ExportOptions {
         'includeUnused': includeUnused,
         'groupByCarton': groupByCarton,
         'compressPhotos': compressPhotos,
+        'includeWatermark': includeWatermark,
         'splitVolumes': splitVolumes,
         'volumeLimitBytes': volumeLimitBytes,
       };

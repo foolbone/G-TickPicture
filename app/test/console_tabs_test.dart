@@ -25,6 +25,8 @@ import 'package:shared_preferences/shared_preferences.dart';
 ///      App 内相机页（v0.22.2），内置相机模式才进全屏相机路由；
 ///   ③ 切到「交付」后照片页的内容不再占屏（IndexedStack 索引正确）。
 void main() {
+  setUp(() => SharedPreferences.setMockInitialValues({}));
+
   final summary = ProjectSummary(
     id: 'p1',
     name: '测试项目',

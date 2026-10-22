@@ -1,6 +1,8 @@
 import 'package:flutter/material.dart';
 import 'package:go_router/go_router.dart';
 
+import '../domain/model/enums.dart';
+
 import '../ui/capture/capture_page.dart';
 import '../ui/checklist/checklist_import_page.dart';
 import '../ui/project/project_console_page.dart';
@@ -76,8 +78,10 @@ final GoRouter appRouter = GoRouter(
             // 组内补拍（2026-09-30）：?group=<groupId>&gseq=<组序号>。
             // 两个都给才进补拍模式；退出时照片 id 随 pop 结果带回。
             intoGroupId: state.uri.queryParameters['group'],
-            groupSeq: int.tryParse(
-                state.uri.queryParameters['gseq'] ?? ''),
+            groupSeq: int.tryParse(state.uri.queryParameters['gseq'] ?? ''),
+            category: state.uri.queryParameters['category'] == 'supervision'
+                ? PhotoCategory.supervision
+                : PhotoCategory.precheck,
           ),
         ),
       ],

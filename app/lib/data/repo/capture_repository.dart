@@ -22,6 +22,7 @@ class NewPhoto {
     this.width,
     this.height,
     this.bytes,
+    this.category = PhotoCategory.precheck,
   });
 
   final String sessionId;
@@ -32,6 +33,7 @@ class NewPhoto {
   final int? width;
   final int? height;
   final int? bytes;
+  final PhotoCategory category;
 }
 
 /// 一次收图认领的结果（2026-10-21 系统相机账本）。
@@ -87,15 +89,18 @@ class CaptureRepository {
     String projectId, {
     CaptureSource source = CaptureSource.camera,
     String? note,
+    bool newBatch = false,
   }) async {
     final existing = await findOpenSession(projectId, source: source);
     if (existing != null) return existing;
 
-    final resumable = await findResumableSession(
-      projectId,
-      source: source,
-      window: AppConst.sessionResumeWindow,
-    );
+    final resumable = newBatch
+        ? null
+        : await findResumableSession(
+            projectId,
+            source: source,
+            window: AppConst.sessionResumeWindow,
+          );
     if (resumable != null) {
       await reopenSession(resumable.id);
       return resumable.id;
@@ -324,6 +329,7 @@ class CaptureRepository {
               width: Value(p.width),
               height: Value(p.height),
               bytes: Value(p.bytes),
+              category: Value(p.category.code),
               createdAt: DateTime.now().millisecondsSinceEpoch,
             ),
           );

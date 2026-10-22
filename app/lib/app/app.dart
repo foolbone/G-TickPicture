@@ -103,6 +103,7 @@ class _GtickAppState extends ConsumerState<GtickApp> {
         ref,
         pending.projectId,
         pending.launchedAt,
+        category: pending.category,
       );
       await prefs.acknowledgePendingSession(
         pending.projectId,

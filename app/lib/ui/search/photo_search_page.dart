@@ -41,7 +41,6 @@ class _PhotoSearchPageState extends ConsumerState<PhotoSearchPage> {
   /// 每敲一个字符查一次会把界面敲卡）。
   Timer? _debounce;
   String _query = '';
-  bool _confirmedOnly = false;
   List<String> _recent = const <String>[];
 
   /// 去抖时长。
@@ -101,7 +100,7 @@ class _PhotoSearchPageState extends ConsumerState<PhotoSearchPage> {
     final args = (
       query: _query,
       projectId: widget.projectId,
-      confirmedOnly: _confirmedOnly,
+      confirmedOnly: false,
     );
     final async = ref.watch(photoSearchProvider(args));
 
@@ -119,8 +118,6 @@ class _PhotoSearchPageState extends ConsumerState<PhotoSearchPage> {
               _debounce?.cancel();
               setState(() => _query = '');
             },
-            confirmedOnly: _confirmedOnly,
-            onToggleConfirmed: (v) => setState(() => _confirmedOnly = v),
           ),
           Expanded(
             child: _query.isEmpty
@@ -156,7 +153,8 @@ class _PhotoSearchPageState extends ConsumerState<PhotoSearchPage> {
     final batch = hit.groupId == null
         ? <PhotoSearchHit>[hit]
         : hits
-            .where((h) => h.projectId == hit.projectId && h.groupId == hit.groupId)
+            .where(
+                (h) => h.projectId == hit.projectId && h.groupId == hit.groupId)
             .toList();
     final at = batch.indexWhere((h) => h.photoId == hit.photoId);
     final group = OpenGroup(
@@ -203,15 +201,11 @@ class _SearchField extends StatelessWidget {
     required this.controller,
     required this.onChanged,
     required this.onClear,
-    required this.confirmedOnly,
-    required this.onToggleConfirmed,
   });
 
   final TextEditingController controller;
   final ValueChanged<String> onChanged;
   final VoidCallback onClear;
-  final bool confirmedOnly;
-  final ValueChanged<bool> onToggleConfirmed;
 
   @override
   Widget build(BuildContext context) {
@@ -246,25 +240,17 @@ class _SearchField extends StatelessWidget {
             onChanged: onChanged,
           ),
           const SizedBox(height: 6),
-          Row(
+          const Row(
             children: [
-              const Icon(Icons.info_outline,
-                  size: 13, color: AppTheme.textMuted),
-              const SizedBox(width: 4),
-              const Expanded(
+              Icon(Icons.info_outline, size: 13, color: AppTheme.textMuted),
+              SizedBox(width: 4),
+              Expanded(
                 child: Text(
                   '不分区大小写、忽略 - 与空格；输后几位 / 中间几位都能找到',
-                  style: TextStyle(fontSize: 11.5, color: AppTheme.textMuted),
-                ),
-              ),
-              SizedBox(
-                height: 30,
-                child: FilterChip(
-                  label: const Text('只看已确认', style: TextStyle(fontSize: 11.5)),
-                  selected: confirmedOnly,
-                  materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                  visualDensity: VisualDensity.compact,
-                  onSelected: onToggleConfirmed,
+                  style: TextStyle(
+                    fontSize: 11.5,
+                    color: AppTheme.textMuted,
+                  ),
                 ),
               ),
             ],
@@ -459,23 +445,21 @@ class _ResultPane extends ConsumerWidget {
             if (allUnconfirmed)
               Container(
                 margin: const EdgeInsets.fromLTRB(14, 0, 14, 8),
-                padding: const EdgeInsets.symmetric(
-                    horizontal: 10, vertical: 6),
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
                 decoration: BoxDecoration(
                   color: AppTheme.amberBg,
                   borderRadius: BorderRadius.circular(8),
                 ),
                 child: const Row(
                   children: [
-                    Icon(Icons.help_outline,
-                        size: 15, color: AppTheme.amber),
+                    Icon(Icons.help_outline, size: 15, color: AppTheme.amber),
                     SizedBox(width: 6),
                     Expanded(
                       child: Text(
                         '这些命中都还没确认归属（来自建议或 OCR），'
                         '请到项目里核对。',
-                        style:
-                            TextStyle(fontSize: 11.5, color: AppTheme.amber),
+                        style: TextStyle(fontSize: 11.5, color: AppTheme.amber),
                       ),
                     ),
                   ],
@@ -569,8 +553,8 @@ class _HitTile extends StatelessWidget {
                       ),
                       child: Text(
                         badge,
-                        style: const TextStyle(
-                            fontSize: 9.5, color: Colors.white),
+                        style:
+                            const TextStyle(fontSize: 9.5, color: Colors.white),
                       ),
                     ),
                   ),

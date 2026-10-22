@@ -56,6 +56,7 @@ class OrganizePage extends ConsumerStatefulWidget {
 
 class _OrganizePageState extends ConsumerState<OrganizePage> {
   bool _mergeMode = false;
+  bool _captureCollecting = false;
   final _picked = <String>{};
 
   /// 组列表排序（2026-10-08 真机诉求「按箱号排序」）。
@@ -201,6 +202,53 @@ class _OrganizePageState extends ConsumerState<OrganizePage> {
     }
   }
 
+  Future<void> _splitFromPhoto(String photoId) async {
+    final messenger = ScaffoldMessenger.of(context);
+    try {
+      final count = await ref
+          .read(organizeRepositoryProvider)
+          .splitGroupFromPhoto(widget.projectId, photoId);
+      if (count > 0) {
+        messenger.showSnackBar(SnackBar(content: Text('已将后续 $count 张照片拆成新组')));
+      }
+    } on StateError catch (e) {
+      messenger.showSnackBar(SnackBar(content: Text('$e')));
+    } catch (e) {
+      messenger.showSnackBar(SnackBar(content: Text('拆分失败：$e')));
+    }
+  }
+
+  Future<void> _openPhotoActions(OpenGroup group, String photoId) async {
+    final action = await showModalBottomSheet<String>(
+      context: context,
+      showDragHandle: true,
+      builder: (ctx) => SafeArea(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            ListTile(
+              leading: const Icon(Icons.call_split_outlined),
+              title: const Text('从这张起拆成新组'),
+              subtitle: const Text('这张及后续照片一起移入新组'),
+              onTap: () => Navigator.of(ctx).pop('split'),
+            ),
+            ListTile(
+              leading: const Icon(Icons.open_with_outlined),
+              title: const Text('仅移出这张照片'),
+              onTap: () => Navigator.of(ctx).pop('move'),
+            ),
+          ],
+        ),
+      ),
+    );
+    if (!mounted || action == null) return;
+    if (action == 'split') {
+      await _splitFromPhoto(photoId);
+    } else {
+      await _moveOut(photoId);
+    }
+  }
+
   /// 合并所选：先选中的是目标组，其余并进去。
   Future<void> _merge() async {
     if (_picked.length < 2) return;
@@ -342,30 +390,39 @@ class _OrganizePageState extends ConsumerState<OrganizePage> {
   /// 组内补拍走另一条链路（[_addPhotosToGroup]，路由带 `?group=`），
   /// 那条同样分流；这里是"往项目里加照片"的通用入口。
   Future<void> _openCamera() async {
+    if (_captureCollecting) return;
     final projectId = widget.projectId;
     // v0.24.11：系统相机收图 + ingest 那几秒原来**干等**，照片页毫无
     // 反馈（老板：「等很久，以为拍照失败了」）。带进度卡的入口把这段
     // 补齐 —— 卡片随 ingest 张数走，撤卡后晚到照片用 SnackBar 补。
-    final (outcome, shotIds, shotCount) = await runSystemCameraWithProgress(
-      context: context,
-      ref: ref,
-      projectId: projectId,
-    );
-    if (outcome == null) {
-      // 内置相机模式 → 全屏采集页（相机生命周期重，保持独立路由）。
-      if (!mounted) return;
-      await context.push(
-        '${AppRoutes.project}/$projectId/${AppRoutes.capture}',
+    setState(() => _captureCollecting = true);
+    try {
+      final category = _sectionIndex == 1
+          ? PhotoCategory.supervision
+          : PhotoCategory.precheck;
+      final (outcome, shotIds, shotCount) = await runSystemCameraWithProgress(
+        context: context,
+        ref: ref,
+        projectId: projectId,
+        category: category,
       );
-    } else if (outcome != SystemShotOutcome.cancelled && mounted) {
-      _showShotOutcome(outcome, count: shotIds.length, shotCount: shotCount);
+      if (outcome == null) {
+        // 内置相机模式 → 全屏采集页（相机生命周期重，保持独立路由）。
+        if (!mounted) return;
+        await context.push(
+          '${AppRoutes.project}/$projectId/${AppRoutes.capture}'
+          '${category == PhotoCategory.supervision ? '?category=supervision' : ''}',
+        );
+      } else if (outcome != SystemShotOutcome.cancelled && mounted) {
+        _showShotOutcome(outcome, count: shotIds.length, shotCount: shotCount);
+      }
+      if (!mounted) return;
+      ref.invalidate(openGroupsProvider(projectId));
+      ref.invalidate(supervisionPhotosProvider(projectId));
+      ref.invalidate(projectSummaryProvider(projectId));
+    } finally {
+      if (mounted) setState(() => _captureCollecting = false);
     }
-    if (!mounted) return;
-    // 拍完回来：照片入库时分好组，流推送本身会更新；这里再 invalidate
-    // 一次，是为了让"回来就能看见"这件事有确定反馈，而不是等下一次推送。
-    ref.invalidate(openGroupsProvider(projectId));
-    ref.invalidate(supervisionPhotosProvider(projectId));
-    ref.invalidate(projectSummaryProvider(projectId));
   }
 
   /// 系统直拍的结局提示（照片页无 HUD，用 SnackBar；cancelled 静默不提示
@@ -603,36 +660,65 @@ class _OrganizePageState extends ConsumerState<OrganizePage> {
   /// 「分组时，由用户输入或指定箱号，不依赖货品清单」）。
   /// 清单里的箱号列只作为清单信息保留，不参与分箱。
   Future<void> _setCarton(OpenGroup g) async {
-    final result = await showModalBottomSheet<String>(
-      context: context,
-      isScrollControlled: true,
-      shape: const RoundedRectangleBorder(
-        borderRadius: BorderRadius.vertical(top: Radius.circular(14)),
-      ),
-      builder: (ctx) => _CartonSheet(
-        projectId: widget.projectId,
-        current: g.carton,
-        photoCount: g.photos.length,
-      ),
-    );
-    // null = 用户取消（面板 pop 时不带值）；'' = 明确要清除箱号
-    if (result == null || !mounted) return;
-
+    final groups = [...(ref.read(openGroupsProvider(widget.projectId)).valueOrNull ?? const <OpenGroup>[])];
+    var groupIndex = groups.indexWhere((item) => item.groupId == g.groupId);
+    var current = g;
     final messenger = ScaffoldMessenger.of(context);
-    try {
-      await ref
-          .read(organizeRepositoryProvider)
-          .setGroupCarton(g.groupId, result);
-      ref.invalidate(cartonsProvider(widget.projectId));
-      if (!mounted) return;
-      messenger.showSnackBar(
-        SnackBar(
-          content: Text(result.isEmpty ? '已清除箱号' : '已归入「$result」箱'),
-          duration: const Duration(seconds: 2),
+    while (mounted) {
+      final result = await showModalBottomSheet<_CartonSheetResult>(
+        context: context,
+        isScrollControlled: true,
+        shape: const RoundedRectangleBorder(
+          borderRadius: BorderRadius.vertical(top: Radius.circular(14)),
+        ),
+        builder: (ctx) => _CartonSheet(
+          projectId: widget.projectId,
+          current: current.carton,
+          photoCount: current.photos.length,
+          hasNext: groupIndex >= 0 &&
+              groups.skip(groupIndex + 1).any((item) =>
+                  (item.carton ?? '').trim().isEmpty),
         ),
       );
-    } catch (e) {
-      messenger.showSnackBar(SnackBar(content: Text('设置失败：$e')));
+      if (result == null || !mounted) return;
+      if (result.saveNext && result.value.trim().isEmpty) {
+        messenger.showSnackBar(
+          const SnackBar(content: Text('先输入箱号，再保存并继续')),
+        );
+        continue;
+      }
+      try {
+        await ref
+            .read(organizeRepositoryProvider)
+            .setGroupCarton(current.groupId, result.value);
+        ref.invalidate(cartonsProvider(widget.projectId));
+        if (!mounted) return;
+        if (!result.saveNext) {
+          messenger.showSnackBar(
+            SnackBar(
+              content: Text(result.value.isEmpty
+                  ? '已清除箱号'
+                  : '已归入「${result.value}」箱'),
+              duration: const Duration(seconds: 2),
+            ),
+          );
+          return;
+        }
+        OpenGroup? next;
+        for (var i = groupIndex + 1; i < groups.length; i++) {
+          final item = groups[i];
+          if ((item.carton ?? '').trim().isEmpty) {
+            groupIndex = i;
+            next = item;
+            break;
+          }
+        }
+        if (next == null) return;
+        current = next;
+      } catch (e) {
+        messenger.showSnackBar(SnackBar(content: Text('设置失败：$e')));
+        return;
+      }
     }
   }
 
@@ -812,15 +898,11 @@ class _OrganizePageState extends ConsumerState<OrganizePage> {
           }),
         ),
 
-        // ── ② 主行动条 / 监装提示 ──
+        // ── ② 主行动条 ──
         // 拍照是这一页最高频的动作，给最显眼的位置（实心 + 占 3/5 宽）；
         // 相册导入是补漏手段，次级样式。
         //
-        // ⚠️ 只在**预检**部类下出现：入库的照片固定是预检（photos.category
-        // 默认 precheck），在监装部类下按快门会拍出"这里看不见的照片"。
-        // 监装照片的来源是：在预检里把整组标为监装 —— 见下面那行提示。
-        if (_sectionIndex == 0)
-          Padding(
+        Padding(
             padding: const EdgeInsets.fromLTRB(12, 8, 12, 2),
             child: Row(
               children: [
@@ -829,12 +911,20 @@ class _OrganizePageState extends ConsumerState<OrganizePage> {
                   child: SizedBox(
                     height: 46,
                     child: FilledButton.icon(
-                      onPressed: _openCamera,
+                      onPressed: _captureCollecting ? null : _openCamera,
                       style: FilledButton.styleFrom(
                         backgroundColor: AppTheme.accent,
                       ),
-                      icon: const Icon(Icons.photo_camera, size: 19),
-                      label: const Text('拍照入库'),
+                      icon: _captureCollecting
+                          ? const SizedBox(
+                              width: 18,
+                              height: 18,
+                              child: CircularProgressIndicator(strokeWidth: 2),
+                            )
+                          : const Icon(Icons.photo_camera, size: 19),
+                      label: Text(_captureCollecting
+                          ? '正在核对尾图…'
+                          : (_sectionIndex == 1 ? '拍监装照' : '拍照入库')),
                     ),
                   ),
                 ),
@@ -846,27 +936,21 @@ class _OrganizePageState extends ConsumerState<OrganizePage> {
                     child: OutlinedButton.icon(
                       // 导入手机里已有的照片 —— 目的就是"补进这批去对应货品"，
                       // 放在干这活的页面最顺手。导入成功后待办流自动重读。
-                      onPressed: () =>
-                          runGalleryImport(context, ref, widget.projectId),
+                      onPressed: _captureCollecting ? null : () =>
+                          runGalleryImport(
+                            context,
+                            ref,
+                            widget.projectId,
+                            category: _sectionIndex == 1
+                                ? PhotoCategory.supervision
+                                : PhotoCategory.precheck,
+                          ),
                       icon: const Icon(Icons.photo_library_outlined, size: 18),
-                      label: const Text('相册导入'),
+                      label: Text(_sectionIndex == 1 ? '导入监装照' : '相册导入'),
                     ),
                   ),
                 ),
               ],
-            ),
-          )
-        else
-          const Padding(
-            padding: EdgeInsets.fromLTRB(14, 8, 14, 4),
-            child: Text(
-              '监装照片在「预检」里拍 —— 拍完回到预检列表，'
-              '把整组标为监装即可。',
-              style: TextStyle(
-                fontSize: 11.5,
-                color: AppTheme.textMuted,
-                height: 1.5,
-              ),
             ),
           ),
         // 监装：一张照片墙就够（不与清单对应、不分箱、不指派）。
@@ -963,12 +1047,12 @@ class _OrganizePageState extends ConsumerState<OrganizePage> {
                           picked: _picked.contains(g.groupId),
                           onPick: () => _togglePick(g.groupId),
                           onAddPhotos: () => _addPhotosToGroup(g),
-                          onMoveOut: (photoId) => _moveOut(photoId),
+                          onPhotoLongPress: (photoId) =>
+                              _openPhotoActions(g, photoId),
                           onOpenPhoto: (index) => _openViewer(g, index),
                           onSetCarton: () => _setCarton(g),
                           onMarkSupervision: () =>
                               _markSupervision(g.groupId, g.seq),
-                          onDeletePhoto: (photoId) => _deletePhoto(photoId),
                           onDeleteGroup: () =>
                               _deleteGroup(g.groupId, g.seq),
                           onMoveProject: () => _moveGroupToProject(g),
@@ -1328,11 +1412,10 @@ class _GroupCard extends StatelessWidget {
     required this.picked,
     required this.onPick,
     required this.onAddPhotos,
-    required this.onMoveOut,
+    required this.onPhotoLongPress,
     required this.onOpenPhoto,
     required this.onSetCarton,
     required this.onMarkSupervision,
-    required this.onDeletePhoto,
     required this.onDeleteGroup,
     required this.onMoveProject,
     this.onDroppedOn,
@@ -1349,7 +1432,7 @@ class _GroupCard extends StatelessWidget {
   /// 措辞改成"补充"更贴它的实际用途：往已有的一组里补几张。
   final VoidCallback onAddPhotos;
 
-  final void Function(String photoId) onMoveOut;
+  final void Function(String photoId) onPhotoLongPress;
 
   /// 点缩略图看全图（P4 诉求 2），参数是组内索引。
   final void Function(int index) onOpenPhoto;
@@ -1363,9 +1446,6 @@ class _GroupCard extends StatelessWidget {
 
   /// 「这组是监装」—— 装柜过程的照片，与货品清单无关、不对应编码。
   final VoidCallback onMarkSupervision;
-
-  /// 删除这一张照片（缩略图右上角的删除按钮，M7）。
-  final void Function(String photoId) onDeletePhoto;
 
   /// 删除整组（卡片右上角菜单「删除整组」，M7）。
   final VoidCallback onDeleteGroup;
@@ -1516,11 +1596,9 @@ class _GroupCard extends StatelessWidget {
                       thumbPath: p.thumbPath,
                       // 点一下看全图（P4 诉求 2）
                       onTap: mergeMode ? null : () => onOpenPhoto(i),
-                      // 多张组才允许"移出单张"—— 单张组移出没有意义
-                      onLongPress:
-                          (!mergeMode && n > 1) ? () => onMoveOut(p.id) : null,
-                      // 逐张删除（M7）：缩略图右上角的删除按钮
-                      onDelete: !mergeMode ? () => onDeletePhoto(p.id) : null,
+                      onLongPress: (!mergeMode && n > 1)
+                          ? () => onPhotoLongPress(p.id)
+                          : null,
                     );
                   },
                 ),
@@ -1721,7 +1799,6 @@ class _GroupThumb extends StatelessWidget {
     required this.thumbPath,
     this.onTap,
     this.onLongPress,
-    this.onDelete,
   });
 
   final String? thumbPath;
@@ -1730,8 +1807,6 @@ class _GroupThumb extends StatelessWidget {
   final VoidCallback? onTap;
   final VoidCallback? onLongPress;
 
-  /// 逐张删除（M7）：非 null 时在右上角显示删除按钮。
-  final VoidCallback? onDelete;
 
   @override
   Widget build(BuildContext context) {
@@ -1774,36 +1849,7 @@ class _GroupThumb extends StatelessWidget {
       child: content,
     );
 
-    if (onDelete == null) return tappable;
-
-    // 右上角叠一个红色删除按钮（M7）
-    return SizedBox(
-      width: 74,
-      height: 74,
-      child: Stack(
-        clipBehavior: Clip.none,
-        children: [
-          tappable,
-          Positioned(
-            top: 2,
-            right: 2,
-            child: GestureDetector(
-              onTap: onDelete,
-              behavior: HitTestBehavior.opaque,
-              child: Container(
-                decoration: BoxDecoration(
-                  color: AppTheme.red,
-                  shape: BoxShape.circle,
-                  border: Border.all(color: Colors.white, width: 1.5),
-                ),
-                padding: const EdgeInsets.all(2.5),
-                child: const Icon(Icons.close, size: 13, color: Colors.white),
-              ),
-            ),
-          ),
-        ],
-      ),
-    );
+    return tappable;
   }
 }
 
@@ -2256,16 +2302,20 @@ class _SupervisionTile extends StatelessWidget {
 /// 「指定箱号」面板：输入新箱号 + 选已用过的箱号 + 清除。
 ///
 /// 返回：新箱号字符串（'' = 清除），null = 取消。
+typedef _CartonSheetResult = ({String value, bool saveNext});
+
 class _CartonSheet extends ConsumerStatefulWidget {
   const _CartonSheet({
     required this.projectId,
     required this.current,
     required this.photoCount,
+    required this.hasNext,
   });
 
   final String projectId;
   final String? current;
   final int photoCount;
+  final bool hasNext;
 
   @override
   ConsumerState<_CartonSheet> createState() => _CartonSheetState();
@@ -2290,6 +2340,7 @@ class _CartonSheetState extends ConsumerState<_CartonSheet> {
   Widget build(BuildContext context) {
     final used = ref.watch(cartonsProvider(widget.projectId));
     final list = used.valueOrNull ?? const <String>[];
+    final recommended = _nextCarton(list.isEmpty ? null : list.last);
     final bottom = MediaQuery.of(context).viewInsets.bottom;
 
     return Padding(
@@ -2339,8 +2390,23 @@ class _CartonSheetState extends ConsumerState<_CartonSheet> {
               isDense: true,
               border: OutlineInputBorder(),
             ),
-            onSubmitted: (v) => Navigator.of(context).pop(v.trim()),
+            onSubmitted: (v) => Navigator.of(context).pop(
+              (value: v.trim(), saveNext: false),
+            ),
           ),
+          if (recommended != null) ...[
+            const SizedBox(height: 8),
+            ActionChip(
+              avatar: const Icon(Icons.auto_awesome, size: 16),
+              label: Text('推荐：$recommended'),
+              onPressed: () {
+                _ctrl.text = recommended;
+                _ctrl.selection = TextSelection.collapsed(
+                  offset: recommended.length,
+                );
+              },
+            ),
+          ],
           if (list.isNotEmpty) ...[
             const SizedBox(height: 10),
             const Text(
@@ -2353,10 +2419,10 @@ class _CartonSheetState extends ConsumerState<_CartonSheet> {
               runSpacing: 7,
               children: [
                 for (final c in list)
-                  ActionChip(
-                    label: Text(c),
-                    onPressed: () => Navigator.of(context).pop(c),
-                  ),
+                  ActionChip(label: Text(c), onPressed: () {
+                    _ctrl.text = c;
+                    _ctrl.selection = TextSelection.collapsed(offset: c.length);
+                  }),
               ],
             ),
           ],
@@ -2365,21 +2431,42 @@ class _CartonSheetState extends ConsumerState<_CartonSheet> {
             children: [
               if (widget.current != null)
                 TextButton(
-                  onPressed: () => Navigator.of(context).pop(''),
+                  onPressed: () => Navigator.of(context).pop(
+                    (value: '', saveNext: false),
+                  ),
                   child: const Text('清除箱号'),
                 ),
               const Spacer(),
               FilledButton(
-                onPressed: () => Navigator.of(context).pop(_ctrl.text.trim()),
-                style: FilledButton.styleFrom(
-                  backgroundColor: AppTheme.accent,
+                onPressed: () => Navigator.of(context).pop(
+                  (value: _ctrl.text.trim(), saveNext: false),
                 ),
-                child: const Text('确定'),
+                style: FilledButton.styleFrom(backgroundColor: AppTheme.accent),
+                child: const Text('保存'),
               ),
+              if (widget.hasNext) ...[
+                const SizedBox(width: 8),
+                FilledButton.tonal(
+                  onPressed: () => Navigator.of(context).pop(
+                    (value: _ctrl.text.trim(), saveNext: true),
+                  ),
+                  child: const Text('保存并填下一组'),
+                ),
+              ],
             ],
           ),
         ],
       ),
     );
+  }
+
+  String? _nextCarton(String? value) {
+    if (value == null) return null;
+    final match = RegExp(r'^(.*?)(\d+)$').firstMatch(value);
+    if (match == null) return null;
+    final digits = match.group(2)!;
+    final number = int.tryParse(digits);
+    if (number == null) return null;
+    return '${match.group(1)}${(number + 1).toString().padLeft(digits.length, '0')}';
   }
 }
