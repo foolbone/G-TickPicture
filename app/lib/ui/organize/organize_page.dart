@@ -386,8 +386,8 @@ class _OrganizePageState extends ConsumerState<OrganizePage> {
             ' · 缺的可在照片库用「从相册导入」补收',
       SystemShotOutcome.shot =>
         count > 1 ? '已收下 $count 张照片' : '已拍照入库',
-      SystemShotOutcome.collecting =>
-        '已拍好，正在收图… 照片会陆续出现（相机可能还在保存）',
+      SystemShotOutcome.missed =>
+        '没收到照片 · 相机里拍的照片仍在系统相册，可从「从相册导入」补收',
       SystemShotOutcome.noImage =>
         '系统相机没有返回原图，这张没收下 · 可再拍一次，'
             '或在相机设置里改用内置相机',

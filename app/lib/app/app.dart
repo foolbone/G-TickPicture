@@ -1,11 +1,8 @@
-import 'dart:async';
-
 import 'package:flutter/material.dart';
 import 'package:flutter_localizations/flutter_localizations.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../core/logger.dart';
-import '../domain/capture/system_camera_service.dart';
 import '../ui/capture/system_camera_actions.dart';
 import 'providers.dart';
 import 'router.dart';
@@ -34,23 +31,12 @@ class GtickApp extends ConsumerStatefulWidget {
 }
 
 class _GtickAppState extends ConsumerState<GtickApp> {
-  /// v0.24.11：晚到照片的进程级兜底 ingest 订阅。
-  ///
-  /// 为什么挂根上：sweep 的推送窗口里用户可能已退出拍照页（甚至退出
-  /// 项目页），挂在页面上的订阅会随页面销毁而丢批。ingest 本身与页面
-  /// 无关（[handleLateShots]），界面提示由各页自己的订阅负责。
-  StreamSubscription<SystemLateShots>? _lateSub;
-
   @override
   void initState() {
     super.initState();
     // 项目页路由变化都记下来 —— 只记项目页：恢复只针对「拍到一半被杀」
     // 的场景，别的页面回列表即可。
     appRouter.routerDelegate.addListener(_rememberLocation);
-    // v0.24.11：晚到照片兜底 ingest（常驻，见 [_lateSub]）。
-    _lateSub = SystemCameraService.lateShots.listen((l) {
-      handleLateShots(ref, l);
-    });
     // 首帧后再恢复：prefs / 原生通道都要 binding 就绪，也不挡冷启动。
     WidgetsBinding.instance.addPostFrameCallback((_) {
       _recoverAfterRestart();
@@ -60,7 +46,6 @@ class _GtickAppState extends ConsumerState<GtickApp> {
   @override
   void dispose() {
     appRouter.routerDelegate.removeListener(_rememberLocation);
-    _lateSub?.cancel();
     super.dispose();
   }
 

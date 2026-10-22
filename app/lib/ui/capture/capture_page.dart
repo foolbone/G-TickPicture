@@ -17,7 +17,6 @@ import '../../domain/capture/camera_capture_service.dart';
 import '../../domain/capture/camera_preferences.dart';
 import '../../domain/capture/capture_service.dart';
 import '../../domain/capture/gallery_service.dart';
-import '../../domain/capture/system_camera_service.dart';
 import '../../domain/model/enums.dart';
 import '../../domain/model/project_summary.dart';
 import 'system_camera_actions.dart';
@@ -151,17 +150,6 @@ class _CapturePageState extends ConsumerState<CapturePage>
   StreamSubscription<CaptureHint>? _hintSub;
   StreamSubscription<Object?>? _volumeKeySub;
 
-  /// 系统相机会话的晚到推送订阅（2026-10-21）。
-  ///
-  /// 必须**活到 sweep 收尾**，不能跟着 `_onSystemShutter` 的 finally 走：
-  /// 那个 finally 在首批 ingest 完成时就执行，而晚到推送绝大多数在那之后。
-  /// 旧实现每次快门后在 finally 里取消，导致「最终对账」永远不触发。
-  StreamSubscription<SystemLateShots>? _sessionLateSub;
-
-  /// 入库实测进度订阅（v0.24.15）—— 收尾对账的真源。
-  StreamSubscription<SystemSessionProgress>? _sessionProgressSub;
-  Timer? _sessionLateTimer;
-
   /// 画幅容器（预览区）的定位锚 —— 点击对焦按容器内坐标算。
   final GlobalKey _previewAreaKey = GlobalKey();
   var _sessionCount = 0;
@@ -190,13 +178,6 @@ class _CapturePageState extends ConsumerState<CapturePage>
     _thumbSub?.cancel();
     _errorSub?.cancel();
     _hintSub?.cancel();
-    // 晚到订阅/兜底定时器随页面释放（ingest 本身由 app.dart 常驻兜底）。
-    _sessionLateSub?.cancel();
-    _sessionLateSub = null;
-    _sessionProgressSub?.cancel();
-    _sessionProgressSub = null;
-    _sessionLateTimer?.cancel();
-    _sessionLateTimer = null;
     // 音量键：cancel 触发原生 onCancel → 音量调节恢复
     _volumeKeySub?.cancel();
     // 加速度计随页面离开立刻停（常开是实打实的耗电，R1b 续航指标）。
@@ -546,86 +527,16 @@ class _CapturePageState extends ConsumerState<CapturePage>
     // 「一次拍多张，很久才进 App」，感知放大器就是这段静默。
     // v0.24.11：文案分阶段（打开相机 → 提示按返回 → 等相机保存 →
     // 收图中已 N 张 → 晚到又收 N 张），用户任何时刻都知道在等什么。
+    // v0.24.4：HUD 改常驻 + 随收图进度刷新。原来「正在打开系统相机…」
+    // 只显示 8 秒，多张 ingest 期间界面没有任何反馈 —— 老板反馈
+    // 「一次拍多张，很久才进 App」，感知放大器就是这段静默。
+    // v2（2026-10-22）：同步契约 —— ingest 用本页 svc（晚到轮询也是），
+    // lastShotStream 是真进度；结局随函数返回一并确定，无需跨页订阅。
     _showHud('正在打开系统相机…');
-    var ingested = 0; // 本页 svc 直收（单张降级）已入库张数
-    var expected = 0; // 原生首批张数（旧口径兜底）
-    var keepLate = false;
-    var lateDone = false;
-    // 本场会话 id（v0.24.15）：推送与实测进度都按它过滤，旧场晚到不参与
-    // 本场的提示与对账（走查 P0-B）。
-    var mySid = '';
-    bool isMine(String sid) => mySid.isEmpty || sid.isEmpty || sid == mySid;
+    var ingested = 0;
     final progressSub = svc.lastShotStream.listen((_) {
       ingested++;
       if (mounted) _showHud('正在收图… 已 $ingested 张');
-    });
-    // v0.24.11：晚到照片（sweep 后台推送，app.dart 兜底 ingest）——
-    // HUD 坐实总张数、胶片条跟着刷；收尾对账交给 sessionProgress。
-    //
-    // ⚠️ 2026-10-21：订阅必须活到 final。旧实现把 lateSub 放在
-    // `_onSystemShutter` 的 finally 里取消 —— 而那个 finally 在首批
-    // ingest 完成时就执行，晚到推送几乎全被丢掉，final 对账永远不触发。
-    _sessionLateSub?.cancel();
-    _sessionProgressSub?.cancel();
-    _sessionLateTimer?.cancel();
-    _sessionLateSub = SystemCameraService.lateShots.listen((l) {
-      if (!mounted) return;
-      if (!isMine(l.sessionId)) return;
-      if (l.isFinal) {
-        // 收尾结论由下面的 sessionProgress（入库实测）给 —— 这里只停订阅。
-        lateDone = true;
-        _sessionLateTimer?.cancel();
-        unawaited(_sessionLateSub?.cancel());
-        return;
-      }
-      if (l.shots.isEmpty) return;
-      // 只把**新照片**算进提示；changed=true 是对已入库照片的修复。
-      final newShots = l.shots.where((s) => !s.changed).length;
-      if (newShots > 0) {
-        _showHudFor('又收下 $newShots 张 · 相机可能还有照片在保存',
-            const Duration(seconds: 2));
-        unawaited(_refreshFrames());
-      }
-      // 全是修复（changed=true）的批：静默 —— 修复不打扰用户。
-    });
-    // 入库实测进度（v0.24.15）：HUD 与最终对账都只认这个数。
-    //
-    // 为什么不能用推送张数：`captureFromFile` 复制/入库失败返回空，推送
-    // 照样算一张 —— 少片（相机 5 张只存下 3 张）会被伪装成成功
-    // （走查 P0-A）。
-    _sessionProgressSub = SystemCameraService.sessionProgress.listen((p) {
-      if (!mounted) return;
-      if (!isMine(p.sessionId)) return;
-      if (!p.isFinal) {
-        if (p.stored > 0) _showHud('正在收图… 已 ${p.stored} 张');
-        unawaited(_refreshFrames());
-        return;
-      }
-      lateDone = true;
-      _sessionLateTimer?.cancel();
-      unawaited(_sessionLateSub?.cancel());
-      unawaited(_sessionProgressSub?.cancel());
-      _sessionProgressSub = null;
-      final total = p.totalSeen ?? expected;
-      final stored = p.stored;
-      if (total > 0 && stored < total) {
-        _showHudFor(
-          '相机 $total 张 · 只存下 $stored 张 · 缺的可在相册里补收',
-          const Duration(seconds: 6),
-        );
-      } else if (stored > 0) {
-        _showHudFor('已收下 $stored 张', const Duration(seconds: 2));
-      } else if (p.likelyShot) {
-        // 静默零（v0.24.16）：大概率拍了但一张都没收到 —— 必须明说。
-        _showHudFor(
-          '没收到照片 · 相机里拍的照片仍在系统相册，可从「从相册导入」补收',
-          const Duration(seconds: 6),
-        );
-      } else {
-        _hudTimer?.cancel();
-        setState(() => _hudText = null);
-      }
-      unawaited(_refreshFrames());
     });
     // v0.24.7：相机 App 是**在用户按返回之后**才把最后一张写完盘的
     // （4~8MB 大图 + 低端机，1~3 秒很常见），原生会等文件写完才交回。
@@ -647,38 +558,35 @@ class _CapturePageState extends ConsumerState<CapturePage>
         projectId: widget.projectId,
         svc: svc,
         intoGroupId: widget.intoGroupId,
-        // v0.24.15：本场 sessionId —— 推送与实测进度都按它过滤。
-        onSessionStart: (sid) => mySid = sid,
       );
       if (!mounted) return;
-      expected = shotCount;
-      keepLate = outcome == SystemShotOutcome.shot ||
-          outcome == SystemShotOutcome.collecting;
       switch (outcome) {
         case SystemShotOutcome.shot:
           // 直接入库，不弹「保留/重拍」回看（2026-10-14 v0.22.1，老板
           // 反馈"确认两次"）：取景画面用户刚在系统相机里亲眼看过，
           // 拍糊了重拍一张就行 —— 删图入口在整理页，采集期不拦截。
-          // 回看仍是内置路径的开关（那里取景与成片可能不一致，值得看）。
           if (widget.intoGroupId != null) _groupShots.addAll(ids);
-          // v0.24.15：入库张数以实测为准（ids 就是真入库的 id），
-          // 不再叠加推送数 —— 那会把失败算成已收下。
+          // 入库张数以实测为准（ids 就是真入库的 id）。
           final stored = ids.length;
           if (shotCount > stored) {
-            // sweep 可能还在推晚到照片 —— 这里只说「可能还有」，最终
-            // 对账等 late 收尾。
-            _showHud('已收下 $stored 张 · 相机可能还有照片在保存');
-          } else if (ids.length > 1) {
-            _showHudFor('已收下 ${ids.length} 张', const Duration(seconds: 2));
+            _showHudFor(
+              '相机 $shotCount 张 · 只存下 $stored 张 · 缺的可在相册里补收',
+              const Duration(seconds: 6),
+            );
+          } else if (stored > 1) {
+            _showHudFor('已收下 $stored 张', const Duration(seconds: 2));
           } else {
             // 单张：ingest 已完成，清掉常驻 HUD（胶片条自己会刷新）
             _hudTimer?.cancel();
             setState(() => _hudText = null);
           }
-        case SystemShotOutcome.collecting:
-          // 首批为空但 sweep 在跑（相机还在写盘）—— 保留 HUD 等 final，
-          // 不许按「没拍」静默收场。
-          _showHud('已拍好，正在收图…（相机可能还在保存）');
+          unawaited(_refreshFrames());
+        case SystemShotOutcome.missed:
+          // 静默零（v2）：大概率拍了但一张没收到 —— 必须明说。
+          _showHudFor(
+            '没收到照片 · 相机里拍的照片仍在系统相册，可从「从相册导入」补收',
+            const Duration(seconds: 6),
+          );
         case SystemShotOutcome.cancelled:
           // 用户反悔（一张没拍就返回）—— 静默收场；清掉常驻 HUD，
           // 别把「正在打开系统相机…」留在屏幕上。
@@ -694,25 +602,6 @@ class _CapturePageState extends ConsumerState<CapturePage>
       backHint.cancel();
       saveHint.cancel();
       await progressSub.cancel();
-      if (keepLate && !lateDone) {
-        // 活到 final；30s 兜底（sweep 上限 30s），避免订阅/定时器泄漏。
-        _sessionLateTimer = Timer(const Duration(seconds: 30), () {
-          unawaited(_sessionLateSub?.cancel());
-          unawaited(_sessionProgressSub?.cancel());
-          _sessionProgressSub = null;
-          if (mounted) {
-            _hudTimer?.cancel();
-            setState(() => _hudText = null);
-          }
-        });
-      } else {
-        final sub = _sessionLateSub;
-        if (sub != null) await sub.cancel();
-        _sessionLateSub = null;
-        final psub = _sessionProgressSub;
-        if (psub != null) await psub.cancel();
-        _sessionProgressSub = null;
-      }
       if (mounted) setState(() => _systemLaunching = false);
     }
   }

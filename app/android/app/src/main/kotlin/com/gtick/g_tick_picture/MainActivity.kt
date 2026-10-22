@@ -89,8 +89,8 @@ class MainActivity : FlutterActivity() {
 
         // 系统相机拍照（v0.22.0）：launch(path) 拉起相机，结果经
         // onActivityResult 回到桥里，由它完成挂起的 MethodChannel 调用。
-        // v0.24.11：messenger 一并传入 —— 渐进式收图的晚到照片由原生侧
-        // 经同一条通道反向推给 Dart（sessionLateShots）。
+        // v2（2026-10-22）：同步契约 —— 首批随 launchSession 结果返回，
+        // 晚到照片由 Dart 轮询 collectLate 拉取（无反向推送、无竞态）。
         val sysCam = SystemCameraBridge(this, flutterEngine.dartExecutor.binaryMessenger)
         systemCameraBridge = sysCam
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, SYSTEM_CAMERA_CHANNEL)
@@ -104,8 +104,26 @@ class MainActivity : FlutterActivity() {
                             sysCam.launch(path, result)
                         }
                     }
-                    // 连拍会话（v0.24.2）：不带 EXTRA_OUTPUT，收图靠媒体库增量
+                    // 连拍会话（v0.24.2）：不带 EXTRA_OUTPUT，首批同步收
                     "launchSession" -> sysCam.launchSession(result)
+                    // 晚到照片轮询（v2）：Dart 拉模式，一次一轮差集
+                    "collectLate" -> {
+                        val sid = call.argument<String>("sessionId")
+                        if (sid.isNullOrEmpty()) {
+                            result.error("BAD_ARGS", "sessionId is required", null)
+                        } else {
+                            sysCam.collectLate(sid, result)
+                        }
+                    }
+                    // Dart 轮询结束，释放会话上下文
+                    "endCollect" -> {
+                        val sid = call.argument<String>("sessionId")
+                        if (sid.isNullOrEmpty()) {
+                            result.error("BAD_ARGS", "sessionId is required", null)
+                        } else {
+                            sysCam.endCollect(sid, result)
+                        }
+                    }
                     // 进程被杀后的会话恢复（v0.24.9）：用持久化的收图上下文
                     // 重跑一遍收图，照片照样进 App。
                     "recoverSession" -> sysCam.recoverSession(result)
