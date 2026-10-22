@@ -16,8 +16,8 @@ import '../fs/project_paths.dart';
 ///
 /// 职责边界（很重要）：
 ///  · **分组是建议**：本类负责把照片聚成组、改组结构（合并/拆分/移出）。
-///    2026-09-29 老板拍板后分组规则是**按批次**：一批（captureSession，
-///    相册一次导入或相机一段连拍）整批一组，不再按时序间隔拆分。
+///    相册导入按批次整理；普通拍摄默认保持未分组，只有从组内补拍入口
+///    拍摄时才挂回目标组。显式调用分组时仍可按批次整理历史相机照片。
 ///    组表上的 `suggestedItemId` / `suggestionConf` / `suggestState`
 ///    系列字段它永远不碰 —— 那是 M4 的 SuggestService 专属。
 ///  · **归属是决定**：`itemId` / `confirmedAt` 只能由 AssignService 写 ——
@@ -91,20 +91,28 @@ class OrganizeRepository {
   // 按批次分组落库
   // ─────────────────────────────────────────────────────────
 
-  /// 把「还没有组」的照片按批次聚成组（一批一组）并落库。返回新建组数。
+  /// 把「还没有组」的照片按批次聚成组并落库。返回新建组数。
   ///
+  /// [includeCamera] 默认保持旧的显式分组行为；APP 的自动整理入口传
+  /// `false`，让普通拍摄保留在未分组状态。组内补拍由拍摄入口直接挂组。
   /// 串行化的重入外壳 —— 见 [_regroupLocks] 的说明。
   ///
   /// 前一次还没跑完时，本次调用排队等它结束再执行自己的那一轮。
-  Future<int> regroupPending(String projectId) {
+  Future<int> regroupPending(
+    String projectId, {
+    bool includeCamera = true,
+  }) {
     final prev = _regroupLocks[projectId] ?? Future<int>.value(0);
     // 用 late 声明：whenComplete 的闭包要拿 next 自己去做"我还是队尾吗"的判断，
     // 而 `final next = ...` 的自引用在 Dart 里是编译错误
     //（referenced_before_declaration）。
     late final Future<int> next;
     next = prev
-        .then((_) => _regroupPendingOnce(projectId),
-            onError: (_) => _regroupPendingOnce(projectId))
+        .then(
+          (_) => _regroupPendingOnce(projectId, includeCamera: includeCamera),
+          onError: (_) =>
+              _regroupPendingOnce(projectId, includeCamera: includeCamera),
+        )
         .whenComplete(() {
       // 只有自己还是"队尾"时才清锁，避免把后来者的排队链误删
       if (identical(_regroupLocks[projectId], next)) {
@@ -136,19 +144,41 @@ class OrganizeRepository {
   ///    家是监装照片墙（2026-09-27 部类卫生修复）。
   ///
   /// ⚠️ 外部调用请走 [regroupPending]（带重入锁），不要直接调本方法。
-  Future<int> _regroupPendingOnce(String projectId) async {
+  Future<int> _regroupPendingOnce(
+    String projectId, {
+    required bool includeCamera,
+  }) async {
     // ① 候选一：游离照片（group_id IS NULL —— 还没跑过任何一轮成组）。
     //    同样只收预检：游离监装照片的家是照片墙，不是组。
     //    **先取它** —— 游离照片所在的批次决定本轮重组哪些批次：
     //    只有「本轮有新照片落下的批次」才允许整批重聚。整理阶段没有
     //    游离照片 → 本方法 no-op → 老板手动合并/设置的成果天然不被碰
     //    （这是本条口径的安全边界，不能丢）。
-    final orphanPhotos = await (_db.select(_db.photos)
+    final allOrphanPhotos = await (_db.select(_db.photos)
           ..where((t) =>
               t.projectId.equals(projectId) &
               t.groupId.isNull() &
               t.category.equals(PhotoCategory.precheck.code)))
         .get();
+    if (allOrphanPhotos.isEmpty) return 0;
+    // 普通拍摄先留在“未分组”里，避免每个相机批次自动生成一个组。
+    // 相册导入仍然按一次导入一组；手动调用默认保留旧行为，便于整理
+    // 历史照片和显式触发整批分组。组内补拍已有 groupId，不会进入这里。
+    final orphanSessionIds =
+        allOrphanPhotos.map((photo) => photo.sessionId).toSet();
+    final sessions = await (_db.select(_db.captureSessions)
+          ..where((t) =>
+              t.projectId.equals(projectId) & t.id.isIn(orphanSessionIds)))
+        .get();
+    final sourceBySession = <String, String>{
+      for (final session in sessions) session.id: session.source,
+    };
+    final orphanPhotos = includeCamera
+        ? allOrphanPhotos
+        : allOrphanPhotos
+            .where((photo) =>
+                sourceBySession[photo.sessionId] == CaptureSource.album.code)
+            .toList(growable: false);
     final activeSessions = orphanPhotos.map((p) => p.sessionId).toSet();
 
     // ② 候选二：**活跃批次**内的未指派、未保护、未指定箱号的**全部**
@@ -194,9 +224,6 @@ class OrganizeRepository {
 
       // ④ 按批次（session）分桶 —— 一批一组的最小单元。
       //    批次来源决定 origin（"照片从哪来"）。
-      final sessions = await (_db.select(_db.captureSessions)
-            ..where((t) => t.projectId.equals(projectId)))
-          .get();
       final isAlbumBySession = <String, bool>{
         for (final s in sessions)
           s.id: s.source == CaptureSource.album.code,
@@ -486,27 +513,41 @@ class OrganizeRepository {
   // 待办流（整理页主列表）
   // ─────────────────────────────────────────────────────────
 
-  /// 「还没入组的照片数」信号流（P4 诉求 3）。
+  /// 项目内全部未入组预检照片数（含普通拍摄和相册导入）。
+  ///
+  /// 用于数据恢复和诊断；不会直接触发自动分组。
+  Stream<int> watchPendingPhotoCount(String projectId) => _db.customSelect(
+        'SELECT COUNT(*) AS c FROM photos '
+        'WHERE project_id = ? AND group_id IS NULL '
+        "AND category = 'precheck'",
+        variables: [Variable.withString(projectId)],
+        readsFrom: {_db.photos},
+      ).watchSingle().map((r) => r.read<int>('c'));
+
+  /// 「还没入组的相册照片数」信号流（P4 诉求 3）。
   ///
   /// 为什么要它：整理页的待办流（[watchOpenGroups]）查的是 `photo_groups`
   /// 表，而**刚拍的照片 `group_id` 是 NULL，根本不在那张表里** ——
   /// 所以它不是"刷新慢"，是"查不到"。要让它出现，必须先跑一次
   /// [regroupPending] 把照片聚成组。
   ///
-  /// 这条流就是这个"该跑重组了"的信号：数值 > 0 就意味着有待入组的照片。
+  /// 这条流就是相册照片"该跑重组了"的信号。普通拍摄的未分组照片
+  /// 不应触发自动分组。
   /// 调用方（provider）拿它当触发器，一旦有新的未入组照片就补一轮分组。
   ///
   /// ⚠️ 它只**读** photos 表，不写任何东西 —— 分组仍然只由
   /// [regroupPending] 落库（那才是唯一的写入口）。
-  Stream<int> watchPendingPhotoCount(String projectId) => _db.customSelect(
+  Stream<int> watchPendingAlbumPhotoCount(String projectId) =>
+      _db.customSelect(
         // 监装照片不算"待处理"：它们不需要入组、不需要对应编码，
         // 在整理页只是躺在一个照片墙里等着打包。把它们算进待办数，
         // 会让"还剩多少活"这个数字永远清不掉。
-        'SELECT COUNT(*) AS c FROM photos '
-        'WHERE project_id = ? AND group_id IS NULL '
-        "AND category = 'precheck'",
+        'SELECT COUNT(*) AS c FROM photos p '
+        'JOIN capture_sessions s ON s.id = p.session_id '
+        'WHERE p.project_id = ? AND p.group_id IS NULL '
+        "AND p.category = 'precheck' AND s.source = 'album'",
         variables: [Variable.withString(projectId)],
-        readsFrom: {_db.photos},
+        readsFrom: {_db.photos, _db.captureSessions},
       ).watchSingle().map((r) => r.read<int>('c'));
 
   /// 待处理组流：还没有归属的组 + 组内照片（缩略图投影）+ **M4 建议字段**。

@@ -144,6 +144,20 @@ void main() {
   // ═════════════════════════════════════════════════════════
 
   group('regroupPending · 相机批次（一批一组）', () {
+    test('自动整理不把普通拍摄并成新组，照片保持未分组', () async {
+      final (_, ids) = await cameraSession(4, gapSec: 5);
+
+      expect(
+        await organize.regroupPending(projectId, includeCamera: false),
+        0,
+      );
+      expect(await groups(), isEmpty);
+      final rows = await photos();
+      expect(rows, hasLength(4));
+      expect(rows.map((photo) => photo.groupId), everyElement(isNull));
+      expect(rows.map((photo) => photo.id).toSet(), ids.toSet());
+    });
+
     test('同一批次整批一组，与拍摄间隔无关', () async {
       // 间隔 60 秒的 3 张在旧时序规则下会被拆成 3 组；
       // 按批次规则下它们是「连续拍摄的一段」，必须是一组。
@@ -325,43 +339,48 @@ void main() {
   //
   // 根因是"查不到"而不是"刷新慢"：新照片 group_id 为 NULL，
   // 不在 photo_groups 表里，而待办流查的是那张表。
-  // 修复 = 用 watchPendingPhotoCount 当信号 + regroupPending 加锁。
+  // 修复 = 用相册待分组数当信号 + regroupPending 加锁。
   // 这两组测试锁住修复的两个要点。
   // ═════════════════════════════════════════════════════════
 
-  group('watchPendingPhotoCount · 未入组信号（P4 诉求 3）', () {
-    test('刚拍完还没分组时 = 照片数（这就是"该补组了"的信号）', () async {
-      await cameraSession(5, gapSec: 10);
-      expect(await organize.watchPendingPhotoCount(projectId).first, 5);
+  group('watchPendingAlbumPhotoCount · 待自动分组信号（P4 诉求 3）', () {
+    test('相册导入还没分组时 = 照片数（这就是"该补组了"的信号）', () async {
+      await albumSession([for (var i = 0; i < 5; i++) t(i * 10)]);
+      expect(await organize.watchPendingAlbumPhotoCount(projectId).first, 5);
     });
 
-    test('分组之后归零（信号消失，不会再触发无谓的补组）', () async {
-      await cameraSession(5, gapSec: 10);
+    test('相册照片分组之后归零（信号消失，不会再触发无谓的补组）', () async {
+      await albumSession([for (var i = 0; i < 5; i++) t(i * 10)]);
       await organize.regroupPending(projectId);
-      expect(await organize.watchPendingPhotoCount(projectId).first, 0);
+      expect(await organize.watchPendingAlbumPhotoCount(projectId).first, 0);
     });
 
-    test('采集中途新增照片 → 信号从 0 变正数（这正是原来的失效场景）', () async {
-      await cameraSession(3, gapSec: 10);
+    test('导入后新增相册照片 → 信号从 0 变正数', () async {
+      await albumSession([t(0), t(10), t(20)]);
       await organize.regroupPending(projectId);
-      expect(await organize.watchPendingPhotoCount(projectId).first, 0);
+      expect(await organize.watchPendingAlbumPhotoCount(projectId).first, 0);
 
-      // 用户又去拍了两张 —— 修复前这两张永远不会被人看到
-      final s = await capture.startSession(projectId);
+      // 用户又从相册补导两张
+      final s = await capture.startSession(projectId, source: CaptureSource.album);
       await capture.insertPhotos(projectId, [
         ph(s, 4, t(60)),
         ph(s, 5, t(70)),
       ]);
       await capture.endSession(s);
 
-      expect(await organize.watchPendingPhotoCount(projectId).first, 2);
+      expect(await organize.watchPendingAlbumPhotoCount(projectId).first, 2);
 
       // 补一轮之后它们就进了组，待办流才看得到
       //（10-09 口径：同批次整批重聚 → 3+2 张合成一组）
       expect(await organize.regroupPending(projectId), 1);
-      expect(await organize.watchPendingPhotoCount(projectId).first, 0);
+      expect(await organize.watchPendingAlbumPhotoCount(projectId).first, 0);
       expect(await groups(), hasLength(1));
       expect((await groups()).single.photoCount, 5);
+    });
+
+    test('普通拍摄不发出自动分组信号', () async {
+      await cameraSession(2);
+      expect(await organize.watchPendingAlbumPhotoCount(projectId).first, 0);
     });
   });
 
