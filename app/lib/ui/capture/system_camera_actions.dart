@@ -282,9 +282,22 @@ Future<(SystemShotOutcome, List<String>, int)> _singleShotAsList(
   WidgetRef ref,
   String projectId,
   CaptureService svc,
-) async {
+  {
+  String? intoGroupId,
+}) async {
   final (outcome, id) = await _launchAndIngest(ref, projectId, svc);
   final ids = id.isEmpty ? const <String>[] : <String>[id];
+  if (intoGroupId != null && ids.isNotEmpty) {
+    try {
+      await ref.read(organizeRepositoryProvider).attachPhotosToGroup(
+            projectId,
+            intoGroupId,
+            ids,
+          );
+    } catch (e) {
+      Log.w('Capture', 'attach fallback shot to group failed :: $e');
+    }
+  }
   return (outcome, ids, ids.length);
 }
 
@@ -325,6 +338,7 @@ Future<(SystemShotOutcome, List<String>, int)> runSystemCameraSession({
   final seenPaths = <String>{};
   var likely = false;
   var sessionId = '';
+  var collectCompleted = false;
   try {
     // 会话收图的前提是能读媒体库。没有就退回单张（单张走 EXTRA_OUTPUT
     // 文件直收，不需要读权限，永远可用）。
@@ -334,7 +348,11 @@ Future<(SystemShotOutcome, List<String>, int)> runSystemCameraSession({
     } catch (_) {}
     if (!canRead) {
       Log.w('Capture', 'session fallback: no gallery read permission');
-      return _singleShotAsList(ref, projectId, svc);
+      final fallback = await _singleShotAsList(
+        ref, projectId, svc, intoGroupId: intoGroupId,
+      );
+      collectCompleted = true;
+      return fallback;
     }
 
     try {
@@ -404,7 +422,6 @@ Future<(SystemShotOutcome, List<String>, int)> runSystemCameraSession({
           }
           if (sw.elapsed >= const Duration(seconds: 30)) break;
         }
-        unawaited(ref.read(systemCameraServiceProvider).endCollect(sessionId));
       }
 
       // ── 结局（全部来自入库实测）────────────────────────────
@@ -418,8 +435,10 @@ Future<(SystemShotOutcome, List<String>, int)> runSystemCameraSession({
           return (SystemShotOutcome.missed, const <String>[], seenPaths.length);
         }
         // 真没拍：静默收场，不建批次（空批次会在续接窗里被续上，添乱）。
+        collectCompleted = account.failed.isEmpty;
         return (SystemShotOutcome.cancelled, const <String>[], 0);
       }
+      collectCompleted = account.failed.isEmpty;
       return (
         SystemShotOutcome.shot,
         storedIds,
@@ -430,12 +449,21 @@ Future<(SystemShotOutcome, List<String>, int)> runSystemCameraSession({
       // 退回单张往返，别让升级把人拍个精光。
       Log.w('Capture', 'session launch failed, fallback to single: '
           '${e.code} / ${e.message}');
-      return _singleShotAsList(ref, projectId, svc);
+      final fallback = await _singleShotAsList(
+        ref, projectId, svc, intoGroupId: intoGroupId,
+      );
+      collectCompleted = true;
+      return fallback;
     }
   } catch (e) {
     Log.e('Capture', 'system camera session failed', e);
     return (SystemShotOutcome.failed, const <String>[], 0);
   } finally {
+    if (sessionId.isNotEmpty) {
+      try {
+        await ref.read(systemCameraServiceProvider).endCollect(sessionId);
+      } catch (_) {}
+    }
     if (owned != null) {
       try {
         // 一次性会话服务不等派生（缩略图/指纹），万一半路中断由
@@ -454,9 +482,11 @@ Future<(SystemShotOutcome, List<String>, int)> runSystemCameraSession({
         Log.w('Capture', 'end camera session failed :: $e');
       }
     }
-    try {
-      await ref.read(cameraPreferencesProvider).clearPendingSession();
-    } catch (_) {}
+    if (collectCompleted) {
+      try {
+        await ref.read(cameraPreferencesProvider).clearPendingSession();
+      } catch (_) {}
+    }
   }
 }
 
@@ -607,7 +637,7 @@ Future<int> recoverPendingCameraSession(
           }
           if (sw.elapsed >= const Duration(seconds: 30)) break;
         }
-        unawaited(ref.read(systemCameraServiceProvider).endCollect(sid));
+        await ref.read(systemCameraServiceProvider).endCollect(sid);
         if (account.ingested.length > recovered) {
           Log.i('Capture', 'recovery late poll: total '
               '${account.ingested.length} ingested for $projectId');
@@ -626,6 +656,7 @@ Future<int> recoverPendingCameraSession(
     }
   } catch (e) {
     Log.w('Capture', 'pending session recovery failed :: $e');
+    rethrow;
   }
   return recovered;
 }

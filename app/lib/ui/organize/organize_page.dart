@@ -489,7 +489,10 @@ class _OrganizePageState extends ConsumerState<OrganizePage> {
       if (outcome != SystemShotOutcome.cancelled && mounted) {
         _showShotOutcome(outcome, count: shotIds.length, shotCount: nativeCount);
       }
-      if (outcome == SystemShotOutcome.shot) shots = shotIds;
+      // 系统相机会话在每批入库时已挂到目标组（包括单张降级路径）。
+      // 这里不再重复执行整批挂组。
+      if (mounted) ref.invalidate(openGroupsProvider(projectId));
+      return;
     }
     if (shots == null || shots.isEmpty || !mounted) return;
 

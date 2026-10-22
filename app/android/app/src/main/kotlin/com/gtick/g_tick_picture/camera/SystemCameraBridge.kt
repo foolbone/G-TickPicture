@@ -291,8 +291,11 @@ class SystemCameraBridge(
                 // 媒体库增量也参与差集（2026-10-22 修复：v2 首版只看
                 // fs 扫描 —— 相机写到没扫到的目录时晚到轮询永远收不到）。
                 val storeRows = queryImagesAfter(ctx.baseline)
+                // Keep incomplete candidates in the list: the suspects map
+                // below needs two stable-size observations for JPEGs with
+                // vendor data after EOI. Reject only empty placeholders here.
                 val hits = scanCandidates(ctx.startMs, ctx.dirs).filter {
-                    it.size > 0L && isCompleteImage(File(it.path))
+                    it.size > 0L
                 }
                 val out = mutableListOf<Map<String, Any?>>()
                 synchronized(ctx) {
@@ -381,6 +384,7 @@ class SystemCameraBridge(
     /** Dart 侧轮询结束，释放会话上下文。 */
     fun endCollect(sessionId: String, result: MethodChannel.Result) {
         synchronized(collectCtxs) { collectCtxs.remove(sessionId) }
+        clearPendingSession(sessionId)
         result.success(null)
     }
 
@@ -410,10 +414,11 @@ class SystemCameraBridge(
         }
     }
 
-    private fun clearPendingSession() {
+    private fun clearPendingSession(sessionId: String? = null) {
         try {
-            activity.getSharedPreferences(PENDING_SP, Context.MODE_PRIVATE)
-                .edit().clear().apply()
+            val prefs = activity.getSharedPreferences(PENDING_SP, Context.MODE_PRIVATE)
+            if (sessionId != null && prefs.getString("sessionId", null) != sessionId) return
+            prefs.edit().clear().apply()
         } catch (e: Exception) {
             Log.w(TAG, "clear pending session failed: ${e.message}")
         }
@@ -459,7 +464,6 @@ class SystemCameraBridge(
             result.success(null)
             return
         }
-        clearPendingSession()
         Thread {
             try {
                 val store = queryImagesAfter(ctx.baseline)
@@ -516,12 +520,9 @@ class SystemCameraBridge(
             } catch (e: Exception) {
                 Log.e(TAG, "recover collect failed: ${e.message}")
                 activity.runOnUiThread {
-                    result.success(mapOf(
-                        "shots" to emptyList<Map<String, Any?>>(),
-                        "diag" to "恢复收图异常：${e.message}",
-                        "sweeping" to false,
-                        "sessionId" to ctx.sessionId,
-                    ))
+                    // Keep the persisted context. Dart may be restarted or
+                    // retry recovery after a transient scan failure.
+                    result.error("RECOVER_FAILED", e.message, null)
                 }
             }
         }.start()

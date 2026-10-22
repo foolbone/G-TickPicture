@@ -119,6 +119,60 @@ class PhotoFileSink {
     );
   }
 
+  /// Copy a camera output file without holding the full image in Dart memory.
+  /// Keep the source until its database row has committed; publish only after
+  /// a complete sibling staging copy has been flushed and size-checked.
+  static Future<WriteResult> copyRaw({
+    required String projectId,
+    required String sessionId,
+    required DateTime takenAt,
+    required int seq,
+    required String sourcePath,
+  }) async {
+    final dir = await ProjectPaths.rawDir(projectId, sessionId);
+    final path = p.join(dir.path, ProjectPaths.rawFileName(takenAt, seq));
+    final staging = File('$path.part');
+    final source = File(sourcePath);
+    final sourceLength = await source.length();
+    if (sourceLength <= 0) {
+      throw FileSystemException('Camera output is empty', sourcePath);
+    }
+
+    IOSink? sink;
+    try {
+      if (await staging.exists()) await staging.delete();
+      sink = staging.openWrite(mode: FileMode.write);
+      await sink.addStream(source.openRead());
+      await sink.flush();
+      await sink.close();
+      sink = null;
+
+      final actual = await staging.length();
+      if (actual != sourceLength) {
+        throw FileSystemException(
+          'Camera output copy length mismatch ($actual/$sourceLength)',
+          sourcePath,
+        );
+      }
+      await staging.rename(path);
+      return WriteResult(
+        filePath: path,
+        thumbPath: await ProjectPaths.thumbPath(projectId, _stem(path)),
+        bytes: actual,
+        width: null,
+        height: null,
+      );
+    } catch (_) {
+      try {
+        await sink?.close();
+      } catch (_) {}
+      try {
+        if (await staging.exists()) await staging.delete();
+      } catch (_) {}
+      rethrow;
+    }
+  }
+
   /// 读取已有文件的尺寸（不落盘，只解码头部）。
   ///
   /// ⚠️ 这是**低优先级**动作：只在整理阶段做（采集期禁止读图，见 §5.2）。

@@ -205,12 +205,11 @@ class CameraPreferences {
     }
   }
 
-  /// 取走未完结的会话（读后即清，防重复恢复）。无则 null。
-  Future<({String projectId, DateTime launchedAt})?> takePendingSession() async {
+  /// 读取未完结会话；只有恢复成功后才确认清除。
+  Future<({String projectId, DateTime launchedAt})?> pendingSession() async {
     final prefs = await _prefs;
     final raw = prefs.getString(_kPendingSession);
     if (raw == null) return null;
-    await prefs.remove(_kPendingSession);
     try {
       final m = jsonDecode(raw);
       if (m is! Map) return null;
@@ -224,6 +223,34 @@ class CameraPreferences {
     } catch (_) {
       return null;
     }
+  }
+
+  /// 旧调用兼容：读后即清。
+  Future<({String projectId, DateTime launchedAt})?> takePendingSession() async {
+    final pending = await pendingSession();
+    if (pending != null) {
+      await acknowledgePendingSession(
+        pending.projectId,
+        pending.launchedAt,
+      );
+    }
+    return pending;
+  }
+
+  Future<void> acknowledgePendingSession(
+    String projectId,
+    DateTime launchedAt,
+  ) async {
+    final prefs = await _prefs;
+    final raw = prefs.getString(_kPendingSession);
+    if (raw == null) return;
+    try {
+      final value = jsonDecode(raw);
+      if (value is Map && value['projectId'] == projectId &&
+          value['at'] == launchedAt.millisecondsSinceEpoch) {
+        await prefs.remove(_kPendingSession);
+      }
+    } catch (_) {}
   }
 
   /// 直接清挂起标记（正常流程收尾用 —— 拍了/没拍/降级/失败都算「完结」）。

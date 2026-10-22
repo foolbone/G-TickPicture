@@ -218,11 +218,53 @@ class CaptureRepository {
   /// 项目内下一个全局序号。采集必须单调递增，否则文件名会撞。
   Future<int> nextSeq(String projectId) async {
     final row = await _db.customSelect(
-      'SELECT COALESCE(MAX(seq), 0) AS m FROM photos WHERE project_id = ?',
-      variables: [Variable.withString(projectId)],
+      'SELECT COALESCE(MAX(seq), 0) + 1 AS photo_next, '
+      '(SELECT next_seq FROM photo_sequence_counters WHERE project_id = ?) AS reserved_next '
+      'FROM photos WHERE project_id = ?',
+      variables: [
+        Variable.withString(projectId),
+        Variable.withString(projectId),
+      ],
       readsFrom: {_db.photos},
     ).getSingle();
-    return row.read<int>('m') + 1;
+    final photoNext = row.read<int>('photo_next');
+    final reservedNext = row.read<int?>('reserved_next') ?? 1;
+    return photoNext > reservedNext ? photoNext : reservedNext;
+  }
+
+  /// Reserve one project-wide sequence transactionally. Existing photo rows
+  /// remain the authority when importing/upgrading databases with old data.
+  Future<int> allocateSeq(String projectId) async {
+    return (await allocateSeqs(projectId, 1)).single;
+  }
+
+  /// Reserve a contiguous sequence range in one transaction (bulk import).
+  Future<List<int>> allocateSeqs(String projectId, int count) async {
+    if (count <= 0) return const [];
+    return _db.transaction(() async {
+      final row = await _db.customSelect(
+        'SELECT COALESCE(MAX(seq), 0) + 1 AS photo_next, '
+        '(SELECT next_seq FROM photo_sequence_counters WHERE project_id = ?) AS reserved_next '
+        'FROM photos WHERE project_id = ?',
+        variables: [
+          Variable.withString(projectId),
+          Variable.withString(projectId),
+        ],
+        readsFrom: {_db.photos},
+      ).getSingle();
+      final photoNext = row.read<int>('photo_next');
+      final reservedNext = row.read<int?>('reserved_next') ?? 1;
+      final allocated = photoNext > reservedNext ? photoNext : reservedNext;
+      await _db.customInsert(
+        'INSERT INTO photo_sequence_counters (project_id, next_seq) VALUES (?, ?) '
+        'ON CONFLICT(project_id) DO UPDATE SET next_seq = excluded.next_seq',
+        variables: [
+          Variable.withString(projectId),
+          Variable.withInt(allocated + count),
+        ],
+      );
+      return List<int>.generate(count, (index) => allocated + index);
+    });
   }
 
   /// 批量插入照片。**一次事务、一次 flush** ——
@@ -233,30 +275,60 @@ class CaptureRepository {
   ) async {
     if (photos.isEmpty) return const [];
 
-    final ids = <String>[];
-    await _db.transaction(() async {
-      for (final p in photos) {
-        final id = _uuid.v4();
-        ids.add(id);
-        await _db.into(_db.photos).insert(
-              PhotosCompanion.insert(
-                id: id,
-                projectId: projectId,
-                sessionId: p.sessionId,
-                filePath: p.filePath,
-                seq: p.seq,
-                takenAt: p.takenAt.millisecondsSinceEpoch,
-                thumbPath: Value(p.thumbPath),
-                width: Value(p.width),
-                height: Value(p.height),
-                bytes: Value(p.bytes),
-                createdAt: DateTime.now().millisecondsSinceEpoch,
-              ),
-            );
+    return _db.transaction(() => _insertPhotosInTransaction(projectId, photos));
+  }
+
+  /// Commit the photo row and system-camera idempotency ledger together.
+  Future<String> insertSystemShot({
+    required String projectId,
+    required String sourcePath,
+    required NewPhoto photo,
+  }) async {
+    return _db.transaction(() async {
+      final ids = await _insertPhotosInTransaction(projectId, [photo]);
+      final updated = await _db.customUpdate(
+        'UPDATE system_capture_shots SET state = ?, photo_id = ?, error = NULL, '
+        'updated_at = ? WHERE project_id = ? AND source_path = ?',
+        variables: [
+          const Variable<String>('stored'),
+          Variable.withString(ids.single),
+          Variable.withInt(DateTime.now().millisecondsSinceEpoch),
+          Variable.withString(projectId),
+          Variable.withString(sourcePath),
+        ],
+      );
+      if (updated != 1) {
+        throw StateError('system capture ledger row missing for $sourcePath');
       }
-      // 批次张数同步累加，列表页据此显示"本次 128 张"
-      await _bumpSessionCount(photos.first.sessionId, photos.length);
+      return ids.single;
     });
+  }
+
+  Future<List<String>> _insertPhotosInTransaction(
+    String projectId,
+    List<NewPhoto> photos,
+  ) async {
+    final ids = <String>[];
+    for (final p in photos) {
+      final id = _uuid.v4();
+      ids.add(id);
+      await _db.into(_db.photos).insert(
+            PhotosCompanion.insert(
+              id: id,
+              projectId: projectId,
+              sessionId: p.sessionId,
+              filePath: p.filePath,
+              seq: p.seq,
+              takenAt: p.takenAt.millisecondsSinceEpoch,
+              thumbPath: Value(p.thumbPath),
+              width: Value(p.width),
+              height: Value(p.height),
+              bytes: Value(p.bytes),
+              createdAt: DateTime.now().millisecondsSinceEpoch,
+            ),
+          );
+    }
+    await _bumpSessionCount(photos.first.sessionId, photos.length);
     return ids;
   }
 

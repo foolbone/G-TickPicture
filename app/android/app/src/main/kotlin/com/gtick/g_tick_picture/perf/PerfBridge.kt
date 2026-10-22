@@ -4,6 +4,8 @@ import android.app.ActivityManager
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Matrix
+import android.media.ExifInterface
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
@@ -18,7 +20,6 @@ import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.security.MessageDigest
 import kotlin.math.max
-import kotlin.math.roundToInt
 
 /**
  * 性能相关的原生能力（2026-09-29「全 App 性能排查」）。
@@ -201,10 +202,17 @@ class PerfBridge(private val context: Context) : MethodChannel.MethodCallHandler
             val bLong = max(bw, bh).toFloat()
             val scale = if (bLong > px.toFloat()) px.toFloat() / bLong else 1.0f
 
-            val tw = if (scale < 1.0f) (bw * scale).roundToInt().coerceAtLeast(1) else bw
-            val th = if (scale < 1.0f) (bh * scale).roundToInt().coerceAtLeast(1) else bh
-
-            scaled = if (scale < 1.0f) Bitmap.createScaledBitmap(bmp, tw, th, true) else bmp
+            val orientation = readOrientation(src)
+            val transform = Matrix()
+            if (scale < 1.0f) transform.setScale(scale, scale)
+            applyOrientation(transform, orientation)
+            scaled = if (scale < 1.0f || orientation != ExifInterface.ORIENTATION_NORMAL) {
+                Bitmap.createBitmap(bmp, 0, 0, bw, bh, transform, true)
+            } else {
+                bmp
+            }
+            val tw = scaled.width
+            val th = scaled.height
 
             val dir = File(dst).parentFile
             if (dir != null && !dir.exists() && !dir.mkdirs()) return fail()
@@ -275,6 +283,33 @@ class PerfBridge(private val context: Context) : MethodChannel.MethodCallHandler
     private fun fail(): Map<String, Any?> =
         mapOf("ok" to false, "w" to 0, "h" to 0, "luma" to null)
 
+    private fun readOrientation(path: String): Int = try {
+        ExifInterface(path).getAttributeInt(
+            ExifInterface.TAG_ORIENTATION,
+            ExifInterface.ORIENTATION_NORMAL,
+        )
+    } catch (_: Throwable) {
+        ExifInterface.ORIENTATION_NORMAL
+    }
+
+    private fun applyOrientation(matrix: Matrix, orientation: Int) {
+        when (orientation) {
+            ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> matrix.postScale(-1f, 1f)
+            ExifInterface.ORIENTATION_ROTATE_180 -> matrix.postRotate(180f)
+            ExifInterface.ORIENTATION_FLIP_VERTICAL -> matrix.postScale(1f, -1f)
+            ExifInterface.ORIENTATION_TRANSPOSE -> {
+                matrix.postScale(-1f, 1f)
+                matrix.postRotate(90f)
+            }
+            ExifInterface.ORIENTATION_ROTATE_90 -> matrix.postRotate(90f)
+            ExifInterface.ORIENTATION_TRANSVERSE -> {
+                matrix.postScale(-1f, 1f)
+                matrix.postRotate(270f)
+            }
+            ExifInterface.ORIENTATION_ROTATE_270 -> matrix.postRotate(270f)
+        }
+    }
+
     /**
      * 批量压缩交付照片。**串行**执行 —— 一张 12MP 的 ARGB_8888 位图 48MB，
      * 并发解码会让低配机内存峰值翻倍，交付不是抢时间的场景，稳比快重要。
@@ -334,10 +369,17 @@ class PerfBridge(private val context: Context) : MethodChannel.MethodCallHandler
             val bLong = max(bw, bh).toFloat()
             val scale = if (bLong > maxEdge.toFloat()) maxEdge.toFloat() / bLong else 1.0f
 
-            val tw = if (scale < 1.0f) (bw * scale).roundToInt().coerceAtLeast(1) else bw
-            val th = if (scale < 1.0f) (bh * scale).roundToInt().coerceAtLeast(1) else bh
-
-            scaled = if (scale < 1.0f) Bitmap.createScaledBitmap(bmp, tw, th, true) else bmp
+            val orientation = readOrientation(src)
+            val transform = Matrix()
+            if (scale < 1.0f) transform.setScale(scale, scale)
+            applyOrientation(transform, orientation)
+            scaled = if (scale < 1.0f || orientation != ExifInterface.ORIENTATION_NORMAL) {
+                Bitmap.createBitmap(bmp, 0, 0, bw, bh, transform, true)
+            } else {
+                bmp
+            }
+            val tw = scaled.width
+            val th = scaled.height
 
             val dir = File(dst).parentFile
             if (dir != null && !dir.exists() && !dir.mkdirs()) return fail()
