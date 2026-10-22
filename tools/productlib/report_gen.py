@@ -36,6 +36,7 @@ report_gen.py -- 装柜监装报告 docx 生成器（2026-10-05 v3）
 人工真要修图走 standard_images（标准资产），本模块**优先用标准图**。
 """
 import io
+import math
 import os
 import re
 
@@ -87,7 +88,13 @@ GRID_ROWS_PER_PAGE = PHOTOS_PER_PAGE // GRID_COLS   # 3
 CAP_NAME_MAX = 46                          # 品名最多字符（含省略号）
 CAP_CARTON_MAX = 2                         # 箱号最多列几个，其余 +N more
 # ④柜况多选时的格内竖排：每张最低显示高 + caption 预留（2026-10-18）
-COND_MULTI_MIN_H_IN = 1.1
+# ⚠️ 2026-10-22 老板报「选了多张图片，生成的就有问题」：
+#    原来 MIN=1.1"，3 张时 1.1×3 + 0.35 = 3.65" 已经**超过行高 2.82"**，
+#    而行高是 EXACTLY → 超出的部分被 Word 直接裁掉（截图里图被切断、
+#    caption 掉出格）。改成 0.6" 下限 + 行高按内容抬升（见 t4b 的 row_need）：
+#    2 张仍走原预算（0.925" ×2 = 2.2" 正好），3 张各 0.617" 也不裁，
+#    张数更多时行高按需长高，绝不再把图压在格子里切掉。
+COND_MULTI_MIN_H_IN = 0.6
 COND_CAPTION_H_IN = 0.35
 # 章节标题带占高：space_before 10pt + 11pt 行高 + space_after 6pt ≈ 0.40"
 SECTION_TITLE_H_IN = 0.40
@@ -757,6 +764,7 @@ def build_loading_report(data, out_path, template=None, long_edge=PHOTO_LONG_EDG
     _set_no_borders(t4b)
     _set_cell_margins(t4b, top=60, bottom=80, left=90, right=90)
     n_cond_missing = 0
+    row_need = {0: 0.0, 1: 0.0}     # 每行「内容实际需要的高度」—— 行高不能小于它
     for i, tag in enumerate(('empty_container', 'container_side',
                              'container_seal', 'container_lock')):
         cell = t4b.rows[i // 2].cells[i % 2]
@@ -771,20 +779,30 @@ def build_loading_report(data, out_path, template=None, long_edge=PHOTO_LONG_EDG
                             tpl['not_provided'],
                             box_h=GRID_PHOTO_H_IN, frame=True)
         else:
-            # 多张：每张分到 1/n 的格高（含 caption 预算后至少 1.1"），
-            # 第二张起必须新段落（new_para）—— 否则同格并排（实测 bug）
-            per_h = max(COND_MULTI_MIN_H_IN,
-                        (GRID_PHOTO_H_IN - COND_CAPTION_H_IN) / len(paths))
+            # 多张：**格内网格**排版（2026-10-22 老板报「选多张就有问题」）。
+            # 原来一律竖排 1 列 + 每张至少 1.1" → 3 张就要 3.65"，而行高被
+            # EXACTLY 锁在 2.82"，超出部分被 Word 直接裁掉（图断、图注掉格）。
+            # 现在：2 张竖排（原预算不变）；≥3 张改 **2 列**，
+            # 每张高度 = 可用高 / 行数，图变大 50% 且总高仍不超格。
+            cols = 1 if len(paths) == 2 else 2
+            rows_n = int(math.ceil(len(paths) / float(cols)))
+            avail = GRID_PHOTO_H_IN - COND_CAPTION_H_IN
+            per_h = max(COND_MULTI_MIN_H_IN, avail / rows_n)
+            row_need[i // 2] = max(row_need[i // 2],
+                                   per_h * rows_n + COND_CAPTION_H_IN)
             ok = True
             for pi, pth in enumerate(paths):
+                # 只在「换行后的第一张」新起段落；同一行的第 2 张续在同段落里并排
+                new_para = (pi % cols == 0) and pi > 0
                 if not _add_photo(cell, pth, [] if pi < len(paths) - 1 else cap,
                                   tpl['not_provided'],
-                                  box_h=per_h, frame=True, new_para=(pi > 0)):
+                                  box_h=per_h, frame=True, new_para=new_para):
                     ok = False
         if not ok:
             n_cond_missing += 1
-    for row in t4b.rows:   # 2×2 行行齐平
-        row.height = Inches(PHOTO_ROW_H_IN)
+    for ri, row in enumerate(t4b.rows):
+        # 2×2 行行齐平；但内容真的放不下时**抬升行高**，绝不靠裁剪硬塞
+        row.height = Inches(max(PHOTO_ROW_H_IN, row_need[ri]))
         row.height_rule = WD_ROW_HEIGHT_RULE.EXACTLY
         _no_row_split(row)
     doc.add_paragraph()
