@@ -213,24 +213,6 @@ Future<List<String>> _ingestShots({
   return out;
 }
 
-/// 会话收图入库（恢复路径用；正常路径走 [runSystemCameraSession] 内部）。
-///
-/// 临时账（无组归属），ingest 完不等派生（与正常路径同口径）。
-Future<List<String>> ingestSessionShots({
-  required WidgetRef ref,
-  required String projectId,
-  required List<SystemSessionShot> shots,
-  required CaptureService svc,
-  void Function(int ingested, int total)? onIngested,
-}) =>
-    _ingestShots(
-      ref: ref,
-      svc: svc,
-      account: _SessionAccount(projectId),
-      shots: shots,
-      onIngested: onIngested,
-    );
-
 // ─────────────────────────────────────────────────────────────
 // 单张降级路径（无相册读权限 / 会话启动失败时兜底）
 // ─────────────────────────────────────────────────────────────
@@ -555,34 +537,81 @@ Future<int> recoverPendingCameraSession(
           .read(systemCameraServiceProvider)
           .recentTempShots(launchedAt);
     }
-    if (shots.isEmpty) return 0;
+    if (!recovery.hasContext && shots.isEmpty) return 0;
     // 已入库过滤走 DB 账本（恢复重收不重复）。
-    final done = await ref
-        .read(captureRepositoryProvider)
-        .storedSystemPaths(projectId);
-    if (done.isNotEmpty) {
-      final before = shots.length;
-      shots = shots.where((s) => !done.contains(s.path)).toList();
-      Log.i('Capture', 'recovery filter: $before -> ${shots.length} '
-          '(${before - shots.length} already ingested)');
+    if (shots.isNotEmpty) {
+      final done = await ref
+          .read(captureRepositoryProvider)
+          .storedSystemPaths(projectId);
+      if (done.isNotEmpty) {
+        final before = shots.length;
+        shots = shots.where((s) => !done.contains(s.path)).toList();
+        Log.i('Capture', 'recovery filter: $before -> ${shots.length} '
+            '(${before - shots.length} already ingested)');
+      }
     }
-    if (shots.isEmpty) return 0;
     final svc = CameraCaptureService(
       ref.read(captureRepositoryProvider),
       gallery: ref.read(galleryServiceProvider),
       prefs: ref.read(cameraPreferencesProvider),
     );
     try {
-      final ids = await ingestSessionShots(
-        ref: ref,
-        projectId: projectId,
-        shots: shots,
-        svc: svc,
-      );
-      recovered = ids.length;
-      if (ids.isNotEmpty) {
-        Log.i('Capture', 'recovered ${ids.length}/${shots.length} shot(s) '
-            'after process death into $projectId');
+      final account = _SessionAccount(projectId);
+      // 首批入库（可能为空 —— 照片可能还没被媒体库索引完）。
+      if (shots.isNotEmpty) {
+        final ids = await _ingestShots(
+          ref: ref,
+          svc: svc,
+          account: account,
+          shots: shots,
+        );
+        recovered = ids.length;
+        if (ids.isNotEmpty) {
+          Log.i('Capture', 'recovered ${ids.length}/${shots.length} shot(s) '
+              'after process death into $projectId');
+        }
+      }
+      // ── 晚到轮询（v0.24.19）────────────────────────────
+      // 恢复只是一次快照：媒体库可能还有没索引完的照片（真机实拍 7 张
+      // 恢复只收到 5 张，另 2 张晚索引/晚提交）。原生已按恢复结果注册
+      // collectLate 上下文 —— 这里继续拉，口径与正常会话一致。
+      final sid = recovery.sessionId;
+      if (sid.isNotEmpty) {
+        final seen = shots.map((s) => s.path).toSet();
+        final sw = Stopwatch()..start();
+        var emptyStreak = 0;
+        while (true) {
+          await Future<void>.delayed(const Duration(milliseconds: 700));
+          final r =
+              await ref.read(systemCameraServiceProvider).collectLate(sid);
+          final fresh =
+              r.shots.where((s) => !seen.contains(s.path)).toList();
+          seen.addAll(r.shots.map((s) => s.path));
+          if (fresh.isEmpty && r.shots.isEmpty) {
+            emptyStreak++;
+          } else {
+            emptyStreak = 0;
+            final before = account.ingested.length;
+            await _ingestShots(
+              ref: ref,
+              svc: svc,
+              account: account,
+              shots: r.shots,
+            );
+            // 只有真新入库的才计补收张数（修复 changed 不算）。
+            recovered += account.ingested.length - before;
+          }
+          if (r.done) break;
+          if (emptyStreak >= 3 && sw.elapsed >= const Duration(seconds: 5)) {
+            break;
+          }
+          if (sw.elapsed >= const Duration(seconds: 30)) break;
+        }
+        unawaited(ref.read(systemCameraServiceProvider).endCollect(sid));
+        if (account.ingested.length > recovered) {
+          Log.i('Capture', 'recovery late poll: total '
+              '${account.ingested.length} ingested for $projectId');
+        }
       }
       // 恢复 = 一次完整收尾：结束这次补收打开的批次。
       try {

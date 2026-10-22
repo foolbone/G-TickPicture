@@ -121,7 +121,16 @@ class SystemCameraBridge(
         val dirs: Set<String>,
         val delivered: LinkedHashMap<String, Long>,
         val createdAt: Long = System.currentTimeMillis(),
-    )
+    ) {
+        /**
+         * EOI 未过的观察名单（路径 → 上次大小）。部分相机在 EOI 后追加
+         * 私有数据段，EOI 校验永久失败 —— 不再一票否决，而是挂在这里
+         * 观察：大小稳定（与上一轮一致）即视为写完，照常交付。交早了
+         * 有 changed=true 修复重拷兑底（2026-10-22：恢复时 2 张被 EOI
+         * 吞掉的真机事故）。
+         */
+        val suspects = HashMap<String, Long>()
+    }
 
     /** 会话上下文表。上限 [MAX_CTXS]，超限丢最老的（Dart 侧 30s 就停轮询）。 */
     private val collectCtxs = LinkedHashMap<String, CollectCtx>()
@@ -311,12 +320,29 @@ class SystemCameraBridge(
                     for (h in hits) {
                         val prev = ctx.delivered[h.path]
                         if (prev == null) {
-                            ctx.delivered[h.path] = h.size
-                            out.add(mapOf(
-                                "path" to h.path,
-                                "dateTakenMs" to h.mtime,
-                                "changed" to false,
-                            ))
+                            if (isCompleteImage(File(h.path))) {
+                                ctx.delivered[h.path] = h.size
+                                out.add(mapOf(
+                                    "path" to h.path,
+                                    "dateTakenMs" to h.mtime,
+                                    "changed" to false,
+                                ))
+                            } else {
+                                // EOI 未过（相机尾巴）：挂观察，大小稳定
+                                // （与上一轮一致）才交 —— 不再永久否决。
+                                val last = ctx.suspects[h.path]
+                                if (last != null && last == h.size) {
+                                    ctx.delivered[h.path] = h.size
+                                    ctx.suspects.remove(h.path)
+                                    out.add(mapOf(
+                                        "path" to h.path,
+                                        "dateTakenMs" to h.mtime,
+                                        "changed" to false,
+                                    ))
+                                } else {
+                                    ctx.suspects[h.path] = h.size
+                                }
+                            }
                         } else if (prev != h.size) {
                             ctx.delivered[h.path] = h.size
                             out.add(mapOf(
@@ -324,6 +350,12 @@ class SystemCameraBridge(
                                 "dateTakenMs" to h.mtime,
                                 "changed" to true,
                             ))
+                            // 修复后 EOI 仍未过 → 继续观察（尾巴可能还在长）。
+                            if (!isCompleteImage(File(h.path))) {
+                                ctx.suspects[h.path] = h.size
+                            } else {
+                                ctx.suspects.remove(h.path)
+                            }
                         }
                     }
                 }
@@ -452,6 +484,27 @@ class SystemCameraBridge(
                 val diagText = "恢复：媒体库 ${usableStore.size}/${store.size} / " +
                     "文件系统 ${fsShots.size} → ${merged.size} 张；${diag.joinToString("；")}"
                 lastDiag = diagText
+                // 注册轮询上下文（v0.24.19）：恢复只是一次快照 —— MediaStore
+                // 可能还有没索引完的照片（真机实拍 7 张恢复只收到 5 张，
+                // 另 2 张晚索引）。挂上 ctx 让 Dart 用 collectLate 继续拉。
+                val delivered = LinkedHashMap<String, Long>()
+                for (s in merged) {
+                    val p = s["path"] as? String ?: continue
+                    val len = try {
+                        File(p).length()
+                    } catch (e: Exception) {
+                        -1L
+                    }
+                    delivered[p] = if (len > 0L) len else -1L
+                }
+                synchronized(collectCtxs) {
+                    collectCtxs[ctx.sessionId] =
+                        CollectCtx(ctx.baseline, ctx.startMs, ctx.dirs, delivered)
+                    while (collectCtxs.size > MAX_CTXS) {
+                        val oldest = collectCtxs.keys.first()
+                        collectCtxs.remove(oldest)
+                    }
+                }
                 activity.runOnUiThread {
                     result.success(mapOf(
                         "shots" to merged,
@@ -782,6 +835,9 @@ class SystemCameraBridge(
         var waited = 0L
         var rounds = 0
         var hits: List<FsHit> = emptyList()
+        // 上一轮各文件的大小：EOI 未过的候选靠「与上一轮大小一致」
+        // 判写完（相机尾巴让 EOI 永久失败，不能一票否决 —— 2026-10-22）。
+        var prevSizes: Map<String, Long> = emptyMap()
         while (waited <= FS_MAX_WAIT_MS) {
             rounds++
             hits = scanCandidates(sessionStartMs, dirs)
@@ -797,8 +853,13 @@ class SystemCameraBridge(
             lastSig = sig
             if (!sleepOrGiveUp(FS_POLL_MS)) break
             waited += FS_POLL_MS
+            prevSizes = hits.associate { it.path to it.size }
         }
-        val done = hits.filter { it.size > 0L && isCompleteImage(File(it.path)) }
+        val done = hits.filter { h ->
+            if (h.size <= 0L) return@filter false
+            if (isCompleteImage(File(h.path))) return@filter true
+            prevSizes[h.path] == h.size
+        }
         diag.add("文件系统 ${done.size} 张 / 扫 $rounds 轮 / 等 ${waited}ms")
         Log.i(TAG, "fs collect: ${done.size} file(s), rounds=$rounds waited=${waited}ms")
         return done
