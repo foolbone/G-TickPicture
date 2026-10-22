@@ -141,7 +141,7 @@ class _OrganizePageState extends ConsumerState<OrganizePage> {
     try {
       final n = await ref
           .read(organizeRepositoryProvider)
-          .regroupPending(widget.projectId);
+          .regroupPending(widget.projectId, includeCamera: false);
       // provider 是 family 流的，补组写库后 watchOpenGroups 会自动推新值；
       // 但 invalidate 一次能确保「下拉」这个动作有确定的反馈。
       ref.invalidate(openGroupsProvider(widget.projectId));
@@ -156,7 +156,7 @@ class _OrganizePageState extends ConsumerState<OrganizePage> {
       messenger.showSnackBar(
         SnackBar(
           content: Text(
-            n > 0 ? '已整理出 $n 组新照片' : '已是最新 —— 没有待整理的照片',
+            n > 0 ? '相册照片已整理出 $n 组' : '已刷新；新拍照片保持未分组',
           ),
           duration: const Duration(seconds: 2),
         ),

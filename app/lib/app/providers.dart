@@ -350,22 +350,23 @@ final allItemsProvider = StreamProvider.family<List<ItemWithShot>, String>(
 /// 确认归属的组自动从流里消失（「只看剩下的」）。
 ///
 /// ═══════════════════════════════════════════════════════════════
-/// P4 · 诉求 3 修复：新拍的照片必须**立刻**出现在整理页。
+/// P4 · 诉求 3 修复：新导入的相册照片必须**立刻**出现在整理页。
 ///
 /// 原实现是「进页先调一次 regroupPending，再 watchOpenGroups」，两个问题：
 ///   1. `regroupPending` 只在 `OrganizePage.initState` 里 `Future.microtask`
 ///      跑一次。而 `OrganizePage` 挂在 `IndexedStack` 里 —— 进工作台那一刻
-///      就 initState 完了，之后用户去采集页拍几百张再回来，
-///      State 并没有重建 → 那一轮分组**永远不会再跑**。
-///   2. `watchOpenGroups` 查的是 `photo_groups` 表。刚拍的照片
+///      就 initState 完了，之后用户新导入照片再回来，State 并没有重建
+///      → 那一轮分组**永远不会再跑**。
+///   2. `watchOpenGroups` 查的是 `photo_groups` 表。新导入的照片
 ///      `group_id` 是 NULL，**根本不在那张表里** —— 所以这不是"刷新慢"，
 ///      是"查不到"。
 ///
 /// 现在改成**数据驱动**：
-///   · 先 `await regroupPending`（补上历史积压），
+///   · 先 `await regroupPending`（补上相册导入积压），
 ///   · 再 `yield* watchOpenGroups`（正常流），
-///   · 同时把「未入组照片数」这条信号流并进来 —— 只要它 > 0，
-///     说明又有新照片没入组，立刻补一轮。
+///   · 同时把「未入组相册照片数」这条信号流并进来 —— 只要它 > 0，
+///     说明又有新相册照片没入组，立刻补一轮。
+///   · 普通拍摄照片默认留在未分组；组内补拍直接写入目标组。
 ///
 /// 因为 `regroupPending` 加了重入锁，这里多次触发是安全的。
 /// ═══════════════════════════════════════════════════════════════
@@ -388,12 +389,13 @@ final openGroupsProvider = StreamProvider.family<List<OpenGroup>, String>(
               onError: out.addError,
             );
 
-        // ③ 新照片信号：未入组数 > 0 就补一轮分组。
+        // ③ 新相册导入信号：未入组数 > 0 就补一轮分组。普通拍照留在未分组，
+        //    只有从某组的“补充照片”入口拍摄时才直接进入目标组。
         //    补组会写 photo_groups，订阅中的 watchOpenGroups 会自动推新值，
         //    所以这里**不需要**再手动重订阅。
-        //    用 `skip(1)` 是因为 watchPendingPhotoCount 会先推一个当前值 ——
+        //    用 `skip(1)` 是因为 watchPendingAlbumPhotoCount 会先推一个当前值 ——
         //    我们只关心"从 0 变成正数"这种**变化**。
-        pendingSub = repo.watchPendingPhotoCount(projectId).listen((count) {
+        pendingSub = repo.watchPendingAlbumPhotoCount(projectId).listen((count) {
           if (count > 0) _regroupQuietly(repo, projectId);
         });
       },
@@ -422,7 +424,7 @@ final openGroupsProvider = StreamProvider.family<List<OpenGroup>, String>(
 /// `try/catch(_) {}` 语义一致。
 Future<void> _regroupQuietly(OrganizeRepository repo, String projectId) async {
   try {
-    await repo.regroupPending(projectId);
+    await repo.regroupPending(projectId, includeCamera: false);
   } catch (_) {
     // 建议层失败不影响浏览
   }
