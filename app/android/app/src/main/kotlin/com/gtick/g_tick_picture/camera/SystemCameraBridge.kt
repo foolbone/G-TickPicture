@@ -235,14 +235,27 @@ class SystemCameraBridge(
         val fsHits = scanCandidates(startMs, dirs).filter {
             it.size > 0L && isCompleteImage(File(it.path))
         }
+        // 媒体库来源**不做 EOI 一票否决**（2026-10-22 真机事故）：
+        // IS_PENDING=0（API 29+）本身就是系统给的「已写完」信号；且部分
+        // 相机在 EOI 后追加私有数据段（三星 SEF 尾巴可跟几 KB），末 16
+        // 字节找 EOI 会**永久性失败** —— 真机实拍 1 张被连续 4 轮否决，
+        // 一张都收不到。交早了也有 changed=true 修复重拷兜底，宽容是安全的。
+        var eoiSkipped = 0
         val usableStore = storeShots.filter { s ->
-            val p = s["path"] as? String
-            p != null && isCompleteImage(File(p))
+            val p = s["path"] as? String ?: return@filter false
+            val size = (s["size"] as? Long) ?: -1L
+            if (size <= 0L) return@filter false
+            if (!isCompleteImage(File(p))) {
+                // EOI 没过但媒体库已提交 —— 照收，诊断里记一笔。
+                eoiSkipped++
+            }
+            true
         }
+        if (eoiSkipped > 0) diag.add("含 $eoiSkipped 张 EOI 未过（按媒体库已提交口径收）")
         val fsShots = fsHits.map {
             mapOf("path" to it.path, "dateTakenMs" to it.mtime)
         }
-        diag.add("媒体库 ${usableStore.size}/fs ${fsShots.size}")
+        diag.add("媒体库 ${usableStore.size}/${storeShots.size}/fs ${fsShots.size}")
         return mergeShots(usableStore, fsShots)
     }
 
@@ -266,32 +279,49 @@ class SystemCameraBridge(
         }
         Thread {
             try {
-                val storeDates = queryImagesAfter(ctx.baseline)
-                    .mapNotNull { s ->
-                        val p = s["path"] as? String
-                        val d = s["dateTakenMs"]
-                        if (p != null && d is Long && d > 0L) p to d else null
-                    }
-                    .toMap()
+                // 媒体库增量也参与差集（2026-10-22 修复：v2 首版只看
+                // fs 扫描 —— 相机写到没扫到的目录时晚到轮询永远收不到）。
+                val storeRows = queryImagesAfter(ctx.baseline)
                 val hits = scanCandidates(ctx.startMs, ctx.dirs).filter {
                     it.size > 0L && isCompleteImage(File(it.path))
                 }
                 val out = mutableListOf<Map<String, Any?>>()
                 synchronized(ctx) {
+                    for (s in storeRows) {
+                        val p = s["path"] as? String ?: continue
+                        val sz = s["size"] as? Long ?: -1L
+                        if (sz <= 0L) continue
+                        val prev = ctx.delivered[p]
+                        if (prev == null) {
+                            ctx.delivered[p] = sz
+                            out.add(mapOf(
+                                "path" to p,
+                                "dateTakenMs" to s["dateTakenMs"],
+                                "changed" to false,
+                            ))
+                        } else if (prev != sz) {
+                            ctx.delivered[p] = sz
+                            out.add(mapOf(
+                                "path" to p,
+                                "dateTakenMs" to s["dateTakenMs"],
+                                "changed" to true,
+                            ))
+                        }
+                    }
                     for (h in hits) {
                         val prev = ctx.delivered[h.path]
                         if (prev == null) {
                             ctx.delivered[h.path] = h.size
                             out.add(mapOf(
                                 "path" to h.path,
-                                "dateTakenMs" to (storeDates[h.path] ?: h.mtime),
+                                "dateTakenMs" to h.mtime,
                                 "changed" to false,
                             ))
                         } else if (prev != h.size) {
                             ctx.delivered[h.path] = h.size
                             out.add(mapOf(
                                 "path" to h.path,
-                                "dateTakenMs" to (storeDates[h.path] ?: h.mtime),
+                                "dateTakenMs" to h.mtime,
                                 "changed" to true,
                             ))
                         }
@@ -410,8 +440,10 @@ class SystemCameraBridge(
                     diag = diag,
                 )
                 val usableStore = store.filter { s ->
+                    val size = (s["size"] as? Long) ?: -1L
+                    if (size > 0L) return@filter true
                     val p = s["path"] as? String
-                    p != null && isCompleteImage(File(p))
+                    p != null && File(p).length() > 0L
                 }
                 val fsShots = fsHits.map {
                     mapOf("path" to it.path, "dateTakenMs" to it.mtime)
@@ -640,10 +672,11 @@ class SystemCameraBridge(
     }
 
     /**
-     * 文件是否已经写完：JPEG 必须以 EOI（FF D9）结尾（末尾 16 字节内，
-     * 个别相机 EOI 后补零对齐）。部分相机先预分配长度再顺序写 —— 只看
-     * 大小会把半成品当完整。HEIC/PNG/WebP 没有统一尾标，返回 true。
-     * 读失败一律 false —— 宁可这轮不收。
+     * 文件是否已经写完：JPEG 必须以 EOI（FF D9）结尾。尾窗 512 字节
+     * （2026-10-22 从 16 扩大）：部分相机 EOI 后补零对齐 / 追加小段
+     * XMP，16 字节窗会误杀。更大的私有尾巴（SEF 等）由「媒体库来源
+     * 免 EOI」口径兜住（见 [collectOnce]）。HEIC/PNG/WebP 没有统一
+     * 尾标，返回 true。读失败一律 false —— 宁可这轮不收。
      */
     private fun isCompleteImage(f: File): Boolean {
         val name = f.name.lowercase()
@@ -652,7 +685,7 @@ class SystemCameraBridge(
             val len = f.length()
             if (len < 4L) return false
             RandomAccessFile(f, "r").use { raf ->
-                val tailLen = minOf(16L, len).toInt()
+                val tailLen = minOf(512L, len).toInt()
                 val tail = ByteArray(tailLen)
                 raf.seek(len - tailLen)
                 raf.readFully(tail)
@@ -702,6 +735,7 @@ class SystemCameraBridge(
                     MediaStore.Images.Media._ID,
                     MediaStore.Images.Media.DATA,
                     MediaStore.Images.Media.DATE_TAKEN,
+                    MediaStore.Images.Media.SIZE,
                 ),
                 selection,
                 arrayOf(baselineId.toString()),
@@ -709,11 +743,17 @@ class SystemCameraBridge(
             )?.use { cur ->
                 val iPath = cur.getColumnIndexOrThrow(MediaStore.Images.Media.DATA)
                 val iDate = cur.getColumnIndexOrThrow(MediaStore.Images.Media.DATE_TAKEN)
+                val iSize = cur.getColumnIndexOrThrow(MediaStore.Images.Media.SIZE)
                 while (cur.moveToNext()) {
                     val path = cur.getString(iPath)
                     if (path.isNullOrEmpty()) continue
                     val dateMs = if (cur.isNull(iDate)) null else cur.getLong(iDate)
-                    out.add(mapOf("path" to path, "dateTakenMs" to dateMs))
+                    val size = if (cur.isNull(iSize)) -1L else cur.getLong(iSize)
+                    out.add(mapOf(
+                        "path" to path,
+                        "dateTakenMs" to dateMs,
+                        "size" to size,
+                    ))
                 }
             }
         } catch (e: Exception) {
@@ -827,7 +867,13 @@ class SystemCameraBridge(
         if (requestCode == REQUEST_SESSION_CODE) {
             // resultCode 刻意不看：普通模式拉起的相机 App 返回值不承载
             // 语义（通常 CANCELED），收多少张只由媒体库增量 + 文件系统说了算。
+            //
+            // ⚠️ pendingResult 必须在这里清掉（2026-10-22 真机事故）：
+            // 单张分支清了，会话分支漏了 —— 第一场拍照回来后
+            // pendingResult 永远挂着，之后所有 launchSession/launch
+            // 全部 ALREADY_RUNNING，拍照按钮「永远进不去」。
             val result = pendingResult ?: return
+            pendingResult = null
             val baseline = pendingBaseline
             // ⚠️ 先捕获成局部变量再清字段（v0.24.6 真踩过：后台线程回头
             // 读字段拿到空值，文件系统兜底直接失效）。
