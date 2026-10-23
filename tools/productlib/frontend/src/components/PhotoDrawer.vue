@@ -721,10 +721,13 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onArrow))
 .linkrow .src { color: var(--el-text-color-secondary); font-size: 12px; }
 .cand-chip { cursor: pointer; }
 .dw-pano-bar { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; }
-.dw-pano { display: flex; flex-direction: column; gap: 10px; max-height: 480px; overflow: auto; }
-.pano-item { display: flex; align-items: center; gap: 12px; padding: 10px;
+.dw-pano { display: flex; flex-direction: column; gap: 8px; max-height: 480px; overflow: auto; }
+.pano-item { display: flex; align-items: center; gap: 10px; padding: 8px;
   border: 1px solid var(--el-border-color-lighter); border-radius: 8px; }
-.pano-item img { width: 220px; height: 165px; object-fit: cover; border-radius: 6px;
+/* 2026-10-23 老板：这一栏的图「稍微小一点」—— 原来 220×165 一张就吃掉
+   抽屉小半屏，同组有四五张时要把整页往下拖才看得完。
+   160×120 仍是 4:3（不裁形变），一行能放下更多，信息密度上来了。 */
+.pano-item img { width: 160px; height: 120px; object-fit: cover; border-radius: 6px;
   border: 1px solid var(--el-border-color-lighter); cursor: zoom-in; flex: 0 0 auto; }
 .pano-info { flex: 1; min-width: 0; display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
 .pano-sub { width: 100%; font-size: 13px; font-weight: 600; color: var(--el-text-color-primary);

@@ -18,7 +18,7 @@
                     :class="{ dirty: dirtyOf(k) }" />
         </el-form-item>
       </div>
-      <el-form-item label="备注（REMARKS）" class="sc-item wide">
+      <el-form-item label="备注" class="sc-item wide">
         <el-input v-model="draft.remark" type="textarea" :rows="2" placeholder="可后补"
                   style="width:100%" />
       </el-form-item>
@@ -51,10 +51,14 @@ const props = defineProps({
 })
 const emit = defineEmits(['saved'])
 
+/* 柜元数据字段（key 是库列名，label 是给人看的）。
+ * 🔴 2026-10-23 老板：「建柜相关字段存在英文，需要改为中文」——
+ *    原来 Inspector / Location / Product、以及「到达日期（Arrival time）」
+ *    这种中英混排，现场看着别扭。标签全中文，key 不动（改 key = 改库）。 */
 const META_FIELDS = [
-  ['seal_no', '封条号'], ['client_name', '客户'], ['inspector', 'Inspector'],
-  ['location', 'Location'], ['product_name', 'Product'],
-  ['arrival_at', '到达日期（Arrival time）'], ['departure_at', '完成日期（Departure time）'],
+  ['seal_no', '封条号'], ['client_name', '客户'], ['inspector', '检查员'],
+  ['location', '地点'], ['product_name', '货物名称'],
+  ['arrival_at', '到柜时间'], ['departure_at', '离柜时间'],
 ]
 
 const draft = reactive({})

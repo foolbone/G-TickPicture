@@ -213,7 +213,9 @@ async def main():
                     const b=g&&g.querySelector('.gov-body');
                     return JSON.stringify({bodyH: b?Math.round(b.getBoundingClientRect().height):0,
                       foldBtn: !!(g&&[...g.querySelectorAll('button')]
-                        .find(x=>(x.innerText||'').includes('展开')))});})()""")
+                        .find(x=>(x.innerText||'').includes('展开'))),
+                      btns: g?[...g.querySelectorAll('.gov-bar button')]
+                        .map(x=>(x.innerText||'').trim().replace(/\\s+/g,' ')):[]});})()""")
                 print('       治理抽屉: %s' % body)
                 await shot('03b_治理抽屉_打开即展开.png')
                 await js("""(()=>{const b=document.querySelector('.el-drawer__close-btn');
@@ -221,6 +223,24 @@ async def main():
                 await sleep(1.0)
             else:
                 print('[INFO] 治理抽屉没打开（可能该柜无治理入口）')
+
+            # ══ ③' 图片详情抽屉：同组连拍 / 全景图缩略图尺寸（老板 2026-10-23）══
+            # 只点一张卡片（纯 GET 详情），不改任何数据。
+            await js("""(()=>{const c=document.querySelector('.shot'); c&&c.click();})()""")
+            got_dw = await wait("!!document.querySelector('.pd-drawer, .dw, .el-drawer')", True, 12)
+            if got_dw:
+                await sleep(2.5)
+                pano = await js("""(()=>{const im=document.querySelector('.pano-item img');
+                    if(!im) return JSON.stringify({hasPano:false});
+                    const r=im.getBoundingClientRect();
+                    return JSON.stringify({hasPano:true, w:Math.round(r.width),
+                      h:Math.round(r.height),
+                      n:document.querySelectorAll('.pano-item').length});})()""")
+                print('       图片详情·同组连拍: %s' % pano)
+                await shot('03c_图片详情_同组连拍.png')
+                await js("""(()=>{const b=document.querySelector(
+                    '.drawer-close, .el-drawer__close-btn'); b&&b.click();})()""")
+                await sleep(1.0)
 
             # ══ ③ ④ 选图大图（顶栏带拍照时间）══
             await js("""(()=>{const w=[...document.querySelectorAll('.wstep')]
@@ -239,6 +259,29 @@ async def main():
                 await shot('05_④大图带拍照时间.png')
             else:
                 print('[WARN] ④ 没有可放大图（该柜没有监装候选）')
+
+            # ══ ⑤ 报告页排版（老板 2026-10-23：「⑤生成报告的页面排版存在问题」）══
+            # 先关掉大图，再点步骤条第⑤颗 —— 不走深链（applyRoute 会按进度补步）。
+            await js("""(()=>{const b=document.querySelector('.viewer-bar .close, .viewer-bar button');
+                b&&b.click();})()""")
+            await sleep(1.0)
+            await js("""(()=>{const w=[...document.querySelectorAll('.wstep')]
+                .find(x=>(x.innerText||'').includes('报告')); w&&w.click();})()""")
+            got_rep = await wait("!!document.querySelector('.gen-opts')", True, 15)
+            if got_rep:
+                await sleep(1.5)
+                await shot('05b_⑤报告页.png')
+                geo = await js("""(()=>{const q=s=>document.querySelector(s);
+                    const box=e=>{if(!e) return null; const r=e.getBoundingClientRect();
+                      return {x:Math.round(r.x),y:Math.round(r.y),
+                              w:Math.round(r.width),h:Math.round(r.height)};};
+                    return JSON.stringify({whead:box(q('.whead')), opts:box(q('.gen-opts')),
+                      result:box(q('.gen-result')), hist:box(q('.rep-list')),
+                      acts:box(q('.wactions')),
+                      docSh:document.documentElement.scrollHeight});})()""")
+                print('       ⑤ 报告页版式: %s' % geo)
+            else:
+                print('[WARN] ⑤ 报告页没打开')
 
             # ══ ④ 照片库批量条：侧栏折叠后仍然贴住内容区 ══
             await go(URL + '/app/photos', 6.0)

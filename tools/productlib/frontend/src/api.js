@@ -3,7 +3,11 @@
 import { ElMessage } from 'element-plus'
 
 async function request(method, path, payload) {
-  const opt = { method, headers: {} }
+  /* 🔴 一律 no-store（2026-10-23）：这是本机服务，少一次缓存没成本；
+     而缓存会让**实时计数**滞后到看不出变化 —— 治理改完库、重开面板还是旧数字，
+     现场表现成「功能做了但看不见」（stats.failed 就是这么踩的：
+     后端接口 1、界面 sustained 0，重跑失败的按钮永远置灰）。 */
+  const opt = { method, headers: {}, cache: 'no-store' }
   if (payload !== undefined) {
     /* 🔴 FormData 必须原样发出去：不能设 Content-Type（boundary 得让浏览器自己
        带），也不能 JSON.stringify。走错这条路的症状是「上传没报错但一张没进来」。 */

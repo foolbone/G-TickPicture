@@ -329,6 +329,20 @@ async def main():
                         'startsWith' if not exact else '===',
                         json.dumps(label)))
 
+        async def click_box(label):
+            """点**最上层**那个 ElMessageBox 的按钮。
+
+            🔴 2026-10-23：`.el-message-box__btns button` 全局取第一个会点到
+            **上一个还没从 DOM 里消失**的框（关闭动画/隐藏态都还在），
+            于是「确定」变成了旧框的「确定离开」，当前动作根本没执行
+            （19b/19c 假红的真因：nBox=2，第一个框是「未保存的修改」）。
+            """
+            return await js("""(()=>{const bs=[...document.querySelectorAll('.el-message-box')];
+                const m=bs[bs.length-1]; if(!m) return false;
+                const b=[...m.querySelectorAll('.el-message-box__btns button')]
+                  .find(x=>(x.innerText||'').trim().startsWith(%s));
+                if(b){b.click(); return true;} return false;})()""" % json.dumps(label))
+
         async def row_texts():
             return await js("""JSON.stringify([...document.querySelectorAll(
                 '.prod-page .el-table__body-wrapper tr')].map(r=>r.innerText))""")
@@ -520,6 +534,19 @@ async def main():
             return t?t.innerText.trim():'';})()""")
         chk('18b 下一个 → 编码变了', n_code2 != n_code, '%s → %s' % (n_code, n_code2))
 
+        # 删除前先把脏字段「还原」：抽屉有未保存修改时，点「删除产品」会先弹
+        # **抽屉的**「未保存的修改 / 继续编辑 · 确定离开」框，而不是删除确认框 ——
+        # 于是「确定」点成了「确定离开」，删除根本没执行（19b/19c/22b 三连假红的
+        # 真因，2026-10-23 靠新加的证据链抓到：nBox=2、boxTxt=未保存的修改）。
+        await js("""(()=>{const b=[...document.querySelectorAll('.pd .pedit button')]
+            .find(x=>(x.innerText||'').trim()==='还原');
+            if(b && !b.disabled) b.click();})()""")
+        await asyncio.sleep(0.8)
+        # 兜底：还原没点着（选择器变了）就直接看「有未保存的修改」还在不在
+        chk('18c 删除前抽屉已无未保存改动（否则删除会被离开确认拦掉）',
+            await js("document.querySelector('.pd .pedit').innerText"
+                     ".includes('有未保存的修改')") is False,
+            await js("document.querySelector('.pd .pedit').innerText"))
         # 删除当前产品（确认框 + 抽屉自关 + 列表少一行）
         n_before = len(await row_texts() and json.loads(await row_texts()) or [])
         await click_text('.pd-head button', '删除产品')
@@ -528,7 +555,7 @@ async def main():
             await js("!!document.querySelector('.el-message-box')") is True)
         _delcode = await js("""(()=>{const t=document.querySelector('.pd-head .pd-title .code');
             return t?t.innerText.trim():'';})()""")
-        await click_text('.el-message-box__btns button', '确定')
+        await click_box('确定')
         await asyncio.sleep(3.5)
         await drain()
         n_after = await js("document.querySelectorAll('.prod-page .el-table__body-wrapper tr').length")

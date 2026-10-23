@@ -21,7 +21,7 @@
                   maxlength="40" @keyup.enter="create" />
       </el-form-item>
       <el-form-item label="封条号">
-        <el-input v-model="nc.seal_no" placeholder="可后补，会进报告 General Information"
+        <el-input v-model="nc.seal_no" placeholder="可后补，会进报告的柜况信息"
                   @keyup.enter="create" />
       </el-form-item>
       <!-- 4 项不常变字段：带历史联想（form-defaults.recent）+ 上次取值预填 -->
@@ -65,12 +65,14 @@ const props = defineProps({
 })
 const emit = defineEmits(['update:modelValue', 'created'])
 
-/* 可预填的字段（顺序即表单顺序）。key 与后端 containers 列名一致。 */
+/* 可预填的字段（顺序即表单顺序）。key 与后端 containers 列名一致。
+ * 🔴 2026-10-23 老板：「建柜相关字段存在英文，改成中文」——
+ *    标签全中文；key/json 字段名仍是英文（那是库列名，不能动）。 */
 const PREFILL = [
   { key: 'client_name', label: '客户' },
-  { key: 'inspector', label: 'Inspector' },
-  { key: 'location', label: 'Location' },
-  { key: 'product_name', label: 'Product' },
+  { key: 'inspector', label: '检查员' },
+  { key: 'location', label: '地点' },
+  { key: 'product_name', label: '货物名称' },
 ]
 /* 全部可提交字段（PREFILL + 每次必变的那几个 + 柜号）。 */
 const ALL_FIELDS = ['seal_no', 'arrival_at', 'departure_at', ...PREFILL.map((f) => f.key)]

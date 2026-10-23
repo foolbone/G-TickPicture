@@ -132,7 +132,7 @@
           <StepPicks v-else-if="active === 'picks'" ref="stepPicks" :cid="cid"
                      :stats="pickStats" @picked="onPicked" />
           <StepReport v-else ref="stepReport" :cid="cid" :container-no="detail.container_no"
-                      @generated="reload" />
+                      :can-gen="canGen" :gen-reason="genReason" @generated="reload" />
         </div>
 
         <div class="wactions">
@@ -150,8 +150,8 @@
             <div class="revlink"><a href="#" @click.prevent="$router.push('/products')">查看资产 → 产品库</a></div>
           </template>
           <template v-else-if="active === 'report'">
-            <el-button v-if="!canGen" disabled type="primary">{{ genReason }}</el-button>
-            <el-button v-else type="primary" @click="doGen">生成 docx</el-button>
+            <!-- 「生成 docx」已挪进⑤的「生成设置」卡里（设置完就地生成）；
+                 页脚只留去报告档案的出口，否则一屏两个一样的按钮。 -->
             <div class="revlink"><a href="#" @click.prevent="$router.push('/report')">查看资产 → 报告档案</a></div>
           </template>
         </div>
@@ -204,8 +204,13 @@ import ImportPhotosDialog from '../components/ImportPhotosDialog.vue'
 import ImportChecklistDialog from '../components/ImportChecklistDialog.vue'
 import NewContainerDialog from '../components/NewContainerDialog.vue'
 
-/* ①缺失项的中文名（后端 meta_missing 回的是列名） */
-const META_LABELS = { seal_no: '封条号', inspector: 'Inspector', client_name: '客户', location: 'Location' }
+/* ①缺失项的中文名（后端 meta_missing 回的是列名）。
+ * 2026-10-23 老板：柜相关字段不许出现英文 ——「缺：Inspector、Location」
+ * 现场读不懂，全改中文（与 StepContainer 的标签同一套口径）。 */
+const META_LABELS = {
+  seal_no: '封条号', inspector: '检查员', client_name: '客户', location: '地点',
+  product_name: '货物名称', arrival_at: '到柜时间', departure_at: '离柜时间',
+}
 
 const route = useRoute()
 const router = useRouter()
@@ -490,6 +495,13 @@ onBeforeRouteLeave(async () => (routeSkipGuard ? true : confirmLeave()))
 /* 2026-10-21：标题行与内容区之间的分隔留白 12 → 6px，一并还给图片区 */
 .wdetail { border-top: 1px dashed var(--pl-line); padding-top: 6px;
   flex: 1; min-height: 0; display: flex; flex-direction: column; }
+/* 🔴 2026-10-23 老板：「⑤生成报告的页面排版存在问题」。
+   根因在宽度：.wdetail 是 flex column，子节点挂 .view-read 时
+   `margin: 0 auto` 会让它在交叉轴上**按内容收缩再居中**（flex 子项的
+   auto margin 会取消 stretch）—— ⑤ 的内容被压成中间一条（实测 501px，
+   左边 350px 全空）。这里显式撑满；.sc 自己还有 max-width:1100 居中，
+   行为不变（表单本来就不该拉太宽）。 */
+.wdetail > .view-read { width: 100%; min-width: 0; }
 /* 步骤操作按钮推到标题行最右边。
    2026-10-21：默认按钮 32px 高把整行顶起来 —— 压到 26px（仍好点），
    标题行总高 36 → 26px 一档。 */

@@ -22,8 +22,21 @@
         <el-checkbox v-model="useOcr" size="small">使用本地 OCR</el-checkbox>
         <span class="spacer"></span>
         <el-button v-if="!anyRunning" size="small" type="primary" :loading="starting" @click="run">
-          开始
+          开始治理
         </el-button>
+        <!-- 2026-10-23 老板：「没有重新全部治理、重新对失败的进行治理」——
+             这两个动作后端一直支持（reset / retry_failed），只是没有入口。
+             失败重试按失败张数常驻显示（它就是这一档的全部内容）；
+             全部重跑是**贵操作**（多模态逐张真调 API + 会清自动关联），
+             所以放次级按钮 + 确认框里把代价写清。 -->
+        <el-button v-if="!anyRunning" size="small" :disabled="failedN === 0"
+                   :title="failedN === 0 ? '当前没有失败的照片'
+                           : (failedN ? '只把失败的 ' + failedN + ' 张重置重跑，不动已关联'
+                                      : '只把失败的照片重置重跑，不动已关联')"
+                   @click="retryFailed">
+          重跑失败的<template v-if="failedN">（{{ failedN }}）</template>
+        </el-button>
+        <el-button v-if="!anyRunning" size="small" text @click="rerunAll">全部重跑…</el-button>
         <el-button v-else size="small" type="danger" @click="stop">停止</el-button>
       </div>
 
@@ -71,7 +84,7 @@
  * ⚠️ 失败必须说清「为什么失败、怎么解决」，并给出样例照片 ——
  *    只报「失败 N 张」等于让用户自己猜是哪几张（2026-10-18 老板反馈）。 */
 import { ref, computed, onMounted, onBeforeUnmount, watch } from 'vue'
-import { ElMessage } from 'element-plus'
+import { ElMessage, ElMessageBox } from 'element-plus'
 import { api, post } from '../../api.js'
 
 const props = defineProps({
@@ -113,11 +126,24 @@ const pct = computed(() => {
   running.value.forEach((t) => { d += t.done || 0; tot += t.total || 0 })
   return tot ? Math.round((d / tot) * 100) : 0
 })
+/* 失败张数：来自 /api/stats 的 failed（口径 is_dup=0，与重跑范围同源）。
+ * 🔴 兼容旧后端：0.18.14 之前打包例的 /api/stats **没有** failed 字段。
+ *    这时不能当 0 处理（会把按钮永久禁用 = 功能「不存在」，
+ *    正是项目里踩过的「用数据状态当 disabled 条件」的老坑）——
+ *    返回 null 表示「数量未知」，按钮照常可用，只是不显示数字。
+ * 🔴 必须定义在 hint 之前：hint 是 computed，若在 setup 期间被提前求值，
+ *    引用后面才声明的 const 会踩 TDZ → 整个 hint 渲染成空。 */
+const failedN = computed(() => {
+  const v = stats.value ? stats.value.failed : undefined
+  return (v === undefined || v === null) ? null : v
+})
+
 const hint = computed(() => {
-  if (!stats.value) return ''
+  if (!stats.value) return '读取统计…'
   const p = stats.value.pending
   const all = stats.value.photos
   return '待治理 ' + p + ' / 共 ' + all + ' 张'
+    + (failedN.value ? ' · 失败 ' + failedN.value + ' 张' : '')
     + (stats.value.vision_enabled
       ? ' · 多模态已启用（' + (stats.value.vision_model || '') + '）'
       : ' · 多模态未配置（降级运行）')
@@ -248,6 +274,76 @@ async function run() {
       use_ocr: useOcr.value,
     })
     if (!r.started) { ElMessage.error(r.reason || '无法启动'); return }
+    poll()
+  } catch (e) {
+    ElMessage.error('启动失败：' + e.message)
+  } finally {
+    starting.value = false
+  }
+}
+
+/* 重跑失败的：只把 failed 重置为 pending（不动 done/skipped，也不清关联）。 */
+async function retryFailed() {
+  if (failedN.value === 0) return      // 明确 0 才拦；数量未知（旧后端）照常可点
+  starting.value = true
+  try {
+    const r = await post('/api/govern', {
+      limit: parseInt(limit.value, 10) || null,
+      batch_id: batchId.value || '',
+      use_vision: useVision.value,
+      use_ocr: useOcr.value,
+      retry_failed: true,
+    })
+    if (!r.started) { ElMessage.error(r.reason || '无法启动'); return }
+    ElMessage.info('已开始重跑失败的照片' + (failedN.value ? '（' + failedN.value + ' 张）' : ''))
+    poll()
+  } catch (e) {
+    ElMessage.error('启动失败：' + e.message)
+  } finally {
+    starting.value = false
+  }
+}
+
+/* 全部重跑：把范围内唯一照片**全部**重置成待治理再跑。
+   🔴 代价必须说清（老板最容易被这个坑到）：多模态是逐张真调 API（花钱 + 慢），
+      且默认会清掉这些照片的自动关联 —— 关联重算后可能变少。
+   🔴 用「两个动作按钮 + 右上角 × 取消」表达三态，而不是「确定 / 取消」——
+      「取消」这种位置写「连已关联一起重算」会被当成放弃，误点代价很大。
+      × 关闭 = 取消（showClose 默认就是 true）。 */
+async function rerunAll() {
+  const scope = batchId.value ? '当前批次' : '全部照片'
+  let keepLinked
+  try {
+    await ElMessageBox.confirm(
+      '把「' + scope + '」的照片**全部**重新治理一遍？\n\n'
+      + '· 已治理过的也会重置重跑，不只失败的\n'
+      + '· 开了多模态的话每张都会真调一次 API（慢，且花钱）\n'
+      + '· 「保留已关联」= 已关联的照片不动，关联不会丢\n'
+      + '· 「连已关联一起重算」= 先清掉自动关联再按新结果重建，可能变少\n\n'
+      + '不想重跑就点右上角 × 关掉。',
+      '全部重跑', {
+        type: 'warning',
+        confirmButtonText: '保留已关联',
+        cancelButtonText: '连已关联一起重算',
+        distinguishCancelAndClose: true,
+      })
+    keepLinked = true            // 主按钮 = 安全侧
+  } catch (act) {
+    if (act !== 'cancel') return // × 关闭 = 取消
+    keepLinked = false           // 「连已关联一起重算」
+  }
+  starting.value = true
+  try {
+    const r = await post('/api/govern', {
+      limit: parseInt(limit.value, 10) || null,
+      batch_id: batchId.value || '',
+      use_vision: useVision.value,
+      use_ocr: useOcr.value,
+      reset: true,
+      skip_linked: keepLinked,
+    })
+    if (!r.started) { ElMessage.error(r.reason || '无法启动'); return }
+    ElMessage.info('已开始全部重跑' + (keepLinked ? '（保留已关联）' : ''))
     poll()
   } catch (e) {
     ElMessage.error('启动失败：' + e.message)

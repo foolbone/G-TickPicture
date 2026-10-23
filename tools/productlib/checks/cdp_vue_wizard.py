@@ -587,13 +587,15 @@ async def main():
         await asyncio.sleep(6.0)
         await drain()
         chk('14 深链⑤：生成按钮可用（清单+照片齐了）',
-            await js("""(()=>{const b=[...document.querySelectorAll('.wactions button')]
+            await js("""(()=>{const b=[...document.querySelectorAll('.gen-opts button')]
                 .find(x=>x.innerText.trim()==='生成 docx');
                 return !!b && !b.disabled;})()""") is True,
-            await js("document.querySelector('.wactions').innerText"))
+            await js("(document.querySelector('.gen-opts')||{}).innerText||''"))
         chk('14b 本柜历史报告区已渲染',
             await js("document.body.innerText.includes('本柜历史报告')") is True)
-        await click_text('.wactions button', '生成 docx')
+        # 2026-10-23：「生成 docx」从页脚 wactions 挪进了⑤的「生成设置」卡
+        #    （设置完就地生成，不用翻到页脚）。类名 gen-result 未变。
+        await click_text('.gen-opts button', '生成 docx')
         gen = await wait("!!document.querySelector('.gen-result')", True, tries=90)
         chk('15 生成报告 → 结果卡出现', gen is True,
             await js("document.querySelector('.gen-result')?.innerText"))

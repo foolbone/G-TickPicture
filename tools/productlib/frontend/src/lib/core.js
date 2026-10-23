@@ -29,9 +29,14 @@ export const KIND_KEYS = Object.keys(KIND_LABELS)
 /** 紧凑网格用的**单字**分类标（2026-10-23 设计审查 2.3）：
  *  紧凑卡片只有 96px 高、角标宽度有限，原来靠把字号压到 9px 塞下
  *  「产品·有编码」，Windows 屏上笔画直接粘连。改成一个字 + 11px 字号，
- *  hover 的 title 里仍给全称。 */
+ *  hover 的 title 里仍给全称。
+ *
+ *  🔴 2026-10-23 老板：「标」容易被读成「标准图」，换字。
+ *     label（产品·有编码）→ 「码」：这一档的定义就是**读出了编码**。
+ *     另一档 product（产品·无编码）保持「产」不动 —— 老板只点了「标」，
+ *     一次只改一个字，别顺手把别人的肌肉记忆全打乱。 */
 export const KIND_SHORT = {
-  label: '标',
+  label: '码',
   product: '产',
   packaging: '包',
   packing_list: '单',
@@ -219,6 +224,9 @@ export function fmtTaken(taken, opt) {
   if (o.date) return d
   if (o.full) return d + ' ' + t
   if (o.clock) return t
+  /* hm（2026-10-23）：作业时间这类**区间展示**到秒没必要 —— 柜列表一格里
+     两行时间挤到换行，秒位纯属噪音（作业段粒度本来就是分钟）。 */
+  if (o.hm) return m[2] + '-' + m[3] + ' ' + m[4] + ':' + m[5]
   return m[2] + '-' + m[3] + ' ' + t
 }
 
@@ -255,7 +263,7 @@ export function workRange(w) {
   // 🔴 跨年必须带年份：只显示 MM-DD 会把「2021-08-31 → 2026-10-13」读成
   //    同一年的 8 月到 10 月（真实库那柜跨 5 年，验收时才发现）。
   const y1 = String(w.from).slice(0, 4), y2 = String(w.to).slice(0, 4)
-  const o = y1 !== y2 ? { date: true } : null
+  const o = y1 !== y2 ? { date: true } : { hm: true }
   return fmtTaken(w.from, o) + ' ~ ' + fmtTaken(w.to, o)
 }
 

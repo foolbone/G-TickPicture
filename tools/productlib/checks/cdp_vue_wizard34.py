@@ -342,6 +342,61 @@ async def main():
         chk('4 治理面板显示待治理计数',
             '待治理' in str(await js("document.querySelector('.gov').innerText")),
             await js("document.querySelector('.gov').innerText"))
+
+        # ── 2026-10-23 老板：「照片治理里没有重新全部治理、重新对失败的进行治理」──
+        #    后端 reset / retry_failed 一直支持，缺的只是入口。这里钉死三个入口
+        #    都在，并且「重跑失败的」的数字与 /api/stats.failed 同源。
+        async def gov_btns():
+            t = await js("""(()=>{const g=document.querySelector('.gov'); if(!g) return '[]';
+                return JSON.stringify([...g.querySelectorAll('.gov-bar button')]
+                  .map(b=>({t:(b.innerText||'').trim().replace(/\\s+/g,''),
+                            d:!!b.disabled})));})()""")
+            try:
+                return json.loads(t or '[]')
+            except Exception:  # noqa: BLE001
+                return []
+
+        gb = await gov_btns()
+        names = [x['t'] for x in gb]
+        chk('4b 治理面板三个入口都在（开始治理 / 重跑失败的 / 全部重跑）',
+            any(n.startswith('开始治理') for n in names)
+            and any(n.startswith('重跑失败的') for n in names)
+            and any(n.startswith('全部重跑') for n in names), names)
+        fbtn = next((x for x in gb if x['t'].startswith('重跑失败的')), None)
+        chk('4c 当前 0 张失败 → 「重跑失败的」置灰、不显示数字',
+            fbtn is not None and fbtn['d'] is True and '（' not in fbtn['t'], fbtn)
+
+        # 造 1 张 failed：数字与可用态必须跟着变（口径 is_dup=0，与重跑范围同源）
+        # ⚠️ 必须用 drawer 的关闭按钮：点遮罩不一定关得掉，而抽屉没关 =
+        #    GovPanel 不卸载 = loadStats 不重跑 = 面板还是旧数字（假红来源，踩过）。
+        await js("""(()=>{const b=document.querySelector('.el-drawer__close-btn');
+            b&&b.click();})()""")
+        closed = await wait("!!document.querySelector('.gov')", False)
+        chk('4c2 抽屉能关掉（否则面板不重建，数字永远是旧的）',
+            closed is False, closed)
+        cn = sqlite3.connect(os.path.join(DBHOME, 'productlib.db'), timeout=30)
+        # ⚠️ 必须挑 is_dup=0：stats.failed 与重跑范围都带 `AND is_dup=0`，
+        #    挑到重复图会造出「库里 failed=1、面板显示 0」的假红（踩过一次）。
+        cn.execute("UPDATE photos SET govern_state='failed'"
+                   " WHERE id=(SELECT id FROM photos WHERE is_dup=0"
+                   " ORDER BY id LIMIT 1)")
+        cn.commit()
+        cn.close()
+        await click_text('button', '照片治理')
+        await wait("!!document.querySelector('.gov')", True)
+        gb2 = await gov_btns()
+        fbtn2 = next((x for x in gb2 if x['t'].startswith('重跑失败的')), None)
+        _diag = await js("""(()=>{const h=document.querySelector('.gov-head');
+            return JSON.stringify({head:h?h.innerText:null,
+              html:h?h.outerHTML.slice(0,240):null});})()""")
+        chk('4d 有 1 张失败 → 按钮可用且带「（1）」',
+            fbtn2 is not None and fbtn2['d'] is False and '（1）' in fbtn2['t'],
+            '%s | /api/stats.failed=%s | %s'
+            % (fbtn2, (http_json('/api/stats') or {}).get('failed'), _diag))
+        # ⚠️ 这里**不点**「重跑失败的」：真启动治理会改照片状态（分类/关联/计数），
+        #    后面 6/8/9/20 那批「监装 N 张」「待确认 N 张」立刻全红 —— 自己把自己的
+        #    测试数据搅了（2026-10-23 实测）。参数链 retry_failed 的范围由后端
+        #    单测覆盖，UI 这边只钉「入口在、数字同源、可用态对」。
         # 关掉抽屉（点遮罩）—— 别挡住后面网格/树上的点击断言
         await js("""(()=>{const m=document.querySelector('.el-overlay');
             if(m) m.click();})()""")
@@ -533,7 +588,9 @@ async def main():
         await js("location.href='" + DEEP('report') + "'")
         await asyncio.sleep(6.0)
         await drain()
-        await click_text('.wactions button', '生成 docx')
+        # 2026-10-23：「生成 docx」从页脚 wactions 挪进了⑤的「生成设置」卡
+        #    （设置完就地生成，不用翻到页脚）。类名 gen-result 未变。
+        await click_text('.gen-opts button', '生成 docx')
         gen = await wait("!!document.querySelector('.gen-result')", True, tries=90)
         chk('22 带采用标记生成报告成功', gen is True,
             await js("document.querySelector('.gen-result')?.innerText"))
@@ -551,7 +608,11 @@ async def main():
             await js("location.pathname"))
         chk('23b 步骤条仍在', await js("document.querySelectorAll('.wstep').length") == 5)
 
-        bad = [e for e in excs if 'favicon' not in json.dumps(e, ensure_ascii=False)]
+        # 过滤两类噪声：favicon 404 / **浏览器扩展脚本**（headless 也会加载本地
+        # 扩展，异常栈里是 chrome-extension://…inject.js，与我们页面无关）。
+        bad = [e for e in excs
+               if 'favicon' not in json.dumps(e, ensure_ascii=False)
+               and 'chrome-extension://' not in json.dumps(e, ensure_ascii=False)]
         chk('24 全程无 JS 异常', not bad,
             (json.dumps(bad[:2], ensure_ascii=False)[:400] if bad else ''))
     return not bad

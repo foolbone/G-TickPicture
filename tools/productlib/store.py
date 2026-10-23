@@ -3109,6 +3109,13 @@ def stats(con):
         'SELECT COUNT(*) FROM products WHERE photo_count>0').fetchone()[0]
     d['pending'] = con.execute(
         "SELECT COUNT(*) FROM photos WHERE govern_state='pending'").fetchone()[0]
+    # 失败张数（2026-10-23 老板：「治理里没有重跑失败的功能」）——
+    # 前端「重跑失败的（N）」的 N 就是它。口径与 batches_stats 的 failed
+    # 完全一致（is_dup=0），也与 pipeline retry_failed 重置的范围一致，
+    # 不能出现「按钮说 3 张、实际重跑 5 张」。
+    d['failed'] = con.execute(
+        "SELECT COUNT(*) FROM photos WHERE govern_state='failed'"
+        ' AND is_dup=0').fetchone()[0]
     # 待关联计数（2026-10-17 老板规则）：只有产品图（label/product）进队列，
     # 白名单口径见 _UNLINKED_SQL —— 旧的 NO_LINK_KINDS 排除已被白名单覆盖。
     d['unlinked'] = con.execute(

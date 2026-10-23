@@ -16,7 +16,7 @@
         <div class="toolbar">
           <el-input v-model="q" placeholder="搜柜号 / 封条号" clearable
                     style="width:200px" @keyup.enter="load" @clear="load" />
-          <span class="faint">作业日期</span>
+          <span class="faint" title="按「作业时间」列的起止日期筛（照片拍摄时间归并出的作业段），不是建柜填的到柜/离柜时间">作业日期</span>
           <el-date-picker v-model="dateFrom" type="date" placeholder="从"
                           value-format="YYYY-MM-DD" style="width:140px" @change="load" />
           <span class="faint">至</span>
@@ -63,9 +63,20 @@
             <el-table-column prop="supervision" label="监装" width="80" align="right">
               <template #default="{ row }">{{ row.supervision || 0 }}</template>
             </el-table-column>
-            <!-- 作业时长（2026-10-20）：起止 + 净作业时长。零散数据不给时长，
-                 时间不可靠的挂个警示图标 —— 宁可少说，不能把拷贝耗时说成作业时长。 -->
-            <el-table-column label="作业时长" min-width="240">
+            <!-- 作业时间（2026-10-23 老板）：原来叫「作业时长」，但筛选条按的是
+                 「作业日期」——名字对不上，看着像没有这个字段。现在列名就叫
+                 作业时间：起止（到分钟）+ 净作业时长 + 段数。
+                 🔴 口径说清：这是**照片拍摄时间归并出的实际作业段**，
+                    不是建柜时填的到柜/离柜时间（那两个在柜详情里）。
+                 零散数据不给时长；时间不可靠挂警示图标 —— 宁可少说，
+                 不能把拷贝耗时说成作业时长。 -->
+            <el-table-column min-width="250">
+              <template #header>
+                <el-tooltip placement="top"
+                            content="作业时间 = 把本柜照片的拍摄时间归并成作业段后的起止与净时长，不是建柜时填的到柜/离柜时间（那两个在柜详情里）。零散或时间不可靠的柜只给段数。">
+                  <span class="th-help">作业时间</span>
+                </el-tooltip>
+              </template>
               <template #default="{ row }">
                 <div v-if="row.work" class="wt">
                   <span class="wt-r">{{ workRange(row.work) }}</span>
@@ -78,7 +89,7 @@
                     </el-tooltip>
                   </span>
                 </div>
-                <span v-else class="faint">—</span>
+                <span v-else class="faint">未记录（没有可用拍摄时间）</span>
               </template>
             </el-table-column>
             <el-table-column label="操作" width="190" fixed="right">
@@ -211,10 +222,12 @@ onMounted(load)
 .clink { color: var(--el-color-primary); cursor: pointer; font-weight: 600; }
 .clink:hover { text-decoration: underline; }
 .faint { color: var(--el-text-color-secondary); font-size: 12px; }
-/* 作业时长列：起止一行（主）+ 时长一行（次），行距收紧，别把表格撑高 */
+/* 作业时间列：起止一行（主）+ 时长一行（次），行距收紧，别把表格撑高 */
 .wt { display: flex; flex-direction: column; gap: 1px; line-height: 1.35; }
 .wt-r { font-size: 12px; color: var(--el-text-color-regular); }
 .wt-d { font-size: 12px; color: var(--el-text-color-secondary); display: inline-flex;
   align-items: center; gap: 3px; }
 .wt-warn { color: var(--el-color-warning); font-size: 13px; }
+/* 列头带虚线下划线：暗示「鼠标停这里有说明」，不然工具提示没人发现 */
+.th-help { border-bottom: 1px dashed var(--el-text-color-placeholder); cursor: help; }
 </style>
