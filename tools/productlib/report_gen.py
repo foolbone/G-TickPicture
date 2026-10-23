@@ -355,6 +355,28 @@ def _fit_uniform(img_w, img_h, box_h=GRID_PHOTO_H_IN, max_w=CELL_W_IN):
     return w, box_h
 
 
+# ── 生成进度回调（2026-10-24 老板：「生成报告没有进度反馈」）──────────
+# 报告要几十秒到几分钟（逐张读图 + 压缩 + 排进 Word），原来前端只有一个
+# 按钮 loading，用户不知道卡住没有。这里在**每处理一张照片**时回调一次，
+# 由 routes/report.py 累加成 done/total 给前端轮询。
+# ⚠️ 回调必须完全无副作用、且异常一律吞掉：进度上报坏了不能影响出报告。
+_PROGRESS_CB = [None]
+
+
+def set_progress_cb(cb):
+    """设置每张照片回调一次（cb() 无参）。传 None 清除。"""
+    _PROGRESS_CB[0] = cb
+
+
+def _tick_progress():
+    cb = _PROGRESS_CB[0]
+    if cb:
+        try:
+            cb()
+        except Exception:  # noqa: BLE001
+            pass
+
+
 def _prep_photo(path, long_edge=PHOTO_LONG_EDGE, quality=PHOTO_QUALITY,
                 frame=False):
     """读图 → 摆正方向 → 版位处理 → 返回 (BytesIO, 宽, 高)。
@@ -369,6 +391,7 @@ def _prep_photo(path, long_edge=PHOTO_LONG_EDGE, quality=PHOTO_QUALITY,
     仍**不改原图、不裁内容**。
     """
     from PIL import Image, ImageDraw, ImageOps
+    _tick_progress()          # 每张图算一格进度（真正耗时就在这段）
     with Image.open(path) as im:
         im = ImageOps.exif_transpose(im)
         if im.mode not in ('RGB', 'L'):

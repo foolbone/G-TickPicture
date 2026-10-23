@@ -24,12 +24,10 @@
             <el-input v-model="f.q" placeholder="搜编码 / 文件名 / 描述" clearable
                       size="small" style="width:210px"
                       @keyup.enter="reload" @clear="reload" />
-            <el-checkbox v-model="unlinkedBox" @change="reload">只看待关联</el-checkbox>
-            <el-select v-model="f.todo" placeholder="全部待办" clearable size="small"
-                       style="width:140px" @change="reload">
-              <el-option label="待确认关联" value="cand" />
-              <el-option label="新产品确认" value="newprod" />
-            </el-select>
+            <!-- 2026-10-24 老板：去掉「只看待关联 / 全部待办」这两个查询条件 ——
+                 待关联已有上面五档选项卡（常驻、带计数），「待办」细分是第二套
+                 入口，两个并存反而让人不知道该点哪个。筛选字段本体保留
+                 （f.unlinked / f.todo 默认「不筛」），筛选方案恢复旧数据时不炸。 -->
             <!-- 按钮分层：整条工具条只留一个实心主按钮（查询 = 执行），
                  重置描边，「按箱号分组/批量选择」是**开关态**（选中即primary），
                  「更多」纯文字。原先全是同款灰按钮，扫一眼分不出作用。 -->
@@ -352,10 +350,8 @@ const canAccept = (pid) => {
 const adoptableN = computed(() =>
   ((pend.value && pend.value.items) || []).filter((x) => x.usage === '监装' && x.ai_tag).length)
 
-const unlinkedBox = computed({
-  get: () => !!f.unlinked,
-  set: (v) => { f.unlinked = v ? 1 : 0 },
-})
+/* unlinkedBox 已随「只看待关联」控件下线（2026-10-24）；f.unlinked 仍保留在
+   baseQs 里，默认 0 = 不筛，筛选方案恢复旧数据时照常工作。 */
 const shown = computed(() => (cartonMode.value ? groups.value.length : items.value.length))
 const shownText = computed(() => {
   if (!total.value) return ''

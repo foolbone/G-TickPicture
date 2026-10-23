@@ -6,6 +6,7 @@
 import json
 import os
 import shutil
+import threading
 import time
 import uuid
 from datetime import datetime
@@ -172,57 +173,86 @@ def api_loading_preview(container_id: str, reverse: int = 1):
         c.close()
 
 
-@router.post('/api/report/loading-docx')
-def api_loading_docx(payload: dict):
-    """按柜生成装柜报告 docx，落盘 data/reports/ 并返回路径与体积。
+# ── 报告生成任务（2026-10-24 老板：「生成报告没有进度反馈」）──────────
+# 原来是一个同步 POST，前端 only 一个按钮 loading —— 几百张图的柜要几十秒
+# 到几分钟，用户完全不知道卡住没有。改成「启动任务 + 轮询状态」：
+#   POST /api/report/loading-docx   → {started: true} 立刻返回
+#   GET  /api/report/loading-status → {running, phase, done, total, result, error}
+# 生成器每压缩一张图回调一次（report_gen.set_progress_cb），progress 是真数字
+# 不是假动画。
+_RTASK = {
+    'running': False, 'phase': '', 'done': 0, 'total': 0,
+    'result': None, 'error': '', 'started': 0.0, 'cid': '',
+}
+_RTASK_LOCK = threading.Lock()
 
-    body: {container_id, template?, reverse?, long_edge?}
 
-    ⚠️ 端点是同步 `def`（不是 async def）—— FastAPI 会把它丢到线程池执行，
-    生成 1000 行 + 400 图要几十秒，放事件循环里会把整个页面卡死。
-    """
+def _rtask_set(**kw):
+    with _RTASK_LOCK:
+        _RTASK.update(kw)
+
+
+def _run_report_task(payload):
+    """真正干活：取数据 → 排版 → 压缩照片（逐张回调进度）→ 落盘。"""
     cid = (payload.get('container_id') or '').strip()
-    if not cid:
-        raise HTTPException(400, '请先选择柜（先到「柜」页新建或选一个柜）')
     try:
         long_edge = int(payload.get('long_edge') or report_gen.PHOTO_LONG_EDGE)
     except (TypeError, ValueError):
         long_edge = report_gen.PHOTO_LONG_EDGE
-    c = con()
+    c = None
     try:
+        _rtask_set(phase='读取清单与照片…')
+        c = con()
         d = store.loading_report_data(
             c, cid, reverse_checks=bool(payload.get('reverse', True)),
             picks=payload.get('picks') or None)
         # 照片相对路径的基准根（= **这个库**文件所在目录）。必须在 close 之前
         # 取，且不能用 paths.data_dir()：多库/便携化场景下库不一定在默认 data 根。
         photo_root = store._data_root(c)
-    except store.ContainerError as e:
-        raise HTTPException(400, str(e))
-    finally:
-        c.close()
 
-    meta = d['meta']
-    if meta.get('is_uncategorized'):
-        raise HTTPException(400, '这是「未分柜」，请先补柜号并把批次改挂到正式柜')
-    if not d['rows']:
-        raise HTTPException(400, '这个柜还没有导入产品清单，没法出 Packing list')
+        meta = d['meta']
+        if meta.get('is_uncategorized'):
+            raise ValueError('这是「未分柜」，请先补柜号并把批次改挂到正式柜')
+        if not d['rows']:
+            raise ValueError('这个柜还没有导入产品清单，没法出 Packing list')
 
-    os.makedirs(REPORT_DIR, exist_ok=True)
-    tpl = report_gen.load_template((payload.get('template') or '').strip(), DATA_DIR)
-    date = meta.get('inspection_date') or ''
-    safe_cno = _safe_fn(meta['container_no'])
-    fname = 'LOADING REPORT-CNTR#%s-%s.docx' % (safe_cno, date.replace(' ', '_')
-                                              .replace(',', ''))
-    out = os.path.join(REPORT_DIR, fname)
-    try:
-        r = report_gen.build_loading_report(d, out, template=tpl, long_edge=long_edge,
-                                            photo_root=photo_root)
-    except PermissionError:
-        # 到这里还没成，说明连「加时分秒另存」都失败（目录权限/磁盘满）
-        raise HTTPException(500, '报告生成失败：无法写入 %s —— 关闭占用它的程序，'
-                                 '或检查磁盘/目录权限' % fname)
+        # 总数：清单行（每行一张）+ ⑥预检照 + ⑦监装照 + ④柜况图。
+        # 只是给人看的进度分母，宁可略大（最后跳过 100% 也是正常收尾）。
+        _conds = d.get('conditions') or {}
+        total = (len(d['rows']) + len(d.get('checks') or [])
+                 + len(d.get('trucks') or [])
+                 + len([v for v in _conds.values() if v]))
+        _rtask_set(phase='排版与压缩照片…', done=0, total=total)
+
+        def _tick():
+            with _RTASK_LOCK:
+                _RTASK['done'] = min(_RTASK['done'] + 1,
+                                     max(_RTASK['total'], _RTASK['done'] + 1))
+
+        report_gen.set_progress_cb(_tick)
+        os.makedirs(REPORT_DIR, exist_ok=True)
+        tpl = report_gen.load_template((payload.get('template') or '').strip(), DATA_DIR)
+        date = meta.get('inspection_date') or ''
+        safe_cno = _safe_fn(meta['container_no'])
+        fname = 'LOADING REPORT-CNTR#%s-%s.docx' % (
+            safe_cno, date.replace(' ', '_').replace(',', ''))
+        out = os.path.join(REPORT_DIR, fname)
+        try:
+            r = report_gen.build_loading_report(
+                d, out, template=tpl, long_edge=long_edge, photo_root=photo_root)
+        except PermissionError:
+            raise ValueError('无法写入 %s —— 关闭占用它的程序，或检查磁盘/目录权限' % fname)
     except Exception as e:  # noqa: BLE001
-        raise HTTPException(500, '报告生成失败：%s' % str(e)[:300])
+        _rtask_set(running=False, phase='', error='报告生成失败：%s' % str(e)[:300])
+        return
+    finally:
+        report_gen.set_progress_cb(None)
+        if c is not None:
+            try:
+                c.close()
+            except Exception:  # noqa: BLE001
+                pass
+
     # ⚠️ 下载链接要用**实际落盘**的文件名：同名文件被 Word 占住时生成器会
     #    自动加时分秒另存（见 report_gen._save_report），链接必须跟着走。
     #    另外文件名里的 `#`（CNTR#柜号）不做 URL 编码的话，浏览器把 # 之后
@@ -233,9 +263,51 @@ def api_loading_docx(payload: dict):
     r['container_no'] = meta['container_no']
     r['summary'] = d['summary']
     if r.get('renamed'):
-        r['note'] = ('同名文件正被占用（多半在 Word 里开着），已另存为 %s'
-                     % real_name)
-    return r
+        r['note'] = ('同名文件正被占用（多半在 Word 里开着），已另存为 %s' % real_name)
+    _rtask_set(running=False, phase='完成', result=r, error='')
+
+
+@router.post('/api/report/loading-docx')
+def api_loading_docx(payload: dict):
+    """生成报告。默认**同步**（旧前端 web/static/js/wizard.js 按老协议用，
+    拿到的是完整结果）；`async: true` 时改成启动后台任务、立刻返回
+    `{started: true}`，由前端轮询 /api/report/loading-status 拿进度。
+
+    ⚠️ 兼容是硬要求：旧版页面（侧栏「返回旧版」）仍在用同一个端点，
+    把它改成纯异步 = 旧页面点生成后「没反应」（拿不到 result）。
+    新前端 StepReport 显式传 async: true。
+
+    body: {container_id, template?, reverse?, long_edge?, picks?, async?}
+    """
+    cid = (payload.get('container_id') or '').strip()
+    if not cid:
+        raise HTTPException(400, '请先选择柜（先到「柜」页新建或选一个柜）')
+    with _RTASK_LOCK:
+        if _RTASK['running']:
+            return {'started': False,
+                    'reason': '正在生成另一份报告（%s），等它完成再点' % (
+                        _RTASK.get('cid') or '')}
+        _RTASK.update(running=True, phase='准备…', done=0, total=0,
+                      result=None, error='', started=time.time(), cid=cid)
+    if not payload.get('async'):
+        # 同步路径（旧前端）：跑完直接回结果，错误照旧抛 HTTPException
+        _run_report_task(payload)
+        with _RTASK_LOCK:
+            st = dict(_RTASK)
+        if st.get('error'):
+            raise HTTPException(500, st['error'])
+        return st.get('result') or {}
+    threading.Thread(target=_run_report_task, args=(payload,), daemon=True).start()
+    return {'started': True, 'container_id': cid}
+
+
+@router.get('/api/report/loading-status')
+def api_loading_status(response=None):
+    """报告生成进度（轮询用）。result 有值就是完成，error 非空就是失败。"""
+    with _RTASK_LOCK:
+        d = dict(_RTASK)
+    d['elapsed'] = round(time.time() - d['started'], 1) if d.get('started') else 0
+    return d
 
 
 def _report_files():

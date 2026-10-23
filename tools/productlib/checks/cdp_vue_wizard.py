@@ -289,6 +289,11 @@ async def main():
         # 新架构：建柜后 URL 必须落到与柜绑定的规范地址（路由是真源，
         #   不是留在柜列表让人再点一次柜号）。步骤由向导按进度推导：
         #   新柜的①「建柜」建好即完成 → 落第一个未完成步②。
+        # ⚠️ 补步是 applyRoute 里的 `router.replace`，异步的 —— 建柜刚回来就读
+        #    pathname 会读到还没补 step 的中间态（4c 偶发红，2026-10-24）。
+        await wait("""(()=>{const p=location.pathname;
+            return p.startsWith('/app/containers/') && p.split('/').filter(Boolean).length>=4;})()""",
+                   True, tries=15)
         land = await js('location.pathname')
         chk('4c 建柜后按进度落到第一个未完成步（①建好即完成 → ②清单）',
             land.startswith('/app/containers/') and land.endswith('/checklist'),

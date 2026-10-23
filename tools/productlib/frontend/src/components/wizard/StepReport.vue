@@ -24,10 +24,24 @@
         <!-- 主按钮跟着设置走：设置完就地生成，不用滚到页脚再找一次
              （原来在 wactions，历史报告一长就得往下翻，2026-10-23 重排）。 -->
         <el-button v-if="!canGen" disabled type="primary">{{ genReason }}</el-button>
-        <el-button v-else type="primary" :loading="busy" @click="gen">生成 docx</el-button>
+        <el-button v-else type="primary" :loading="busy" :disabled="busy" @click="gen">
+          {{ busy ? '生成中…' : '生成 docx' }}
+        </el-button>
       </div>
+
+      <!-- 进度反馈（2026-10-24 老板：「生成报告没有进度反馈」）。
+           几百张图的柜要几十秒到几分钟，只有一个按钮转圈等于没反馈。
+           done/total 是**真数字**（生成器每压缩一张图回调一次），
+           total 还没算出来时用不定长条（不要假装 0% 卡住）。 -->
+      <div v-if="busy || progress.error" class="rprog">
+        <el-progress :percentage="pct" :stroke-width="8" :show-text="false"
+                     :indeterminate="!progress.total"
+                     :status="progress.error ? 'exception' : ''" />
+        <div class="faint rprog-t">{{ progressText }}</div>
+      </div>
+
       <div class="faint tips">
-        生成为 Word（.docx）：点了「生成 docx」才开始跑，几十秒到几分钟（看照片张数）。
+        生成期间可以留在本页看进度；切到别的步骤也不会中断（服务端在跑）。
       </div>
     </section>
 
@@ -90,8 +104,11 @@
  * 排版（2026-10-23 老板「⑤页面排版有问题」）：设置 / 结果 / 历史三块，
  * 每块一个标题行；宽度由 Wizard.vue 的 .wdetail > .view-read 撑满，
  * 本组件不再自己居中收缩。
+ *
+ * 进度（2026-10-24 老板「生成报告没有进度反馈」）：生成改成服务端任务，
+ * 这里 POST 启动 + 每秒轮询 /api/report/loading-status，进度是真数字。
  */
-import { ref, computed, watch, onMounted } from 'vue'
+import { ref, reactive, computed, watch, onMounted, onBeforeUnmount } from 'vue'
 import { ElMessage } from 'element-plus'
 import { post } from '../../api.js'
 import { wiz, pickCount, supTouched, loadReports } from '../../lib/wizardStore.js'
@@ -111,48 +128,138 @@ const longEdge = ref(1200)
 const usePicks = ref(true)
 const genError = ref('')
 const busy = ref(false)
+const progress = reactive({ running: false, phase: '', done: 0, total: 0,
+                            error: '', elapsed: 0 })
+let timer = null
 
 const fmtSize = (b) => (b >= 1048576 ? (b / 1048576).toFixed(1) + ' MB'
   : Math.max(1, Math.round(b / 1024)) + ' KB')
+
+const pct = computed(() => {
+  if (progress.error) return 100
+  if (!progress.total) return 0
+  return Math.min(99, Math.round((progress.done / progress.total) * 100))
+})
+const progressText = computed(() => {
+  if (progress.error) return progress.error
+  const parts = [progress.phase || '生成中…']
+  if (progress.total) parts.push('照片 ' + progress.done + ' / ' + progress.total)
+  else if (progress.done) parts.push('已处理 ' + progress.done + ' 张')
+  if (progress.elapsed) parts.push('用时 ' + progress.elapsed + ' 秒')
+  return parts.join(' · ')
+})
 
 const mine = computed(() => {
   if (!wiz.reports) return []
   return (wiz.reports.items || []).filter((f) => f.container_no === props.containerNo)
 })
 
-onMounted(() => { if (!wiz.reports) loadReports() })
+function stopPoll() {
+  if (timer) { clearInterval(timer); timer = null }
+}
+
+/** 读进度（**静默**）：旧后端没有这个端点，404 不能弹「HTTP 404」吓人。
+ *  用原生 fetch 而不是 api()，就是为了不进统一的错误弹窗。 */
+async function fetchStatus() {
+  try {
+    const r = await fetch('/api/report/loading-status', { cache: 'no-store' })
+    if (!r.ok) return null
+    return await r.json()
+  } catch {
+    return null
+  }
+}
+
+/** 轮询进度；完成/失败都收口（busy 必须复位，否则按钮永远转圈）。 */
+async function tick() {
+  const s = await fetchStatus()
+  if (!s) {                       // 旧后端 / 接口不可用：直接收口，别转个没完
+    stopPoll()
+    busy.value = false
+    return
+  }
+  Object.assign(progress, s)
+  if (s.running) return
+  stopPoll()
+  busy.value = false
+  if (s.error) {
+    genError.value = s.error
+    ElMessage.error(s.error)
+    return
+  }
+  if (s.result) {
+    wiz.genResult = s.result
+    wiz.reports = null          // 让本柜历史重新拉，否则看不到刚生成的这份
+    genError.value = ''
+    ElMessage.success('装柜报告已生成（' + s.result.photos + ' 图）')
+    emit('generated')
+  }
+}
 
 async function gen() {
   if (busy.value || !props.canGen) return
   genError.value = ''
-  busy.value = true
   const sup = supTouched()
   const picks = (usePicks.value && (pickCount() || sup))
     ? Object.assign(
       pickCount() ? { codes: { ...wiz.picks } } : {},
       sup ? { trucks: wiz.trucks.slice(), conds: { ...wiz.conds } } : {})
     : null
+  busy.value = true
+  Object.assign(progress, { running: true, phase: '准备…', done: 0, total: 0,
+                            error: '', elapsed: 0 })
   try {
     const r = await post('/api/report/loading-docx', {
       container_id: props.cid,
       reverse: reverse.value,
       long_edge: longEdge.value || 1200,
       picks: picks || undefined,
+      async: true,          // 新前端要进度：起后台任务 + 轮询；旧版页面不传=同步
     })
-    wiz.genResult = r
-    wiz.reports = null          // 让本柜历史重新拉，否则看不到刚生成的这份
-    ElMessage.success('装柜报告已生成（' + r.photos + ' 图）')
-    emit('generated')
+    if (r && r.started === false) {
+      busy.value = false
+      genError.value = r.reason || '无法启动'
+      ElMessage.error(genError.value)
+      return
+    }
+    if (!r || !r.started) {
+      /* 旧后端（没有异步任务）：POST 会同步等到生成完、直接回结果。
+         这里就地收口，不启动轮询（轮询那个端点旧版是 404）。 */
+      busy.value = false
+      if (r && r.photos !== undefined) {
+        wiz.genResult = r
+        wiz.reports = null
+        genError.value = ''
+        ElMessage.success('装柜报告已生成（' + r.photos + ' 图）')
+        emit('generated')
+      }
+      return
+    }
+    stopPoll()
+    timer = setInterval(tick, 1000)
+    tick()
   } catch (e) {
+    busy.value = false
     genError.value = '生成失败：' + e.message
     ElMessage.error(genError.value)
-  } finally {
-    busy.value = false
   }
 }
 
 defineExpose({ gen })
 watch(() => props.cid, () => { genError.value = '' })
+
+/* 进来时如果服务端有一份正在跑，接上进度（切步骤/刷新都不丢反馈） */
+onMounted(async () => {
+  if (!wiz.reports) loadReports()
+  const s = await fetchStatus()
+  if (s && s.running) {
+    Object.assign(progress, s)
+    busy.value = true
+    stopPoll()
+    timer = setInterval(tick, 1000)
+  }
+})
+onBeforeUnmount(stopPoll)
 </script>
 
 <style scoped>
@@ -173,6 +280,10 @@ watch(() => props.cid, () => { genError.value = '' })
 .opt { display: inline-flex; align-items: center; gap: 6px; }
 .gen-opts .spacer { flex: 1; min-width: 12px; }
 .tips { margin-top: 8px; line-height: 1.7; }
+
+/* 进度块：条 + 一行文案，别抢设置的视觉重心 */
+.rprog { margin-top: 10px; }
+.rprog-t { margin-top: 4px; }
 
 /* 历史报告：三列定宽 + 文件名自适应，表头与行用同一套 grid（列不会错位） */
 .rep-head, .rep-row {

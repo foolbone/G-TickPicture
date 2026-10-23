@@ -228,20 +228,30 @@ async def main():
         chk('3 标题带「首页」', '首页' in str(await js('document.title')),
             await js('document.title'))
 
-        # 概览卡：按标签文字取数字，避免靠 DOM 顺序
-        # 概览卡：只取**第一组** .cards（页面里还有第二组=批次统计卡）
-        cards = await js("""(()=>{const cs=document.querySelectorAll('.home-page .cards');
+        # 概览卡：按标签文字取数字，避免靠 DOM 顺序。
+        # 2026-10-24 起概览是**两组**卡：柜维度（cards-job）+ 跨柜资产（cards-asset）；
+        # 批次统计是第三组（cards-batch），不参与这里。按类名取，别再靠索引 ——
+        # 再加一组卡就会把 cs[0]/cs[1] 全错位（本轮就踩了）。
+        cards = await js("""(()=>{const cs=[...document.querySelectorAll(
+              '.home-page .cards-job, .home-page .cards-asset')];
             if(!cs.length) return '{}';
             const out={};
-            for(const c of cs[0].querySelectorAll('.card')){
+            for(const g of cs){ for(const c of g.querySelectorAll('.card')){
                 const l=c.querySelector('.l'), n=c.querySelector('.n');
-                if(l&&n) out[l.innerText.trim()]=n.innerText.trim();}
+                if(l&&n) out[l.innerText.trim()]=n.innerText.trim();}}
             return JSON.stringify(out);})()""")
-        chk('4 六张概览卡都在（产品/有照片的产品/照片/待治理/待关联/关联）',
+        chk('4 柜维度三张卡在（柜 / 已拍照片的柜 / 可出报告的柜）',
+            all(k in str(cards) for k in ('柜', '已拍照片的柜', '可出报告的柜')), cards)
+        chk('4b 六张资产卡都在（产品/有照片的产品/照片/待治理/待关联/关联）',
             all(k in str(cards) for k in
                 ('产品', '有照片的产品', '照片', '待治理', '待关联', '关联')), cards)
 
         cv = json.loads(str(cards)) if str(cards).startswith('{') else {}
+        chk('5e 柜维度与 /api/stats 同源',
+            str(st.get('containers', 0)) in str(cv.get('柜', ''))
+            and str(st.get('containers_ready', 0)) in str(cv.get('可出报告的柜', '')),
+            '柜=%s/%s 可出报告=%s/%s' % (cv.get('柜'), st.get('containers'),
+                                        cv.get('可出报告的柜'), st.get('containers_ready')))
         chk('5 产品数与 /api/stats 同源',
             str(st.get('products', 0)) in str(cv.get('产品', '')),
             '%s vs %s' % (cv.get('产品'), st.get('products')))
@@ -321,11 +331,12 @@ async def main():
         await asyncio.sleep(6.0)
         await drain()
 
-        # ════ ③ 批次统计 ════
-        bcards = await js("""(()=>{const cs=[...document.querySelectorAll('.home-page .cards')];
-            if(cs.length<2) return '{}';
+        # ════ ③ 批次统计（按类名取：概览现在是 cards-job + cards-asset 两组，
+        #          批次卡排第三，用索引会指错组）════
+        bcards = await js("""(()=>{const g=document.querySelector('.home-page .cards-batch');
+            if(!g) return '{}';
             const out={};
-            for(const c of cs[1].querySelectorAll('.card')){
+            for(const c of g.querySelectorAll('.card')){
                 const l=c.querySelector('.l'), n=c.querySelector('.n');
                 if(l&&n) out[l.innerText.trim()]=n.innerText.trim();}
             return JSON.stringify(out);})()""")

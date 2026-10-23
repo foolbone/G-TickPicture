@@ -331,25 +331,20 @@ async def main():
             if(b) b.click();})()""")
         await asyncio.sleep(1.0)
 
-        # ⑤-2 照片库：全部待办下拉里有「已跳过（可恢复）」档
+        # ⑤-2 照片库：「已忽略（可恢复）」档还在。
+        # 🔴 2026-10-24 老板要求删掉「全部待办」查询条件 —— 这个入口没消失，
+        #    它搬到了「关联」视图的五档选项卡里（本来就更该在那儿：常驻 + 带计数）。
         await cmd('Page.navigate', {'url': BASE + '/app/photos'})
         await asyncio.sleep(6.0)
         await drain()
-        await js("""(()=>{const sels=[...document.querySelectorAll('.el-select')];
-            for(const s of sels){const ph=s.querySelector('.el-select__placeholder');
-              if(ph&&ph.innerText.trim()==='全部待办'){
-                const w=s.querySelector('.el-select__wrapper'); if(w) w.click();}}
-            })()""")
-        await asyncio.sleep(0.9)
-        await drain()
-        chk('10 照片库待办下拉里有「已跳过（可恢复）」档',
-            await js("""(()=>{const o=[...document.querySelectorAll(
-                '.el-select-dropdown__item')]
-                .find(x=>(x.innerText||'').trim()==='已跳过（可恢复）'); return !!o;})()""") is True)
-        # 键盘 Esc 收掉下拉，别让浮层挡住后面的截图/断言
-        await cmd('Input.dispatchKeyEvent', {'type': 'keyDown', 'key': 'Escape',
-                                             'code': 'Escape', 'windowsVirtualKeyCode': 27})
-        await asyncio.sleep(0.4)
+        await js("""(()=>{const r=[...document.querySelectorAll('.el-radio-button')]
+            .find(x=>(x.innerText||'').trim()==='关联'); if(r) r.click();})()""")
+        got_tabs = await wait("document.querySelectorAll('.el-tabs__item').length === 5", True, 12)
+        chk('10 照片库「已忽略（可恢复）」档在关联视图的五档里',
+            got_tabs is True and await js("""[...document.querySelectorAll('.el-tabs__item')]
+                .some(x=>(x.innerText||'').includes('已忽略'))""") is True,
+            await js("""JSON.stringify([...document.querySelectorAll('.el-tabs__item')]
+                .map(x=>(x.innerText||'').trim()))"""))
 
         chk('11 全程无 JS 异常', not excs, json.dumps(excs, ensure_ascii=False)[:300])
         return not fails

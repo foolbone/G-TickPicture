@@ -402,6 +402,36 @@ async def main():
             if(m) m.click();})()""")
         await wait("!!document.querySelector('.gov')", False)
 
+        # ── 2026-10-24 老板：「导入照片，目录要可以选择」──
+        #    原来只能手打目录路径；现在弹窗里有「选择…」→ 本机目录浏览（/api/browse）。
+        # ⚠️ click_text 是 startsWith 匹配，而按钮文案是「＋ 导入照片」——
+        #    写 '导入照片' 点不中（弹窗根本没开，5a 只能看到空数组）。
+        await click_text('button', '＋ 导入照片')
+        await wait("!!document.querySelector('.el-dialog')", True)
+        _dlg = """(()=>{const d=[...document.querySelectorAll('.el-dialog')]
+            .find(x=>(x.innerText||'').includes('导入照片')); return d;})()"""
+        _dlgdiag = await js("""(()=>{const ds=[...document.querySelectorAll('.el-dialog')];
+            return JSON.stringify(ds.map(d=>({t:(d.innerText||'').replace(/\\s+/g,' ').slice(0,60),
+              btns:[...d.querySelectorAll('button')].map(b=>(b.innerText||'').trim())})));})()""")
+        chk('4e 导入照片弹窗有「选择…」目录按钮',
+            await js("""(()=>{const d=[...document.querySelectorAll('.el-dialog')]
+                .find(x=>(x.innerText||'').includes('导入照片'));
+                return !!(d && [...d.querySelectorAll('button')]
+                  .find(b=>(b.innerText||'').trim()==='选择…'));})()""") is True, _dlgdiag)
+        await js("""(()=>{const d=[...document.querySelectorAll('.el-dialog')]
+            .find(x=>(x.innerText||'').includes('导入照片'));
+            const b=d && [...d.querySelectorAll('button')]
+              .find(x=>(x.innerText||'').trim()==='选择…'); if(b) b.click();})()""")
+        chk('4f 点「选择…」弹出本机目录选择器（逐级浏览，不是系统对话框）',
+            await wait("!!document.querySelector('.dplist')", True, 12) is True)
+        # 收尾：两层弹窗都关掉，别挡住后面的网格/树断言
+        await js("""(()=>{const bs=[...document.querySelectorAll('.el-dialog__footer button')]
+            .filter(x=>(x.innerText||'').trim()==='取消'); const b=bs[bs.length-1];
+            b&&b.click();})()""")
+        await asyncio.sleep(0.9)
+        await js("document.querySelectorAll('.el-dialog__headerbtn').forEach(x=>x.click())")
+        await asyncio.sleep(0.9)
+
         # 树：用途计数 + 待确认细分维度
         usage_counts = await js("""(()=>{const out={};
             const secs=document.querySelectorAll('.w-photos .ptree-sec');

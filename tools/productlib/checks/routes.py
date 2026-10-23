@@ -138,7 +138,8 @@ ADDED = {
     ('GET', '/api/browse'): 'dirpicker.js（目录选择）',
     # ── 装柜报告 docx（v3 P3 已完成，前端区块 P4 待接）──
     ('GET', '/api/report/loading-preview'): 'report.js 报告中心①选柜就绪度',
-    ('POST', '/api/report/loading-docx'): 'report.js 报告中心③生成',
+    ('POST', '/api/report/loading-docx'): 'report.js 报告中心③生成（异步任务：立刻返回 started）',
+    ('GET', '/api/report/loading-status'): '报告中心③生成进度（轮询：phase/done/total/result）',
     ('GET', '/api/report/loading-file'): '报告中心③④下载链接',
     ('DELETE', '/api/report/loading-file'): '报告中心④删除已生成报告',
     ('GET', '/api/report/loading-list'): '报告中心④已生成报告列表',

@@ -3124,6 +3124,24 @@ def stats(con):
         'SELECT photo_kind, COUNT(*) n FROM photos GROUP BY photo_kind')}
     d['by_source'] = {r['source']: r['n'] for r in con.execute(
         'SELECT source, COUNT(*) n FROM links GROUP BY source')}
+    # 柜维度（2026-10-24 老板：「概览页增加柜相关统计」）——
+    # 概览原来只有产品/照片两族数字，看板上完全看不到「柜」这个作业单位。
+    # 逐柜聚合（柜是两位数量级，可读性优先，与 list_containers 同一取舍）。
+    #   containers          柜数（不含「未分柜」这个内部兜底柜）
+    #   containers_with_photos  有照片的柜（真拍过）
+    #   containers_ready    可出报告的柜（清单行 > 0 且 照片 > 0）——
+    #                       就是⑤那两条前置条件，口径与 canGen 一致。
+    _crows = con.execute(
+        "SELECT c.id,"
+        " (SELECT COUNT(*) FROM photos p JOIN batches b ON b.id=p.batch_id"
+        "   WHERE b.container_id=c.id AND p.is_dup=0) photos,"
+        " (SELECT COUNT(*) FROM checklist_rows cr JOIN batches b ON b.id=cr.batch_id"
+        "   WHERE b.container_id=c.id) rows"
+        ' FROM containers c WHERE c.container_no<>?',
+        (schema.UNCATEGORIZED_NO,)).fetchall()
+    d['containers'] = len(_crows)
+    d['containers_with_photos'] = sum(1 for r in _crows if r['photos'])
+    d['containers_ready'] = sum(1 for r in _crows if r['photos'] and r['rows'])
     return d
 
 

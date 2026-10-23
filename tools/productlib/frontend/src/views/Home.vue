@@ -13,7 +13,25 @@
         </div>
       </template>
       <div v-loading="loading">
-        <div class="cards">
+        <!-- 柜维度（2026-10-24 老板）：柜是作业单位，概览必须先答「我手上有几柜、
+             几柜真拍过、几柜能出报告」，再往下才是产品/照片这些跨柜资产。
+             ⚠️ 旧后端（0.18.14 及以前）的 /api/stats 没有这三个字段 —— 显示「—」
+             而不是 0：显示 0 会让人以为「柜数统计坏了/柜丢了」。 -->
+        <div class="cards cards-job">
+          <div class="card">
+            <div class="n">{{ cTotal ?? '—' }}</div><div class="l">柜</div>
+          </div>
+          <div class="card" :class="(cShot || 0) ? '' : 'warn'">
+            <div class="n">{{ cShot ?? '—' }} / {{ cTotal ?? '—' }}</div>
+            <div class="l">已拍照片的柜</div>
+          </div>
+          <div class="card" :class="(cReady || 0) ? 'ok' : 'warn'"
+               title="清单行 > 0 且 照片 > 0 的柜 —— 就是能生成报告的柜">
+            <div class="n">{{ cReady ?? '—' }} / {{ cTotal ?? '—' }}</div>
+            <div class="l">可出报告的柜</div>
+          </div>
+        </div>
+        <div class="cards cards-asset" style="margin-top:10px">
           <div class="card"><div class="n">{{ s.products || 0 }}</div><div class="l">产品</div></div>
           <div class="card" :class="covCls">
             <div class="n">{{ s.with_photos || 0 }} / {{ s.products || 0 }}</div>
@@ -95,7 +113,7 @@
         </div>
       </template>
       <div v-loading="bLoading">
-        <div v-if="batches.length" class="cards">
+        <div v-if="batches.length" class="cards cards-batch">
           <div class="card"><div class="n">{{ batches.length }}</div><div class="l">批次总数</div></div>
           <div class="card" :class="doneN === batches.length ? 'ok' : ''">
             <div class="n">{{ doneN }} / {{ batches.length }}</div><div class="l">已完成</div>
@@ -259,12 +277,39 @@ async function loadBatches() {
   } catch { /* api() 已弹错 */ } finally { bLoading.value = false }
 }
 
+/* 柜维度兜底（2026-10-24）：新后端的 /api/stats 直接给 containers 三数
+   （同源，优先用它）；旧打包例没有这三个字段 —— 那就用柜列表现算一份，
+   否则概览上「柜」永远显示「—」，像是统计坏了。
+   口径与 stats 里那段一致：排除「未分柜」；可出报告 = 清单行>0 且 照片>0。 */
+const cfallback = ref(null)
+const cTotal = computed(() => (s.value.containers != null
+  ? s.value.containers : (cfallback.value ? cfallback.value.total : null)))
+const cShot = computed(() => (s.value.containers_with_photos != null
+  ? s.value.containers_with_photos
+  : (cfallback.value ? cfallback.value.withPhotos : null)))
+const cReady = computed(() => (s.value.containers_ready != null
+  ? s.value.containers_ready : (cfallback.value ? cfallback.value.ready : null)))
+
+async function loadContainerStats(st) {
+  if (st && st.containers != null) { cfallback.value = null; return }
+  try {
+    const d = await api('/api/containers?limit=500')
+    const it = (d.items || []).filter((c) => !c.is_uncategorized)
+    cfallback.value = {
+      total: it.length,
+      withPhotos: it.filter((c) => (c.photos || 0) > 0).length,
+      ready: it.filter((c) => (c.photos || 0) > 0 && (c.checklist_rows || 0) > 0).length,
+    }
+  } catch { cfallback.value = null }
+}
+
 async function load() {
   loading.value = true
   try {
     s.value = await api('/api/stats')
   } catch { s.value = {} } finally { loading.value = false }
   await loadBatches()
+  await loadContainerStats(s.value)
 }
 
 onMounted(() => {

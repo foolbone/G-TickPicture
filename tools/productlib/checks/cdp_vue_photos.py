@@ -431,30 +431,24 @@ async def main():
             if(t) t.click();})()""")
         await asyncio.sleep(1.2)
 
-        # ════ ⑤b 「已跳过（可恢复）」档（2026-10-23 从设置页迁来）══
-        # 🔴 回归钉死：这个选项的值走 todo=ignored，而后端只认 todo in
-        #    (cand/newprod)，真正的筛子是 ignored=only。前端不翻译的话，
-        #    选完列表毫无变化（静默空动作），chip 还会显示「待办 undefined」。
-        await js("""(()=>{const sels=[...document.querySelectorAll('.el-select')];
-            for(const s of sels){const ph=s.querySelector('.el-select__placeholder');
-              if(ph&&ph.innerText.trim()==='全部待办'){
-                const w=s.querySelector('.el-select__wrapper'); if(w) w.click();}}
-            })()""")
-        await asyncio.sleep(0.9)
-        await drain()
-        chk('18d 待办下拉里有「已跳过（可恢复）」',
-            await js("""(()=>{const o=[...document.querySelectorAll(
-                '.el-select-dropdown__item')]
-                .find(x=>(x.innerText||'').trim()==='已跳过（可恢复）'); return !!o;})()""") is True)
-        await js("""(()=>{const o=[...document.querySelectorAll(
-            '.el-select-dropdown__item')]
-            .find(x=>(x.innerText||'').trim()==='已跳过（可恢复）'); if(o) o.click();})()""")
+        # ════ ⑤b 「已忽略（可恢复）」档 ════
+        # 🔴 2026-10-24：入口从「全部待办」下拉改成「关联」视图的五档选项卡
+        #    （老板要求删掉「全部待办」这个查询条件；「已忽略」本来就是五档之一）。
+        #    后端口径不变：真正生效的是 ignored=only（todo 只认 cand/newprod）。
+        await js("""(()=>{const r=[...document.querySelectorAll('.el-radio-button')]
+            .find(x=>(x.innerText||'').trim()==='关联'); if(r) r.click();})()""")
+        got_tabs = await wait("document.querySelectorAll('.el-tabs__item').length === 5", True, 12)
+        chk('18d 切「关联」视图后五档选项卡都在（含已忽略）',
+            got_tabs is True and await js("""[...document.querySelectorAll('.el-tabs__item')]
+                .some(x=>(x.innerText||'').includes('已忽略'))""") is True)
+        await js("""(()=>{const t=[...document.querySelectorAll('.el-tabs__item')]
+            .find(x=>(x.innerText||'').includes('已忽略')); if(t) t.click();})()""")
         n_ign0 = await wait("document.querySelectorAll('.shot').length", 0)
-        chk('18e 选「已跳过」→ 当前 0 张（库里还没有被忽略的）', n_ign0 == 0, n_ign0)
-        chip = await js("""(()=>{const c=[...document.querySelectorAll('.chips .el-tag')]
-            .find(x=>(x.innerText||'').includes('已跳过')); return c?c.innerText.trim():'';})()""")
-        chk('18f 筛选 chip 显示「待办 已跳过（可恢复）」',
-            '已跳过（可恢复）' in str(chip) and 'undefined' not in str(chip), chip)
+        chk('18e 已忽略档 → 当前 0 张（库里还没有被忽略的）', n_ign0 == 0, n_ign0)
+        chk('18f 该档 tab 是选中态（不是靠下拉里一个值撑着）',
+            await js("""(()=>{const t=[...document.querySelectorAll('.el-tabs__item')]
+                .find(x=>(x.innerText||'').includes('已忽略'));
+                return !!(t && t.classList.contains('is-active'));})()""") is True)
         # 忽略一张 → 这个档必须真的把它捞出来（挑一张没被标无效的，否则
         #   invalid=hide 会把它一起挡掉，断言就白测了）
         _inv = http_json('/api/photos?container_id=%s&invalid=only&limit=50' % cid) or {}
@@ -482,12 +476,12 @@ async def main():
         chk('18i 批量「恢复忽略」→ 列表回到 0 张', n_ign2 == 0, n_ign2)
         ign_n2 = http_json('/api/photos?container_id=%s&ignored=only&limit=50' % cid) or {}
         chk('18j 后端 ignored=only 也回到 0', ign_n2.get('total') == 0, ign_n2.get('total'))
-        # 收尾：退出选择模式 + 清掉这个筛选，别把状态带给后面的刷新断言
+        # 收尾：退出选择模式 + 切回「全部」档，别把状态带给后面的刷新断言
         await js("""(()=>{const b=[...document.querySelectorAll('button')]
             .find(x=>x.innerText.trim()==='退出选择'); if(b) b.click();})()""")
         await asyncio.sleep(0.5)
-        await js("""(()=>{const b=[...document.querySelectorAll('.chips button')]
-            .find(x=>x.innerText.trim()==='全清'); if(b) b.click();})()""")
+        await js("""(()=>{const t=[...document.querySelectorAll('.el-tabs__item')]
+            .find(x=>(x.innerText||'').trim()==='全部'); if(t) t.click();})()""")
         await asyncio.sleep(1.2)
         await drain()
 

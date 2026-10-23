@@ -13,12 +13,19 @@
         </el-select>
       </el-form-item>
       <el-form-item label="目录">
-        <el-input v-model="folder" placeholder="本机照片目录，如 D:/预检图片" />
+        <div class="frow">
+          <el-input v-model="folder" placeholder="本机照片目录，如 D:/预检图片" />
+          <!-- 2026-10-24 老板：「目录要可以选择」——绿色包里没有系统文件夹对话框，
+               只能走后端 /api/browse 逐级进入（与设置页/导出用的是同一个 DirPicker）。 -->
+          <el-button size="default" @click="pickerOpen = true">选择…</el-button>
+        </div>
       </el-form-item>
       <el-form-item label="或上传">
         <input type="file" multiple accept="image/*" @change="onPickFiles" />
       </el-form-item>
     </el-form>
+    <DirPicker :model-value="pickerOpen" @update:model-value="pickerOpen = $event"
+               @pick="(p) => (folder = p)" />
     <template #footer>
       <el-button @click="$emit('update:modelValue', false)">取消</el-button>
       <el-button type="primary" :loading="busy" @click="run">导入</el-button>
@@ -37,6 +44,7 @@ import { ref, watch } from 'vue'
 import { ElMessage } from 'element-plus'
 import { api, post, upload } from '../api.js'
 import { opts, loadContainerOptions } from '../lib/photosStore.js'
+import DirPicker from './DirPicker.vue'
 
 const props = defineProps({
   modelValue: { type: Boolean, default: false },
@@ -48,6 +56,7 @@ const folder = ref('')
 const files = ref([])
 const busy = ref(false)
 const cid = ref('')
+const pickerOpen = ref(false)
 
 /* 每次打开重置，并把默认柜设成当前柜 */
 watch(() => props.modelValue, (on) => {
@@ -55,6 +64,7 @@ watch(() => props.modelValue, (on) => {
   cid.value = props.cid || ''
   folder.value = ''
   files.value = []
+  pickerOpen.value = false
   if (!opts.containers.length) loadContainerOptions()
 })
 
@@ -99,4 +109,7 @@ async function run() {
 
 <style scoped>
 .faint { color: var(--el-text-color-secondary); font-size: 12px; line-height: 1.7; }
+/* 目录输入 + 「选择…」并排：按钮不吃 el-form-item 的整行宽 */
+.frow { display: flex; align-items: center; gap: 8px; width: 100%; }
+.frow .el-input { flex: 1; min-width: 0; }
 </style>

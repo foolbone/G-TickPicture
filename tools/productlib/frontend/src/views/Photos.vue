@@ -60,11 +60,6 @@
                 <el-option v-for="c in opts.containers" :key="c.id"
                            :label="c.container_no" :value="c.id" />
               </el-select>
-              <el-select v-model="filters.batch" placeholder="全部批次" clearable
-                         style="width:230px" @change="reload">
-                <el-option v-for="b in opts.batches" :key="b.id" :value="b.id"
-                           :label="(b.container_no ? '【' + b.container_no + '】' : '') + (b.name || b.id) + '（' + b.unique + '）'" />
-              </el-select>
               <el-select v-model="filters.state" placeholder="全部状态" clearable
                          style="width:130px" @change="reload">
                 <el-option label="待治理" value="pending" />
@@ -77,23 +72,12 @@
                 <el-option label="仅看无效" value="only" />
                 <el-option label="含无效全部" value="all" />
               </el-select>
-              <el-checkbox v-model="unlinkedBox" @change="reload">只看待关联</el-checkbox>
-              <el-select v-model="filters.todo" placeholder="全部待办" clearable
-                         style="width:140px" @change="reload">
-                <el-option label="待确认关联" value="cand" />
-                <el-option label="新产品确认" value="newprod" />
-                <!-- 2026-10-23 设计审查 4.4：原来「已跳过」只能在**设置页**一张
-                     纯文件名的表格里找回来，没有缩略图，操作员根本不知道哪行
-                     对应哪张。后端 /api/photos?flag=ignored 一直支持，这里补一个
-                     档位 —— 直接看高清缩略图，配合批量条上的「恢复忽略」一键撤销。 -->
-                <el-option label="已跳过（可恢复）" value="ignored" />
-              </el-select>
-              <!-- 上面那个「新产品确认」只是筛出**待办照片**；真正确认入库在
-                   独立审核页。没有这个按钮，用户会在两个「新产品确认」之间猜。
-                   text 型= 纯跳转，不与同行的筛选动作抢主按钮。 -->
-              <el-button size="small" text @click="router.push('/review')">
-                去审核入库 →
-              </el-button>
+              <!-- 2026-10-24 老板：去掉「全部批次 / 只看待关联 / 全部待办 / 去审核入库」
+                   四个查询条件。理由和③一致：「待关联」已在「关联」视图的五档选项卡里
+                   （常驻、带计数），再放一个 checkbox 是第二套入口；「待办」细分同理；
+                   批次维度在「照片批次」视图里本来就有，不需要在照片工具条里重复一套。
+                   筛选字段本体（filters.batch / unlinked / todo）保留，默认值 = 不筛，
+                   旧筛选方案恢复时不会炸。 -->
               <el-input v-model="filters.q" placeholder="搜编码 / 描述 / 文件名" clearable
                         style="width:220px" @keyup.enter="reload" @clear="reload" />
               <!-- 按钮分层：整页只留一个实心主按钮（筛选 = 执行），
@@ -379,10 +363,8 @@ watch(view, (v) => {
   load(true)
 })
 
-const unlinkedBox = computed({
-  get: () => !!filters.unlinked,
-  set: (v) => { filters.unlinked = v ? 1 : 0 },
-})
+/* unlinkedBox 已随「只看待关联」控件下线（2026-10-24）。
+   filters.unlinked 仍保留在参数构造 / 筛选方案里，默认 0 = 不筛。 */
 const shown = computed(() => (view.value === 'group' ? groups.value.length : items.value.length))
 const totalText = computed(() => {
   const n = counts.value.all
