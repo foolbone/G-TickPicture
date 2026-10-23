@@ -42,6 +42,8 @@
       <span class="muted">产品编码</span>
       <el-input v-model="code" size="small" style="width:210px" placeholder="产品编码" />
       <span class="muted">类别</span>
+      <!-- 2026-10-24 老板改口「还是分开吧」：类别下拉恢复分类原名
+           （产品·有编码 = 标识卡图位 / 产品·无编码 = 特写图位）。 -->
       <el-select v-model="kind" size="small" style="width:150px">
         <el-option v-for="k in kindKeys" :key="k" :label="kindName(k)" :value="k" />
       </el-select>
@@ -62,7 +64,7 @@
 import { ref, reactive, computed, onMounted, onBeforeUnmount } from 'vue'
 import { ElMessage } from 'element-plus'
 import { api, post } from '../api.js'
-import { KIND_LABELS, kindName } from '../lib/core.js'
+import { kindName } from '../lib/core.js'
 
 const props = defineProps({
   pid: { type: String, required: true },

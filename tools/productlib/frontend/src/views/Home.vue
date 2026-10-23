@@ -34,6 +34,28 @@
       </div>
     </el-card>
 
+    <!-- 当前柜作业（设计审查 4.1）：恢复现场工作时不再先找柜列表，
+         五个步骤都直接落到 /containers/:cid/:step 的唯一地址。 -->
+    <el-card v-if="activeJob" shadow="never" class="mb active-job">
+      <template #header>
+        <div class="phead">
+          <h3>当前柜作业<span class="sub">{{ activeJob.container_no }}</span></h3>
+          <span class="spacer"></span>
+          <span class="faint">就绪 {{ activeJob.ready_pct || 0 }}%</span>
+        </div>
+      </template>
+      <el-progress :percentage="activeJob.ready_pct || 0" :stroke-width="6"
+                   :show-text="false" />
+      <div class="jobsteps">
+        <button v-for="s in JOB_STEPS" :key="s.key" type="button"
+                :class="{ done: stepDone(s.key) }"
+                :title="stepSummary(s.key)"
+                @click="openJobStep(s.key)">
+          <span>{{ s.n }}</span>{{ s.name }}
+        </button>
+      </div>
+    </el-card>
+
     <!-- 快速开始（2026-10-23 设计审查 4.1）
          ⚠️ 原来这五个按钮是「① 导入预检照片 ② 跑治理 ③ 审核入库 ④ 检索匹配
             ⑤ 生成报告」，五个都跳 /wizard 或 /report —— 跟系统里真正的五步
@@ -158,12 +180,22 @@
 import { ref, computed, onMounted } from 'vue'
 import { useRouter } from 'vue-router'
 import { api } from '../api.js'
+import { anchor } from '../lib/photosStore.js'
 
 const router = useRouter()
 const s = ref({})
 const batches = ref([])
 const loading = ref(false)
 const bLoading = ref(false)
+const activeJob = ref(null)
+
+const JOB_STEPS = [
+  { key: 'container', n: '①', name: '建柜' },
+  { key: 'checklist', n: '②', name: '导入清单' },
+  { key: 'photos', n: '③', name: '照片' },
+  { key: 'picks', n: '④', name: '选图' },
+  { key: 'report', n: '⑤', name: '生成报告' },
+]
 
 const flow = [
   { t: '导入照片', d: '目录或网页上传，自动 MD5 去重、按 EXIF 时间分组，一次导入 = 一个批次。' },
@@ -193,6 +225,31 @@ const failN = computed(() => batches.value.filter((b) => (b.failed || 0) > 0).le
 const linkedSum = computed(() => batches.value.reduce((a, b) => a + (b.linked || 0), 0))
 
 function go(path) { router.push(path) }
+function stepState(key) {
+  return (activeJob.value && activeJob.value.steps && activeJob.value.steps[key]) || {}
+}
+const stepDone = (key) => {
+  const s = stepState(key)
+  if (key === 'photos') return !!(s.done && stepState('govern').done)
+  return !!s.done
+}
+const stepSummary = (key) => stepState(key).summary || '—'
+function openJobStep(step) {
+  if (!activeJob.value || !anchor.cid) return
+  router.push('/containers/' + encodeURIComponent(anchor.cid) + '/' + step)
+}
+
+async function loadActiveJob() {
+  if (!anchor.cid) { activeJob.value = null; return }
+  try {
+    const d = await api('/api/containers/' + encodeURIComponent(anchor.cid) + '/progress')
+    activeJob.value = d && d.steps && d.container_no !== '_UNCATEGORIZED'
+      ? d
+      : null
+  } catch {
+    activeJob.value = null
+  }
+}
 
 async function loadBatches() {
   bLoading.value = true
@@ -210,7 +267,10 @@ async function load() {
   await loadBatches()
 }
 
-onMounted(load)
+onMounted(() => {
+  load()
+  loadActiveJob()
+})
 </script>
 
 <style scoped>
@@ -235,6 +295,13 @@ onMounted(load)
 .cards .card.warn { border-color: var(--el-color-warning-light-5); }
 .cov { margin-top: 8px; }
 .quick { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.active-job .jobsteps { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 12px; }
+.active-job .jobsteps button { cursor: pointer; border: 1px solid var(--pl-line);
+  border-radius: 999px; background: var(--pl-panel); color: var(--pl-muted);
+  padding: 5px 12px; font-size: 12px; }
+.active-job .jobsteps button span { margin-right: 4px; font-weight: 700; }
+.active-job .jobsteps button:hover { border-color: var(--pl-brand); color: var(--pl-brand); }
+.active-job .jobsteps button.done { background: var(--pl-ok-soft); border-color: #a7e8bd; color: #15803d; }
 /* 两条主线的标签：小号、居中、左侧一条品牌色竖线 —— 比「① ② ③」的按钮串
    更能说明「这几件事属于同一类」 */
 .quick .track { font-size: 12px; color: var(--pl-muted); padding-left: 8px;

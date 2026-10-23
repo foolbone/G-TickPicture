@@ -58,6 +58,8 @@
             <el-tag size="small" type="success">标准图</el-tag>
             <span class="faint">上传照片作为该产品的标准图，可多张；导出标准库与报告取材都优先用它</span>
             <span class="spacer"></span>
+            <!-- 2026-10-24 老板改口「还是分开吧」：标准图类别下拉恢复分类原名
+                 （产品·有编码 = 标识卡图位 / 产品·无编码 = 特写图位）。 -->
             <el-select v-model="stdKind" size="small" style="width:130px">
               <el-option v-for="k in STD_KINDS" :key="k" :label="KIND_LABELS[k]" :value="k" />
             </el-select>
@@ -72,7 +74,8 @@
           </div>
           <div class="pstd-grid">
             <div v-for="s in stdList" :key="s.id" class="pstd-cell">
-              <img loading="lazy" :src="s.url || '/std-img/' + s.id" alt="" />
+              <img loading="lazy" :src="s.url || '/std-img/' + s.id" alt=""
+                   title="点击查看大图" @click="viewStd(s)" />
               <div class="c1">
                 <el-tag size="small" :type="s.origin === 'upload' ? 'success' : ''">
                   {{ s.origin === 'upload' ? '上传' : '裁剪' }}
@@ -122,7 +125,7 @@
                 <div class="cand-info">
                   <div class="crow">
                     <el-tag size="small" type="warning">同组连拍</el-tag>
-                    <span class="faint">{{ s.photo_kind ? kindName(s.photo_kind) : '未分类' }}</span>
+                    <span class="faint" :title="kindTip(s.photo_kind)">{{ s.photo_kind ? kindName(s.photo_kind) : '未分类' }}</span>
                   </div>
                   <div class="faint sub">
                     {{ s.file }} · {{ fmtTaken(s.taken_at) }}
@@ -183,7 +186,7 @@
                   <el-tag v-else size="small">
                     {{ s.gap_txt ? '间隔 ' + s.gap_txt : '紧邻拍摄' }}
                   </el-tag>
-                  <span class="faint">{{ s.photo_kind ? kindName(s.photo_kind) : '未分类' }}</span>
+                  <span class="faint" :title="kindTip(s.photo_kind)">{{ s.photo_kind ? kindName(s.photo_kind) : '未分类' }}</span>
                   <el-tag v-if="(s.used_by || 0) > 0" size="small" type="warning"
                           title="这张全景可能装着不止一件货（整托盘常常如此）">
                     已用于 {{ s.used_by }} 个产品
@@ -249,7 +252,7 @@ import { api, post, patch, del, upload } from '../api.js'
 /* 翻上下个的**判定与翻页**在父视图（Products.vue）做：它持有列表与页码，
    这里只负责「有没有未保存改动」这一个问题 —— 拦下来就不 emit。 */
 import { posText, canPrev, canNext, load, changed } from '../lib/productsStore.js'
-import { KIND_LABELS, kindName, kindCls, fmtTaken, fmtGap, diffSec } from '../lib/core.js'
+import { KIND_LABELS, kindName, kindCls, kindTip, fmtTaken, fmtGap, diffSec } from '../lib/core.js'
 import PhotoCard from './PhotoCard.vue'
 import PhotoViewer from './PhotoViewer.vue'
 
@@ -541,6 +544,15 @@ function viewPhoto(pid) {
   viewerPid.value = String(pid)
   viewerSrc.value = '/img/' + pid
 }
+/* 标准图看大图（2026-10-24 老板要求，与图片详情页同一心智模型）。
+   pid 传空 —— 「打开详情」是给照片用的，标准图没有照片详情可跳。 */
+function viewStd(s) {
+  viewerPid.value = ''
+  viewerSrc.value = s.url || ('/std-img/' + s.id)
+  viewerCap.value = '标准图' + (props.code ? ' · ' + props.code : '')
+    + (s.origin === 'upload' ? '（手动上传）' : '（库内裁剪）')
+  viewerTaken.value = ''
+}
 function openDrawer(pid) { viewerSrc.value = '' }
 
 /* Esc：先关大图，再关抽屉 */
@@ -592,7 +604,9 @@ watch(() => props.code, () => { dirty.value = false }, { immediate: true })
 .shot-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(104px, 1fr)); gap: 8px; }
 .pstd-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(110px, 1fr)); gap: 8px; }
 .pstd-cell { position: relative; border: 1px solid var(--el-border-color-lighter); border-radius: 4px; padding: 4px; }
-.pstd-cell img { width: 100%; height: 80px; object-fit: cover; border-radius: 3px; display: block; }
+.pstd-cell img { width: 100%; height: 80px; object-fit: cover; border-radius: 3px;
+  display: block; cursor: zoom-in; }
+.pstd-cell img:hover { outline: 2px solid var(--el-color-primary); }
 .pstd-cell .c1 { display: flex; gap: 4px; margin-top: 3px; flex-wrap: wrap; }
 .pstd-cell .c2 { font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .pstd-cell .x { position: absolute; right: 2px; top: 2px; border: none; cursor: pointer;

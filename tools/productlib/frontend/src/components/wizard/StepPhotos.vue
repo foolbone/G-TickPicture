@@ -126,7 +126,9 @@
                       <span class="gtime">{{ g.carton_no || '未标注箱号' }}</span>
                     </div>
                     <div class="gsum">
-                      <el-tag v-for="(n, k) in g.kinds" :key="k" size="small"
+                      <!-- 2026-10-24：分类汇总归一到展示组（与照片库同一口径；
+                           当前 1:1 ——「产品·有编码」「产品·无编码」各自一个 tag） -->
+                      <el-tag v-for="(n, k) in mergedKinds(g.kinds)" :key="k" size="small"
                               :class="kindCls(k)">{{ kindName(k) }}{{ n > 1 ? '×' + n : '' }}</el-tag>
                       <el-tag v-for="c in (g.codes || []).slice(0, 4)" :key="c" size="small"
                               effect="plain">{{ c }}</el-tag>
@@ -171,6 +173,7 @@
       <el-button size="small" text @click="bulkInvalid(0)">取消无效</el-button>
       <el-button size="small" @click="bulkIgnore(1)">本次忽略</el-button>
       <el-button size="small" text @click="bulkIgnore(0)">恢复忽略</el-button>
+      <!-- 2026-10-24 老板改口「还是分开吧」：改判下拉恢复 6 项逐键。 -->
       <el-select v-model="bulkKind" size="small" placeholder="改判分类…" style="width:150px">
         <el-option v-for="k in KIND_KEYS" :key="k" :label="KIND_LABELS[k]" :value="k" />
       </el-select>
@@ -196,7 +199,7 @@
         <div class="dupgrid">
           <div v-for="p in clean.preview || []" :key="p.id" class="dupcell">
             <img loading="lazy" :src="p.thumb" :title="p.file" />
-            <span class="tag">{{ kindName(p.photo_kind) }}</span>
+            <span class="tag" :title="kindTip(p.photo_kind)">{{ kindName(p.photo_kind) }}</span>
           </div>
         </div>
         <p v-if="clean.total > (clean.preview || []).length" class="faint">
@@ -224,7 +227,7 @@
             <el-checkbox v-model="dupPicked" :label="String(o.id)">
               <img loading="lazy" :src="o.thumb" :title="o.file" />
             </el-checkbox>
-            <span class="tag">{{ kindName(o.photo_kind) || '未分类' }}</span>
+            <span class="tag" :title="kindTip(o.photo_kind)">{{ kindName(o.photo_kind) || '未分类' }}</span>
           </div>
         </div>
         <p v-if="dup.remaining" class="faint">
@@ -260,7 +263,7 @@ import { ref, computed, watch, onMounted, onBeforeUnmount, nextTick } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { api, post, patch } from '../../api.js'
 import { bus, makeFilters, makeSel, selClear, selSetMode } from '../../lib/photosStore.js'
-import { qs, KIND_LABELS, KIND_KEYS, kindName, kindCls } from '../../lib/core.js'
+import { qs, KIND_KEYS, KIND_LABELS, kindName, kindCls, kindTip, mergeKindCounts } from '../../lib/core.js'
 import PhotoTree from '../PhotoTree.vue'
 import PhotoCard from '../PhotoCard.vue'
 import PhotoDrawer from '../PhotoDrawer.vue'
@@ -324,6 +327,10 @@ const pend = ref(null)
 const cleanVisible = ref(false)
 const clean = ref(null)
 const cleanErr = ref('')
+
+/** 分组视图里的分类汇总 → 归一到展示组（2026-10-24，与照片库同一口径；
+   当前 1:1，label/product 各自一个 tag）。 */
+const mergedKinds = (kinds) => mergeKindCounts(kinds || {})
 const dupVisible = ref(false)
 const dup = ref(null)
 const dupErr = ref('')
@@ -543,7 +550,9 @@ async function applyKind() {
   if (!s.ids.size) { ElMessage.warning('先勾选照片'); return }
   try {
     const r = await post('/api/photos/kind', { photo_ids: [...s.ids], kind: bulkKind.value })
-    ElMessage.success('已把 ' + r.updated + ' 张改判为「' + kindName(bulkKind.value) + '」')
+    /* toast 用展示文案（kindName 单一出口） */
+    const shown = kindName(bulkKind.value)
+    ElMessage.success('已把 ' + r.updated + ' 张改判为「' + shown + '」')
     await afterBulk()
   } catch (e) { ElMessage.error('改判失败：' + e.message) }
 }

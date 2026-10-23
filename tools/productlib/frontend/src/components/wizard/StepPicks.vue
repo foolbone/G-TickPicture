@@ -68,23 +68,32 @@
         <div v-for="it in hitItems" :key="it.code_norm" class="wcai-item">
           <div class="wcai-head">
             <b class="code">{{ it.code }}</b>
-            <span class="faint">{{ it.photo_count || 0 }} 张可用</span>
+            <span class="faint">{{ grpTip(it) }}</span>
             <el-button size="small" text :disabled="!recOf(it)" @click="adoptOne(it)">采用建议图</el-button>
           </div>
-          <div class="wcai-shots">
-            <div v-for="p in (it.photos || [])" :key="p.photo_id"
-                 class="wcai-shot" :class="{ pick: isPick(it.code_norm, p.photo_id) }"
-                 :title="shotTitle(it, p)"
-                 @click="togglePick(it.code_norm, p.photo_id)">
-              <img loading="lazy" :src="'/thumb/' + p.photo_id" :alt="it.code" />
-              <!-- 「看大图」独立角标：点图片本身仍是采用/取消（肌肉记忆不能改） -->
-              <span class="wcai-zoom" title="看大图"
-                    @click.stop="zoom(p.photo_id, it.code || it.code_norm, p.taken_at)">⤢</span>
-              <span v-if="isPick(it.code_norm, p.photo_id)" class="rec mine">✓</span>
-              <span v-else-if="p.recommended" class="rec"
-                    title="后端按当前策略推荐的这一张">建议</span>
+          <!-- 每个码命中的照片按「当前柜 / 标准图 / 历史柜」分档（grp 由后端
+               随每张照片下发，前端只分组渲染，不本地重算哪批属于本柜） -->
+          <template v-for="g in groupsOf(it)" :key="g.key">
+            <div v-if="g.items.length" class="wcai-grp">
+              <span class="wcai-grp-tag" :class="'g-' + g.key">
+                {{ g.label }} · {{ g.items.length }} 张
+              </span>
+              <div class="wcai-shots">
+                <div v-for="p in g.items" :key="p.photo_id"
+                     class="wcai-shot" :class="{ pick: isPick(it.code_norm, p.photo_id) }"
+                     :title="shotTitle(it, p)"
+                     @click="togglePick(it.code_norm, p.photo_id)">
+                  <img loading="lazy" :src="'/thumb/' + p.photo_id" :alt="it.code" />
+                  <!-- 「看大图」独立角标：点图片本身仍是采用/取消（肌肉记忆不能改） -->
+                  <span class="wcai-zoom" title="看大图"
+                        @click.stop="zoom(p.photo_id, it.code || it.code_norm, p.taken_at)">⤢</span>
+                  <span v-if="isPick(it.code_norm, p.photo_id)" class="rec mine">✓</span>
+                  <span v-else-if="p.recommended" class="rec"
+                        title="后端按当前策略推荐的这一张">建议</span>
+                </div>
+              </div>
             </div>
-          </div>
+          </template>
         </div>
         <el-empty v-if="!looking && !hitItems.length"
                   description="没有命中的编码 —— 先在③导入照片，或换个自动选图策略再试" />
@@ -151,7 +160,9 @@
  *   trucks: [] 是「明确一张都不要」，**没动过则不带键**（后端自动取）。
  *   这个「动过没有」由 supTouched()（localStorage 有键）判定，不靠数组空不空。
  * 🔴 统计条数字全部来自后端 progress.steps.picks.stats，前端不重算。
- * 🔴 分组口径（哪些 tag 算柜况、哪些进⑦、tag 中文名）由后端下发，不抄第二份。 */
+ * 🔴 分组口径（哪些 tag 算柜况、哪些进⑦、tag 中文名）由后端下发，不抄第二份。
+ * 🔴 预检候选按「当前柜 / 标准图 / 历史柜」分档（2026-10-24）：档位键 grp
+ *    由 report_lookup 随每张照片下发，前端只分组渲染、不本地重算。 */
 import { ref, computed, watch, onMounted } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { post, api } from '../../api.js'
@@ -199,6 +210,31 @@ const pickTip = computed(() => (pickN.value
 
 const isPick = (code, pid) => (wiz.picks[code] || []).map(String).includes(String(pid))
 const recOf = (it) => ((it.photos || []).find((p) => p.recommended) || null)
+
+/* ── 分档（2026-10-24 老板要求）：每个码命中的照片按
+   「当前柜 / 标准图 / 历史柜」分开展示 ──
+   grp 由后端 report_lookup 随每张照片下发（cur/std/his）—— 前端只按键
+   分组渲染，**不本地重算**「哪个批次属于本柜」：本地算一套必然与后端
+   stats/列表漂移（同源铁律）。顺序即展示优先级：本柜 → 标准图 → 历史柜。 */
+const PICK_GROUPS = [
+  { key: 'cur', label: '当前柜' },
+  { key: 'std', label: '标准图' },
+  { key: 'his', label: '历史柜' },
+]
+const groupsOf = (it) => PICK_GROUPS.map((g) => ({
+  key: g.key, label: g.label,
+  items: (it.photos || []).filter((p) => p.grp === g.key),
+}))
+const grpCount = (it, k) => (it.photos || []).filter((p) => p.grp === k).length
+/* 头部一行扫描用：总数 + 非空档位概览（哪个件本柜没拍，一眼看到） */
+const grpTip = (it) => {
+  const parts = []
+  if (grpCount(it, 'cur')) parts.push('本柜 ' + grpCount(it, 'cur'))
+  if (grpCount(it, 'std')) parts.push('标准图 ' + grpCount(it, 'std'))
+  if (grpCount(it, 'his')) parts.push('历史柜 ' + grpCount(it, 'his'))
+  return (it.photo_count || (it.photos || []).length) + ' 张可用'
+    + (parts.length ? '（' + parts.join(' / ') + '）' : '')
+}
 function shotTitle(it, p) {
   const base = isPick(it.code_norm, p.photo_id) ? '取消采用' : '设为报告用图'
   return base + (p.reasons && p.reasons.length ? '：' + p.reasons[0] : '')
@@ -422,6 +458,16 @@ defineExpose({
 .wcai-head { display: flex; align-items: center; gap: 8px; margin-bottom: 6px; }
 .wcai-head .code { font-family: ui-monospace, Menlo, Consolas, monospace; }
 .wcai-shots { display: flex; gap: 8px; flex-wrap: wrap; }
+/* 分档标签：当前柜（主色，报告⑥的主角）/ 标准图（琥珀）/ 历史柜（中性灰） */
+.wcai-grp { margin-bottom: 6px; }
+.wcai-grp-tag {
+  display: inline-block; font-size: 11px; line-height: 18px;
+  padding: 0 7px; border-radius: 3px; margin-bottom: 4px;
+  background: var(--el-fill-color); color: var(--el-text-color-regular);
+}
+.wcai-grp-tag.g-cur { background: var(--el-color-primary-light-8); color: var(--el-color-primary); }
+.wcai-grp-tag.g-std { background: var(--el-color-warning-light-8); color: var(--el-color-warning); }
+.wcai-grp-tag.g-his { background: var(--el-fill-color); color: var(--el-text-color-secondary); }
 .wcai-shot { position: relative; cursor: pointer; }
 .wcai-shot img {
   width: 110px; height: 82px; object-fit: cover; border-radius: 4px;

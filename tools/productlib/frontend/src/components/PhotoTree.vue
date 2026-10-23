@@ -3,9 +3,9 @@
     <div v-for="sec in sections" :key="sec.key" class="ptree-sec" :data-sec="sec.key">
       <div class="ptree-t">
         {{ sec.title }}
-        <span v-if="selected(sec).length" class="ptree-cnt">{{ selected(sec).length }}</span>
-        <button v-if="selected(sec).length" class="ptree-clr"
-                :title="'清空本段已选（' + selected(sec).length + ' 项）'"
+        <span v-if="selectedCount(sec)" class="ptree-cnt">{{ selectedCount(sec) }}</span>
+        <button v-if="selectedCount(sec)" class="ptree-clr"
+                :title="'清空本段已选（' + selectedCount(sec) + ' 项）'"
                 @click="clear(sec.key)">清空</button>
       </div>
       <div v-if="!sec.items.length" class="ptree-empty">（没有）</div>
@@ -50,7 +50,7 @@
 import { ref, watch, computed } from 'vue'
 import { api } from '../api.js'
 import { filters } from '../lib/photosStore.js'
-import { KIND_LABELS, qs } from '../lib/core.js'
+import { qs, treeGroupOf, treeGroups, treeLabel, mergeKindCounts, groupFilterValue } from '../lib/core.js'
 
 const props = defineProps({
   /* 筛选真源。默认用照片库那份单例 */
@@ -69,8 +69,10 @@ const facets = ref({ usage: {}, kind: {} })
 /* 用途顺序 = 编号序（01 监装 → 02 预检 → 03 其他 → 未分类收尾），文案不带编号 */
 const USAGE_ORDER = ['监装', '预检', '其他', '_unset']
 const usageLabel = (u) => (!u || u === '_unset' ? '未分类' : u)
-/* facets 把 NULL 归到 '_unset'（后端 IFNULL）—— 显示成「未分类」，别裸露内部键名 */
-const kindLabel = (k) => (k === '_unset' ? '未分类' : KIND_LABELS[k] || k || '未识别')
+/* facets 把 NULL 归到 '_unset'（后端 IFNULL）—— 显示成「未分类」，别裸露内部键名。
+   已知展示组 → 组名（label/product 都显示「产品」）；字典外的脏键 → 原键名
+   （不冒充「其他预检」，点进去才对得上）。 */
+const kindLabel = (k) => treeLabel(treeGroupOf(k))
 
 async function load() {
   loading.value = true
@@ -102,8 +104,14 @@ const sections = computed(() => {
   const usageItems = Object.entries(facets.value.usage || {})
     .map(([v, n]) => ({ v, label: usageLabel(v), n }))
     .sort((a, b) => usageRank(a.v) - usageRank(b.v) || b.n - a.n)
-  const kindItems = Object.entries(facets.value.kind || {})
-    .map(([v, n]) => ({ v, label: kindLabel(v), n }))
+  /* 2026-10-24：分类计数走 mergeKindCounts 归一到展示组。当前是 1:1 分组
+     （老板改口「还是分开吧」），label/product 在树上是**两项**，各自计数；
+     字典外脏键单独成项（显示原键名），'_unset' 单独一档。
+     ⚠️ 计数仍来自后端 facet（与列表同源），前端只做展示层归组 ——
+     数字不会漂（铁律 23）。 */
+  const merged = mergeKindCounts(facets.value.kind || {})
+  const kindItems = Object.entries(merged)
+    .map(([v, n]) => ({ v, label: kindLabel(v), n, raw: v }))
     .sort((a, b) => b.n - a.n || a.label.localeCompare(b.label, 'zh'))
   return [
     { key: 'usage', title: '按用途', items: usageItems },
@@ -114,13 +122,44 @@ const sections = computed(() => {
 /* 多选（2026-10-19）：f.usage / f.kind 存**逗号分隔**的字符串（后端
    photo_where_sql 走 IN），界面上是 checkbox 集合 —— 点已选 = 移出集合。
    ⚠️ 计数必须排除自身维度（后端已改）：否则选了 A 之后分类段只剩 A 一项，
-   用户点不到 B，勾选框再多也等于单选（老板反馈的原话）。 */
-const selected = (sec) => (f[sec.key] || '').split(',').filter(Boolean)
-const isOn = (sec, v) => selected(sec).includes(v)
+   用户点不到 B，勾选框再多也等于单选（老板反馈的原话）。
+   ⚠️ 2026-10-24：分类维度按**展示组**操作。当前 1:1 分组下一项就是一个
+   存储键（label 与 product 是两项）；哪天要再合并，只改 core.js 的
+   KIND_GROUPS，这里的整组逻辑不用动。
+   ⚠️ selected() 收的是**维度名**（'kind'/'usage'），不是段对象 —— 段对象
+   传进来时 sec.key 是 undefined，读出来永远空数组（2026-10-24 踩过）。 */
+const selected = (dim) => (f[dim] || '').split(',').filter(Boolean)
+
+/** 分类维度：某展示组是否被选中。
+ *  组内**任一**键在已选里就算选中 —— 这样从旧深链（kind=label）进来时
+ *  树上对应项也是亮着的，不会出现「明明筛着，树上一项都没亮」。 */
+const isKindOn = (v) => {
+  const cur = selected('kind')
+  const ks = groupFilterValue(v).split(',').filter(Boolean)
+  return ks.some((k) => cur.includes(k))
+}
+const isOn = (sec, v) => (sec.key === 'kind' ? isKindOn(v) : selected(sec.key).includes(v))
+
+/** 段标题的「已选 N 项」—— 分类维度按**展示组**数（1:1 下就是存储键数；
+   若将来合并成组，选一个组算 1 项，不因它展开成多个键就说「N 项」）。 */
+const selectedCount = (sec) => (
+  sec.key === 'kind' ? treeGroups(selected('kind')).length : selected(sec.key).length
+)
 
 function pick(dim, v) {
   if (dim === 'pending') {
     f.pending = f.pending === 1 || f.pending === '1' ? 0 : 1
+    emit('change')
+    return
+  }
+  if (dim === 'kind') {
+    /* 整组操作：先把这组的所有键从已选里摘掉，再按「原来没全选就整组补齐、
+       原来全选了就整组删」处理。 */
+    const cur = selected('kind')
+    const ks = groupFilterValue(v).split(',').filter(Boolean)
+    const wasOn = ks.length > 0 && ks.every((k) => cur.includes(k))
+    const rest = cur.filter((k) => !ks.includes(k))
+    f.kind = (wasOn ? rest : rest.concat(ks)).join(',')
     emit('change')
     return
   }

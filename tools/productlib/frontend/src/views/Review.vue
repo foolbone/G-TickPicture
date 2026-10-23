@@ -102,6 +102,7 @@ import { ElMessage, ElMessageBox } from 'element-plus'
 import { api, post } from '../api.js'
 import { fmtTaken } from '../lib/core.js'
 import PhotoViewer from '../components/PhotoViewer.vue'
+import { setDiscoveryCount } from '../lib/productsStore.js'
 
 const items = ref([])
 const batches = ref([])
@@ -131,6 +132,7 @@ async function load() {
     const d = await api(url)
     items.value = d.items || []
     ignored.value = d.ignored || 0
+    setDiscoveryCount(items.value.length)
     picked.value = picked.value.filter((c) => items.value.some((x) => x.code === c))
     editing.value = ''
   } catch (e) { /* api() 已弹错 */ } finally { loading.value = false }

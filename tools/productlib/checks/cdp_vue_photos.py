@@ -377,6 +377,8 @@ async def main():
         #    合成一块）；包装 → 收起并给出「只有产品图才需要关联」的说明。
         LINK_H4 = """[...document.querySelectorAll('.dw-right h4')]
             .some(h=>h.textContent.includes('关联产品'))"""
+        # 2026-10-24 老板改口「还是分开吧」：分类下拉恢复 6 项逐键，
+        # 产品图选项叫「产品·有编码」/「产品·无编码」（合并期那个「产品」已撤）。
         await set_kind('产品·有编码')
         has_cand = await js(LINK_H4)
         chk('13d 改判为产品图 → 出现「关联产品」区（含建议候选）', has_cand is True, has_cand)
@@ -428,6 +430,66 @@ async def main():
         await js("""(()=>{const t=[...document.querySelectorAll('.el-tabs__item')][0];
             if(t) t.click();})()""")
         await asyncio.sleep(1.2)
+
+        # ════ ⑤b 「已跳过（可恢复）」档（2026-10-23 从设置页迁来）══
+        # 🔴 回归钉死：这个选项的值走 todo=ignored，而后端只认 todo in
+        #    (cand/newprod)，真正的筛子是 ignored=only。前端不翻译的话，
+        #    选完列表毫无变化（静默空动作），chip 还会显示「待办 undefined」。
+        await js("""(()=>{const sels=[...document.querySelectorAll('.el-select')];
+            for(const s of sels){const ph=s.querySelector('.el-select__placeholder');
+              if(ph&&ph.innerText.trim()==='全部待办'){
+                const w=s.querySelector('.el-select__wrapper'); if(w) w.click();}}
+            })()""")
+        await asyncio.sleep(0.9)
+        await drain()
+        chk('18d 待办下拉里有「已跳过（可恢复）」',
+            await js("""(()=>{const o=[...document.querySelectorAll(
+                '.el-select-dropdown__item')]
+                .find(x=>(x.innerText||'').trim()==='已跳过（可恢复）'); return !!o;})()""") is True)
+        await js("""(()=>{const o=[...document.querySelectorAll(
+            '.el-select-dropdown__item')]
+            .find(x=>(x.innerText||'').trim()==='已跳过（可恢复）'); if(o) o.click();})()""")
+        n_ign0 = await wait("document.querySelectorAll('.shot').length", 0)
+        chk('18e 选「已跳过」→ 当前 0 张（库里还没有被忽略的）', n_ign0 == 0, n_ign0)
+        chip = await js("""(()=>{const c=[...document.querySelectorAll('.chips .el-tag')]
+            .find(x=>(x.innerText||'').includes('已跳过')); return c?c.innerText.trim():'';})()""")
+        chk('18f 筛选 chip 显示「待办 已跳过（可恢复）」',
+            '已跳过（可恢复）' in str(chip) and 'undefined' not in str(chip), chip)
+        # 忽略一张 → 这个档必须真的把它捞出来（挑一张没被标无效的，否则
+        #   invalid=hide 会把它一起挡掉，断言就白测了）
+        _inv = http_json('/api/photos?container_id=%s&invalid=only&limit=50' % cid) or {}
+        _inv_ids = {str(x['id']) for x in (_inv.get('items') or [])}
+        _ok = [str(p) for p in pids if str(p) not in _inv_ids]
+        _req('POST', '/api/photos/ignore',
+             {'photo_ids': [_ok[0]], 'ignored': True, 'by': 'cdp'})
+        ign_n = http_json('/api/photos?container_id=%s&ignored=only&limit=50' % cid) or {}
+        chk('18g 后端 ignored=only = 1 张', ign_n.get('total') == 1, ign_n.get('total'))
+        await js("""(()=>{const b=[...document.querySelectorAll('button')]
+            .find(x=>x.innerText.trim()==='筛选'); if(b) b.click();})()""")
+        n_ign1 = await wait("document.querySelectorAll('.shot').length", 1)
+        chk('18h 忽略 1 张后该档列表 = 1（筛选真的生效）', n_ign1 == 1, n_ign1)
+        # 批量恢复 → 回到 0
+        await js("""(()=>{const b=[...document.querySelectorAll('button')]
+            .find(x=>x.innerText.trim()==='批量选择'); if(b) b.click();})()""")
+        await asyncio.sleep(0.8)
+        await js("document.querySelector('.shot').click()")
+        await asyncio.sleep(0.5)
+        await js("""(()=>{const b=[...document.querySelectorAll('.selbar button')]
+            .find(x=>x.innerText.trim()==='恢复忽略'); if(b) b.click();})()""")
+        await asyncio.sleep(2.2)
+        await drain()
+        n_ign2 = await js("document.querySelectorAll('.shot').length")
+        chk('18i 批量「恢复忽略」→ 列表回到 0 张', n_ign2 == 0, n_ign2)
+        ign_n2 = http_json('/api/photos?container_id=%s&ignored=only&limit=50' % cid) or {}
+        chk('18j 后端 ignored=only 也回到 0', ign_n2.get('total') == 0, ign_n2.get('total'))
+        # 收尾：退出选择模式 + 清掉这个筛选，别把状态带给后面的刷新断言
+        await js("""(()=>{const b=[...document.querySelectorAll('button')]
+            .find(x=>x.innerText.trim()==='退出选择'); if(b) b.click();})()""")
+        await asyncio.sleep(0.5)
+        await js("""(()=>{const b=[...document.querySelectorAll('.chips button')]
+            .find(x=>x.innerText.trim()==='全清'); if(b) b.click();})()""")
+        await asyncio.sleep(1.2)
+        await drain()
 
         # ════ ⑥ 刷新保持（URL 路由直落）══
         await cmd('Page.navigate', {'url': URL})

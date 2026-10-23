@@ -2665,9 +2665,15 @@ def product_containers(con):
 
 
 def product_photos(con, code_norm):
-    """第 5 条：一个产品的所有预检采集图片。"""
+    """第 5 条：一个产品的所有预检采集图片。
+
+    nlink：该照片的**全部**关联数（不是对本产品的）—— 关联徽标要能显示
+    「已关联 N」（2026-10-24 D3）。本查询的照片按定义全部关联过本产品，
+    没有 nlink 会让产品详情页的缩略图全部误显「未关联」。
+    """
     return con.execute(
-        'SELECT p.*, l.source, l.confidence, l.evidence, l.created_by AS link_by'
+        'SELECT p.*, l.source, l.confidence, l.evidence, l.created_by AS link_by,'
+        ' (SELECT COUNT(*) FROM links l2 WHERE l2.photo_id=p.id) AS nlink'
         ' FROM links l JOIN photos p ON p.id = l.photo_id'
         ' WHERE l.code_norm=? ORDER BY p.taken_at', (code_norm,)).fetchall()
 
@@ -2784,14 +2790,19 @@ def set_photo_kinds(con, photo_ids, kind, by='user'):
       2. 人工选定后把 kind_conf 置 NULL —— 那是**模型的置信度**，人拍的板
          不再挂模型的分数（UI 上也不用再显示「模型判定 xx%」）；
       3. 原始文件与 vision_* 原始输出一律不动（识别结果留痕，可复现）。
+
+    ⚠️ 2026-10-24：老板先要求展示层把 label/product 合并成「产品」并配套
+    了聚合写入标记 '__product__'，当天改口「还是分开吧」—— 该分支已撤，
+    这里恢复「只认 6 个存储键」的原样。label/product 的 4 处实质分流
+    （OCR/读码/缺全景/候选池）始终未动。
     """
     kind = (kind or '').strip()
-    if kind and kind not in schema.PHOTO_KINDS:
-        raise ValueError('分类只能是：%s' % ' / '.join(schema.PHOTO_KINDS))
-    kind = kind or 'unknown'
     ids = [str(i) for i in (photo_ids or []) if i]
     if not ids:
         return 0
+    if kind and kind not in schema.PHOTO_KINDS:
+        raise ValueError('分类只能是：%s' % ' / '.join(schema.PHOTO_KINDS))
+    kind = kind or 'unknown'
     n = 0
     for i in range(0, len(ids), 400):
         chunk = ids[i:i + 400]
@@ -3413,6 +3424,12 @@ def photo_groups(con, state='', kind='', batch='', unlinked=0, q='',
                 'size_mb': round((p['bytes'] or 0) / 1048576, 2),
                 'nlink': len(link_map.get(p['id'], [])),
                 'is_dup': p['is_dup'],
+                # 关联状态徽标（2026-10-24 D3）要与待关联队列同源，这三个字段
+                # 必须与 /api/photos 扁平列表（_photo_out = dict(r) 全列）一致：
+                # 组视图少一个，徽标在两种视图下就会显示得不一样。
+                'is_invalid': p['is_invalid'],
+                'photo_usage': p['photo_usage'],
+                'photo_ignored': p['photo_ignored'],
             } for p in phs],
         })
     return {'total': total, 'items': items}
@@ -3509,6 +3526,9 @@ def photos_by_carton(con, container_id='', state='', kind='', usage='', q='',
                 'size_mb': round((p['bytes'] or 0) / 1048576, 2),
                 'nlink': len(link_map.get(p['id'], [])),
                 'is_dup': p['is_dup'], 'is_invalid': p['is_invalid'],
+                # 同 photo_groups：关联徽标口径三视图一致（见上处注释）
+                'photo_usage': p['photo_usage'],
+                'photo_ignored': p['photo_ignored'],
             } for p in phs],
         })
     return {'total': total, 'items': items}
@@ -4357,6 +4377,16 @@ def newprod_photo_map(con, force=False):
     return out
 
 
+def newprod_candidate_count(con, force=False):
+    """待确认新产品编码数：与新产品确认页同一份候选集合。
+
+    导航角标只需要数量，直接复用 newprod_photo_map 的缓存与筛选口径，
+    不在这里另写置信度 / 忽略 / 关联白名单判断。
+    """
+    m = newprod_photo_map(con, force=force)
+    return len({code for codes in m.values() for code in codes})
+
+
 def photo_where_sql(state='', kind='', batch='', usage='', unlinked=0,
                      linked=0, q='', container_id='', invalid='hide',
                      ignored='hide'):
@@ -5135,6 +5165,11 @@ def report_lookup(con, codes, batch_ids=None, per_code=24,
     「近标准参考图」仅当该产品已做过标准图时启用（2026-09-27 拍板）：
       pHash 汉明距离与该产品最新标准图比较，最小且 ≤32/64 才标。
     score 最高者为 recommended（建议采用）；平分取拍摄时间新的。
+
+    每张候选另带 `grp` 分档键（2026-10-24 老板要求④按档展示）：
+      'cur' = 当前柜批次（报告⑥的主角）；'std' = 做过标准图的（非本柜）；
+      'his' = 历史柜/无柜批次。当前柜优先于标准图 —— 本柜拍的图哪怕
+      同时是标准图源，也归「当前柜」，标准图只是它身上的一个 tag。
     """
     bset = [b for b in (batch_ids or []) if b]
     std_bonus = 0.40 if std_prefer else 0.0
@@ -5217,6 +5252,12 @@ def report_lookup(con, codes, batch_ids=None, per_code=24,
         for r in scoped:
             tags, score, reasons = [], 0.50, []
             has_std = bool(standard_for_photo(con, r['id']))
+            # 分档（2026-10-24 老板要求④按「当前柜 / 标准图 / 历史柜」分开展示）：
+            #   当前柜优先（本柜拍的，报告⑥就用它）→ 其次标准图（做过标准参考的）
+            #   → 剩下的算历史柜（含无柜批次）。口径与 stats / 列表同一份数据
+            #   派生，前端只按 grp 分组渲染，不本地重算「哪批属于本柜」。
+            in_cur = (cbset is not None and r['batch_id'] in cbset)
+            grp = 'cur' if in_cur else ('std' if has_std else 'his')
             meta[r['id']] = {'std': 1 if has_std else 0,
                              'taken': r['taken_at'] or '',
                              'bytes': r['bytes'] or 0}
@@ -5239,7 +5280,7 @@ def report_lookup(con, codes, batch_ids=None, per_code=24,
                 'bytes': r['bytes'], 'source': r['source'],
                 'confidence': r['confidence'], 'tags': tags,
                 'score': round(min(0.99, score), 3), 'recommended': False,
-                'reasons': reasons or ['备选'],
+                'reasons': reasons or ['备选'], 'grp': grp,
             })
         items.sort(key=lambda x: (-x['score'], x['taken_at'] or '', x['file']))
         # G3：与参考标准图最接近的一张（距离最小且 ≤32 才算像，完全不像不硬标）

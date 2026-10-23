@@ -6,7 +6,9 @@
          收成页签后侧栏少一个入口，且「产品 → 新产品」的动线不用离开这一页。 -->
     <el-radio-group v-model="tab" class="tabswitch">
       <el-radio-button label="list">全部产品</el-radio-button>
-      <el-radio-button label="review">新产品确认</el-radio-button>
+      <el-radio-button label="review">
+        新产品确认<template v-if="discovery.count != null">（待审 {{ discovery.count }}）</template>
+      </el-radio-button>
     </el-radio-group>
 
     <el-card v-show="tab === 'list'" shadow="never">
@@ -181,7 +183,7 @@ import { ElMessage } from 'element-plus'
 import { post } from '../api.js'
 import {
   filters, rows, loading, page, sel, pCodes, containers,
-  load, loadContainers, changed,
+  load, loadContainers, changed, discovery,
 } from '../lib/productsStore.js'
 import { bus } from '../lib/photosStore.js'
 import ProductDrawer from '../components/ProductDrawer.vue'

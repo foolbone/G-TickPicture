@@ -37,7 +37,7 @@ URL = 'http://127.0.0.1:%d/app/photos' % PORT
 PY = os.environ.get('PL_PY') or sys.executable
 REPO = os.path.dirname(os.path.dirname(os.path.dirname(
     os.path.dirname(os.path.abspath(__file__)))))
-N_PHOTOS = 12
+N_PHOTOS = 14
 
 fails = []
 
@@ -131,16 +131,20 @@ for i in range(N_PHOTOS):
     Image.new('RGB', (900, 700), (80 + i * 12, 130, 200)).save(p)
     files.append(('files', p, os.path.basename(p)))
 code, r = post_file('/api/photos/upload', {'container_id': cid}, files)
-chk('0b 上传 12 张', code == 200 and (r or {}).get('added', 0) == N_PHOTOS,
+chk('0b 上传 14 张', code == 200 and (r or {}).get('added', 0) == N_PHOTOS,
     '%s %s' % (code, json.dumps(r, ensure_ascii=False)[:120]))
 
 d = http_json('/api/photos?container_id=%s&limit=50' % cid) or {}
 pids = [x['id'] for x in (d.get('items') or [])]
-chk('0c 取到 12 个 id', len(pids) == N_PHOTOS, len(pids))
+chk('0c 取到 14 个 id', len(pids) == N_PHOTOS, len(pids))
 _db = os.path.join(DBHOME, 'productlib.db')
 con = sqlite3.connect(_db)
 i = 0
-for kind, n in (('label', 5), ('scene', 3), ('carton', 4)):
+# 2026-10-24 老板改口「还是分开吧」：fixture 显式带**两种产品键**（label 5 张
+# + product 2 张）—— 树上必须是两项、各自计数，不能再合并成一个「产品」。
+# 'carton' 是字典外的脏键 → 单独成项（不并进 unknown，否则树上的计数与
+# 点进去的条数对不上，铁律 23）。
+for kind, n in (('label', 5), ('product', 2), ('scene', 3), ('carton', 4)):
     for _ in range(n):
         con.execute('UPDATE photos SET photo_kind=? WHERE id=?', (kind, pids[i]))
         i += 1
@@ -244,19 +248,21 @@ async def main():
 
         ready = await js("document.querySelectorAll('.ptree-i').length")
         chk('1 新前端树已渲染', isinstance(ready, int) and ready >= 3, ready)
-        n0 = await wait_shots(12, tries=20)
-        chk('2 初始 12 张', n0 == 12, n0)
+        n0 = await wait_shots(14, tries=20)
+        chk('2 初始 14 张', n0 == 14, n0)
         k0 = await js(kind_js(''))
-        chk('3 分类段列出全部 3 类',
-            sorted(json.loads(k0 or '[]')) == ['carton', 'label', 'scene'], k0)
+        # 2026-10-24 老板改口「还是分开吧」：label 与 product 是树上**两项**；
+        # 'carton' 是字典外的脏键 → 单独成项（不并进 unknown，铁律 23）。
+        chk('3 分类段列出 4 项（label/product 分开，脏键 carton 独立）',
+            sorted(json.loads(k0 or '[]')) == ['carton', 'label', 'product', 'scene'], k0)
 
         ok, info = await click('label')
-        chk('4 真实鼠标点到 label', ok is True, info)
+        chk('4 真实鼠标点到 label（有编码，5 张）', ok is True, info)
         n1 = await wait_shots(5)
         chk('4b 选 label → 5 张', n1 == 5, n1)
         k1 = await js(kind_js(''))
-        chk('5 选了 label 后分类段仍 3 项（能继续加选 🔴病根）',
-            sorted(json.loads(k1 or '[]')) == ['carton', 'label', 'scene'], k1)
+        chk('5 选了 label 后分类段仍 4 项（能继续加选 🔴病根）',
+            sorted(json.loads(k1 or '[]')) == ['carton', 'label', 'product', 'scene'], k1)
 
         ok, info = await click('scene')
         chk('6 再点 scene', ok is True, info)
@@ -284,7 +290,7 @@ async def main():
                            'button': 'left' if typ != 'mouseMoved' else 'none',
                            'clickCount': 1})
             n3 = await wait_shots(12)
-            chk('7b 清空后回到 12 张', n3 == 12, n3)
+            chk('7b 清空后回到全量 14 张', n3 == 14, n3)
         await drain()
         chk('8 全程无 JS 异常', not excs,
             str([str(e)[:120] for e in excs[:2]]))

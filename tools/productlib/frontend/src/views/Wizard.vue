@@ -17,11 +17,7 @@
              ④ 下拉选项带「· N 行」（口径同旧版 containers.js）；
              ⑤ 完成=淡绿整颗+绿编号、当前=白底蓝框蓝字、被挡=淡显。 -->
         <div class="wiz-head">
-          <!-- 双视图模式下由柜页显示；独立 /app/wizard 路由时自己跳回柜页 -->
-          <el-button v-if="showBack" size="small" @click="$emit('back-to-list')">
-            ← 柜列表
-          </el-button>
-          <el-button v-else size="small" @click="$router.push('/containers')">← 柜列表</el-button>
+          <el-button size="small" @click="leaveWizard">← 柜列表</el-button>
           <span class="wizttl">柜作业</span>
           <!-- 步骤条：状态派生自后端 progress，不落 localStorage 记账 -->
           <div class="wstepbar">
@@ -187,7 +183,8 @@
  *
  * ⚠️ 离开拦截：①柜信息 与 ②清单 是可编辑的，有未保存改动时切步骤要拦一下
  *   （旧版遍历 DOM 数改动，Vue 下改成子组件 expose dirtyCount —— 两套真源会漂）。 */
-import { ref, computed, watch, onMounted, nextTick, defineExpose } from 'vue'
+import { ref, computed, watch, onMounted, onBeforeUnmount } from 'vue'
+import { onBeforeRouteLeave, onBeforeRouteUpdate, useRoute, useRouter } from 'vue-router'
 import { ElMessageBox } from 'element-plus'
 import { api } from '../api.js'
 import {
@@ -210,13 +207,25 @@ import NewContainerDialog from '../components/NewContainerDialog.vue'
 /* ①缺失项的中文名（后端 meta_missing 回的是列名） */
 const META_LABELS = { seal_no: '封条号', inspector: 'Inspector', client_name: '客户', location: 'Location' }
 
+const route = useRoute()
+const router = useRouter()
+const routeCid = computed(() => String(route.params.cid || ''))
+const routeStep = computed(() => {
+  const s = String(route.params.step || '')
+  return STEPS.includes(s) ? s : ''
+})
+let routeSkipGuard = false
+
+/* 路由是当前柜的主真源；anchor 保留给跨页面业务动作共用。 */
+if (routeCid.value && routeCid.value !== anchor.cid) anchor.setCid(routeCid.value)
+if (routeStep.value) wiz.active = routeStep.value
+
 const stepContainer = ref(null)
 const stepChecklist = ref(null)
 const stepPhotos = ref(null)
 const stepPicks = ref(null)
 const stepReport = ref(null)
 const clDirty = ref(0)
-const recent = ref([])
 const switching = ref(false)
 const newVisible = ref(false)
 const impClVisible = ref(false)
@@ -272,7 +281,7 @@ async function goto(key) {
   if (!(await confirmLeave())) return
   wiz.active = key
   try { localStorage.setItem('plStep', key) } catch { /* 隐私模式 */ }
-  await nextTick()
+  await pushRoute(cid.value, key)
 }
 
 async function reload() { await loadProgress(false) }
@@ -280,56 +289,39 @@ async function reload() { await loadProgress(false) }
 async function onSwitchCid(id) {
   if (id === cid.value) return
   if (!(await confirmLeave())) { switching.value = false; return }
-  anchor.setCid(id)
+  await pushRoute(id, routeStep.value || wiz.active)
 }
 
-/** 换柜：先等确认通过再改锚点，避免把「已取消」也写进去。 */
-async function switchTo(id) {
-  if (id === cid.value) return
+const canonicalPath = (id, step) =>
+  '/containers/' + encodeURIComponent(id) + '/' + encodeURIComponent(step)
+
+async function pushRoute(id, step) {
+  const next = canonicalPath(id, STEPS.includes(step) ? step : 'container')
+  if (route.path === next) return
+  routeSkipGuard = true
+  try { await router.push(next) } finally { routeSkipGuard = false }
+}
+
+async function replaceCanonical() {
+  if (!anchor.cid) return router.replace('/containers')
+  const next = canonicalPath(anchor.cid, wiz.active)
+  if (route.path === next) return
+  routeSkipGuard = true
+  try { await router.replace(next) } finally { routeSkipGuard = false }
+}
+
+async function leaveWizard() {
   if (!(await confirmLeave())) return
-  anchor.setCid(id)
+  routeSkipGuard = true
+  try { await router.push('/containers') } finally { routeSkipGuard = false }
 }
 
-/* 锚点变化 → 重置柜相关状态 + 重拉（④的编码池/检索结果/监装候选都是柜的） */
-let offCid = null
-onMounted(async () => {
-  offCid = anchor.onChange(() => {
-    resetForContainer()
-    loadProgress(false)
-  })
-  await loadAllOptions()
-  /* 无柜时自动选第一个（2026-10-19 老板实测「柜作业直接进不起作用」）：
-     侧栏「柜作业（直接进）」落到 /app/wizard，localStorage 没存过 cid 就是
-     空态「先建一个柜」—— 老板的体感是「点了没反应」。库里明明有柜，
-     直接进就该落在最近/第一个柜上，空态只留给「库里真没有柜」。 */
-  if (!anchor.cid) {
-    // opts.containers 已由 loadContainerOptions 滤掉未分柜，直接取第一个
-    const first = (opts.containers || [])[0]
-    if (first) anchor.setCid(first.id)
-  }
-  await loadProgress(false)
-  /* 深链：/app/wizard?step=photos 或 localStorage 里的上次步骤 */
-  const q = new URLSearchParams(location.search).get('step')
-  const saved = (() => { try { return localStorage.getItem('plStep') } catch { return '' } })()
-  if (q && STEPS.includes(q)) wiz.active = q
-  else if (saved && STEPS.includes(saved)) wiz.active = saved
-  else wiz.active = defaultActive()
-  await loadProgress(false)
-  loadRecent()
-})
-
-async function loadRecent() {
-  try {
-    const d = await api('/api/containers')
-    recent.value = (d.items || []).filter((c) => c.container_no !== '_UNCATEGORIZED').slice(0, 5)
-  } catch { recent.value = [] }
-}
-
-/* 建柜完成：预填 / 校验 / POST 全在 NewContainerDialog 里，这里只做后续 ——
-   刷新柜下拉（新柜要能出现在右上角切换器里）+ 把新柜设为当前柜并广播全站。 */
+/* 建柜完成：刷新下拉后直接进入新柜的①；不再停留在旧柜上。 */
 async function onContainerCreated(c) {
   await loadContainerOptions()
   anchor.setCid(c.id)
+  resetForContainer()
+  await pushRoute(c.id, 'container')
 }
 
 async function doGen() { if (stepReport.value) await stepReport.value.gen() }
@@ -345,15 +337,63 @@ function onPhotosChanged() { loadProgress(false) }
 function onPicked() { loadProgress(false) }
 
 /* 抽屉里关联 / 改判分类后广播 photos:changed —— 刷进度摘要，不跳步。 */
-bus.on('photos:changed', () => { loadProgress(false) })
+const offPhotosChanged = bus.on('photos:changed', () => { loadProgress(false) })
 
-watch(cid, () => { loadRecent() })
+/* URL → UI：同一组件在换柜/前进后退时复用，不能只在 onMounted 初始化一次。
+   柜变化必须整份清掉④选图等柜相关状态，避免把上一柜的数据带过来。 */
+async function applyRoute() {
+  if (!routeCid.value) {
+    anchor.setCid('')
+    return router.replace('/containers')
+  }
+  if (routeCid.value !== anchor.cid) {
+    anchor.setCid(routeCid.value)
+    resetForContainer()
+  }
+  await loadProgress(false)
 
-/* 柜页把柜作业做成同页第二视图（对齐旧版 ctListView/ctWizView）——
-   切回列表前要问一次「有未保存改动吗」，复用页内那份 dirtyCount 口径。 */
-defineExpose({ confirmLeave, dirtyCount })
-defineProps({ showBack: { type: Boolean, default: false } })
-defineEmits(['back-to-list'])
+  /* loadProgress 对不存在的柜会自愈清锚点。此时不能继续渲染旧 URL。 */
+  if (!anchor.cid) return router.replace('/containers')
+
+  if (routeStep.value) {
+    wiz.active = routeStep.value
+  } else {
+    const saved = (() => {
+      try { return localStorage.getItem('plStep') } catch { return '' }
+    })()
+    wiz.active = STEPS.includes(saved) ? saved : defaultActive()
+    await replaceCanonical()
+  }
+  try { localStorage.setItem('plStep', wiz.active) } catch { /* 隐私模式 */ }
+  await loadProgress(false)
+}
+
+let routeQueue = Promise.resolve()
+watch(() => [routeCid.value, routeStep.value], () => {
+  /* 串行处理连续的路由变化；旧柜的响应不能盖掉新柜。 */
+  routeQueue = routeQueue.then(applyRoute).catch((e) => {
+    console.error(e)
+  })
+})
+
+onMounted(async () => {
+  await loadAllOptions()
+  await applyRoute()
+})
+
+onBeforeUnmount(() => {
+  offPhotosChanged()
+})
+
+/* 浏览器后退/侧栏跳转同样受未保存修改保护。程序内已确认的动作打 bypass，
+   避免同一次换步弹两遍确认框。 */
+onBeforeRouteUpdate(async (to) => {
+  if (routeSkipGuard) return true
+  const changed = String(to.params.cid || '') !== routeCid.value
+    || String(to.params.step || '') !== routeStep.value
+  return changed ? confirmLeave() : true
+})
+onBeforeRouteLeave(async () => (routeSkipGuard ? true : confirmLeave()))
 </script>
 
 <style scoped>

@@ -503,6 +503,10 @@ def api_set_photo_kind(payload: dict):
     单张也走这里（photo_ids=[id]）—— 抽屉里的分类下拉与照片库的批量
     下拉共用同一个入口，改一处生效。
     人工选完之后 kind_conf 清空（那是模型的置信度，人拍的板不挂模型分数）。
+
+    ⚠️ 2026-10-24：老板先要求展示层合并「产品·有编码/产品·无编码」并配套
+    了聚合写入标记 '__product__'，当天改口「还是分开吧」—— 该口径已撤，
+    这里恢复「只认 6 个存储键」的原样（store.set_photo_kinds 同步）。
     """
     ids = payload.get('photo_ids') or []
     if not ids:

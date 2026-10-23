@@ -67,6 +67,8 @@ BEFORE = [
 #   改成登记制：新增端点写清前端落点才放行；**没登记的**仍然 FAIL，
 #   那才是真问题（幽灵端点：后端有、前端无，永远没人调）。
 ADDED = {
+    ('GET', '/api/discover/count'):
+        'App.vue / Products.vue（新产品待审数量角标）',
     # ── 柜号主线（2026-10-05 v3）──
     ('GET', '/api/containers'): '柜页 web/static/js/containers.js（柜列表）',
     ('POST', '/api/containers'): '柜页（新建柜）',

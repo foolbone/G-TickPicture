@@ -186,8 +186,11 @@
                         <span class="gtime">{{ groupTime(g) }}</span>
                       </div>
                       <div class="gsum">
-                        <el-tag v-for="(n, k) in g.kinds" :key="k" size="small"
-                                :class="kindCls(k)">{{ kindName(k) }}{{ n > 1 ? '×' + n : '' }}</el-tag>
+                        <!-- 2026-10-24：分类汇总走 mergeKindCounts 归一到展示组
+                             （当前 1:1，老板改口「还是分开吧」——「产品·有编码」
+                             「产品·无编码」各自一个 tag，不再合并）。 -->
+                        <el-tag v-for="(n, k) in mergedKinds(g.kinds)" :key="k" size="small"
+                                :class="kindCls(k)" :title="kindTip(k)">{{ kindName(k) }}{{ n > 1 ? '×' + n : '' }}</el-tag>
                         <el-tag v-for="c in (g.codes || []).slice(0, 4)" :key="c" size="small" effect="plain">{{ c }}</el-tag>
                         <span v-if="(g.codes || []).length > 4" class="faint">+{{ g.codes.length - 4 }}</span>
                         <el-tag v-for="c in (g.linked_codes || []).slice(0, 3)" :key="'l' + c" size="small" type="success">已关联 {{ c }}</el-tag>
@@ -232,6 +235,7 @@
       <el-button size="small" text @click="bulkInvalid(0)">取消无效</el-button>
       <el-button size="small" @click="bulkIgnore(1)">本次忽略</el-button>
       <el-button size="small" text @click="bulkIgnore(0)">恢复忽略</el-button>
+      <!-- 2026-10-24 老板改口「还是分开吧」：改判下拉恢复 6 项逐键。 -->
       <el-select v-model="bulkKind" size="small" placeholder="改判分类…" style="width:160px">
         <el-option v-for="k in KIND_KEYS" :key="k" :label="KIND_LABELS[k]" :value="k" />
       </el-select>
@@ -281,7 +285,7 @@ import {
   filters, opts, sel, bus, anchor,
   loadAllOptions, selIds, selSize, selHas, selToggle, selAddIds, selClear, selSetMode,
 } from '../lib/photosStore.js'
-import { qs, KIND_LABELS, KIND_KEYS, kindName, kindCls, fmtTaken, fmtGap, diffSec } from '../lib/core.js'
+import { qs, KIND_KEYS, KIND_LABELS, kindName, kindCls, kindTip, treeGroups, treeLabel, mergeKindCounts, fmtTaken, fmtGap, diffSec } from '../lib/core.js'
 import PhotoCard from '../components/PhotoCard.vue'
 import PhotoTree from '../components/PhotoTree.vue'
 import PhotoDrawer from '../components/PhotoDrawer.vue'
@@ -331,6 +335,10 @@ const seq = ref(0)
 const page = ref(1)
 const pageSize = ref(PAGE)
 const gridEl = ref(null)
+
+/** 分组视图里的分类汇总 → 归一到展示组（2026-10-24，与柜作业同一口径；
+   当前 1:1 —— 老板改口「还是分开吧」，不再合并成「产品 ×4」）。 */
+const mergedKinds = (kinds) => mergeKindCounts(kinds || {})
 
 /** 当前视图的每页条数：分组视图按「组」算，其余按张。 */
 function limitNow() {
@@ -402,7 +410,7 @@ const INVALID_LABELS = { hide: '排除无效', only: '仅看无效', all: '含�
 /* 下拉值 → 标签文案（筛选标签行要显示人话，不是 pending/done） */
 const STATE_LABELS = {
   state: { pending: '待治理', done: '已治理', skipped: '已跳过', failed: '失败' },
-  todo: { cand: '待确认关联', newprod: '新产品确认' },
+  todo: { cand: '待确认关联', newprod: '新产品确认', ignored: '已跳过（可恢复）' },
 }
 /* 默认值：不进标签行，否则「打开页面就是排除无效」会显示成一条已按条件 */
 const DEFAULTS = { invalid: 'hide', unlinked: 0 }
@@ -422,9 +430,11 @@ const fchips = computed(() => {
     } else if (k === 'kind') {
       // 多选（2026-10-19）：值是逗号分隔集合 —— 一项显示名称，多项显示项数，
       // 别把 "label,scene" 这种内部串直接摊给用户。
-      const ks = String(v).split(',').filter(Boolean)
-      t = ks.length > 1 ? F_LABELS[k] + ' ' + ks.length + ' 项'
-        : F_LABELS[k] + ' ' + kindName(ks[0] || v)
+      // 2026-10-24：按**展示组**折叠计数（1:1 下 label 与 product 是两项；
+      // 字典外脏键保留原键名， chip 文案与树项一一对应）。
+      const gs = treeGroups(String(v).split(',').filter(Boolean))
+      t = gs.length > 1 ? F_LABELS[k] + ' ' + gs.length + ' 项'
+        : F_LABELS[k] + ' ' + (gs.length ? treeLabel(gs[0]) : v)
     } else if (k === 'usage') {
       const us = String(v).split(',').filter(Boolean)
       t = us.length > 1 ? F_LABELS[k] + ' ' + us.length + ' 项'
@@ -515,12 +525,18 @@ async function onSavedCmd(cmd) {
 
 /** 公共筛选参数（视图/选项卡无关，一份）。 */
 function baseQs() {
-  return {
+  const p = {
     state: filters.state, kind: filters.kind, batch: filters.batch,
     usage: filters.usage, invalid: filters.invalid,
     unlinked: filters.unlinked, todo: filters.todo, q: filters.q,
     container_id: filters.container_id,
   }
+  /* 「已跳过（可恢复）」是**被忽略照片**的查看/恢复档（2026-10-23 从设置页
+     迁来）。后端没有 todo=ignored 这一档（只认 cand/newprod），真正的筛子是
+     ignored=only —— 不翻译的话这个下拉就是个静默空动作：选完列表毫无变化，
+     筛选标签还会显示成「待办 undefined」。 */
+  if (filters.todo === 'ignored') { p.ignored = 'only'; p.todo = '' }
+  return p
 }
 
 /* 关联视图的档位参数：无效/已忽略档把「排除」翻成「只看」。 */
@@ -718,7 +734,9 @@ async function applyKind() {
   if (!selSize()) { ElMessage.warning('先勾选照片'); return }
   try {
     const r = await post('/api/photos/kind', { photo_ids: selIds(), kind: bulkKind.value })
-    ElMessage.success('已把 ' + r.updated + ' 张改判为「' + kindName(bulkKind.value) + '」')
+    /* toast 用展示文案（kindName 单一出口），不暴露存储键 */
+    const shown = kindName(bulkKind.value)
+    ElMessage.success('已把 ' + r.updated + ' 张改判为「' + shown + '」')
     await afterBulk()
   } catch (e) { ElMessage.error('改判失败：' + e.message) }
 }

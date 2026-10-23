@@ -45,6 +45,19 @@ def api_discover(ocr_min_conf: float = 0.85, min_conf: float = 0.60,
         c.close()
 
 
+@router.get('/api/discover/count')
+def api_discover_count():
+    """产品库导航的待审角标。与 /api/discover 的候选集合同源。"""
+    c = con()
+    try:
+        return {
+            'count': store.newprod_candidate_count(c),
+            'ignored': store.count_ignored(c),
+        }
+    finally:
+        c.close()
+
+
 @router.post('/api/products/from-photo')
 def api_product_from_photo(payload: dict):
     """确认候选为新产品：写 products + 来源照片自动建 links（source=auto_vision）。"""

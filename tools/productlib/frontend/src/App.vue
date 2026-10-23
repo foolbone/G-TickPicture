@@ -31,7 +31,13 @@
           <el-icon><Box /></el-icon><template #title>柜</template>
         </el-menu-item>
         <el-menu-item index="/products" title="产品库">
-          <el-icon><Goods /></el-icon><template #title>产品库</template>
+          <el-icon><Goods /></el-icon>
+          <template #title>
+            产品库
+            <span v-if="discovery.count != null" class="nav-count"
+                  :class="{ zero: discovery.count === 0 }"
+                  title="新产品确认待审数量">{{ discovery.count }}</span>
+          </template>
         </el-menu-item>
         <el-menu-item index="/photos" title="照片库">
           <el-icon><Picture /></el-icon><template #title>照片库</template>
@@ -67,17 +73,22 @@
 </template>
 
 <script setup>
-import { computed, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import {
   Odometer, Box, Goods, Picture, Document, Setting,
   DArrowLeft, DArrowRight,
 } from '@element-plus/icons-vue'
 import { useRoute } from 'vue-router'
+import { discovery, loadDiscoveryCount } from './lib/productsStore.js'
+import { bus } from './lib/photosStore.js'
 
 const route = useRoute()
-/* 菜单高亮：/wizard（直接输地址进来的柜作业）仍归到「柜」这一项，
-   否则从地址栏进作业页时左侧一项都不亮，看着像「不在任何模块里」。 */
-const active = computed(() => (route.path === '/wizard' ? '/containers' : route.path))
+/* 菜单高亮：/containers/:cid/:step 仍归到「柜」这一项。 */
+const active = computed(() => (
+  route.path === '/containers' || route.path.startsWith('/containers/')
+    ? '/containers'
+    : route.path
+))
 
 /* 收起状态：存localStorage（个人视图偏好，不上后端） */
 const FOLD_KEY = 'plSideFold'
@@ -87,6 +98,19 @@ watch(collapsed, (v) => {
   try { localStorage.setItem(FOLD_KEY, v ? '1' : '0') } catch { /* 隐私模式 */ }
 })
 function toggle() { collapsed.value = !collapsed.value }
+
+/* 待审角标不阻塞首屏：/api/discover 冷聚合较慢，放到挂载后后台取；
+   产品变更时再刷新。数字只用于导航提示，打开页签仍以列表接口为准。 */
+let offProductsChanged = null
+let countTimer = null
+onMounted(() => {
+  countTimer = setTimeout(loadDiscoveryCount, 400)
+  offProductsChanged = bus.on('products:changed', () => loadDiscoveryCount(true))
+})
+onBeforeUnmount(() => {
+  if (countTimer) clearTimeout(countTimer)
+  if (offProductsChanged) offProductsChanged()
+})
 </script>
 
 <style scoped>
@@ -95,6 +119,11 @@ function toggle() { collapsed.value = !collapsed.value }
 .app-foot { padding: 12px 20px; font-size: 11px; color: var(--pl-navy-muted); line-height: 1.7;
   border-top: 1px solid rgba(255, 255, 255, .08); margin-top: auto; }
 .app-foot a { color: #7dd3fc; }
+.nav-count { display: inline-flex; align-items: center; justify-content: center;
+  min-width: 18px; height: 18px; padding: 0 5px; margin-left: 6px;
+  border-radius: 999px; background: var(--pl-warn); color: #fff;
+  font-size: 11px; line-height: 18px; font-weight: 700; }
+.nav-count.zero { background: rgba(255, 255, 255, .14); color: #cbd5e1; }
 /* 收起/展开按钮：底边常驻，收起后仍能展开回来 */
 .fold-btn {
   flex: 0 0 auto; width: 100%; height: 34px; cursor: pointer;

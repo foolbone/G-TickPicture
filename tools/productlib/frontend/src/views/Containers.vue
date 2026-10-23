@@ -1,8 +1,6 @@
 <template>
   <div class="page-card ct-page">
-    <!-- ① 柜列表视图 -->
-    <template v-if="!wizView">
-      <el-card shadow="never">
+    <el-card shadow="never">
         <template #header>
           <div class="phead">
             <h2>柜<span class="sub">从柜进入「柜作业」—— 建柜 → 清单 → 照片 → 选图 → 报告，五步走完一柜</span></h2>
@@ -96,17 +94,9 @@
             </template>
           </el-table>
         </div>
-      </el-card>
-    </template>
+    </el-card>
 
-    <!-- ② 柜作业视图（同页第二视图，对齐旧版 ctWizView） -->
-    <Wizard v-else ref="wizRef" :show-back="true" @back-to-list="exitWizard" />
-
-    <!-- 建柜弹窗：挂在**两个视图之外**，作业视图下也能建柜。
-         🔴 实现只有一份（components/NewContainerDialog.vue），与「柜作业」空态入口共用 ——
-         原来这里自己写了一套，把封条号/到离柜时间也预填了上次的值（替用户猜，
-         用户直接点「创建」就带着上一个柜的封条号建错了），而柜作业那套有安全带入
-         却没有历史联想。两边行为必须一致，以后改建柜就改那一个组件。 -->
+    <!-- 建柜弹窗与柜作业空态共用唯一实现。 -->
     <NewContainerDialog v-model="newVisible" @created="onContainerCreated" />
 
     <!-- 柜详情抽屉：就绪度 / 柜况代表图 / 批次列表 / 清单行核对 -->
@@ -117,30 +107,26 @@
 </template>
 
 <script setup>
-/* Containers.vue —— 柜页：柜列表 + 柜作业**同页双视图**
+/* Containers.vue —— 柜列表
  *
- * ⚠️ 信息架构对齐旧版（2026-10-08 老板要求「作业向导并进柜」）：
- * 五步（建柜→清单→照片→选图→报告）本来就都是一个柜的活，
- * 单独在导航占一项等于让人先猜「我该进哪个 tab 才能干活」。
- * 所以「柜作业」不是侧栏一级项，点柜号即进作业视图。
+ * 柜作业由独立路由 /containers/:cid/:step 承载。这里只负责选择柜并进入，
+ * 不再用 v-if 在同一 URL 内切视图 —— 刷新、收藏、后退都能回到具体步骤。
  */
 import { ref, computed, onMounted } from 'vue'
+import { useRouter } from 'vue-router'
 import { Plus, WarningFilled } from '@element-plus/icons-vue'
 import { api } from '../api.js'
-import { anchor } from '../lib/photosStore.js'
-import { fmtDur, fmtTaken, workRange, workDur } from '../lib/core.js'
-import Wizard from './Wizard.vue'
+import { workRange, workDur } from '../lib/core.js'
 import ContainerDetailDrawer from '../components/ContainerDetailDrawer.vue'
 import NewContainerDialog from '../components/NewContainerDialog.vue'
 
+const router = useRouter()
 const items = ref([])
 const busy = ref(false)
 const q = ref('')
 const dateFrom = ref('')
 const dateTo = ref('')
 const newVisible = ref(false)
-const wizView = ref(false)
-const wizRef = ref(null)
 /* 柜详情抽屉 */
 const detailCid = ref('')
 
@@ -197,33 +183,17 @@ async function onContainerCreated(c) {
 function openDetail(row) {
   detailCid.value = row.id
 }
-/* 抽屉里「出报告」→ 设锚点进柜作业第五步（报告生成） */
+/* 抽屉里「出报告」→ 直达该柜第五步（报告生成） */
 function openReport(cid) {
-  anchor.setCid(cid)
   detailCid.value = ''
-  wizView.value = true
+  router.push('/containers/' + encodeURIComponent(cid) + '/report')
 }
 
-/** 进柜作业：先设锚点（Wizard 靠 anchor.cid 认柜），再切视图。 */
+/** 进柜作业：URL 带柜号；步骤由向导按进度推导后再补成规范地址。 */
 function enterWizard(row) {
   if (row.is_uncategorized) return
-  anchor.setCid(row.id)
-  wizView.value = true
+  router.push('/containers/' + encodeURIComponent(row.id))
 }
-
-/** 切回列表：作业页有未保存改动时先问一次（口径复用 Wizard 的 dirtyCount）。 */
-async function exitWizard() {
-  if (wizRef.value) {
-    const ok = await wizRef.value.confirmLeave()
-    if (!ok) return
-  }
-  wizView.value = false
-  await load()
-}
-
-/* 别的页面（照片库/批次/向导）改了柜锚点后回到本页 —— 刷新一次列表，
-   让「照片/监装」两列跟上后端 recount。 */
-anchor.onChange(() => { if (!wizView.value) load() })
 
 onMounted(load)
 </script>

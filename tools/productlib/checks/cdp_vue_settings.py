@@ -1,12 +1,13 @@
 # -*- coding: utf-8 -*-
-"""CDP 实跑：Vue 3 版设置/app/settings（vue3-frontend 分支）。
+"""CDP 实跑：Vue 3 版设置 /app/settings（2026-10-23 设计审查 4.4 新 IA）。
 
-覆盖旧版 settings.js + review.js（已跳过照片撤销）+ #tab-set 的核心行为：
-  · 多模态配置：读取回填 / 保存（key 不留在明文框里）/ 未配置时的降级文案
-  · 标准库落盘目录：localStorage 记忆 + 目录选择弹窗（/api/browse）
-  · 产品数据规范 + 照片分类字典（都读 /api/fields，UI 不二次抄写）
-  · 已跳过照片：列表 + 撤销（真回到待认领）+ 空态
-  · 刷新保持、无 JS 异常
+上一轮 IA 改造把设置页从 5 张卡削到 2 张 —— 只留**改这里会改变系统行为**的东西：
+  · 多模态大模型：读取回填 / 保存（key 不留在明文框里）/ 未配置时的降级文案
+  · 数据位置：只读（数据目录 + 程序模式）
+迁走的四张卡在本脚本里以「不在了 + 新家有」双向断言钉死：
+  ② 标准库自动落盘 → 「产品库」顶栏「导出标准库」按钮
+  ③④ 产品数据规范 + 照片分类字典 → 顶栏「? 规范」抽屉（HelpDrawer）
+  ⑤ 已跳过的照片 → 「照片库」全部待办下拉「已跳过（可恢复）」档
 
 ⚠️ 隔离实例 8810 / CDP 9370，不碰 8765。
 跑法：python tools/productlib/checks/cdp_vue_settings.py
@@ -15,7 +16,6 @@ import asyncio
 import json
 import os
 import shutil
-import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -68,29 +68,6 @@ def _req(method, path, obj=None, timeout=120):
         return e.code, {'raw': e.read().decode('utf8', 'replace')[:200]}
 
 
-def post_file(path, fields, files, timeout=600):
-    b = '----plset' + str(int(time.time()))
-    buf = b''
-    for k, v in fields.items():
-        buf += ('--%s\r\nContent-Disposition: form-data; name="%s"\r\n\r\n%s\r\n'
-                % (b, k, v)).encode('utf8')
-    for k, fp, fn in files:
-        with open(fp, 'rb') as f:
-            data = f.read()
-        buf += ('--%s\r\nContent-Disposition: form-data; name="%s"; filename="%s"\r\n'
-                'Content-Type: application/octet-stream\r\n\r\n' % (b, k, fn)).encode('utf8')
-        buf += data + b'\r\n'
-    buf += ('--%s--\r\n' % b).encode('utf8')
-    req = urllib.request.Request(BASE + path, data=buf,
-                                 headers={'Content-Type':
-                                          'multipart/form-data; boundary=%s' % b})
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as r:
-            return r.status, json.loads(r.read().decode('utf-8'))
-    except urllib.error.HTTPError as e:
-        return e.code, {'raw': e.read().decode('utf8', 'replace')[:200]}
-
-
 shutil.rmtree(HOME, ignore_errors=True)
 shutil.rmtree(DBHOME, ignore_errors=True)
 os.makedirs(HOME, exist_ok=True)
@@ -110,7 +87,7 @@ else:
     print('[FAIL] 隔离实例没起来')
     sys.exit(1)
 
-# ── 造数据：2 张照片标「已跳过」 ──
+# ── 造数据：1 柜 + 1 张照片（页面有真实上下文即可） ──
 code, c = _req('POST', '/api/containers', {'container_no': 'VST1', 'inspector': 'cdp'})
 cid = (c or {}).get('id')
 chk('0 建柜', bool(cid), cid)
@@ -120,34 +97,38 @@ from PIL import Image  # noqa: E402
 tmpd = os.path.join(tempfile.gettempdir(), 'pl_vue_set')
 shutil.rmtree(tmpd, ignore_errors=True)
 os.makedirs(tmpd)
-files = []
-for i in range(2):
-    p = os.path.join(tmpd, 'ST_%02d.jpg' % i)
-    Image.new('RGB', (900, 700), (70 + i * 40, 150, 170)).save(p)
-    files.append(('files', p, os.path.basename(p)))
-code, r = post_file('/api/photos/upload', {'container_id': cid}, files)
-chk('0b 上传 2 张', code == 200 and (r or {}).get('added') == 2,
-    '%s %s' % (code, json.dumps(r, ensure_ascii=False)[:100]))
-
-d = http_json('/api/photos?container_id=%s&limit=50' % cid) or {}
-pids = [x['id'] for x in (d.get('items') or [])]
-chk('0c 取到照片 id', len(pids) == 2, len(pids))
-con = sqlite3.connect(os.path.join(DBHOME, 'productlib.db'), timeout=30)
-con.execute("UPDATE photos SET is_dup=0, manual_skip=1, skip_at='2026-10-18T09:30:00'")
-con.commit()
-con.close()
+p = os.path.join(tmpd, 'ST_00.jpg')
+Image.new('RGB', (900, 700), (70, 150, 170)).save(p)
+b = '----plset' + str(int(time.time()))
+buf = b''
+buf += ('--%s\r\nContent-Disposition: form-data; name="files"; filename="ST_00.jpg"\r\n'
+        'Content-Type: application/octet-stream\r\n\r\n' % b).encode('utf8')
+with open(p, 'rb') as f:
+    buf += f.read() + b'\r\n'
+buf += ('--%s\r\nContent-Disposition: form-data; name="container_id"\r\n\r\n%s\r\n'
+        % (b, cid)).encode('utf8')
+buf += ('--%s--\r\n' % b).encode('utf8')
+req = urllib.request.Request(BASE + '/api/photos/upload', data=buf,
+                             headers={'Content-Type':
+                                      'multipart/form-data; boundary=%s' % b})
+try:
+    with urllib.request.urlopen(req, timeout=600) as r:
+        up = json.loads(r.read().decode('utf-8'))
+except urllib.error.HTTPError as e:
+    up = {'raw': e.read().decode('utf8', 'replace')[:200]}
+chk('0b 上传 1 张', (up or {}).get('added') == 1,
+    json.dumps(up, ensure_ascii=False)[:120])
 
 # API 层钉死基线
 fd = http_json('/api/fields') or {}
 chk('1 /api/fields 有字段与分类字典',
     len(fd.get('fields') or []) >= 3 and len(fd.get('kinds') or {}) >= 5,
     '%s / %s' % (len(fd.get('fields') or []), len(fd.get('kinds') or {})))
-sk = http_json('/api/photos/skipped?limit=200') or {}
-chk('2已跳过 2 张', sk.get('total') == 2 and len(sk.get('items') or []) == 2,
-    '%s / %s' % (sk.get('total'), len(sk.get('items') or [])))
 vc = http_json('/api/vision/config') or {}
-chk('2b 多模态未配置（降级文案可测）', not vc.get('enabled'),
+chk('2 多模态未配置（降级文案可测）', not vc.get('enabled'),
     json.dumps(vc, ensure_ascii=False)[:120])
+pg = http_json('/api/ping') or {}
+chk('2b /api/ping mode=dev（隔离实例是源码运行）', pg.get('mode') == 'dev', pg.get('mode'))
 
 edge = subprocess.Popen(
     [EDGE, '--headless=new', '--disable-gpu', '--no-sandbox',
@@ -213,158 +194,164 @@ async def main():
                     return v
             return await js(fn)
 
-        async def click_text(label, scope='.set-page'):
-            # ⚠️ 作用域本身是容器，进去再找 button；别写 'scope button' 当选择器
-            #    （那样 x 本身就是 button，再 querySelectorAll('button') 恒为空）
-            return await js("""(()=>{const root=document.querySelector(%s);
-                if(!root) return false;
-                const b=[...root.querySelectorAll('button')]
-                  .find(x=>(x.innerText||'').trim()===%s);
+        async def click_text(label):
+            return await js("""(()=>{const b=[...document.querySelectorAll('button')]
+                .find(x=>(x.innerText||'').trim()===%s);
                 if(b){b.click();return true;} return false;})()"""
-                            % (json.dumps(scope), json.dumps(label)))
+                            % json.dumps(label))
 
-        async def set_input(sel, idx, val):
-            """sel 下的第 idx 个 input（0 起）—— el-input 的真实输入框。"""
-            return await js("""(()=>{const c=document.querySelector(%s);
-                const i=c&&c.querySelectorAll('input')[%d];
-                if(!i) return false;
+        async def set_input(card_idx, inp_idx, val):
+            """第 card_idx 张卡里的第 inp_idx 个 input（el-input 的真实输入框）。"""
+            return await js("""(()=>{const cs=document.querySelectorAll('.set-page .el-card');
+                const c=cs[%d]; if(!c) return false;
+                const i=c.querySelectorAll('input')[%d]; if(!i) return false;
                 const s=Object.getOwnPropertyDescriptor(
                     window.HTMLInputElement.prototype,'value').set;
                 s.call(i,%s); i.dispatchEvent(new Event('input',{bubbles:true}));
                 i.dispatchEvent(new Event('change',{bubbles:true})); return true;})()"""
-                            % (json.dumps(sel), idx, json.dumps(val)))
+                            % (card_idx, inp_idx, json.dumps(val)))
 
-        # ════ ① 首屏 ════
+        async def card_input(card_idx, inp_idx):
+            return await js("""(()=>{const cs=document.querySelectorAll('.set-page .el-card');
+                const c=cs[%d]; if(!c) return '';
+                const i=c.querySelectorAll('input')[%d]; return i?i.value:'';})()"""
+                            % (card_idx, inp_idx))
+
+        # ════ ① 首屏：只剩两块 ════
         chk('3 标题带「设置」', '设置' in str(await js('document.title')),
             await js('document.title'))
-        heads = await js("""(()=>{const hs=[...document.querySelectorAll('.set-page h3')]
-            .map(h=>h.innerText.trim()); return JSON.stringify(hs);})()""")
-        chk('4 五块都在（多模态/落盘/数据规范/分类字典/已跳过）',
-            all(k in str(heads) for k in
-                ('多模态大模型', '标准库自动落盘', '产品数据规范', '照片分类字典', '已跳过的照片')),
-            heads)
+        # ⚠️ h3 里还挂着一行行内副标题（<span class="sub">），innerText 会直接
+        #    拼成「多模态大模型选配 —— 没配也能用…」（行内元素不产生换行，
+        #    split('\n') 无效）—— 取 h3 的**首个文本节点**才是标题本身。
+        heads = await js("""(()=>{const t=(h)=>{for(const n of h.childNodes){
+                if(n.nodeType===3&&n.textContent.trim())return n.textContent.trim();}
+                return h.innerText.trim();};
+            const hs=[...document.querySelectorAll('.set-page h3')].map(t);
+            return JSON.stringify(hs);})()""")
+        chk('4 设置页只有两块：多模态大模型 + 数据位置',
+            json.loads(heads or '[]') == ['多模态大模型', '数据位置'], heads)
+        body = await js('document.body.innerText')
+        # 🔴 迁走的四张卡：设置页里不该再出现（各自的新家在下面跨页断言）
+        chk('4b 迁走的四块不在设置页',
+            not any(k in str(body) for k in
+                    ('标准库自动落盘', '产品数据规范', '照片分类字典', '已跳过的照片')),
+            [k for k in ('标准库自动落盘', '产品数据规范', '照片分类字典', '已跳过的照片')
+             if k in str(body)])
 
-        vmsg = await js("""(()=>{const t=document.querySelector('.set-page .faint');
+        vmsg = await js("""(()=>{const t=document.querySelector('.set-page .el-card .faint');
             return t?t.innerText:'';})()""")
         chk('5 多模态未配置 → 说清「降级运行」', '降级运行' in str(vmsg), vmsg)
         chk('5b 保留「未经真实 API 验证」的警示',
-            '未经真实 API 验证' in str(await js('document.body.innerText')))
+            '未经真实 API 验证' in str(body))
 
-        n_field = await js("document.querySelectorAll('.set-page .el-table__body-wrapper tr').length")
-        chk('6 两张表都渲染出数据行（字段 + 分类字典）', n_field >= 8, n_field)
-        body = await js('document.body.innerText')
-        chk('6b 分类字典用的是后端文案（产品·有编码 那套）', '产品·有编码' in str(body),
-            [x for x in ('产品·有编码', '包装', '清单') if x in str(body)])
-
-        # ════ ② 已跳过照片 + 撤销 ════
-        sk_txt = await js("""(()=>{const cs=[...document.querySelectorAll('.set-page .el-card')];
-            for(const c of cs){if((c.innerText||'').includes('已跳过的照片')) return c.innerText;}
+        # ════ ② 数据位置（只读） ════
+        ddir = await js("""(()=>{const cs=[...document.querySelectorAll('.set-page .el-card')];
+            for(const c of cs){ if((c.innerText||'').includes('数据位置')){
+                const m=[...c.querySelectorAll('.mono')]; return m.length?m[0].innerText:'';}}
             return '';})()""")
-        chk('7 已跳过区显示「共 2 张」且列出两个文件',
-            '共 2 张' in str(sk_txt) and 'ST_00.jpg' in str(sk_txt)
-            and 'ST_01.jpg' in str(sk_txt), str(sk_txt).replace('\n', ' ')[:130])
-        chk('7b 跳过时间到分钟', '2026-10-18 09:30' in str(sk_txt),
-            [ln for ln in str(sk_txt).split('\n') if '2026' in ln][:2])
-
-        await click_text('撤销跳过')
-        await asyncio.sleep(2.5)
-        await drain()
-        sk2 = http_json('/api/photos/skipped?limit=200') or {}
-        chk('8 撤销 → 后端剩 1 张', sk2.get('total') == 1, sk2.get('total'))
-        n_left = await js("""(()=>{const rs=[...document.querySelectorAll('.set-page tr')];
-            let n=0; for(const r of rs){if(r.innerText.includes('撤销跳过')) n++;}
-            return n;})()""")
-        chk('8b 页面同步少一行', n_left == 1, n_left)
+        chk('6 数据位置显示数据目录（非空）', bool(ddir), ddir)
+        chk('6b 程序模式显示「源码运行」', '源码运行' in str(body))
 
         # ════ ③ 多模态保存 ════
-        ok1 = await set_input('.set-page .el-card', 0, 'https://api.example.com/v1')
         # 卡内 input 顺序：[0]=API Base [1]=模型名 [2]=API Key（密码）
-        ok2 = await set_input('.set-page .el-card', 1, 'gpt-4o-mini')
+        ok1 = await set_input(0, 0, 'https://api.example.com/v1')
+        ok2 = await set_input(0, 1, 'gpt-4o-mini')
         # ⚠️ vision.enabled() = api_key 且 model 都非空 → 只填 base/model 后端仍报
         #    未配置，测「已启用」文案必须把 key 也填上
-        ok3 = await set_input('.set-page .el-card', 2, 'sk-test-dummy')
-        chk('9 API Base / 模型名 / Key 可填', ok1 and ok2 and ok3, '%s %s %s' % (ok1, ok2, ok3))
+        ok3 = await set_input(0, 2, 'sk-test-dummy')
+        chk('7 API Base / 模型名 / Key 可填', ok1 and ok2 and ok3,
+            '%s %s %s' % (ok1, ok2, ok3))
         await click_text('保存')
         await asyncio.sleep(2.0)
         await drain()
         vc2 = http_json('/api/vision/config') or {}
-        chk('9b 保存落库（api_base / model / has_key）',
+        chk('7b 保存落库（api_base / model / has_key）',
             vc2.get('api_base') == 'https://api.example.com/v1'
             and vc2.get('model') == 'gpt-4o-mini'
             and vc2.get('has_key') is True,
             json.dumps(vc2, ensure_ascii=False)[:140])
-        key_left = await js("""(()=>{const c=document.querySelector('.set-page .el-card');
-            const i=c.querySelectorAll('input')[2]; return i?i.value:'';})()""")
-        chk('9c API Key 输入框保存后清空（不留明文在框里）', key_left == '', repr(key_left))
-        chk('9d 状态文案变「已配置，多模态已启用」',
+        chk('7c API Key 输入框保存后清空（不留明文在框里）',
+            await card_input(0, 2) == '', repr(await card_input(0, 2)))
+        chk('7d 状态文案变「已配置，多模态已启用」',
             '已配置，多模态已启用' in str(await js(
                 "(document.querySelector('.set-page .el-card .faint')||{}).innerText||''")),
             await js("(document.querySelector('.set-page .el-card .faint')||{}).innerText||''"))
 
-        # ════ ④ 落盘目录 + 目录选择器 ════
-        dir_val = await js("""(()=>{const cs=[...document.querySelectorAll('.set-page .el-card')];
-            for(const c of cs){if((c.innerText||'').includes('标准库自动落盘')){
-                const i=c.querySelector('input'); return i?i.value:'';}}
-            return '';})()""")
-        chk('10 落盘目录有默认值', '标准产品库' in str(dir_val), dir_val)
-        await click_text('选择目录')
-        await asyncio.sleep(2.5)
-        await drain()
-        chk('11 目录选择弹窗打开',
-            await js("""(()=>{for(const d of document.querySelectorAll('.el-dialog')){
-                if((d.innerText||'').includes('选择目录')) return true;} return false;})()""")
-            is True)
-        pth = await js("""(()=>{for(const d of document.querySelectorAll('.el-dialog')){
-                if((d.innerText||'').includes('选择目录')){
-                    const p=d.querySelector('.dppath'); return p?p.innerText:'';}}
-            return '';})()""")
-        chk('11b 弹窗显示当前路径', pth not in ('', None), pth)
-        n_item = await js("""(()=>{for(const d of document.querySelectorAll('.el-dialog')){
-                if((d.innerText||'').includes('选择目录')){
-                    return d.querySelectorAll('.dpitem').length;}}
-            return -1;})()""")
-        chk('11c 列出了本机目录项', n_item >= 0, n_item)
-        # 选中第一个子目录再确定
-        await js("""(()=>{for(const d of document.querySelectorAll('.el-dialog')){
-                if((d.innerText||'').includes('选择目录')){
-                    const it=d.querySelector('.dpitem'); if(it) it.click();}}})()""")
-        await asyncio.sleep(2.0)
-        await drain()
-        pth2 = await js("""(()=>{for(const d of document.querySelectorAll('.el-dialog')){
-                if((d.innerText||'').includes('选择目录')){
-                    const p=d.querySelector('.dppath'); return p?p.innerText:'';}}
-            return '';})()""")
-        chk('12 点目录项进入下一级（路径变化）', pth2 != pth, '%s → %s' % (pth, pth2))
-        await js("""(()=>{for(const d of document.querySelectorAll('.el-dialog')){
-                if((d.innerText||'').includes('选择目录')){
-                    const b=[...d.querySelectorAll('button')]
-                      .find(x=>(x.innerText||'').trim()==='选择此目录'); if(b) b.click();}}})()""")
-        await asyncio.sleep(1.5)
-        dir_val2 = await js("""(()=>{const cs=[...document.querySelectorAll('.set-page .el-card')];
-            for(const c of cs){if((c.innerText||'').includes('标准库自动落盘')){
-                const i=c.querySelector('input'); return i?i.value:'';}}
-            return '';})()""")
-        chk('13 选完后目录写回输入框', dir_val2 == pth2, '%s vs %s' % (dir_val2, pth2))
-        chk('13b 目录记进 localStorage（刷新后还在）',
-            await js("localStorage.getItem('stdExpDir')") == dir_val2,
-            await js("localStorage.getItem('stdExpDir')"))
-
-        # ════ ⑤ 刷新保持 ════
+        # ════ ④ 刷新保持 ════
         await cmd('Page.navigate', {'url': URL})
         await asyncio.sleep(6.5)
         await drain()
-        chk('14 刷新仍落在 /app/settings', '/app/settings' in str(await js('location.pathname')),
+        chk('8 刷新仍落在 /app/settings', '/app/settings' in str(await js('location.pathname')),
             await js('location.pathname'))
-        chk('14b 刷新后落盘目录从 localStorage 恢复',
-            '标准产品库' not in str(await js("""(()=>{const cs=[...document.querySelectorAll(
-                '.set-page .el-card')];
-                for(const c of cs){if((c.innerText||'').includes('标准库自动落盘')){
-                    const i=c.querySelector('input'); return i?i.value:'';}}
-                return '';})()""")))
-        chk('14c 刷新后已跳过仍是 1 张（撤销没被回滚）',
-            http_json('/api/photos/skipped?limit=200').get('total') == 1)
+        chk('8b 刷新后 API Base / 模型名从后端回填',
+            await card_input(0, 0) == 'https://api.example.com/v1'
+            and await card_input(0, 1) == 'gpt-4o-mini',
+            '%s / %s' % (await card_input(0, 0), await card_input(0, 1)))
+        chk('8c 刷新后 Key 框仍是空的（只回填非密文）',
+            await card_input(0, 2) == '', repr(await card_input(0, 2)))
+        chk('8d 刷新后状态文案仍是「已配置」',
+            '已配置' in str(await js(
+                "(document.querySelector('.set-page .el-card .faint')||{}).innerText||''")))
 
-        chk('15 全程无 JS 异常', not excs, json.dumps(excs, ensure_ascii=False)[:300])
+        # ════ ⑤ 跨页：迁走的功能在新家（双向钉死） ════
+        # ⑤-1 产品库顶栏：导出标准库 + ? 规范
+        await cmd('Page.navigate', {'url': BASE + '/app/products'})
+        await asyncio.sleep(6.0)
+        await drain()
+        chk('9 「导出标准库」在产品库顶栏',
+            await click_text('导出标准库') is True)
+        chk('9b 「? 规范」按钮在产品库顶栏',
+            await js("""(()=>{const b=[...document.querySelectorAll('button')]
+                .find(x=>(x.innerText||'').trim().includes('规范')); return !!b;})()""") is True)
+        await js("""(()=>{const b=[...document.querySelectorAll('button')]
+            .find(x=>(x.innerText||'').trim().includes('规范')); if(b) b.click();})()""")
+        await asyncio.sleep(2.0)
+        await drain()
+        dw = await js("""(()=>{const d=[...document.querySelectorAll('.el-drawer')]
+            .find(x=>(x.innerText||'').includes('规范与字典')); return d?d.innerText:'';})()""")
+        chk('9c 规范抽屉能打开', bool(dw), str(dw)[:80])
+        # 2026-10-24：老板先要求字典按展示组聚合（「产品」一行带两个存储键），
+        # 当天改口「还是分开吧」—— 字典恢复**逐键列**：6 行，「产品·有编码」
+        # 「产品·无编码」各一行，与树上、徽标上的口径一致。
+        chk('9d 字典逐键列（有「产品·有编码」「产品·无编码」，无聚合「存储键」列）',
+            '产品·有编码' in str(dw) and '产品·无编码' in str(dw)
+            and 'label' in str(dw) and 'product' in str(dw)
+            and '存储键' not in str(dw),
+            [x for x in ('产品·有编码', '产品·无编码', 'label', 'product', '存储键')
+             if x in str(dw)])
+        chk('9e 字典表是 6 行（逐键：label/product/packaging/packing_list/unknown/scene）',
+            await js("""(()=>{const d=[...document.querySelectorAll('.el-drawer')]
+                .find(x=>(x.innerText||'').includes('照片分类字典'));
+                if(!d) return -1;
+                const tb=[...d.querySelectorAll('.el-table')]; if(tb.length<2) return -1;
+                return tb[1].querySelectorAll('.el-table__body-wrapper tr').length;})()""") == 6)
+        # 关抽屉，别挡住后面的导航
+        await js("""(()=>{const b=[...document.querySelectorAll('.el-drawer button')]
+            .find(x=>(x.innerText||'').trim()==='关闭'||x.getAttribute('aria-label')==='close');
+            if(b) b.click();})()""")
+        await asyncio.sleep(1.0)
+
+        # ⑤-2 照片库：全部待办下拉里有「已跳过（可恢复）」档
+        await cmd('Page.navigate', {'url': BASE + '/app/photos'})
+        await asyncio.sleep(6.0)
+        await drain()
+        await js("""(()=>{const sels=[...document.querySelectorAll('.el-select')];
+            for(const s of sels){const ph=s.querySelector('.el-select__placeholder');
+              if(ph&&ph.innerText.trim()==='全部待办'){
+                const w=s.querySelector('.el-select__wrapper'); if(w) w.click();}}
+            })()""")
+        await asyncio.sleep(0.9)
+        await drain()
+        chk('10 照片库待办下拉里有「已跳过（可恢复）」档',
+            await js("""(()=>{const o=[...document.querySelectorAll(
+                '.el-select-dropdown__item')]
+                .find(x=>(x.innerText||'').trim()==='已跳过（可恢复）'); return !!o;})()""") is True)
+        # 键盘 Esc 收掉下拉，别让浮层挡住后面的截图/断言
+        await cmd('Input.dispatchKeyEvent', {'type': 'keyDown', 'key': 'Escape',
+                                             'code': 'Escape', 'windowsVirtualKeyCode': 27})
+        await asyncio.sleep(0.4)
+
+        chk('11 全程无 JS 异常', not excs, json.dumps(excs, ensure_ascii=False)[:300])
         return not fails
 
 

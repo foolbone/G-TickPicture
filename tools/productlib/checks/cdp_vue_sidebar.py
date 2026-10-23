@@ -147,16 +147,20 @@ async def main():
         MENU = "document.querySelector('.app-menu')"
 
         # ════ ① 初始展开态 ════
+        # ⚠️ 「产品库」项尾挂「新产品确认待审数量」徽标（.nav-count），innerText
+        #    会拼成「产品库\n0」—— 断首行，别整串比。
         chk('1 初始为展开态 216px',
             await js("Math.round(%s.getBoundingClientRect().width)" % ASIDE) == 216,
             await js("Math.round(%s.getBoundingClientRect().width)" % ASIDE))
         chk('1b 展开态六项菜单都有文字（概览 + 五支柱）',
             await js("""(()=>{const t=[...document.querySelectorAll(
-                '.app-menu .el-menu-item')].map(e=>(e.innerText||'').trim());
+                '.app-menu .el-menu-item')].map(e=>(e.innerText||'').trim()
+                .split('\\n')[0]);
                 return JSON.stringify(t);})()""")
             == '["概览","柜","产品库","照片库","报告档案","设置"]',
             await js("""(()=>{const t=[...document.querySelectorAll(
-                '.app-menu .el-menu-item')].map(e=>(e.innerText||'').trim());
+                '.app-menu .el-menu-item')].map(e=>(e.innerText||'').trim()
+                .split('\\n')[0]);
                 return JSON.stringify(t);})()"""))
         chk('1b2 次级入口区已下线（信息架构收敛：不再有一功能两地址）',
             await js("document.querySelectorAll('.app-sub, .app-sub-ic').length") == 0,

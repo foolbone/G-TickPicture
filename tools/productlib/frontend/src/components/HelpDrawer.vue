@@ -23,6 +23,8 @@
     </el-table>
 
     <div class="hd" style="margin-top:18px">照片分类字典</div>
+    <!-- 2026-10-24 老板改口「还是分开吧」：字典恢复逐键列（6 行），
+         「产品·有编码」「产品·无编码」各一行，与树上、徽标上的口径一致。 -->
     <el-table :data="kindRows" size="small">
       <el-table-column label="分类" width="180">
         <template #default="{ row }"><span class="code">{{ row.k }}</span></template>
@@ -48,6 +50,7 @@ async function load() {
     const d = await api('/api/fields')
     fields.value = d.fields || []
     const kinds = d.kinds || {}
+    /* 逐键列（/api/fields 与 schema.PHOTO_KINDS 同源，顺序即编号序） */
     kindRows.value = Object.keys(kinds).map((k) => ({ k, label: kinds[k] }))
   } catch { fields.value = []; kindRows.value = [] }
 }

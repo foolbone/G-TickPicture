@@ -37,6 +37,31 @@ export const containers = reactive({ list: [], loaded: false })
 export const rows = reactive({ list: [] })
 export const loading = reactive({ list: false })
 
+/* 新产品待审数量：导航与产品库页签共用。null = 尚未取到，不伪装成 0。 */
+export const discovery = reactive({ count: null, loading: false, error: '' })
+let discoverySeq = 0
+
+export function setDiscoveryCount(n) {
+  if (n == null || Number.isNaN(Number(n))) return
+  discovery.count = Math.max(0, Number(n))
+  discovery.error = ''
+}
+
+export async function loadDiscoveryCount(force = false) {
+  if (discovery.loading && !force) return discovery.count
+  const my = ++discoverySeq
+  discovery.loading = true
+  try {
+    const d = await api('/api/discover/count')
+    if (my === discoverySeq) setDiscoveryCount(d && d.count)
+  } catch (e) {
+    if (my === discoverySeq) discovery.error = (e && e.message) || String(e)
+  } finally {
+    if (my === discoverySeq) discovery.loading = false
+  }
+  return discovery.count
+}
+
 const seq = { n: 0 }
 
 /** 「待确认」筛选拆成 cand 参数：any=任一 / code=读码候选 / group=同组候选。

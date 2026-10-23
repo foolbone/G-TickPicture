@@ -70,6 +70,11 @@ REQUIRED_FIELDS = [f for f, _, req, _ in PRODUCT_FIELDS if req]
 #   photo_usage='监装' 时 photo_kind='scene'，细分见 supervision_tag
 
 # 编号 0201–0205 只决定**枚举顺序**（下拉按此序），UI 文案不带编号。
+# ⚠️ 2026-10-24：老板先要求展示层把 label/product 归一为「产品」，当天
+# 改口「还是分开吧」—— 两键展示也分开（各自徽标/配色/树项，见前端
+# core.js 的 1:1 展示组）。这里恢复**存储口径**全名（带「产品·」前缀），
+# 字典表逐键列（HelpDrawer），与树上、徽标上的口径一致。
+# 合并期短暂存在过的聚合写入标记 PRODUCT_WRITE='__product__' 已删除。
 PHOTO_KINDS = {
     'label': '产品·有编码（标识卡/手写编码）',
     'product': '产品·无编码（产品本体特写）',

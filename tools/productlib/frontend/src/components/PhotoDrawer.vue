@@ -52,7 +52,7 @@
             <div class="dw-sibgrid">
               <div v-for="s in sibHead" :key="s.photo_id" class="dw-sib"
                    :title="s.file" @click="viewOther(s)">
-                <el-tag size="small" class="dw-sibkind">{{ kindName(s.photo_kind) }}</el-tag>
+                <el-tag size="small" class="dw-sibkind" :title="kindTip(s.photo_kind)">{{ kindName(s.photo_kind) }}</el-tag>
                 <el-tag v-if="stdSrcIds.has(s.photo_id)" size="small" type="success" class="dw-sibstd"
                         title="这张照片已制作标准图，导出报告时采用">标准图</el-tag>
                 <img :src="s.thumb" />
@@ -65,7 +65,7 @@
                 <div class="dw-sibgrid">
                   <div v-for="s in sibRest" :key="s.photo_id" class="dw-sib"
                        :title="s.file" @click="viewOther(s)">
-                    <el-tag size="small" class="dw-sibkind">{{ kindName(s.photo_kind) }}</el-tag>
+                    <el-tag size="small" class="dw-sibkind" :title="kindTip(s.photo_kind)">{{ kindName(s.photo_kind) }}</el-tag>
                     <el-tag v-if="stdSrcIds.has(s.photo_id)" size="small" type="success" class="dw-sibstd"
                             title="这张照片已制作标准图，导出报告时采用">标准图</el-tag>
                     <img :src="s.thumb" />
@@ -81,7 +81,9 @@
         <!-- 右栏：先看「这是什么」（分类/用途/处理动作），再给「关联」。
              2026-10-20 老板：关联产品从置顶挪到识别按钮下方。 -->
         <div class="dw-right">
-          <!-- ① 分类（模型不一定准，人工可改；改动会触发重识别） -->
+          <!-- ① 分类（模型不一定准，人工可改；改动会触发重识别）
+               2026-10-24 老板改口「产品有编码和产品无编码还是分开吧」：
+               下拉恢复 6 项逐键改判（合并期那个「产品」聚合选项已撤）。 -->
           <div class="kv">
             <span class="k">分类</span>
             <el-select :model-value="photo.photo_kind || 'unknown'" size="small" style="width:170px"
@@ -177,7 +179,7 @@
                 <div class="pano-info">
                   <el-tag v-if="s.source === 'group'" type="success" size="small">同组连拍</el-tag>
                   <el-tag v-else size="small">可能的全景图</el-tag>
-                  <span class="faint">{{ kindName(s.photo_kind) }}</span>
+                  <span class="faint" :title="kindTip(s.photo_kind)">{{ kindName(s.photo_kind) }}</span>
                   <el-tag v-if="s.used_by > 0" type="warning" size="small" title="整托盘常装多件货">已用于 {{ s.used_by }} 个产品</el-tag>
                   <div class="pano-sub faint">{{ s.file }} · {{ fmtTaken(s.taken_at) }}</div>
                   <!-- 推荐依据（2026-10-19）：把「凭什么推这张」写在脸上 -->
@@ -207,7 +209,10 @@
               <div v-else style="margin-top:8px">
                 <div class="faint" style="margin-bottom:4px">标准图版本（最新为当前生效，导出时采用）：</div>
                 <div v-for="s in stdList" :key="s.id" class="stdrow">
-                  <img :src="'/std-img/' + s.id" alt="" />
+                  <!-- 2026-10-24 老板要求「详情页里的标准图能看大图」：点缩略图
+                       即开大图（PhotoViewer 复用同一个实例，Esc 逐层关） -->
+                  <img :src="'/std-img/' + s.id" alt="" title="点击查看大图"
+                       @click="openStdBig(s)" />
                   <div class="inf">
                     <el-tag v-if="isCurStd(s)" size="small" type="success">当前生效</el-tag>
                     <el-tag v-else size="small">历史</el-tag>
@@ -228,7 +233,7 @@
           <div class="kv"><span class="k">文件</span>{{ photo.file }}</div>
           <div class="kv">
             <span class="k">分类</span>
-            <el-tag size="small" :type="photo.is_invalid ? 'info' : ''">{{ kindName(photo.photo_kind) }}</el-tag>
+            <el-tag size="small" :type="photo.is_invalid ? 'info' : ''" :title="kindTip(photo.photo_kind)">{{ kindName(photo.photo_kind) }}</el-tag>
             <span v-if="photo.kind_conf" class="faint">置信 {{ Number(photo.kind_conf).toFixed(2) }}</span>
             <span v-if="photo.vision_model" class="faint">· {{ photo.vision_model }}</span>
             <el-tag v-if="photo.govern_state && photo.govern_state !== 'done'" size="small"
@@ -314,8 +319,8 @@ import { ElMessage, ElMessageBox } from 'element-plus'
 import { api, post, patch, del } from '../api.js'
 import { bus } from '../lib/photosStore.js'
 import {
-  KIND_LABELS, KIND_KEYS, SUPTAGS, SUPTAG_KEYS, USAGES,
-  kindName, fmtTaken, fmtGap, diffSec, jparse,
+  KIND_KEYS, KIND_LABELS, SUPTAGS, SUPTAG_KEYS, USAGES,
+  kindName, kindTip, fmtTaken, fmtGap, diffSec, jparse,
 } from '../lib/core.js'
 import PhotoViewer from './PhotoViewer.vue'
 import StandardEditor from './StandardEditor.vue'
@@ -493,7 +498,10 @@ async function regovern(mode) {
 
 async function changeKind(k) {
   try {
+    /* k 就是具体存储键（6 项之一，2026-10-24 老板改口「还是分开吧」后
+       不再有 '__product__' 聚合写入口径）。 */
     await post('/api/photos/kind', { photo_ids: [props.pid], kind: k })
+    /* toast 用展示文案（kindName 单一出口），不暴露存储键 */
     ElMessage.success('已改判为「' + kindName(k) + '」')
     await reloadSelf()
     /* 改判即重治：分类判错导致编码没识别的图，改一个下拉框就救回来（异步跑） */
@@ -626,6 +634,16 @@ function viewOther(s) {
   bigCap.value = s.file
   bigTaken.value = s.taken_at
 }
+/* 标准图看大图（2026-10-24 老板要求）。⚠️ pid 传空 —— PhotoViewer 的
+   「打开详情」是给**照片**用的；标准图的 src_photo_id 只是来源照片，
+   点过去会把老板带到另一张照片的详情，不是他要的，干脆不给这个按钮。 */
+function openStdBig(s) {
+  bigPid.value = ''
+  bigSrc.value = '/std-img/' + s.id
+  bigCap.value = '标准图' + (firstCode.value ? ' · ' + firstCode.value : '')
+    + (isCurStd(s) ? '（当前生效）' : '（历史版本）')
+  bigTaken.value = s.created_at || ''
+}
 function onViewerDetail(pid) {
   bigSrc.value = ''
   emit('goto', pid)
@@ -739,7 +757,9 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onArrow))
 .stdrow { display: flex; align-items: center; gap: 10px; padding: 5px 0;
   border-bottom: 1px dashed var(--el-border-color-lighter); }
 .stdrow img { width: 64px; height: 48px; object-fit: cover; border-radius: 4px;
-  border: 1px solid var(--el-border-color-lighter); flex: none; }
+  border: 1px solid var(--el-border-color-lighter); flex: none;
+  cursor: zoom-in; }
+.stdrow img:hover { border-color: var(--el-color-primary); }
 .stdrow .inf { flex: 1; font-size: 12px; display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
 
 </style>
