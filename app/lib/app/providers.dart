@@ -460,6 +460,17 @@ final supervisionPhotosProvider =
       .watchSupervisionPhotos(projectId),
 );
 
+/// 未分组照片流（v0.28.0 分组口径的配套，2026-10-23）。
+///
+/// 普通拍摄的照片默认留在「未分组」—— 整理页只有「组」列表时它们就
+/// 无处可显（真机现象：拍照进度显示已收 2 张，页面仍是「0 组 · 0 张」）。
+/// 这个 provider 供整理页渲染「未分组照片」区块。
+final ungroupedPhotosProvider =
+    StreamProvider.family<List<GroupPhotoThumb>, String>(
+  (ref, projectId) =>
+      ref.watch(organizeRepositoryProvider).watchUngroupedPhotos(projectId),
+);
+
 /// 本项目已经用过的箱号（给「指定箱号」面板做快捷选择）。
 ///
 /// 不是流而是 Future：箱号只在打开面板的那一刻需要，

@@ -384,6 +384,44 @@ void main() {
     });
   });
 
+  // ═════════════════════════════════════════════════════════════
+  // 未分组照片流（v0.28.0 分组口径的配套，2026-10-23）
+  //
+  // 真机事故：普通拍摄默认不入组后，整理页只渲染「组」→ 照片拍进来了
+  // 但页面上「0 组 · 0 张」。这条流是唯一的显示来源，必须钉住。
+  // ═════════════════════════════════════════════════════════════
+
+  group('watchUngroupedPhotos · 未分组照片可见', () {
+    test('普通拍摄的照片在未分组流里，整理成组后离开', () async {
+      final (_, ids) = await cameraSession(3, gapSec: 5);
+
+      final before = await organize.watchUngroupedPhotos(projectId).first;
+      expect(before.map((photo) => photo.id).toSet(), ids.toSet(),
+          reason: '拍完未整理的照片必须在未分组流里（页面靠它显示）');
+
+      expect(await organize.regroupPending(projectId), 1);
+      expect(await organize.watchUngroupedPhotos(projectId).first, isEmpty,
+          reason: '成组后照片有了 group_id，不再属于未分组');
+    });
+
+    test('相册照片自动成组后不进未分组流', () async {
+      await albumSession([t(0), t(10)]);
+      await organize.regroupPending(projectId);
+      expect(await organize.watchUngroupedPhotos(projectId).first, isEmpty);
+    });
+
+    test('未分组流只算预检照片（监装走照片墙）', () async {
+      final (sid, _) = await cameraSession(2, gapSec: 5);
+      await organize.setPhotosCategory(
+        [(await photos()).first.id],
+        PhotoCategory.supervision,
+      );
+      final pending = await organize.watchUngroupedPhotos(projectId).first;
+      expect(pending, hasLength(1), reason: '被标监装的那张不该出现在未分组里');
+      expect(sid, isNotEmpty);
+    });
+  });
+
   group('regroupPending · 并发重入安全（P4 诉求 3 的锁）', () {
     test('并发调用不会产生孤儿空组（每组都真的有照片）', () async {
       await cameraSession(6, gapSec: 10);

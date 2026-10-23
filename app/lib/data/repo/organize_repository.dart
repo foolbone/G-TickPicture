@@ -902,6 +902,32 @@ class OrganizeRepository {
     return out;
   }
 
+  /// 未分组照片流（2026-10-23，v0.28.0 分组口径的配套）。
+  ///
+  /// v0.28.0 起**普通拍摄的照片默认留在「未分组」**（不自动成组），
+  /// 整理页的主列表只渲染「组」—— 不把未分组照片单独显示出来，用户
+  /// 拍完就会看到「0 组 · 0 张」+「照片都归好组了」，等于照片消失了
+  /// （10-23 真机反馈）。这条流就是那批照片的投影：预检、`group_id`
+  /// 为 NULL，按拍摄时间升序。
+  ///
+  /// 只读——把它们变成组仍然只由 [regroupPending] 落库。
+  Stream<List<GroupPhotoThumb>> watchUngroupedPhotos(String projectId) =>
+      (_db.select(_db.photos)
+            ..where((t) =>
+                t.projectId.equals(projectId) &
+                t.groupId.isNull() &
+                t.category.equals(PhotoCategory.precheck.code))
+            ..orderBy([(t) => OrderingTerm.asc(t.takenAt)]))
+          .watch()
+          .map((rows) => rows
+              .map((p) => GroupPhotoThumb(
+                    id: p.id,
+                    takenAtMs: p.takenAt,
+                    thumbPath: p.thumbPath,
+                    originalPath: p.filePath,
+                  ))
+              .toList());
+
   /// 监装照片墙：所有被标为监装的照片（按拍摄时间升序）。
   ///
   /// 用 [GroupPhotoThumb] 这个投影只是因为它正好是"一张照片的最小

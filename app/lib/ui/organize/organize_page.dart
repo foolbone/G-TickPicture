@@ -166,7 +166,56 @@ class _OrganizePageState extends ConsumerState<OrganizePage> {
     }
   }
 
+  /// 把未分组照片按批次聚成组（未分组区块的「整理成组」按钮）。
+  ///
+  /// 与下拉刷新（`includeCamera: false`，只整理相册照片）不同：这里是
+  /// 用户**明确要**给刚拍的那批照片建组，所以走默认口径（含相机批次）。
+  Future<void> _regroupUngrouped() async {
+    final messenger = ScaffoldMessenger.of(context);
+    try {
+      final n = await ref
+          .read(organizeRepositoryProvider)
+          .regroupPending(widget.projectId);
+      ref.invalidate(openGroupsProvider(widget.projectId));
+      ref.invalidate(ungroupedPhotosProvider(widget.projectId));
+      if (!mounted) return;
+      messenger.showSnackBar(
+        SnackBar(
+          content: Text(n > 0 ? '已整理出 $n 组（每批一组）' : '没有可整理的照片'),
+          duration: const Duration(seconds: 2),
+        ),
+      );
+    } catch (e) {
+      if (!mounted) return;
+      messenger.showSnackBar(SnackBar(content: Text('整理失败：$e')));
+    }
+  }
+
+  /// 看未分组照片的大图（复用组卡片的查看页：双指缩放 / 左右翻页）。
+  void _openUngroupedViewer(List<GroupPhotoThumb> photos, int index) {
+    if (photos.isEmpty) return;
+    final shadow = OpenGroup(
+      groupId: 'ungrouped-${widget.projectId}',
+      seq: 0,
+      takenAtMs: photos.first.takenAtMs,
+      photos: photos,
+      category: PhotoCategory.precheck,
+    );
+    Navigator.of(context).push<int>(
+      MaterialPageRoute(
+        fullscreenDialog: true,
+        builder: (_) => PhotoViewerPage(
+          projectId: widget.projectId,
+          group: shadow,
+          initialIndex: index,
+          groupLabel: '未分组照片',
+        ),
+      ),
+    );
+  }
+
   void _enterMergeMode() => setState(() => _mergeMode = true);
+
   void _exitMergeMode() => setState(() {
         _mergeMode = false;
         _picked.clear();
@@ -786,8 +835,14 @@ class _OrganizePageState extends ConsumerState<OrganizePage> {
     // 指派下线后已没有"正视组/把组从列表移走"这回事 ——
     // 列表就是全部，count 即真相（不用 summary 里的 groupPending 兜底了）。
     final list = groups.valueOrNull ?? const <OpenGroup>[];
+    // 未分组照片（v0.28.0 分组口径）：普通拍摄默认不入组，必须在页面上
+    // 有自己的位置，否则「已收 2 张」和「0 组 · 0 张」同时出现（10-23）。
+    final ungrouped =
+        ref.watch(ungroupedPhotosProvider(widget.projectId)).valueOrNull ??
+            const <GroupPhotoThumb>[];
     final photoCount =
-        list.fold<int>(0, (sum, g) => sum + g.photos.length);
+        list.fold<int>(0, (sum, g) => sum + g.photos.length) +
+            ungrouped.length;
     final cartonCount = list
         .where((g) => (g.carton ?? '').trim().isNotEmpty)
         .length;
@@ -936,7 +991,10 @@ class _OrganizePageState extends ConsumerState<OrganizePage> {
                     // 数字感知排序排前面，没分箱的沉底按时间排。
                     final ordered =
                         _sortByCarton ? _sortByCartonLabel(list) : list;
-                    if (ordered.isEmpty) {
+                    // 未分组照片区块排在最前：它是「刚拍的、还没整理」的
+                    // 那一堆，本来就是最该先看到的。
+                    final showUngrouped = ungrouped.isNotEmpty;
+                    if (ordered.isEmpty && !showUngrouped) {
                       // 空态也要能下拉 —— 用 AlwaysScrollable 让它可滚动
                       return ListView(
                         physics: const AlwaysScrollableScrollPhysics(),
@@ -948,12 +1006,21 @@ class _OrganizePageState extends ConsumerState<OrganizePage> {
                         ],
                       );
                     }
+                    final header = showUngrouped ? 1 : 0;
                     return ListView.builder(
                       physics: const AlwaysScrollableScrollPhysics(),
                       padding: const EdgeInsets.fromLTRB(12, 8, 12, 24),
-                      itemCount: ordered.length,
+                      itemCount: ordered.length + header,
                       itemBuilder: (_, i) {
-                        final g = ordered[i];
+                        if (showUngrouped && i == 0) {
+                          return _UngroupedPhotosCard(
+                            photos: ungrouped,
+                            onRegroup: _regroupUngrouped,
+                            onOpenPhoto: (index) =>
+                                _openUngroupedViewer(ungrouped, index),
+                          );
+                        }
+                        final g = ordered[i - header];
                         return _GroupCard(
                           group: g,
                           mergeMode: _mergeMode,
@@ -2166,6 +2233,131 @@ class _SupervisionEmpty extends StatelessWidget {
               fontSize: 12,
               color: AppTheme.navy,
               height: 1.7,
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+/// 未分组照片区块（2026-10-23，v0.28.0 分组口径的配套）。
+///
+/// 为什么必须有：v0.28.0 起普通拍摄的照片不再自动成组，而整理页主列表
+/// 只渲染「组」—— 真机上就出现「进度卡已收 2 张」但页面「0 组 · 0 张」、
+/// 空态还写着「照片都归好组了」。照片不是没收进来，是**没地方显示**。
+///
+/// 这里把它们摆出来，并给一个明确的出口：「整理成组」= 按批次聚组
+/// （明确动作，不再是后台自动发生）。
+class _UngroupedPhotosCard extends StatelessWidget {
+  const _UngroupedPhotosCard({
+    required this.photos,
+    required this.onRegroup,
+    required this.onOpenPhoto,
+  });
+
+  final List<GroupPhotoThumb> photos;
+
+  /// 「整理成组」= `regroupPending(includeCamera: true)`。
+  final Future<void> Function() onRegroup;
+
+  final void Function(int index) onOpenPhoto;
+
+  /// 横向最多铺这么多张，其余折成「+N」。
+  static const int _maxTiles = 12;
+
+  @override
+  Widget build(BuildContext context) {
+    final shown = photos.length <= _maxTiles ? photos : photos.take(_maxTiles).toList();
+    final more = photos.length - shown.length;
+
+    return Container(
+      margin: const EdgeInsets.only(bottom: 10),
+      padding: const EdgeInsets.fromLTRB(12, 10, 12, 10),
+      decoration: BoxDecoration(
+        color: AppTheme.card,
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: AppTheme.accent.withValues(alpha: 0.35)),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              const Icon(Icons.photo_library_outlined,
+                  size: 17, color: AppTheme.accent),
+              const SizedBox(width: 8),
+              Text(
+                '未分组 · ${photos.length} 张',
+                style: const TextStyle(
+                  fontSize: 14.5,
+                  fontWeight: FontWeight.w700,
+                  color: AppTheme.navy,
+                ),
+              ),
+              const Spacer(),
+              SizedBox(
+                height: 32,
+                child: FilledButton(
+                  onPressed: () => onRegroup(),
+                  style: FilledButton.styleFrom(
+                    backgroundColor: AppTheme.accent,
+                    padding: const EdgeInsets.symmetric(horizontal: 12),
+                    textStyle: const TextStyle(
+                      fontSize: 12.5,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                  child: const Text('整理成组'),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 6),
+          const Text(
+            '拍的照片先留在这里，确认没问题再「整理成组」（每批一组）。'
+            '相册导入的照片会自动成组。',
+            style: TextStyle(
+              fontSize: 11.5,
+              color: AppTheme.textMuted,
+              height: 1.5,
+            ),
+          ),
+          const SizedBox(height: 8),
+          SizedBox(
+            height: 62,
+            child: ListView.separated(
+              scrollDirection: Axis.horizontal,
+              itemCount: shown.length + (more > 0 ? 1 : 0),
+              separatorBuilder: (_, __) => const SizedBox(width: 6),
+              itemBuilder: (_, i) {
+                if (i >= shown.length) {
+                  return Container(
+                    width: 62,
+                    alignment: Alignment.center,
+                    decoration: BoxDecoration(
+                      color: AppTheme.bg,
+                      borderRadius: BorderRadius.circular(7),
+                    ),
+                    child: Text(
+                      '+$more',
+                      style: const TextStyle(
+                        fontSize: 12.5,
+                        fontWeight: FontWeight.w600,
+                        color: AppTheme.textMuted,
+                      ),
+                    ),
+                  );
+                }
+                return SizedBox(
+                  width: 62,
+                  height: 62,
+                  child: _SupervisionTile(
+                    photo: shown[i],
+                    onTap: () => onOpenPhoto(i),
+                  ),
+                );
+              },
             ),
           ),
         ],
