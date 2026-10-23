@@ -146,12 +146,31 @@ for pid in pids[3:5]:
 import sqlite3  # noqa: E402
 _db = os.path.join(DBHOME, 'productlib.db')
 con = sqlite3.connect(_db)
-con.execute("UPDATE photos SET govern_state='done'")
+
+
+def _exec_retry(sql, tries=24, gap=0.5):
+    """🔴 服务刚起时 WAL 还在恢复，**首条写**会报 `attempt to write a readonly
+    database`（项目记忆里的老坑：不是真只读，等几秒就好）。
+    直接裸执行会让整场测试在 0b 之后崩掉（2026-10-24 串跑踩到）。"""
+    last = None
+    for _ in range(tries):
+        try:
+            con.execute(sql)
+            return
+        except sqlite3.OperationalError as e:
+            last = e
+            if 'readonly' not in str(e).lower():
+                raise
+            time.sleep(gap)
+    raise last
+
+
+_exec_retry("UPDATE photos SET govern_state='done'")
 # 2026-10-17 老板规则「只有产品需要关联」：待关联只收产品图（label/product）
-con.execute("UPDATE photos SET photo_kind='scene' WHERE photo_usage='监装'")
-con.execute("UPDATE photos SET photo_kind='label' WHERE IFNULL(photo_usage,'')<>'监装'")
-con.execute("UPDATE photos SET carton_no='CTN-A' WHERE photo_usage='监装'")
-con.execute("UPDATE photos SET carton_no='CTN-B' WHERE photo_usage='预检'")
+_exec_retry("UPDATE photos SET photo_kind='scene' WHERE photo_usage='监装'")
+_exec_retry("UPDATE photos SET photo_kind='label' WHERE IFNULL(photo_usage,'')<>'监装'")
+_exec_retry("UPDATE photos SET carton_no='CTN-A' WHERE photo_usage='监装'")
+_exec_retry("UPDATE photos SET carton_no='CTN-B' WHERE photo_usage='预检'")
 con.commit(); con.close()
 
 # API 层先钉死（UI 断言在下面）

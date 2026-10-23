@@ -138,18 +138,39 @@ shutil.rmtree(DBHOME, ignore_errors=True)
 os.makedirs(HOME, exist_ok=True)
 os.makedirs(DBHOME, exist_ok=True)
 
-srv = subprocess.Popen(
-    [PY, '-m', 'tools.productlib.server', '--port', str(PORT)],
-    env={**os.environ, 'PL_HOME': DBHOME}, cwd=REPO,
-    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-for _ in range(60):
+def _boot():
+    """清场 + 起服务 + 等 ping。返回 (proc, ok)。
+
+    ⚠️ kill 完立刻 bind 有竞争（TIME_WAIT / 别的进程刚抢到），2026-10-24 串跑
+    出现过一次「隔离实例没起来」而手工立刻又能起。所以给一次重试。
+    """
+    _kill_port(PORT)
+    time.sleep(1.0)
+    p = subprocess.Popen(
+        [PY, '-m', 'tools.productlib.server', '--port', str(PORT)],
+        env={**os.environ, 'PL_HOME': DBHOME}, cwd=REPO,
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    for _ in range(60):
+        try:
+            with urllib.request.urlopen(BASE + '/api/ping', timeout=2) as r:
+                json.loads(r.read())
+            return p, True
+        except Exception:  # noqa: BLE001
+            if p.poll() is not None:
+                return p, False
+            time.sleep(0.5)
+    return p, False
+
+
+srv, _ok = _boot()
+if not _ok:
     try:
-        with urllib.request.urlopen(BASE + '/api/ping', timeout=2) as r:
-            json.loads(r.read())
-        break
+        srv.terminate()
+        srv.wait(timeout=5)
     except Exception:  # noqa: BLE001
-        time.sleep(0.5)
-else:
+        pass
+    srv, _ok = _boot()
+if not _ok:
     print('[FAIL] 隔离实例没起来')
     sys.exit(1)
 if srv.poll() is not None:

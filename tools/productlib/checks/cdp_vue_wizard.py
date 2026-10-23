@@ -723,7 +723,11 @@ async def main():
             await js("location.pathname") == '/app/containers/%s/photos' % wid,
             await js("location.pathname"))
 
-        bad = [e for e in excs if 'favicon' not in json.dumps(e, ensure_ascii=False)]
+        # 过滤 favicon 与**浏览器扩展**的注入脚本异常（chrome-extension://…）；
+        # headless 也会加载本机扩展，那不是我们页面的错误。
+        bad = [e for e in excs
+               if 'favicon' not in json.dumps(e, ensure_ascii=False)
+               and 'chrome-extension://' not in json.dumps(e, ensure_ascii=False)]
         chk('18 全程无 JS 异常', not bad,
             (json.dumps(bad[:2], ensure_ascii=False)[:300] if bad else ''))
     return not bad
