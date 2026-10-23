@@ -225,9 +225,16 @@ async def main():
                 print('[INFO] 治理抽屉没打开（可能该柜无治理入口）')
 
             # ══ ③' 图片详情抽屉：同组连拍 / 全景图缩略图尺寸（老板 2026-10-23）══
+            # ⚠️ 先确信治理抽屉关掉了：点遮罩在治理任务运行时关不掉，抽屉还在
+            #    就会把「图片详情」这张截成治理面板（踩过）。用 close-btn + 等 .gov 消失。
+            await js("""(()=>{const b=document.querySelector('.el-drawer__close-btn');
+                b&&b.click();})()""")
+            gone = await wait("!!document.querySelector('.gov')", False, 10)
+            if gone is not False:
+                print('[WARN] 治理抽屉没关掉，图片详情这张可能被挡')
             # 只点一张卡片（纯 GET 详情），不改任何数据。
             await js("""(()=>{const c=document.querySelector('.shot'); c&&c.click();})()""")
-            got_dw = await wait("!!document.querySelector('.pd-drawer, .dw, .el-drawer')", True, 12)
+            got_dw = await wait("!!document.querySelector('.pano-item')", True, 15)
             if got_dw:
                 await sleep(2.5)
                 pano = await js("""(()=>{const im=document.querySelector('.pano-item img');
