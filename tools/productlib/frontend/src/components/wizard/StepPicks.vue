@@ -133,7 +133,9 @@
       </div>
     </div>
 
-    <PhotoViewer v-if="viewerSrc" :src="viewerSrc" :cap="viewerCap" :taken="viewerTaken"
+    <!-- ⚠️ 属性名必须是 taken-at（PhotoViewer 的 prop 是 takenAt）。
+         写成 :taken 不会报错、只是**静默不生效** —— ④里放大照片顶栏永远没有时间。 -->
+    <PhotoViewer v-if="viewerSrc" :src="viewerSrc" :cap="viewerCap" :taken-at="viewerTaken"
                  :pid="viewerPid" @close="viewerSrc = ''" @detail="openDrawer" />
     <PhotoDrawer v-if="drawerPid" :pid="drawerPid" @close="drawerPid = ''" />
   </div>

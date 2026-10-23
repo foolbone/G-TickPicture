@@ -10,6 +10,18 @@
           <el-radio-button label="batches">批次</el-radio-button>
         </el-radio-group>
         <span class="spacer"></span>
+        <!-- 照片体检 / 一键补拷：**常驻入口**，不依赖「当前有没有缺失」。
+             教训（2026-10-23）：最初做成 `v-if="miss.missing"` 只在真缺时才出现，
+             结果库里健康的机器（主装版 0 缺失）整个按钮都不渲染，老板直接说
+             「没看到一键补拷功能」。功能入口不能因为「现在没问题」就消失 ——
+             它就是「现在没问题，但我想查一下」时要点的那个东西。
+             有缺失时切成 warning 实色并把张数亮出来，0 缺失时退成普通按钮。 -->
+        <el-button size="small" :type="missingCount ? 'warning' : ''"
+                   :plain="!missingCount"
+                   @click="repairVisible = true">
+          <template v-if="missingCount">⚠ 源文件缺失 {{ missingCount }} 张</template>
+          <template v-else>照片体检</template>
+        </el-button>
         <el-button size="small" @click="importVisible = true">＋ 导入照片</el-button>
         <el-button size="small" text @click="introOpen = !introOpen">
           {{ introOpen ? '收起 ▴' : '说明 ▾' }}
@@ -21,6 +33,8 @@
         两者都做 MD5 去重、按 EXIF 时间分组。
         <br /><b>柜号一律以「当前柜」为准</b>（在「柜作业」右上角切换），照片目录叫什么名字不影响归属
         （程序不会拿目录名当柜号，也不会自动建柜）。
+        <br /><b>照片显示「源文件缺失」时</b>，标题栏会出现「⚠ 源文件缺失 N 张」按钮：
+        指向照片现在所在的目录，就能按文件名 + md5 校验一键补回库内（换机器不会再丢）。
       </div>
     </el-card>
 
@@ -230,6 +244,9 @@
     <!-- 导入照片（与柜作业③共用一份实现） -->
     <ImportPhotosDialog v-model="importVisible" :cid="filters.container_id || anchor.cid"
                         @done="onImported" />
+
+    <!-- 缺失照片诊断 + 一键补拷 -->
+    <RepairMissingDialog v-model="repairVisible" @done="onRepaired" />
   </div>
 </template>
 
@@ -264,6 +281,7 @@ import PhotoCard from '../components/PhotoCard.vue'
 import PhotoTree from '../components/PhotoTree.vue'
 import PhotoDrawer from '../components/PhotoDrawer.vue'
 import ImportPhotosDialog from '../components/ImportPhotosDialog.vue'
+import RepairMissingDialog from '../components/RepairMissingDialog.vue'
 import BatchTable from '../components/BatchTable.vue'
 
 /* 五档（照片库口径）。⚠️ 待确认/新产品是「待关联」的子集，加起来 ≠ 全部，正常。 */
@@ -294,6 +312,12 @@ const drawerPid = ref('')
 const drawerList = ref([])
 const introOpen = ref(false)
 const importVisible = ref(false)
+const repairVisible = ref(false)
+/* 缺失快照：驱动标题栏那个体检按钮的「要不要报警」。
+ * 后端有 60s 缓存，这里不必自己再节流。取不到就按 0 处理 —— 按钮照样在，
+ * 点开对话框里会有说明（入口常驻，不再因为拿不到数据就消失）。 */
+const miss = ref(null)
+const missingCount = computed(() => Number((miss.value || {}).missing || 0))
 const bulkKind = ref('')
 const seq = ref(0)
 /* 页码分页（2026-10-20 老板：不要「加载更多」，用普通翻页，一屏装下不纵滚）。
@@ -694,10 +718,23 @@ async function applyKind() {
   } catch (e) { ElMessage.error('改判失败：' + e.message) }
 }
 
+/* ── 缺失照片（标题栏体检入口 + 一键补拷对话框）──
+ * ⚠️ 按钮**常驻**，这里拿到的数只决定它报警还是中性（0 缺失 = 「照片体检」）。
+ *    不许拿 `missingCount` 当 v-if/disabled 的闸门 —— 2026-10-23 正是这么
+ *    翻的车：健康的机器上整个功能「不存在」。（后端自己会跑完体检。）
+ * 放在导入之后异步跑，绝不挡首屏 —— 它要 os.path.exists 扫全库。 */
+async function loadMissing() {
+  try { miss.value = await api('/api/photos/missing') } catch { miss.value = null }
+}
+function onRepaired() { loadMissing(); reload(); bus.emit('stats:changed') }
+
 /* ── 导入照片（实现已抽到 ImportPhotosDialog.vue，与柜作业③共用一份）──
+ * ⚠️ 这里原来少了注释的收尾符，把 onImported 整段吞进了注释 —— 症状是导入完
+ *    照片列表不刷新（看着像「导进去了但没生效」）。2026-10-22 补上。 */
 async function onImported() {
   await loadAllOptions()
   reload()
+  loadMissing()          // 新导入的照片如果源文件被删，也要让告警按钮立刻反映出来
   bus.emit('stats:changed')
 }
 
@@ -716,6 +753,7 @@ onMounted(async () => {
   const before = pageSize.value
   measurePageSize()
   if (pageSize.value !== before) await load(true)
+  loadMissing()          // 不 await：全库体检 0.1~0.3s，别挡首屏
   window.addEventListener('resize', onResize)
 })
 
@@ -776,8 +814,13 @@ onBeforeUnmount(() => {
 .gsum { display: flex; gap: 4px; flex-wrap: wrap; margin-top: 2px; }
 
 /* 批量选择操作条 */
+/* 批量条：**容器内 sticky**，不是 fixed。
+   ⚠️ 原来是 `position: fixed; left: 216px`（假设侧栏永远展开 196px + 20px 边距）：
+     侧栏一折叠（56px，App.vue），主内容区左移 140px，这条还僵在 216px —— 左边悬空错位。
+   sticky 跟着**内容容器**走，侧栏怎么变都对得上；而且它占文档流位置，不压住最后一行照片。 */
 .selbar {
-  position: fixed; left: 216px; right: 16px; bottom: 12px; z-index: 100;
+  position: sticky; bottom: 12px; z-index: 50;
+  margin-top: 12px;
   display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
   padding: 8px 12px; border-radius: 8px;
   background: var(--el-bg-color-overlay); border: 1px solid var(--el-border-color);

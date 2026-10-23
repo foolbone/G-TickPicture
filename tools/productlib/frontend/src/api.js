@@ -38,6 +38,12 @@ export const api = (path) => request('GET', path)
 export const post = (path, payload) => request('POST', path, payload ?? {})
 export const patch = (path, payload) => request('PATCH', path, payload ?? {})
 export const put = (path, payload) => request('PUT', path, payload ?? {})
-export const del = (path) => request('DELETE', path)
+/* 🔴 DELETE **也可以带 body**：解除产品关联 = DELETE /api/links + {code, photo_id}。
+   这里若只转发 path，请求就没有 JSON body，后端 FastAPI 直接 422。
+   （2026-10-23 修：原来 `del = (path) => request('DELETE', path)`，
+     现场症状是「点胶囊上的 × 解除关联，报 Unprocessable Entity」。）
+   不传 payload 就**不设 body**（request 里 undefined 即跳过）——
+   别改成 `payload ?? {}`：DELETE 无体语义不该被塞一个空对象。 */
+export const del = (path, payload) => request('DELETE', path, payload)
 /** 文件上传：body 必须是 FormData（字段名/多文件见各调用处）。 */
 export const upload = (path, fd) => request('POST', path, fd)

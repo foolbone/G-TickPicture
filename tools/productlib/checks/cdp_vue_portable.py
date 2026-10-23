@@ -199,6 +199,13 @@ async def main():
         chk('D2 无 console error', not console_err, console_err[:3])
         runtime = [e['params'] for e in events
                    if e.get('method') == 'Runtime.exceptionThrown']
+        # 只算**我们自己的页面**抛的异常。浏览器扩展（chrome-extension://）在
+        # headless 里也会往同一个 target 报异常，看着像产品崩了 —— 2026-10-23
+        # 实测被 pdffkfellgipmhklpdmokmckkkfcopbh 这个扩展脚本误伤过一次。
+        def _ours(ev):
+            url = str((ev.get('exceptionDetails') or {}).get('url') or '')
+            return not url.startswith(('chrome-extension://', 'devtools://'))
+        runtime = [e for e in runtime if _ours(e)]
         chk('D3 无未捕获运行时异常', not runtime,
             json.dumps(runtime, ensure_ascii=False)[:300])
         chk('D4 无 API 4xx/5xx', not api_errors(), api_errors()[:4])

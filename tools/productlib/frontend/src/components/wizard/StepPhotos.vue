@@ -82,7 +82,7 @@
           </el-tab-pane>
         </el-tabs>
 
-        <div ref="gridEl" v-loading="loading" class="grid-body">
+        <div v-loading="loading" class="grid-body">
           <!-- 网格 -->
           <div v-if="!cartonMode" class="shot-grid compact">
             <div v-for="p in items" :key="p.id" class="shot-wrap">
@@ -279,7 +279,12 @@ const TABS = [
   { key: 'ignored', label: '已忽略', hint: '本次忽略的照片，可在这里恢复' },
   { key: 'invalid', label: '无效图片', hint: '已标记无效的照片 —— 清理/重复图确认的落脚点，可撤销' },
 ]
-const PAGE = 18            // 固定每页18张（2026-10-21 老板标注：6列×3行，显示分页、不要滚动条）
+/* 每页张数**固定**（2026-10-21 老板：显示分页、不要滚动条；2026-10-23 复核）。
+ * ⚠️ 网格是 `auto-fill, minmax(160px,1fr)`，列数随宽度自适应 —— 常见 1440 屏下
+ *    主区约 966px → **5 列**。所以取 5×3 = 15：整屏 3 行刚好填满，末页不留孤行。
+ *    （原来 18 是照「6 列×3 行」写的，在 5 列下每页剩 3 张落单，最后一行空 2/5。）
+ *    想改列数请先按实际视口量主区宽度，别拍脑袋对着注释改。 */
+const PAGE = 15
 const CARTON_PAGE = 30
 
 /* ③ 自己一份筛选与勾选 */
@@ -294,23 +299,16 @@ const openGroups = ref([])
 const tab = ref('')
 const cartonMode = ref(false)
 const loading = ref(false)
-/* 页码分页（2026-10-20 老板）：每页张数按视口高度算，保证一屏装下、不纵滚。
-   原来固定 60 张一页 → 要滚很久才翻一次页，一屏只看到几张。 */
+/* 页码分页（2026-10-20 老板）：固定每页张数，一屏装下、不纵滚。
+   原来固定 60 张一页 → 要滚很久才翻一次页，一屏只看到几张。
+   ⚠️ 不再做「按视口动态算张数」：测量口径一漂，分页控件与列表就对不上
+      （曾出现「点第 2 页看着没反应」）。这里只留一个常量，改就改 PAGE。 */
 const page = ref(1)
-const pageSize = ref(PAGE)
-const gridEl = ref(null)
 const off = ref(0)
 
 /** 当前视图的每页条数：箱号组视图按「组」算，其余按张。 */
 function limitNow() {
-  return cartonMode.value ? CARTON_PAGE : pageSize.value
-}
-
-/** 一屏能放几张（卡片高从真实 DOM 量，别猜 CSS 常量）。 */
-function measurePageSize() {
-  // 2026-10-21：固定 PAGE=24，不再动态测量（测量不准导致最后一行空位）
-  // 仅在窗口变化时记录列数，不调整 pageSize
-  return
+  return cartonMode.value ? CARTON_PAGE : PAGE
 }
 
 /** 跳页（1 起）。末页可能因标无效而空 —— 超范围自动夹住。 */
@@ -689,21 +687,11 @@ const offWizChanged = bus.on('photos:changed', () => { reload(); loadPend() })
 onMounted(async () => {
   await loadPend()
   reload()
-  await nextTick()
-  // ⚠️ 首次是按兜底 PAGE(60) 取的；量出真实「一屏几张」后**必须重取**，
-  //    否则列表还是 60 张、分页控件却按 16 算（页码对不上，翻页看着没反应）。
-  const before = pageSize.value
-  measurePageSize()
-  if(pageSize.value !== before){ page.value = 1; load(true) }
-  window.addEventListener('resize', onResize)
 })
 
 onBeforeUnmount(() => {
-  window.removeEventListener('resize', onResize)
   offWizChanged()
 })
-
-function onResize() { measurePageSize() }
 </script>
 
 <style scoped>
@@ -763,8 +751,11 @@ function onResize() { measurePageSize() }
 .supact { margin-top: -4px; }
 .supact-row { display: flex; align-items: center; gap: 4px; }
 .supact-row .tag.acc { font-size: 11px; color: var(--el-color-primary); }
+/* 批量条：**容器内 sticky**，不是 fixed（与照片库页同一口径）。
+   fixed + left:216px 是「侧栏永远展开」时代的写法，侧栏一折叠就左边悬空。 */
 .selbar {
-  position: fixed; left: 216px; right: 16px; bottom: 12px; z-index: 100;
+  position: sticky; bottom: 12px; z-index: 50;
+  margin-top: 12px;
   display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
   padding: 8px 12px; border-radius: 8px;
   background: var(--el-bg-color-overlay); border: 1px solid var(--el-border-color);

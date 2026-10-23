@@ -1995,7 +1995,8 @@ def _require_container(con, container_no, root=''):
         % (no, ('\n（识别自目录：%s）' % root) if root else ''))
 
 
-def import_standard_folder(con, root, storage_dir=None, container_id=None):
+def import_standard_folder(con, root, storage_dir=None, container_id=None,
+                           copy_into_library=True):
     """按标准采集格式导入照片：{任意目录}/预检/{箱号}/照片.jpg + {任意目录}/监装/
 
     🔴 **柜号一律取 [container_id]（界面上选的柜）**，目录名只当"来源目录"
@@ -2004,6 +2005,7 @@ def import_standard_folder(con, root, storage_dir=None, container_id=None):
     同一口径）。返回导入结果汇总。
     """
     import os
+    import shutil
     items = scan_standard_folder(root)
     if not items:
         return {'added': 0, 'containers': [],
@@ -2131,6 +2133,48 @@ def import_standard_folder(con, root, storage_dir=None, container_id=None):
                     except Exception:
                         pass
                 pid = 'p_' + hashlib.md5((full_path + ts).encode()).hexdigest()[:16]
+                # 🔴 便携化补漏（2026-10-22）：这条路径此前**只记原地绝对路径**，
+                #    与 add_photos 的便携化口径不一致 —— 而 App 交付包恰恰都是
+                #    「预检/{箱号}/xxx.jpg」标准格式，全走这条。结果：照片留在
+                #    移动硬盘/临时目录，拔盘或换机器后整批变「源文件缺失」
+                #    （实测现场 4704 张里 2116 张这么丢的）。
+                #    现在与 add_photos 同口径：源目录在库外 → 拷进
+                #    origin/<来源目录>/<预检|监装>/<箱号>/…，存相对路径；
+                #    源目录本来就在库内 → 只做相对化，不重复拷。
+                stored_path = full_path
+                _droot = _data_root(con)
+                _inside = os.path.abspath(full_path).lower().startswith(
+                    os.path.abspath(_droot).lower() + os.sep)
+                if copy_into_library and not _inside:
+                    _rel_under = os.path.relpath(full_path, root).replace('\\', '/')
+                    _parts = _rel_under.split('/')
+                    # 结构里必须带上「来源目录」这一层（App 交付包/柜号/日期），
+                    # 否则 origin 下只剩 预检/箱号/… 两层，多个来源会混在一起。
+                    if _parts and _parts[0] != src_dir:
+                        _parts = [src_dir] + _parts
+                    _dst = os.path.join(_droot, 'origin', *_parts)
+                    try:
+                        os.makedirs(os.path.dirname(_dst), exist_ok=True)
+                        if not os.path.exists(_dst):
+                            shutil.copy2(full_path, _dst)
+                        stored_path = _dst
+                    except Exception as e:  # noqa: BLE001
+                        # 拷不进去不能让照片丢掉：退回原地引用，并且**说出来**
+                        print('[WARN] 照片复制进库失败（继续用原路径）：%s (%s)'
+                              % (full_path, e))
+                        stored_path = full_path
+                # 归一成**相对库根**的路径（便携化）。
+                # ⚠️ 不能用 photo_rel_path：它靠路径里的 `/data/` 段来截取，
+                #    而 data 目录未必叫 data（PL_HOME 指到自定义目录时就没有
+                #    这一段）—— 那样会悄悄退回绝对路径，换机器又全废。
+                #    这里直接按库根算相对路径，并拒绝 `..` 开头（源在库外且
+                #    复制失败的情形）。
+                try:
+                    _relp = os.path.relpath(stored_path, _droot).replace('\\', '/')
+                except ValueError:      # 跨盘符，算不出相对
+                    _relp = None
+                if _relp and not _relp.startswith('..'):
+                    stored_path = _relp
                 # file 列有 UNIQUE 约束：预检/监装两个目录可能出现同名文件
                 # （App 按时间序号命名通常不撞，但用户手动整理过的包会撞）。
                 # 同名且同 md5 上面已经跳过；走到这里说明是**两张不同的照片**，
@@ -2147,7 +2191,7 @@ def import_standard_folder(con, root, storage_dir=None, container_id=None):
                 con.execute(
                     'INSERT INTO photos(id,file,path,batch_id,taken_at,time_src,bytes,md5,width,height,group_idx,govern_state,created_at,carton_no,photo_usage,import_seq)'
                     ' VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
-                    (pid, stored_name, full_path, bid, taken_at,
+                    (pid, stored_name, stored_path, bid, taken_at,
                      'exif' if (taken_at and not (len(parts) >= 2 and len(parts[0]) == 8)) else 'filename',
                      len(data), md5, w, h, None, 'pending', ts, carton or None,
                      usage if usage in schema.PHOTO_USAGES else None, added))

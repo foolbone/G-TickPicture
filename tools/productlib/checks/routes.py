@@ -119,6 +119,10 @@ ADDED = {
         'wizard.js ③「清单/包装清理」模态（系统识别+确认批量无效，2026-10-15）',
     ('GET', '/api/photos/dups'):
         'wizard.js ③「重复图片」模态（dHash 相似重复分组，2026-10-15）',
+    ('GET', '/api/photos/missing'):
+        'RepairMissingDialog.vue（源文件缺失快照：按 verdict 计数 + 按目录聚合，2026-10-22）',
+    ('POST', '/api/photos/repair-missing'):
+        'RepairMissingDialog.vue（scan/fix/copy/mark_skip/retry，唯一写盘的是 copy，2026-10-22）',
     ('GET', '/api/photos/{pid}/panoramas'):
         'drawer.js「可能的全景图」段（确认归入同一产品，2026-10-15）',
     ('POST', '/api/govern/ocr-backfill'):

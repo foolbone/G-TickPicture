@@ -162,31 +162,10 @@
       </div>
     </el-card>
 
-    <!-- 建柜 -->
-    <el-dialog v-model="newVisible" title="新建柜" width="520px">
-      <div v-if="prefillHint" class="faint" style="margin-bottom:8px">{{ prefillHint }}</div>
-      <el-form label-width="90px">
-        <el-form-item label="柜号 *" required>
-          <el-input v-model="nc.container_no" placeholder="如 EMCU9914616" maxlength="40" />
-        </el-form-item>
-        <el-form-item label="封条号">
-          <el-input v-model="nc.seal_no" placeholder="可后补，会进报告 General Information" />
-        </el-form-item>
-        <el-form-item v-for="[k, lb] in PREFILL" :key="k" :label="lb">
-          <el-input v-model="nc[k]" :placeholder="recentVals[k] || '可后补'" />
-        </el-form-item>
-        <el-form-item label="到柜时间">
-          <el-input v-model="nc.arrival_at" placeholder="2026-09-27 09:12" />
-        </el-form-item>
-        <el-form-item label="离柜时间">
-          <el-input v-model="nc.departure_at" placeholder="2026-09-27 18:40" />
-        </el-form-item>
-      </el-form>
-      <template #footer>
-        <el-button @click="newVisible = false">取消</el-button>
-        <el-button type="primary" :loading="creating" @click="createContainer">创建</el-button>
-      </template>
-    </el-dialog>
+    <!-- 建柜：**与柜列表共用同一个组件**（components/NewContainerDialog.vue）。
+         这里原来自己写了一套「安全预填但没历史联想」的弹窗，柜列表那套又反过来
+         预填了封条号/到离柜时间 —— 两处行为必须一致，只留一份实现。 -->
+    <NewContainerDialog v-model="newVisible" @created="onContainerCreated" />
 
     <!-- 导入清单（与产品库页共用一份实现） -->
     <ImportChecklistDialog v-model="impClVisible" @done="reload" />
@@ -208,9 +187,9 @@
  *
  * ⚠️ 离开拦截：①柜信息 与 ②清单 是可编辑的，有未保存改动时切步骤要拦一下
  *   （旧版遍历 DOM 数改动，Vue 下改成子组件 expose dirtyCount —— 两套真源会漂）。 */
-import { ref, reactive, computed, watch, onMounted, nextTick, defineExpose } from 'vue'
-import { ElMessage, ElMessageBox } from 'element-plus'
-import { api, post } from '../api.js'
+import { ref, computed, watch, onMounted, nextTick, defineExpose } from 'vue'
+import { ElMessageBox } from 'element-plus'
+import { api } from '../api.js'
 import {
   opts, anchor, bus, loadContainerOptions, loadAllOptions,
 } from '../lib/photosStore.js'
@@ -226,11 +205,10 @@ import StepReport from '../components/wizard/StepReport.vue'
 import GovPanel from '../components/wizard/GovPanel.vue'
 import ImportPhotosDialog from '../components/ImportPhotosDialog.vue'
 import ImportChecklistDialog from '../components/ImportChecklistDialog.vue'
+import NewContainerDialog from '../components/NewContainerDialog.vue'
 
+/* ①缺失项的中文名（后端 meta_missing 回的是列名） */
 const META_LABELS = { seal_no: '封条号', inspector: 'Inspector', client_name: '客户', location: 'Location' }
-const PREFILL = [['client_name', '客户'], ['inspector', 'Inspector'], ['location', 'Location']]
-/* 可以带入上次取值的「不常变」字段。
- * ⚠️ 柜号 / 封条号 / 到离柜时间**绝不在内** —— 每次必变，自动带入就是替用户猜。 */
 
 const stepContainer = ref(null)
 const stepChecklist = ref(null)
@@ -239,20 +217,13 @@ const stepPicks = ref(null)
 const stepReport = ref(null)
 const clDirty = ref(0)
 const recent = ref([])
-const recentVals = reactive({})
 const switching = ref(false)
 const newVisible = ref(false)
-const creating = ref(false)
 const impClVisible = ref(false)
 const impPhVisible = ref(false)
 /* 治理抽屉（2026-10-20 老板）：治理面板不再占③内容区，改成右侧抽屉，
    由标题行「照片治理」按钮呼出。 */
 const govOpen = ref(false)
-const nc = reactive({
-  container_no: '', seal_no: '', client_name: '', inspector: '',
-  location: '', arrival_at: '', departure_at: '',
-})
-const prefillHint = ref('')
 
 const cid = computed(() => anchor.cid)
 const active = computed(() => wiz.active)
@@ -354,47 +325,11 @@ async function loadRecent() {
   } catch { recent.value = [] }
 }
 
-/* 建柜：预填「不常变」字段，提示只列真正填上的（说「已带入客户」而实际只带了
-   客户是句假话）。取不到预填值也不能挡住建柜 —— 拿不到就按空处理。 */
-watch(newVisible, async (on) => {
-  if (!on) return
-  let d = { last: {}, recent: {} }
-  try { d = await api('/api/containers/form-defaults') } catch { /* 按空处理 */ }
-  const last = d.last || {}, rec = d.recent || {}
-  Object.keys(nc).forEach((k) => { nc[k] = '' })
-  PREFILL.forEach(([k]) => {
-    nc[k] = last[k] || ''
-    if (rec[k] && rec[k].length) recentVals[k] = rec[k][0]
-  })
-  const filled = PREFILL.filter((f) => ((last[f[0]] || '') + '').trim())
-  prefillHint.value = (d.from_container && filled.length)
-    ? '已带入上次建柜（' + d.from_container + '）的 ' + filled.map((f) => f[1]).join(' / ') + '，可修改'
-    : ''
-})
-
-async function createContainer() {
-  const no = (nc.container_no || '').trim()
-  if (!no) { ElMessage.warning('柜号不能为空'); return }
-  creating.value = true
-  try {
-    const c = await post('/api/containers', {
-      container_no: no,
-      seal_no: nc.seal_no.trim() || null,
-      client_name: nc.client_name.trim() || null,
-      inspector: nc.inspector.trim() || null,
-      location: nc.location.trim() || null,
-      arrival_at: nc.arrival_at.trim() || null,
-      departure_at: nc.departure_at.trim() || null,
-    })
-    ElMessage.success('柜已创建：' + c.container_no)
-    newVisible.value = false
-    await loadContainerOptions()
-    anchor.setCid(c.id)          // 建完自动设为当前柜，广播给全站
-  } catch (e) {
-    ElMessage.error('创建失败：' + e.message)
-  } finally {
-    creating.value = false
-  }
+/* 建柜完成：预填 / 校验 / POST 全在 NewContainerDialog 里，这里只做后续 ——
+   刷新柜下拉（新柜要能出现在右上角切换器里）+ 把新柜设为当前柜并广播全站。 */
+async function onContainerCreated(c) {
+  await loadContainerOptions()
+  anchor.setCid(c.id)
 }
 
 async function doGen() { if (stepReport.value) await stepReport.value.gen() }

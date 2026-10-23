@@ -88,7 +88,9 @@ def api_import_standard(payload: dict):
         raise HTTPException(400, '目录不存在：%s' % folder)
     c = con()
     try:
-        return store.import_standard_folder(c, folder, container_id=cid)
+        return store.import_standard_folder(
+            c, folder, container_id=cid,
+            copy_into_library=payload.get('copy', True) is not False)
     except store.ContainerError as e:
         raise HTTPException(400, str(e))
     finally:
@@ -130,7 +132,9 @@ def api_import_auto(payload: dict):
         except Exception:  # noqa: BLE001
             probe = []
         if probe:
-            r = store.import_standard_folder(c, folder, container_id=cid)
+            r = store.import_standard_folder(
+                c, folder, container_id=cid,
+                copy_into_library=payload.get('copy', True) is not False)
             r['mode'] = 'standard'
             return r
         r = store.add_photos(c, folder, container_id=cid)
@@ -731,6 +735,162 @@ def api_photo_dups(container_id: str = '', backfill: int = 1):
             g['others'] = [_photo_out(c, o) for o in g['others']]
         return {'groups': groups[:60], 'total_groups': len(groups),
                 'remaining': remaining}
+    finally:
+        c.close()
+
+
+# ═══════════════════════════════════════════════════════════════════
+# 缺失照片：诊断 + 一键补拷（2026-10-22）
+# ⚠️ 整段必须排在下面的 '/api/photos/{pid}' **之前**：FastAPI 按注册顺序匹配，
+#    否则 GET /api/photos/missing 会被 {pid} 先接住，返回「照片不存在」。
+#    checks/routes.py 只查端点存在性，抓不到这种顺序错位，只能靠这里守。
+# ═══════════════════════════════════════════════════════════════════
+# 现场背景：便携化改造后如果照片没跟着 data 走（导入时原地引用、照片留在
+# 移动硬盘/临时目录），界面上就是成片灰色的「源文件缺失」。原来的自救手段
+# 是手工比对目录 + 手工拷文件；这里把 repair_photos 的那套判定搬进来，
+# 让现场在界面上就能：①看清缺多少、缺在哪个目录 ②指定源目录一键补回。
+#
+# 判定与落位规则**全部复用 repair_photos.py**（单一真源，别在这儿再写一份）。
+_MISS_TTL = 60.0
+_miss_cache = {'at': 0.0, 'data': None}
+
+
+def _missing_snapshot(c, force=False):
+    """缺失快照：按路径形态分类 + 按目录聚合。60 秒缓存。
+
+    全库 os.path.exists 在做 5 千张库上约 0.1~0.3s，每次刷新都算会拖慢
+    首屏；而缺失状态在「导入/补拷」之外几乎不变，所以缓存足够。
+    """
+    now = time.time()
+    if not force and _miss_cache['data'] and now - _miss_cache['at'] < _MISS_TTL:
+        return _miss_cache['data']
+    from tools.productlib import repair_photos as rp
+    root = store._data_root(c)
+    rows = rp.load_rows(c)
+    cls = rp.classify(rows, root, [])
+    cnt = {}
+    for _r, v, _a, _n in cls:
+        cnt[v] = cnt.get(v, 0) + 1
+    bad = [(r, v, n) for (r, v, _a, n) in cls
+           if v in ('missing', 'external', 'empty')]
+    groups = {}
+    samples = {}
+    for r, _v, n in bad:
+        rl = n[4:] if n.startswith('rel=') else rp.norm(r.path)
+        k = rp.dir_key(rl)
+        groups[k] = groups.get(k, 0) + 1
+        if len(samples.setdefault(k, [])) < 2:
+            samples[k].append(os.path.basename(rl) or rl)
+    by_dir = [{'dir': k, 'count': v, 'samples': samples.get(k, [])}
+              for k, v in sorted(groups.items(), key=lambda x: -x[1])[:40]]
+    data = {
+        'total': len(rows),
+        'missing': len(bad),
+        # 两档要分清，别混成一个「可修复」：
+        #   repairable  文件其实在，只是库里写的是旧机器绝对路径 → 改库就好（不动文件）
+        #   needs_copy  真要往 data 根里拷文件
+        'repairable': cnt.get('resolvable', 0) + cnt.get('mappable', 0),
+        'needs_copy': cnt.get('missing', 0) + cnt.get('external', 0) + cnt.get('empty', 0),
+        # 文件在原绝对路径（能显示、但换机器就丢）—— 建议顺手转相对
+        'abs_outside': cnt.get('ok_abs', 0),
+        'by_verdict': cnt,
+        'by_dir': by_dir,
+    }
+    _miss_cache.update(at=now, data=data)
+    return data
+
+
+@router.get('/api/photos/missing')
+def api_photos_missing(refresh: int = 0):
+    """缺失照片诊断（只读）。refresh=1 强制重算。"""
+    c = con()
+    try:
+        return _missing_snapshot(c, force=bool(refresh))
+    finally:
+        c.close()
+
+
+@router.post('/api/photos/repair-missing')
+def api_photos_repair(payload: dict):
+    """缺失照片自救。body:
+
+      {action: 'scan'|'fix'|'copy'|'mark_skip'|'retry',
+       search: ['E:/预检图片', ...],     # scan/copy 用
+       batch: '批次 id（可选）'}
+
+    · scan  只统计「源目录里能按文件名找回多少张」，不写盘不改库
+    · fix   把能定位的绝对路径回写成相对（不需要照片）
+    · copy  按文件名 + md5 校验，把照片补进 data 根（唯一写盘动作）
+    · mark_skip  文件确实找不到的 failed → skipped（别一直报失败）
+    · retry  已能解析的 failed → pending（等界面重新治理）
+
+    ⚠️ copy 的三条硬规则见 repair_photos.do_copy：同名且 md5 一致才补、
+    落回原目录结构、目标已存在且大小不同一律跳过不覆盖。
+    """
+    from types import SimpleNamespace
+    from tools.productlib import repair_photos as rp
+
+    action = (payload.get('action') or '').strip().lower()
+    if action not in ('scan', 'fix', 'copy', 'mark_skip', 'retry'):
+        raise HTTPException(400, 'action 只能是 scan / fix / copy / mark_skip / retry')
+    search = [os.path.abspath(d) for d in (payload.get('search') or []) if d]
+    if action in ('scan', 'copy'):
+        if not search:
+            raise HTTPException(400, '请先选一个源目录（照片现在放在哪）')
+        bad = [d for d in search if not os.path.isdir(d)]
+        if bad:
+            raise HTTPException(400, '目录不存在：%s' % '、'.join(bad))
+
+    args = SimpleNamespace(search=search, batch=(payload.get('batch') or None),
+                           fix=True, mark_skip=True, retry_failed=True)
+
+    c = con()
+    try:
+        root = store._data_root(c)
+        rows = rp.load_rows(c)
+        cls = rp.classify(rows, root, [])
+
+        if action == 'scan':
+            idx = rp.build_search_index(search)
+            bad = [(r, v, n) for (r, v, _a, n) in cls
+                   if v in ('missing', 'external', 'empty')]
+            hit = [r for r, _v, _n in bad if r.file and r.file.lower() in idx]
+            return {
+                'action': 'scan', 'ok': True,
+                'missing': len(bad), 'name_hit': len(hit),
+                'indexed_names': len(idx),
+                'note': '只按文件名统计，未校验 md5、未动文件；补拷时会逐一核对',
+            }
+
+        if action == 'fix':
+            n = rp.do_fix(c, rows, cls, root, args)
+            _miss_cache['data'] = None
+            return {'action': 'fix', 'ok': True, 'repaired': n,
+                    'note': '已回写相对路径（不需要照片）；刷新页面即可看到'}
+
+        if action == 'copy':
+            st, detail = rp.do_copy(c, rows, cls, root, args)
+            _miss_cache['data'] = None
+            return {
+                'action': 'copy', 'ok': True,
+                'copied': st.get('copied', 0), 'already': st.get('already', 0),
+                'not_found': st.get('not_found', 0),
+                'ambiguous': st.get('ambiguous', 0),
+                'conflict': st.get('conflict', 0), 'failed': st.get('failed', 0),
+                'detail': detail[:30],
+                'note': 'md5 一致的才补；同名但内容不同的一律跳过（detail 里有原因）',
+            }
+
+        if action == 'mark_skip':
+            n = rp.do_mark_skip(c, rows, cls, args)
+            _miss_cache['data'] = None
+            return {'action': 'mark_skip', 'ok': True, 'updated': n,
+                    'note': '只动「文件确实不存在」的失败照片，已治理好的不动'}
+
+        n = rp.do_retry(c, cls, args)
+        _miss_cache['data'] = None
+        return {'action': 'retry', 'ok': True, 'updated': n,
+                'note': '已放回待治理队列，到批次页点「治理」重跑识别'}
     finally:
         c.close()
 
