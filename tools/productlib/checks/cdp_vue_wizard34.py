@@ -658,8 +658,22 @@ finally:
         edge.terminate()
     except Exception:  # noqa: BLE001
         pass
+    # 🔴 收尾必须删掉这个 pid 专属的 Edge profile：一份 400~900MB，
+    #    连跑几轮回归就能把 C 盘写满（2026-10-24 真把盘写爆过 —— ENOSPC，
+    #    连 echo 都失败）。开头清一份、结尾清一份，成对出现。
+    try:
+        edge.wait(timeout=8)
+    except Exception:  # noqa: BLE001
+        pass
+    subprocess.run(['taskkill', '/F', '/T', '/PID', str(edge.pid)],
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    shutil.rmtree(HOME, ignore_errors=True)
     if srv:
-        srv.terminate()
+        try:
+            srv.terminate()
+            srv.wait(timeout=8)
+        except Exception:  # noqa: BLE001
+            pass
 
 print()
 print('PASS' if (res and not fails) else ('FAIL %d 项' % len(fails)))
