@@ -139,6 +139,19 @@ async def main():
                       {'width': 1500, 'height': 940, 'deviceScaleFactor': 1,
                        'mobile': False})
 
+            # ══ ⓪ 三个「阅读/资产」页（改版后的观感：深海蓝侧栏 + 居中收窄）══
+            await go(URL + '/app/home', 5.5)
+            await wait("!!document.querySelector('.home-page')")
+            await shot('00_概览.png')
+
+            await go(URL + '/app/products', 5.5)
+            await wait("!!document.querySelector('.prod-page')")
+            await shot('00b_产品库_页签.png')
+
+            await go(URL + '/app/settings', 4.5)
+            await wait("!!document.querySelector('.set-page')")
+            await shot('00c_设置_只剩系统配置.png')
+
             # ══ ① 柜列表 + 新建柜弹窗（预填口径）══
             await go(URL + '/app/containers', 6.5)
             await wait("document.querySelectorAll('.clink').length > 0")
@@ -189,6 +202,25 @@ async def main():
             await js("document.querySelector('.wz-body, .wiz-body, .wbody')"
                      "&&document.querySelector('.wz-body, .wiz-body, .wbody').scrollTo(0,0)")
             await shot('03_③每页15张.png')
+
+            # 治理抽屉：打开即见「范围 + 开始」（原来里面还套一层默认折叠的展开▾）
+            await js("""(()=>{const b=[...document.querySelectorAll('button')]
+                .find(x=>(x.innerText||'').replace(/\\s/g,'')==='照片治理'); b&&b.click();})()""")
+            got_drawer = await wait("!!document.querySelector('.el-drawer__body .gov')", True, 10)
+            if got_drawer:
+                await sleep(1.2)
+                body = await js("""(()=>{const g=document.querySelector('.el-drawer__body .gov');
+                    const b=g&&g.querySelector('.gov-body');
+                    return JSON.stringify({bodyH: b?Math.round(b.getBoundingClientRect().height):0,
+                      foldBtn: !!(g&&[...g.querySelectorAll('button')]
+                        .find(x=>(x.innerText||'').includes('展开')))});})()""")
+                print('       治理抽屉: %s' % body)
+                await shot('03b_治理抽屉_打开即展开.png')
+                await js("""(()=>{const b=document.querySelector('.el-drawer__close-btn');
+                    b&&b.click();})()""")
+                await sleep(1.0)
+            else:
+                print('[INFO] 治理抽屉没打开（可能该柜无治理入口）')
 
             # ══ ③ ④ 选图大图（顶栏带拍照时间）══
             await js("""(()=>{const w=[...document.querySelectorAll('.wstep')]

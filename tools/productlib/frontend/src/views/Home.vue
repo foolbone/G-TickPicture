@@ -34,23 +34,35 @@
       </div>
     </el-card>
 
-    <!-- 快速开始 -->
+    <!-- 快速开始（2026-10-23 设计审查 4.1）
+         ⚠️ 原来这五个按钮是「① 导入预检照片 ② 跑治理 ③ 审核入库 ④ 检索匹配
+            ⑤ 生成报告」，五个都跳 /wizard 或 /report —— 跟系统里真正的五步
+            （① 建柜 ② 导入清单 ③ 照片与治理 ④ 检索匹配选图 ⑤ 生成报告）对不上，
+            还得靠下面一行小字解释「② 其实在照片批次页发起」。
+            要靠注释解释按钮在哪，就说明信息架构错了。
+         现在按**两条主线**分：单柜交付（柜作业五步）+ 跨柜资产（库）。 -->
     <el-card shadow="never" class="mb">
       <template #header>
         <div class="phead">
-          <h3>快速开始<span class="sub">按预检作业顺序走完这五步</span></h3>
+          <h3>快速开始<span class="sub">两条主线：单柜出报告 / 跨柜攒资产</span></h3>
         </div>
       </template>
       <div class="quick">
-        <el-button size="small" @click="go('/wizard')">① 导入预检照片</el-button>
-        <el-button size="small" plain @click="go('/wizard')">② 跑治理</el-button>
-        <el-button size="small" plain @click="go('/review')">③ 审核入库</el-button>
-        <el-button size="small" plain @click="go('/report')">④ 检索匹配</el-button>
-        <el-button size="small" plain @click="go('/report')">⑤ 生成报告</el-button>
-        <span class="spacer"></span>
-        <a class="faint" href="#" @click.prevent="go('/products')">或先维护标准库 →</a>
+        <span class="track">单柜交付</span>
+        <el-button size="small" type="primary" @click="go('/containers')">
+          进入柜作业
+        </el-button>
+        <span class="faint steps">建柜 → 导入清单 → 照片与治理 → 检索匹配选图 → 生成报告</span>
       </div>
-      <div class="faint mt">② 跑治理在「照片批次」页发起；④⑤ 都在「柜作业」向导的第③④步里。</div>
+      <div class="quick" style="margin-top:8px">
+        <span class="track">跨柜资产</span>
+        <el-button size="small" plain @click="go('/products')">产品库</el-button>
+        <el-button size="small" plain @click="go('/photos')">照片库</el-button>
+        <span class="faint steps">产品与照片是全站共用的，不归某个柜；新产品确认在产品库页签里</span>
+      </div>
+      <div class="faint mt">
+        单柜的五步全在「柜作业」向导内：在「柜」里点柜号即进入，进度按柜记住，随时可退。
+      </div>
     </el-card>
 
     <!-- 批次统计 -->
@@ -202,12 +214,14 @@ onMounted(load)
 </script>
 
 <style scoped>
-.home-page { max-width: 100%; margin: 0 auto; }
+/* 阅读型页面：居中收窄（设计审查 2.2）。原来被全局 !important 拉到全宽，
+   27 寸屏上说明文字横跨 2200px，眼睛要来回扫。 */
+.home-page { max-width: 1240px; margin: 0 auto; }
 .mb { margin-bottom: 12px; }
 .mt { margin-top: 12px; }
 .ml { margin-left: 6px; }
 .phead { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
-.phead h2 { margin: 0; font-size: 17px; }
+.phead h2 { margin: 0; font-size: 18px; font-weight: 700; }
 .phead h3 { margin: 0; font-size: 15px; }
 .phead .sub { margin-left: 10px; font-size: 12px; font-weight: normal;
   color: var(--el-text-color-secondary); }
@@ -221,6 +235,11 @@ onMounted(load)
 .cards .card.warn { border-color: var(--el-color-warning-light-5); }
 .cov { margin-top: 8px; }
 .quick { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+/* 两条主线的标签：小号、居中、左侧一条品牌色竖线 —— 比「① ② ③」的按钮串
+   更能说明「这几件事属于同一类」 */
+.quick .track { font-size: 12px; color: var(--pl-muted); padding-left: 8px;
+  border-left: 3px solid var(--pl-brand); line-height: 1.1; margin-right: 2px; }
+.quick .steps { font-size: 12px; }
 .flow { display: flex; gap: 10px; flex-wrap: wrap; margin-top: 10px; }
 .fstep { flex: 1; min-width: 190px; border: 1px solid var(--el-border-color-lighter);
   border-radius: 6px; padding: 10px 12px; }

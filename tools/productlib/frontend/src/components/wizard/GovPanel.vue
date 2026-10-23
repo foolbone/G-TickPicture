@@ -1,14 +1,15 @@
 <template>
   <div class="gov">
-    <div class="gov-head" @click="fold = !fold">
+    <!-- 2026-10-23 设计审查 4.3：这一块**只在抽屉里**用（Wizard ③ 顶栏「照片治理」），
+         而抽屉本身就是「用户主动要跑治理」的动作 —— 里面再套一个默认折叠的
+         展开▾，等于让人点两次、还看不到范围选择和「开始」按钮。
+         现在头部只作状态条（不可点、无折叠按钮），范围与开始直接可见。 -->
+    <div class="gov-head">
       <b>跑治理</b>
       <span class="faint">{{ anyRunning ? '治理中…' : hint }}</span>
-      <span class="spacer"></span>
-      <el-button v-if="!fold" size="small" text>收起 ▴</el-button>
-      <el-button v-else size="small" text>展开 ▾</el-button>
     </div>
 
-    <div v-show="!fold" class="gov-body">
+    <div class="gov-body">
       <div class="gov-bar">
         <span class="faint">范围</span>
         <el-select v-model="batchId" size="small" style="width:240px" clearable
@@ -89,7 +90,6 @@ const ACT = {
 }
 const actOf = (kind) => ACT[kind] || ''
 
-const fold = ref(true)
 const batchId = ref('')
 const batches = ref([])
 const limit = ref('')
@@ -180,21 +180,18 @@ async function resume() {
     const s = await api('/api/govern/status')
     status.value = s
     const ts = (s && s.tasks) || []
-    /* 进来时正在跑 → 展开面板让进度可见（进度条藏起来主观上等于卡死） */
+    /* 进来时正在跑 → 直接 poll 让进度可见（面板本身已常显，没有折叠态） */
     if ((s && s.running) || ts.some((t) => t.running)) {
-      fold.value = false
       poll()
       return
     }
     const last = ts.length ? ts[ts.length - 1] : null
     if (last && last.result && last.result.failed) {
       errBox.value = buildErrBox(last.result)
-      fold.value = false
     } else if (last && last.error) {
       errBox.value = {
         head: '最近一次治理整体失败：' + last.error, list: [], samples: [], hints: [],
       }
-      fold.value = false
     }
   } catch { /* 读不到状态不挡页面 */ }
 }
@@ -251,7 +248,6 @@ async function run() {
       use_ocr: useOcr.value,
     })
     if (!r.started) { ElMessage.error(r.reason || '无法启动'); return }
-    fold.value = false
     poll()
   } catch (e) {
     ElMessage.error('启动失败：' + e.message)

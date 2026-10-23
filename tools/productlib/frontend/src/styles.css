@@ -11,7 +11,18 @@
  */
 
 :root {
-  /* ── 旧版色板（原样搬过来，值一个不改）── */
+  /* ══ 第一轨：品牌骨架与系统状态色（高明快度、强信号反馈）═════
+   * 2026-10-23 按设计审查报告解耦：状态色只表达「系统怎么看你」，
+   * 分类色只表达「这张照片是什么」，两轨在色相环上严格错开。
+   * 原来的问题是同一个 #b45309 既当警告色又当包装色 —— 一张完全正常的
+   * 外包装照片，左上角挂着和报错一模一样的铁锈棕；主色 #2563eb 又和
+   * 产品照分类色 #1d4ed8 挤在同一段蓝里，选中态和新产品角标分不出来。 */
+  --pl-navy: #0d2b45;          /* 与 App 端 AppTheme.navy 同源，Web 侧栏底色 */
+  --pl-navy-2: #16364f;        /* 暗色侧栏的悬浮/分隔层级 */
+  --pl-navy-ink: #cbd5e1;      /* 暗色侧栏正文 */
+  --pl-navy-muted: #7f97b0;    /* 暗色侧栏次要文字（未激活项） */
+  --pl-accent-line: #38bdf8;   /* 激活项左侧光条（青，从深蓝里跳出来） */
+
   --pl-bg: #f4f6f9;
   --pl-panel: #ffffff;
   --pl-panel-2: #fafbfc;
@@ -23,24 +34,25 @@
   --pl-brand: #2563eb;
   --pl-brand-ink: #1d4ed8;
   --pl-brand-soft: #eaf1ff;
-  --pl-ok: #16a34a;
-  --pl-ok-soft: #e9f8ee;
-  --pl-warn: #b45309;
-  --pl-warn-soft: #fef6e7;
-  --pl-err: #dc2626;
-  --pl-err-soft: #fdecec;
+  /* 状态色（第一轨）—— 只用于「待治理 / 待确认 / 失败 / 无效」这类系统信号 */
+  --pl-ok: #16a34a;            --pl-ok-soft: #f0fdf4;
+  --pl-warn: #d97706;          --pl-warn-ink: #92400e;  --pl-warn-soft: #fffbeb;
+  --pl-err: #dc2626;           --pl-err-soft: #fef2f2;
+  --pl-invalid: #334155;       /* 无效照片角标：深岩灰，能穿透整卡 .45 透明 */
   --pl-radius: 10px;
   --pl-radius-sm: 7px;
   /* 旧版的微阴影：几乎看不见，但卡片从底色里「浮」出来一点 */
   --pl-shadow: 0 1px 3px rgba(16, 24, 40, .06), 0 1px 2px rgba(16, 24, 40, .04);
   --pl-shadow-lg: 0 8px 28px rgba(16, 24, 40, .14);
-  /* 照片分类配色：一眼扫出「标识卡还是产品照」，不靠读字 */
-  --k-label: #15803d;         --k-label-soft: #dcfce7;
-  --k-product: #1d4ed8;       --k-product-soft: #dbeafe;
-  --k-packaging: #b45309;     --k-packaging-soft: #fef3c7;
-  --k-packing_list: #7e22ce;  --k-packing_list-soft: #f3e8ff;
-  --k-scene: #0f766e;         --k-scene-soft: #ccfbf1;
-  --k-unknown: #647084;       --k-unknown-soft: #eef1f5;
+  /* ── 第二轨：照片业务分类专属色（与状态色严格错开色相）──
+   * 一眼扫出「标识卡还是产品照」，不靠读字；也不许和警告/成功撞色。 */
+  --k-label: #0d9488;         --k-label-soft: #ccfbf1;   /* 标识卡：松石青 */
+  --k-product: #3730a3;       --k-product-soft: #e0e7ff; /* 产品照：深靛蓝 */
+  --k-packaging: #9a3412;     --k-packaging-soft: #ffedd5; /* 外包装：赤陶褐 */
+  --k-packing_list: #6d28d9;  --k-packing_list-soft: #ede9fe; /* 装箱单：皇家紫 */
+  --k-scene: #0369a1;         --k-scene-soft: #e0f2fe;   /* 场景/监装：钢青蓝 */
+  --k-unknown: #475569;       --k-unknown-soft: #f1f5f9; /* 未分类：石板灰 */
+  --k-newprod: #9333ea;       /* 新产品角标：亮紫，与主色蓝彻底分开 */
 
   /* ── Element Plus 变量重映射（继承旧版色板）── */
   --el-color-primary: var(--pl-brand);
@@ -53,12 +65,21 @@
 
   --el-color-success: var(--pl-ok);
   --el-color-success-light-9: var(--pl-ok-soft);
+  /* ⚠️ EP 的 light-3/5/7/8 是**写死的十六进制**（按默认 #e6a23c 算的），
+     只改 --el-color-warning 不改这几档，实心橙按钮旁边会挂着旧的琥珀浅色
+     （hover 态、边框、plain 按钮全露馅）。这里按 #d97706 与白色混色补齐。 */
   --el-color-warning: var(--pl-warn);
+  --el-color-warning-light-3: #e4a051;
+  --el-color-warning-light-5: #ecbb83;
+  --el-color-warning-light-7: #f4d6b4;
+  --el-color-warning-light-8: #f8e4cb;
   --el-color-warning-light-9: var(--pl-warn-soft);
+  --el-color-warning-dark-2: var(--pl-warn-ink);
   --el-color-danger: var(--pl-err);
   --el-color-danger-light-9: var(--pl-err-soft);
   --el-color-error: var(--pl-err);
   --el-color-error-light-9: var(--pl-err-soft);
+  --el-color-info: var(--pl-invalid);
 
   --el-text-color-primary: var(--pl-text);
   --el-text-color-regular: #3d4757;
@@ -100,19 +121,23 @@ body {
 
 /* ── 骨架 ── */
 .app-layout { height: 100%; }
+/* 侧栏从「白底 + 1px 灰线」升级为**深海蓝暗色导航**（2026-10-23 设计审查）：
+   原来侧栏和右侧卡片都是纯白，只靠 1px #e6e9ee 分隔，照片网格铺满时
+   左边导航轻飘得像浮着。暗色侧栏给出一块坚实的视觉边框，注意力自然
+   收到右侧浅色画布的照片与清单上；同源色还能和 App 端顶栏对上（#0D2B45）。 */
 .app-aside {
-  background: var(--pl-panel);
-  border-right: 1px solid var(--pl-line);
+  background: var(--pl-navy);
+  border-right: 1px solid rgba(255, 255, 255, .06);
   display: flex; flex-direction: column;
 }
 .app-logo {
   height: 56px; display: flex; align-items: center; justify-content: center;
-  font-weight: 600; font-size: 15px; color: var(--pl-text);
+  font-weight: 600; font-size: 15px; color: #e2e8f0;
   text-decoration: none; letter-spacing: .3px;
-  border-bottom: 1px solid var(--pl-line);
+  border-bottom: 1px solid rgba(255, 255, 255, .08);
   flex: 0 0 auto;
 }
-.app-logo:hover { background: var(--pl-panel-2); color: var(--pl-brand); }
+.app-logo:hover { background: rgba(255, 255, 255, .06); color: #fff; }
 /* ⚠️ 滚动容器必须放在**内容层** .app-scroll 上，不能是 .app-main。
    .app-main 是 el-container 的 flex 子项、被 height:100% 锁死 viewport 高，
    sticky 子元素在这个「固定高度的滚动框」里不会随内容滚进而停住
@@ -123,9 +148,21 @@ body {
 /* 2026-10-21 老板：「页面距导航和顶部的边距太大」——
    原来 EP 的 .el-main 默认 20px padding **叠在**这里 16px 之上，
    实际空出 36px。现在 el-main 归零，这一层收到 10px。 */
-.app-scroll { height: 100%; overflow: auto; padding: 10px; }
-/* 2026-10-21：所有页面容器撑满宽度，不再居中限宽 */
-.app-scroll > * { max-width: 100% !important; width: 100%; }
+/* 2026-10-21 老板：「页面距导航和顶部的边距太大」——
+   原来 EP 的 .el-main 默认 20px padding **叠在**这里 16px 之上，
+   实际空出 36px。
+   2026-10-23 设计审查要求回调到 16px 20px（10px 在 1366 屏上四周贴边）；
+   实测 20px 横向会把照片库工具条挤到第三行（少 8px 就折行），
+   故取 **14px 16px**：比原来的 10px 明显透气，又不牺牲工具条行数。 */
+.app-scroll { height: 100%; overflow: auto; padding: 14px 16px; }
+/* ⚠️ 2026-10-23 删掉了 `.app-scroll > * { max-width: 100% !important }`。
+   那行是为了「别居中限宽」加的，但它连**组件自己的** max-width:1400px
+   一起击穿了（Settings.vue 的 .set-page）：27 寸 2K/4K 屏上设置页三个
+   输入框被拉到 2200px 宽，眼睛从标签扫到按钮要转头。
+   现在改成两级：默认流式全宽（照片/产品/柜/向导②③④ 这些高密度视图），
+   阅读与表单页自己在根节点挂 .view-read 居中收窄。 */
+.app-scroll > * { width: 100%; }
+.view-read { max-width: 1240px; margin: 0 auto; }
 /* 🔴 EP 2.7 给 `.el-card__body` 写了 `overflow:auto`。这会在页面里造出一个
    「嵌套滚动容器」：卡片里的 position:sticky 会被绑到这个 body 上，而 body 是
    被内容撑高的（scrollHeight == clientHeight，自己根本不滚）→ sticky 彻底失效，
@@ -138,19 +175,34 @@ body {
 /* 页面内多张卡片之间的呼吸间距（旧版 main 是 16px 上下留白） */
 .page-card > .el-card + .el-card { margin-top: 16px; }
 
-/* ── 侧栏菜单：旧版的选中态是「淡蓝底 + 蓝字 + 半粗」，不是 EP 的左竖条 ── */
-.app-menu { border-right: 0; flex: 0 0 auto; }
+/* ── 侧栏菜单：暗色导航（2026-10-23 设计审查 2.1）──
+   激活态是「半透明蓝底 + 白字 + 左侧 3px 青色光条」。光条用 inset
+   box-shadow 而不是 border-left —— border 会实占 3px 宽度，把文字整体
+   右推 3px，切换菜单时文字会横向抖一下。 */
+.app-menu {
+  border-right: 0; flex: 0 0 auto;
+  background: transparent;
+  --el-menu-bg-color: transparent;
+  --el-menu-hover-bg-color: rgba(255, 255, 255, .07);
+  --el-menu-text-color: var(--pl-navy-ink);
+  --el-menu-active-color: #ffffff;
+}
 .app-menu:not(.el-menu--collapse) { width: 100%; }
 .app-menu .el-menu-item {
   height: 40px; line-height: 40px; font-size: 14px;
   margin: 2px 10px; border-radius: var(--pl-radius-sm);
-  color: var(--pl-muted);
+  color: var(--pl-navy-ink);
 }
-.app-menu .el-menu-item:hover { background: var(--pl-line-2); color: var(--pl-text); }
+.app-menu .el-menu-item .el-icon { color: var(--pl-navy-muted); }
+.app-menu .el-menu-item:hover {
+  background: rgba(255, 255, 255, .07); color: #fff;
+}
+.app-menu .el-menu-item:hover .el-icon { color: var(--pl-navy-ink); }
 .app-menu .el-menu-item.is-active {
-  background: var(--pl-brand-soft); color: var(--pl-brand-ink); font-weight: 600;
+  background: rgba(37, 99, 235, .28); color: #fff; font-weight: 600;
+  box-shadow: inset 3px 0 0 var(--pl-accent-line);
 }
-.app-menu .el-menu-item.is-active .el-icon { color: var(--pl-brand); }
+.app-menu .el-menu-item.is-active .el-icon { color: var(--pl-accent-line); }
 /* ⚠️ 折叠态要压三层，缺一层就偏（每层都实测过，别凭感觉改）：
    ① el-menu--collapse 默认 width:64px，比侧栏宽 → 撑出滚动条；
    ② 菜单项默认 margin 0 4px，折叠态下左右留白让图标不居中；
@@ -320,8 +372,10 @@ body {
 /* ── 空状态：底色更柔和 ── */
 .el-empty__description p { color: var(--pl-muted); }
 
-/* ── 页面卡片里的标题层级：正文 14 / 小节 13 / 说明 12，不再靠随机字号 ── */
-.page-card h2 { font-size: 17px; margin: 0 0 4px; letter-spacing: .2px; }
+/* ── 页面卡片里的标题层级：正文 14 / 标题 18 / 小节 13 / 说明 12 ──
+   一级标题原来 17px 与正文 14px 只差 3px，层级对比几乎看不出来（审查 2.3）。
+   提到 18px/700 后与 h3（15px）拉开两档。 */
+.page-card h2 { font-size: 18px; font-weight: 700; margin: 0 0 4px; letter-spacing: .2px; }
 
 /* ── 选择菜单弹出层：与卡片同款圆角阴影 ── */
 .el-popper.is-light, .el-popper.is-pure { border-radius: var(--pl-radius-sm); box-shadow: var(--pl-shadow-lg); }

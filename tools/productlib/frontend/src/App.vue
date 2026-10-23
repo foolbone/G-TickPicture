@@ -5,21 +5,28 @@
          状态落 localStorage —— 收起是个人偏好，不是业务数据。 -->
     <el-aside :width="collapsed ? '56px' : '216px'" class="app-aside"
               :class="{ folded: collapsed }">
-      <!-- 品牌区兼首页入口：旧版首页 section 也不在导航里，
-           概览是「进哪个都能看到的东西」，不值得占一个一级项。
-           折叠态只留「集」字，hover 出全名。 -->
+      <!-- 品牌区兼首页入口。折叠态只留「集」字，hover 出全名。 -->
       <router-link to="/home" class="app-logo" :class="{ folded: collapsed }"
                    :title="collapsed ? '集刻 · 产品库' : ''">
         <template v-if="collapsed">集</template>
         <template v-else>集刻 · 产品库</template>
       </router-link>
 
-      <!-- 五项，与旧版导航逐项对齐（柜/产品库/照片库/报告档案/设置）。
-           「柜作业」是柜页内的第二视图、「批次」是照片库页内的第二视图、
-           「新产品确认」从向导④进 —— 都不占一级项。
-           折叠态靠 :collapse 让EP 只渲染图标。 -->
+      <!-- 2026-10-23 信息架构收敛（设计审查 4.2）：
+           原来 5 个一级项 + 底部「常用入口」3 个子项 = 8 个入口，其中
+           照片批次/新产品确认/柜作业 都是**页内第二视图**的重复地址
+           （/batches 是照片库的「批次」页签、/review 是产品确认、/wizard 是
+           柜列表点柜号后的作业视图）。同一个功能两个地址，刷新和后退行为
+           还各不相同。
+           现在：三个次级入口全部下线 —— 批次在照片库的「批次」页签、
+           新产品在「产品库」页签、柜作业由柜列表点进去；概览升为一级项
+           （原来只能点左上角静态标题，等于隐形入口）。
+           留下的 6 项每一项都对应唯一地址。 -->
       <el-menu class="app-menu" :default-active="active" :collapse="collapsed"
                :collapse-transition="false" router>
+        <el-menu-item index="/home" title="概览">
+          <el-icon><Odometer /></el-icon><template #title>概览</template>
+        </el-menu-item>
         <el-menu-item index="/containers" title="柜">
           <el-icon><Box /></el-icon><template #title>柜</template>
         </el-menu-item>
@@ -37,41 +44,10 @@
         </el-menu-item>
       </el-menu>
 
-      <!-- 次级入口：不是导航项（页内视图的伴生入口 / 不该占一级的功能），
-           用更轻的样式区分，避免被当成第 6、7 个一级项。
-           折叠态给图标，否则只剩图标无从辨认是哪一项。 -->
-      <div class="app-sub" v-show="!collapsed">
-        <div class="sub-h">常用入口</div>
-        <router-link to="/batches" class="sub-i" :class="{ on: route.path === '/batches' }">
-          照片批次
-        </router-link>
-        <router-link to="/review" class="sub-i" :class="{ on: route.path === '/review' }">
-          新产品确认
-        </router-link>
-        <router-link to="/wizard" class="sub-i" :class="{ on: route.path === '/wizard' }">
-          柜作业（直接进）
-        </router-link>
-      </div>
-      <!-- 折叠态的次级入口：图标行，常用功能收起后仍能一键到 -->
-      <div class="app-sub-ic" v-show="collapsed">
-        <router-link to="/batches" title="照片批次" class="sub-ic"
-                     :class="{ on: route.path === '/batches' }">
-          <el-icon><Tickets /></el-icon>
-        </router-link>
-        <router-link to="/review" title="新产品确认" class="sub-ic"
-                     :class="{ on: route.path === '/review' }">
-          <el-icon><Select /></el-icon>
-        </router-link>
-        <router-link to="/wizard" title="柜作业" class="sub-ic"
-                     :class="{ on: route.path === '/wizard' }">
-          <el-icon><Guide /></el-icon>
-        </router-link>
-      </div>
-
       <div class="app-foot">
         <template v-if="!collapsed">
           Vue 3 改造分支 · 旧版仍可用<br />
-          <a href="/" style="color:var(--pl-color-primary)">返回旧版 →</a>
+          <a href="/">返回旧版 →</a>
         </template>
       </div>
 
@@ -93,13 +69,15 @@
 <script setup>
 import { computed, ref, watch } from 'vue'
 import {
-  Box, Goods, Picture, Document, Setting,
-  Tickets, Select, Guide, DArrowLeft, DArrowRight,
+  Odometer, Box, Goods, Picture, Document, Setting,
+  DArrowLeft, DArrowRight,
 } from '@element-plus/icons-vue'
 import { useRoute } from 'vue-router'
 
 const route = useRoute()
-const active = computed(() => route.path)
+/* 菜单高亮：/wizard（直接输地址进来的柜作业）仍归到「柜」这一项，
+   否则从地址栏进作业页时左侧一项都不亮，看着像「不在任何模块里」。 */
+const active = computed(() => (route.path === '/wizard' ? '/containers' : route.path))
 
 /* 收起状态：存localStorage（个人视图偏好，不上后端） */
 const FOLD_KEY = 'plSideFold'
@@ -112,29 +90,17 @@ function toggle() { collapsed.value = !collapsed.value }
 </script>
 
 <style scoped>
-.app-foot { padding: 12px 20px; font-size: 11px; color: var(--pl-faint); line-height: 1.7;
-  border-top: 1px solid var(--pl-line-2); margin-top: auto; }
-.app-sub { border-top: 1px solid var(--pl-line-2); padding: 8px 0; }
-.app-sub .sub-h { font-size: 11px; color: var(--pl-faint); padding: 4px 20px 6px; }
-.app-sub .sub-i { display: block; padding: 6px 20px; font-size: 13px;
-  color: var(--pl-muted); text-decoration: none; }
-.app-sub .sub-i:hover { background: var(--pl-line-2); color: var(--pl-text); }
-.app-sub .sub-i.on { background: var(--pl-brand-soft); color: var(--pl-brand-ink);
-  font-weight: 600; }
-/* 折叠态的次级入口：图标行，hover 出 title 提示 */
-.app-sub-ic { border-top: 1px solid var(--pl-line-2); padding: 8px 0; }
-.app-sub-ic .sub-ic {
-  display: flex; align-items: center; justify-content: center;
-  height: 36px; color: var(--pl-muted); text-decoration: none;
-}
-.app-sub-ic .sub-ic:hover { background: var(--pl-line-2); color: var(--pl-text); }
-.app-sub-ic .sub-ic.on { color: var(--pl-brand-ink); }
+/* 侧栏是深色（--pl-navy，见 styles.css），所以这一层所有文字/分隔线都得
+   按暗底配色走；边框一律用半透明白，别用浅灰线（在深蓝上会发脏）。 */
+.app-foot { padding: 12px 20px; font-size: 11px; color: var(--pl-navy-muted); line-height: 1.7;
+  border-top: 1px solid rgba(255, 255, 255, .08); margin-top: auto; }
+.app-foot a { color: #7dd3fc; }
 /* 收起/展开按钮：底边常驻，收起后仍能展开回来 */
 .fold-btn {
   flex: 0 0 auto; width: 100%; height: 34px; cursor: pointer;
   display: flex; align-items: center; justify-content: center;
-  background: var(--pl-panel); color: var(--pl-muted);
-  border: 0; border-top: 1px solid var(--pl-line);
+  background: transparent; color: var(--pl-navy-muted);
+  border: 0; border-top: 1px solid rgba(255, 255, 255, .08);
 }
-.fold-btn:hover { background: var(--pl-line-2); color: var(--pl-brand); }
+.fold-btn:hover { background: rgba(255, 255, 255, .07); color: #fff; }
 </style>

@@ -17,6 +17,19 @@ export const KIND_LABELS = {
 }
 export const KIND_KEYS = Object.keys(KIND_LABELS)
 
+/** 紧凑网格用的**单字**分类标（2026-10-23 设计审查 2.3）：
+ *  紧凑卡片只有 96px 高、角标宽度有限，原来靠把字号压到 9px 塞下
+ *  「产品·有编码」，Windows 屏上笔画直接粘连。改成一个字 + 11px 字号，
+ *  hover 的 title 里仍给全称。 */
+export const KIND_SHORT = {
+  label: '标',
+  product: '产',
+  packaging: '包',
+  packing_list: '单',
+  unknown: '其',
+  scene: '景',
+}
+
 /** 监装细分（键序 = 编号序 0101→0107），文案不带编号。 */
 export const SUPTAGS = {
   empty_container: '空柜',
@@ -37,6 +50,7 @@ export const USAGES = ['监装', '预检', '其他']
 export const LINKABLE_KINDS = ['label', 'product']
 
 export const kindName = (k) => KIND_LABELS[k] || k || '未分类'
+export const kindShort = (k) => KIND_SHORT[k] || '?'
 export const kindCls = (k) => 'k-' + (KIND_LABELS[k] ? k : 'unknown')
 export const isProductKind = (k) => LINKABLE_KINDS.includes(k)
 

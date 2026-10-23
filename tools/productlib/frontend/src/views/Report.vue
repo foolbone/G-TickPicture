@@ -160,7 +160,7 @@ onMounted(load)
 <style scoped>
 .rep-page { max-width: 100%; margin: 0 auto; }
 .phead { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
-.phead h2 { margin: 0; font-size: 17px; }
+.phead h2 { margin: 0; font-size: 18px; font-weight: 700; }
 .phead .sub { margin-left: 10px; font-size: 12px; font-weight: normal;
   color: var(--el-text-color-secondary); }
 .phead .spacer, .toolbar .spacer { flex: 1; }

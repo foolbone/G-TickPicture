@@ -213,14 +213,17 @@ async def main():
             await js('document.title'))
         # 「柜作业」按 2026-10-08 老板要求并进「柜」页做第二视图，不再占
         # 侧栏一级项 —— 这里断言它作为**次级入口**高亮，而不是一级菜单项。
-        chk('1b 次级入口「柜作业」高亮（它已并进柜页，不是一级项）',
-            await js("!!document.querySelector('.app-sub .sub-i.on')&&"
-                     "document.querySelector('.app-sub .sub-i.on')"
-                     ".innerText.includes('柜作业')") is True,
-            await js("(()=>{const e=document.querySelector('.app-sub .sub-i.on');"
-                     "return e?e.innerText.trim():'无高亮';})()"))
-        chk('1b2 侧栏一级项只剩 5 个（对齐旧版导航）',
-            await js("document.querySelectorAll('.el-menu-item').length") == 5,
+        # 2026-10-23 信息架构收敛后：/wizard 不再是侧栏入口，它归到一级项「柜」
+        # （App.vue 的 active 把 /wizard 映射成 /containers）。所以这里要验的是
+        # 「从地址栏直接进作业页时，左侧仍然有一项是亮的、且亮的是柜」——
+        # 否则用户会觉得「我不是在任何一个模块里」。
+        chk('1b 直接进 /wizard 时，侧栏高亮落在「柜」这一项',
+            await js("""(()=>{const a=document.querySelector('.app-menu .el-menu-item.is-active');
+                return a? (a.innerText||'').trim() : '';})()""") == '柜',
+            await js("""(()=>{const a=document.querySelector('.app-menu .el-menu-item.is-active');
+                return a? (a.innerText||'').trim() : '无高亮';})()"""))
+        chk('1b2 侧栏一级项 6 个（概览 + 五支柱，次级入口已下线）',
+            await js("document.querySelectorAll('.el-menu-item').length") == 6,
             await js("JSON.stringify([...document.querySelectorAll('.el-menu-item')]"
                      ".map(e=>e.innerText.trim()))"))
         chk('1c 五步步骤条',

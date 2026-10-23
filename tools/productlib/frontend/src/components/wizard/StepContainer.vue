@@ -3,7 +3,7 @@
        柜号身份卡 → 双列字段网格 → 清爽页脚。
        （原「柜信息」卡片头已按现场需求删除：缺项提示在向导标题行 .whead
         已有同内容标签，不在这里重复占一整块；快照/dirty/保存逻辑一行不动。） -->
-  <div class="sc">
+  <div class="sc view-read">
     <!-- 柜号：身份标识，独立强调 -->
     <div class="sc-id">
       <span class="id">{{ detail.container_no || '（未分柜）' }}</span>

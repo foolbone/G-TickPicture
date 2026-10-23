@@ -1,6 +1,12 @@
 <template>
   <div class="set-page">
-    <!-- ① 多模态大模型 -->
+    <!-- 2026-10-23 设计审查 4.4：设置页只留**系统级配置**。
+         原来这里塞了 5 张性质不同的卡，其中 4 张不是设置：
+           ② 标准库落盘  → 产品库资产交付动作，已迁到「产品库」顶栏按钮
+           ③ 产品数据规范 ↘
+           ④ 照片分类字典 ↗ 纯静态参考，已收进顶栏「? 规范与字典」抽屉
+           ⑤ 已跳过的照片 → 日常纠错入口，已迁回「照片库」的筛选档位
+         （那张表只有文件名、没有缩略图，操作员根本认不出哪行是哪张照片。） -->
     <el-card shadow="never">
       <template #header>
         <div class="phead">
@@ -22,121 +28,35 @@
       </div>
     </el-card>
 
-    <!-- ② 标准库自动落盘 -->
+    <!-- 数据位置：换机器 / 排查「照片存哪了」时的第一手信息（只读） -->
     <el-card shadow="never">
       <template #header>
         <div class="phead">
-          <h3>标准库自动落盘<span class="sub">系统自动完成，无需手动操作</span></h3>
+          <h3>数据位置<span class="sub">只读 —— 换电脑时把这个目录一起拷走</span></h3>
         </div>
       </template>
-      <div class="row">
-        <el-input v-model="stdExpDir" placeholder="落盘目录" @change="saveDir" />
-        <el-button @click="dirOpen = true">选择目录</el-button>
-        <el-button type="primary" :loading="exporting" @click="exportStd">立即落盘</el-button>
+      <div class="kv">
+        <span class="faint">数据目录</span>
+        <span class="mono">{{ dataDir || '读取中…' }}</span>
       </div>
-      <div class="faint" style="margin-top:8px">
-        <template v-if="stdMsg">
-          已落盘 <b>{{ stdMsg.products }}</b> 个产品 / <b>{{ stdMsg.photos }}</b> 张照片 →
-          <b>{{ stdMsg.dir }}</b>
-          <template v-if="stdMsg.missing">（{{ stdMsg.missing }} 张源文件缺失已跳过）</template>
-        </template>
-      </div>
-      <div class="faint" style="margin-top:4px">
-        每次治理完成后系统自动将已确认产品的照片复制到上方目录，命名：
-        {产品编码}_{标识卡|产品|包装}[_n].jpg，附 standard_index.csv 对照表。做过标准图的产品导出标准图。
+      <div class="kv">
+        <span class="faint">程序模式</span>
+        <span>{{ mode === 'frozen' ? '打包版（exe）' : mode === 'dev' ? '源码运行' : mode || '未知' }}</span>
       </div>
     </el-card>
-
-    <!-- ③ 产品数据规范 -->
-    <el-card shadow="never">
-      <template #header><div class="phead"><h3>产品数据规范<span class="sub">直接读自 schema</span></h3></div></template>
-      <el-table :data="fields" size="small">
-        <el-table-column label="字段" width="130">
-          <template #default="{ row }"><span class="code">{{ row.name }}</span></template>
-        </el-table-column>
-        <el-table-column label="中文名" width="100" prop="label" />
-        <el-table-column label="必填" width="80">
-          <template #default="{ row }">
-            <el-tag v-if="row.required" size="small" type="danger">必填</el-tag>
-            <span v-else class="faint">选填</span>
-          </template>
-        </el-table-column>
-        <el-table-column label="说明" min-width="200" prop="desc" />
-      </el-table>
-    </el-card>
-
-    <!-- ④ 照片分类字典 -->
-    <el-card shadow="never">
-      <template #header><div class="phead"><h3>照片分类字典</h3></div></template>
-      <el-table :data="kindRows" size="small">
-        <el-table-column label="分类" width="170">
-          <template #default="{ row }"><span class="code">{{ row.k }}</span></template>
-        </el-table-column>
-        <el-table-column label="含义" prop="label" />
-      </el-table>
-    </el-card>
-
-    <!-- ⑤ 已跳过的照片（撤销入口） -->
-    <el-card shadow="never">
-      <template #header>
-        <div class="phead">
-          <h3>已跳过的照片
-            <span class="sub">人工标注时点了「跳过」的 —— 可撤销，撤销后回到待认领队列</span>
-          </h3>
-          <span class="spacer"></span>
-          <span class="faint">{{ skTotal ? '共 ' + skTotal + ' 张' : '' }}</span>
-          <el-button size="small" @click="loadSkipped">刷新</el-button>
-        </div>
-      </template>
-      <el-table :data="skipped" size="small">
-        <el-table-column label="文件" min-width="240" prop="file" />
-        <el-table-column label="跳过时间" width="160">
-          <template #default="{ row }">
-            <span class="faint">{{ (row.skip_at || '').replace('T', ' ').slice(0, 16) }}</span>
-          </template>
-        </el-table-column>
-        <el-table-column label="操作" width="110">
-          <template #default="{ row }">
-            <el-button size="small" text @click="unskip(row)">撤销跳过</el-button>
-          </template>
-        </el-table-column>
-      </el-table>
-      <div v-if="!loadingSk && !skipped.length" class="faint none">
-        🚫 还没有跳过任何照片 —— 在照片详情里点「跳过」，决定会被记住
-      </div>
-    </el-card>
-
-    <DirPicker :model-value="dirOpen" @update:model-value="dirOpen = $event"
-               @pick="onDirPicked" />
   </div>
 </template>
 
 <script setup>
-/* Settings.vue —— 设置页（对应旧版 settings.js + review.js 的跳过撤销 + #tab-set）
+/* Settings.vue —— 系统设置（只剩「配置」这一类东西）
  *
- * 五块：多模态配置 / 标准库落盘 / 产品数据规范 / 分类字典 / 已跳过照片撤销。
- * 「已跳过照片」在旧版是 review.js 管的（历史上多模态确认页撤掉后挪到设置），
- * 这里是它唯一的撤销入口 —— 跳过的照片不会自己回来。
+ * 判断标准：**改这里会改变系统的行为**（模型、路径、开关）才进设置页；
+ * 一次性的业务动作（导出标准库）、可随时查的静态说明（字段规范/分类字典）、
+ * 日常纠错（撤销跳过）都不该在这里 —— 它们各自归到被操作的对象旁边。
  */
-import { ref, computed, onMounted } from 'vue'
+import { ref, onMounted } from 'vue'
 import { ElMessage } from 'element-plus'
 import { api, post } from '../api.js'
-import DirPicker from '../components/DirPicker.vue'
-
-/* 标准库落盘目录记在 localStorage（是本机偏好，不是业务数据） */
-const STD_EXP_DEFAULT = 'D:\\G-TickPicture\\标准产品库'
-const dirOpen = ref(false)
-const loadDir = () => {
-  try { return localStorage.getItem('stdExpDir') || STD_EXP_DEFAULT } catch { return STD_EXP_DEFAULT }
-}
-const stdExpDir = ref(loadDir())
-const saveDir = () => {
-  try { localStorage.setItem('stdExpDir', stdExpDir.value) } catch { /* 隐私模式 */ }
-}
-const onDirPicked = (p) => { stdExpDir.value = p; saveDir() }
-
-const stdMsg = ref(null)
-const exporting = ref(false)
 
 const vBase = ref('')
 const vModel = ref('')
@@ -144,23 +64,8 @@ const vKey = ref('')
 const vMsg = ref('')
 const saving = ref(false)
 const testing = ref(false)
-
-const fields = ref([])
-const kindRows = ref([])
-const skipped = ref([])
-const skTotal = ref(0)
-const loadingSk = ref(false)
-
-const kindDict = ref({})
-
-async function loadFields() {
-  try {
-    const d = await api('/api/fields')
-    fields.value = d.fields || []
-    kindDict.value = d.kinds || {}
-    kindRows.value = Object.keys(kindDict.value).map((k) => ({ k, label: kindDict.value[k] }))
-  } catch { fields.value = []; kindRows.value = [] }
-}
+const dataDir = ref('')
+const mode = ref('')
 
 async function loadVision() {
   try {
@@ -196,54 +101,32 @@ async function testVision() {
   } finally { testing.value = false }
 }
 
-async function exportStd() {
-  const dir = stdExpDir.value.trim()
-  if (!dir) { ElMessage.warning('先填落盘目录'); return }
-  saveDir()
-  exporting.value = true
+async function loadPing() {
   try {
-    const r = await post('/api/export/standard', { dir })
-    stdMsg.value = r
-    ElMessage.success('落盘完成：' + r.photos + ' 张照片')
-  } catch (e) {
-    ElMessage.error('落盘失败：' + e.message)
-  } finally { exporting.value = false }
-}
-
-async function loadSkipped() {
-  loadingSk.value = true
-  try {
-    const d = await api('/api/photos/skipped?limit=200')
-    skipped.value = d.items || []
-    skTotal.value = d.total || 0
-  } catch { skipped.value = [] } finally { loadingSk.value = false }
-}
-
-async function unskip(p) {
-  try {
-    await post('/api/photos/skip', { photo_id: p.id, skip: false })
-    ElMessage.success('已撤销 —— 照片回到待认领队列')
-    await loadSkipped()
-  } catch { /* api() 已弹错 */ }
+    const d = await api('/api/ping')
+    dataDir.value = d.data_dir || ''
+    mode.value = d.mode || ''
+  } catch { /* 读不到就留空 */ }
 }
 
 onMounted(async () => {
-  await loadFields()
   await loadVision()
-  await loadSkipped()
+  await loadPing()
 })
 </script>
 
 <style scoped>
-.set-page { max-width: 1400px; margin: 0 auto; display: flex; flex-direction: column; gap: 12px; }
+/* 表单型页面居中收窄（设计审查 2.2）：1240px 是「标签到控件」一眼能扫完的上限。
+   原来 1400px 被全局 !important 击穿成全宽，大屏上输入框被拉到 2200px。 */
+.set-page { max-width: 1240px; margin: 0 auto; display: flex; flex-direction: column; gap: 12px; }
 .phead { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .phead h3 { margin: 0; font-size: 15px; }
 .phead .sub { margin-left: 10px; font-size: 12px; font-weight: normal;
   color: var(--el-text-color-secondary); }
 .phead .spacer { flex: 1; }
-.row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
-.code { font-family: ui-monospace, Menlo, Consolas, monospace; }
-.faint { color: var(--el-text-color-secondary); font-size: 12px; }
-.faint.warn { margin-top: 6px; }
-.none { padding: 20px; text-align: center; }
+.row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.warn { color: var(--pl-warn-ink); }
+.kv { display: flex; gap: 12px; align-items: baseline; padding: 3px 0; }
+.kv .faint { min-width: 72px; }
+.mono { font-family: ui-monospace, Consolas, monospace; font-size: 13px; word-break: break-all; }
 </style>

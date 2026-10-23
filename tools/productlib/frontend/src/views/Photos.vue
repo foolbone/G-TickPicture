@@ -82,6 +82,11 @@
                          style="width:140px" @change="reload">
                 <el-option label="待确认关联" value="cand" />
                 <el-option label="新产品确认" value="newprod" />
+                <!-- 2026-10-23 设计审查 4.4：原来「已跳过」只能在**设置页**一张
+                     纯文件名的表格里找回来，没有缩略图，操作员根本不知道哪行
+                     对应哪张。后端 /api/photos?flag=ignored 一直支持，这里补一个
+                     档位 —— 直接看高清缩略图，配合批量条上的「恢复忽略」一键撤销。 -->
+                <el-option label="已跳过（可恢复）" value="ignored" />
               </el-select>
               <!-- 上面那个「新产品确认」只是筛出**待办照片**；真正确认入库在
                    独立审核页。没有这个按钮，用户会在两个「新产品确认」之间猜。
@@ -767,7 +772,7 @@ onBeforeUnmount(() => {
 .photos-page { display: flex; flex-direction: column; gap: 12px; }
 .head-card :deep(.el-card__body) { padding: 12px 16px; }
 .phead { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
-.phead h2 { margin: 0; font-size: 17px; }
+.phead h2 { margin: 0; font-size: 18px; font-weight: 700; }
 .phead .sub { margin-left: 10px; font-size: 12px; font-weight: normal;
   color: var(--el-text-color-secondary); }
 .phead .spacer { flex: 1; }

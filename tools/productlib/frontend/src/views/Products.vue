@@ -1,10 +1,24 @@
 <template>
   <div class="prod-page">
-    <el-card shadow="never">
+    <!-- 页签（2026-10-23 设计审查 4.2）：「新产品确认」原来是侧栏底部的次级入口，
+         独立一个 /review 地址。但它本质是**产品库的第二件事** —— 照片里读出、
+         产品库里没有的编码，确认后入库，跟产品库是同一份资产的两个阶段。
+         收成页签后侧栏少一个入口，且「产品 → 新产品」的动线不用离开这一页。 -->
+    <el-radio-group v-model="tab" class="tabswitch">
+      <el-radio-button label="list">全部产品</el-radio-button>
+      <el-radio-button label="review">新产品确认</el-radio-button>
+    </el-radio-group>
+
+    <el-card v-show="tab === 'list'" shadow="never">
       <template #header>
         <div class="phead">
           <h2>产品库<span class="sub">跨柜复用的产品资产 —— 导入入口在「柜作业②」</span></h2>
           <span class="spacer"></span>
+          <!-- 标准库落盘：从「设置」迁过来（设计审查 4.4）—— 它是产品库资产的
+               交付动作，不是系统配置。 -->
+          <el-button size="small" @click="stdVisible = true">导出标准库</el-button>
+          <el-button size="small" text title="产品数据规范 / 照片分类字典（只读）"
+                     @click="helpVisible = true">? 规范</el-button>
           <el-button size="small" @click="impVisible = true">＋ 导入清单</el-button>
           <el-button size="small" tag="a" href="/api/products/template" target="_blank">模板</el-button>
           <el-tooltip placement="bottom-end">
@@ -139,9 +153,14 @@
       </div>
     </el-card>
 
+    <!-- 新产品确认（同一页签内，不再单独占侧栏入口） -->
+    <Review v-if="tab === 'review'" />
+
     <ProductDrawer v-if="sel.code" :code="sel.code" @close="sel.code = ''" @step="onStep" />
 
     <ImportChecklistDialog v-model="impVisible" @done="onImported" />
+    <StdExportDialog v-model="stdVisible" />
+    <HelpDrawer v-model="helpVisible" />
   </div>
 </template>
 
@@ -167,7 +186,14 @@ import {
 import { bus } from '../lib/photosStore.js'
 import ProductDrawer from '../components/ProductDrawer.vue'
 import ImportChecklistDialog from '../components/ImportChecklistDialog.vue'
+import StdExportDialog from '../components/StdExportDialog.vue'
+import HelpDrawer from '../components/HelpDrawer.vue'
+import Review from './Review.vue'
 
+/* 页签：list = 全部产品（本页主体），review = 新产品确认（原 /review 整页） */
+const tab = ref('list')
+const stdVisible = ref(false)
+const helpVisible = ref(false)
 const impVisible = ref(false)
 const relinkBusy = ref(false)
 
@@ -274,8 +300,10 @@ onMounted(async () => {
 
 <style scoped>
 .prod-page { max-width: 100%; margin: 0 auto; }
+/* 页签条：贴着卡片上沿，间距与卡片外留白同档（12px），不额外撑高页面 */
+.tabswitch { margin-bottom: 12px; }
 .phead { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
-.phead h2 { margin: 0; font-size: 17px; }
+.phead h2 { margin: 0; font-size: 18px; font-weight: 700; }
 .phead .sub { margin-left: 10px; font-size: 12px; font-weight: normal;
   color: var(--el-text-color-secondary); }
 .phead .spacer { flex: 1; }

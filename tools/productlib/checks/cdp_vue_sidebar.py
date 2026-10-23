@@ -150,14 +150,17 @@ async def main():
         chk('1 初始为展开态 216px',
             await js("Math.round(%s.getBoundingClientRect().width)" % ASIDE) == 216,
             await js("Math.round(%s.getBoundingClientRect().width)" % ASIDE))
-        chk('1b 展开态五项菜单都有文字',
+        chk('1b 展开态六项菜单都有文字（概览 + 五支柱）',
             await js("""(()=>{const t=[...document.querySelectorAll(
                 '.app-menu .el-menu-item')].map(e=>(e.innerText||'').trim());
                 return JSON.stringify(t);})()""")
-            == '["柜","产品库","照片库","报告档案","设置"]',
+            == '["概览","柜","产品库","照片库","报告档案","设置"]',
             await js("""(()=>{const t=[...document.querySelectorAll(
                 '.app-menu .el-menu-item')].map(e=>(e.innerText||'').trim());
                 return JSON.stringify(t);})()"""))
+        chk('1b2 次级入口区已下线（信息架构收敛：不再有一功能两地址）',
+            await js("document.querySelectorAll('.app-sub, .app-sub-ic').length") == 0,
+            await js("document.querySelectorAll('.app-sub, .app-sub-ic').length"))
         chk('1c 有收起按钮',
             await js("!!document.querySelector('.fold-btn')") is True)
         await shot('1_expanded.png')
@@ -172,7 +175,7 @@ async def main():
             await js("!!%s.classList.contains('el-menu--collapse')" % MENU) is True
             and await js("""(()=>{const t=[...document.querySelectorAll(
                 '.app-menu .el-menu-item')].map(e=>(e.innerText||'').trim());
-                return JSON.stringify(t);})()""") == '["","","","",""]',
+                return JSON.stringify(t);})()""") == '["","","","","",""]',
             await js("""(()=>{const t=[...document.querySelectorAll(
                 '.app-menu .el-menu-item')].map(e=>(e.innerText||'').trim());
                 return JSON.stringify(t);})()"""))
@@ -198,22 +201,22 @@ async def main():
         chk('2d 折叠态图标水平居中',
             info.get('iconMid', -1) > 0
             and abs(info.get('iconMid', 0) - info.get('itemMid', 99)) <= 3, ov)
-        chk('2e 折叠态次级入口换成了图标行（3 个）',
+        chk('2e 折叠态也不再挂次级图标行（3 个入口已删）',
             await js("""(()=>{const c=document.querySelector('.app-sub-ic');
-                if(!c||c.style.display==='none') return 0;
-                return c.querySelectorAll('.sub-ic').length;})()""") == 3,
+                if(!c) return 0;
+                return c.querySelectorAll('.sub-ic').length;})()""") == 0,
             await js("document.querySelectorAll('.app-sub-ic .sub-ic').length"))
-        chk('2f 展开态的次级入口文字行已隐藏',
-            await js("""(()=>{const c=document.querySelector('.app-sub');
-                return !c||c.style.display==='none';})()""") is True)
+        chk('2f 展开态的次级入口文字行已不存在',
+            await js("document.querySelectorAll('.app-sub').length") == 0)
         await shot('2_folded.png')
 
         # ════ ③ 折叠态仍能导航 ════
-        await js("""(()=>{const it=[...document.querySelectorAll(
-            '.app-menu .el-menu-item')].find(e=>e.innerText==='' );})()""")
+        # ⚠️ 按 **title 属性**点，不按数组下标 —— 2026-10-23 侧栏加了「概览」
+        #    一级项，下标全部后移一位，按下标点的那条就点成了产品库。
         await js("""(()=>{const items=[...document.querySelectorAll(
             '.app-menu .el-menu-item')];
-            const i=items[2]; if(i) i.click();})()""")
+            const i=items.find(x=>(x.getAttribute('title')||'')==='照片库');
+            if(i) i.click();})()""")
         await asyncio.sleep(4.5)
         await drain()
         chk('3 折叠态点图标仍能导航（去照片库）',
@@ -245,10 +248,10 @@ async def main():
         chk('5 再点一次展开回 216px',
             await js("Math.round(%s.getBoundingClientRect().width)" % ASIDE) == 216,
             await js("Math.round(%s.getBoundingClientRect().width)" % ASIDE))
-        chk('5b 展开后菜单/次级入口都回来了',
-            await js("document.querySelectorAll('.app-menu .el-menu-item').length") == 5
-            and await js("""(()=>{const c=document.querySelector('.app-sub');
-                return c? c.style.display!=='none' : false;})()""") is True)
+        chk('5b 展开后六项菜单都回来了（次级入口已下线，不再有 .app-sub）',
+            await js("document.querySelectorAll('.app-menu .el-menu-item').length") == 6
+            and await js("document.querySelectorAll('.app-sub').length") == 0,
+            await js("document.querySelectorAll('.app-menu .el-menu-item').length"))
         chk('5c 展开后无横向溢出',
             await js("%s.scrollWidth <= %s.clientWidth + 1" % (ASIDE, ASIDE)) is True)
         await shot('4_reexpanded.png')

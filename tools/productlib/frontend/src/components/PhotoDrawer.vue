@@ -718,13 +718,14 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onArrow))
 .dw-sib { position: relative; cursor: zoom-in; line-height: 1.3; }
 .dw-sib img { width: 100%; height: 64px; object-fit: cover; border-radius: 4px; }
 .dw-sib .dw-sibkind, .dw-sib .dw-sibstd {
-  position: absolute; top: 2px; font-size: 10px; height: 16px; padding: 0 3px;
-  line-height: 14px; border: none;
+  position: absolute; top: 2px; font-size: 11px; height: 17px; padding: 0 3px;
+  line-height: 15px; border: none;
 }
 .dw-sib .dw-sibkind { left: 2px; }
 .dw-sib .dw-sibstd { right: 2px; }
-.dw-sib .gshot-t { font-size: 10px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.dw-sib .dw-sibf { font-size: 10px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* 字号 11px 是全站硬下限（审查 2.3）：原来 10px，Windows 标准 DPI 下汉字发虚 */
+.dw-sib .gshot-t { font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.dw-sib .dw-sibf { font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .dw-sibmore { margin-top: 6px; border-top: none; }
 /* 关联产品区：给浅底色和只读信息区分开（现已不在置顶，位于识别按钮下方） */
 .dw-topsec { background: var(--el-color-primary-light-9); border-radius: 6px; padding: 10px 12px; }

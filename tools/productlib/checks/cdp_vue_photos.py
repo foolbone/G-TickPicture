@@ -372,20 +372,20 @@ async def main():
             await asyncio.sleep(3.0)
             await drain()
 
+        # ⚠️ 区块标题 2026-10-20 起叫「关联产品」（旧版叫「建议关联」）——
+        #    这里断的是**语义**：产品图 → 出现关联入口（手输 + 已关联 + 建议候选
+        #    合成一块）；包装 → 收起并给出「只有产品图才需要关联」的说明。
+        LINK_H4 = """[...document.querySelectorAll('.dw-right h4')]
+            .some(h=>h.textContent.includes('关联产品'))"""
         await set_kind('产品·有编码')
-        has_cand = await js("""[...document.querySelectorAll('.dw-right h4')]
-            .some(h=>h.textContent.includes('建议关联'))""")
-        chk('13d 改判为产品图 → 出现「建议关联」', has_cand is True, has_cand)
+        has_cand = await js(LINK_H4)
+        chk('13d 改判为产品图 → 出现「关联产品」区（含建议候选）', has_cand is True, has_cand)
 
         await set_kind('包装')
-        chk('14 改判为「包装」→ 关联区联动收起',
-            await js("""!([...document.querySelectorAll('.dw-right h4')]
-                .some(h=>h.textContent.includes('建议关联')))""") is True)
+        chk('14 改判为「包装」→ 关联区联动收起', await js('!(%s)' % LINK_H4) is True)
 
         await set_kind('产品·有编码')
-        chk('15 改回产品图 → 关联区回来',
-            await js("""[...document.querySelectorAll('.dw-right h4')]
-                .some(h=>h.textContent.includes('建议关联'))""") is True)
+        chk('15 改回产品图 → 关联区回来', await js(LINK_H4) is True)
 
         # Esc 关抽屉
         await js("window.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape'}))")

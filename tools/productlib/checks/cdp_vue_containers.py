@@ -224,14 +224,14 @@ async def main():
             await js('document.title'))
         n_row = await js("document.querySelectorAll('.ct-page .el-table__body-wrapper tr').length")
         chk('3 柜列表渲染出两行', n_row == 2, n_row)
-        chk('4 侧栏一级项恰好 5 个（对齐旧版导航）',
-            await js("document.querySelectorAll('.el-menu-item').length") == 5,
+        chk('4 侧栏一级项恰好 6 个（概览 + 柜/产品库/照片库/报告/设置）',
+            await js("document.querySelectorAll('.el-menu-item').length") == 6,
             await js("JSON.stringify([...document.querySelectorAll('.el-menu-item')]"
                      ".map(e=>e.innerText.trim()))"))
-        chk('4b 次级入口区有三个（批次/新产品确认/柜作业）',
-            await js("document.querySelectorAll('.app-sub .sub-i').length") == 3,
-            await js("JSON.stringify([...document.querySelectorAll('.app-sub .sub-i')]"
-                     ".map(e=>e.innerText.trim()))"))
+        chk('4b 次级入口已下线（批次/新产品/柜作业不再占侧栏）',
+            await js("document.querySelectorAll('.app-sub').length") == 0
+            and await js("document.querySelectorAll('.app-sub-ic').length") == 0,
+            await js("document.querySelectorAll('.app-sub, .app-sub-ic').length"))
 
         # 柜号本身可点（不是只有按钮能进）
         chk('5 柜号是可点的链接', await js(

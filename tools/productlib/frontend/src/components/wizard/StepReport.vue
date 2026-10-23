@@ -1,5 +1,5 @@
 <template>
-  <div>
+  <div class="view-read">
     <div class="wd-h">生成选项</div>
     <div class="gen-opts">
       <el-checkbox v-model="reverse">⑥倒序（对齐样例）</el-checkbox>
