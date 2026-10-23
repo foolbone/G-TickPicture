@@ -4,6 +4,12 @@ import android.app.ActivityManager
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Matrix
+import android.graphics.Paint
+import android.graphics.RectF
+import android.media.ExifInterface
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
@@ -18,7 +24,6 @@ import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.security.MessageDigest
 import kotlin.math.max
-import kotlin.math.roundToInt
 
 /**
  * 性能相关的原生能力（2026-09-29「全 App 性能排查」）。
@@ -201,10 +206,17 @@ class PerfBridge(private val context: Context) : MethodChannel.MethodCallHandler
             val bLong = max(bw, bh).toFloat()
             val scale = if (bLong > px.toFloat()) px.toFloat() / bLong else 1.0f
 
-            val tw = if (scale < 1.0f) (bw * scale).roundToInt().coerceAtLeast(1) else bw
-            val th = if (scale < 1.0f) (bh * scale).roundToInt().coerceAtLeast(1) else bh
-
-            scaled = if (scale < 1.0f) Bitmap.createScaledBitmap(bmp, tw, th, true) else bmp
+            val orientation = readOrientation(src)
+            val transform = Matrix()
+            if (scale < 1.0f) transform.setScale(scale, scale)
+            applyOrientation(transform, orientation)
+            scaled = if (scale < 1.0f || orientation != ExifInterface.ORIENTATION_NORMAL) {
+                Bitmap.createBitmap(bmp, 0, 0, bw, bh, transform, true)
+            } else {
+                bmp
+            }
+            val tw = scaled.width
+            val th = scaled.height
 
             val dir = File(dst).parentFile
             if (dir != null && !dir.exists() && !dir.mkdirs()) return fail()
@@ -275,6 +287,33 @@ class PerfBridge(private val context: Context) : MethodChannel.MethodCallHandler
     private fun fail(): Map<String, Any?> =
         mapOf("ok" to false, "w" to 0, "h" to 0, "luma" to null)
 
+    private fun readOrientation(path: String): Int = try {
+        ExifInterface(path).getAttributeInt(
+            ExifInterface.TAG_ORIENTATION,
+            ExifInterface.ORIENTATION_NORMAL,
+        )
+    } catch (_: Throwable) {
+        ExifInterface.ORIENTATION_NORMAL
+    }
+
+    private fun applyOrientation(matrix: Matrix, orientation: Int) {
+        when (orientation) {
+            ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> matrix.postScale(-1f, 1f)
+            ExifInterface.ORIENTATION_ROTATE_180 -> matrix.postRotate(180f)
+            ExifInterface.ORIENTATION_FLIP_VERTICAL -> matrix.postScale(1f, -1f)
+            ExifInterface.ORIENTATION_TRANSPOSE -> {
+                matrix.postScale(-1f, 1f)
+                matrix.postRotate(90f)
+            }
+            ExifInterface.ORIENTATION_ROTATE_90 -> matrix.postRotate(90f)
+            ExifInterface.ORIENTATION_TRANSVERSE -> {
+                matrix.postScale(-1f, 1f)
+                matrix.postRotate(270f)
+            }
+            ExifInterface.ORIENTATION_ROTATE_270 -> matrix.postRotate(270f)
+        }
+    }
+
     /**
      * 批量压缩交付照片。**串行**执行 —— 一张 12MP 的 ARGB_8888 位图 48MB，
      * 并发解码会让低配机内存峰值翻倍，交付不是抢时间的场景，稳比快重要。
@@ -286,16 +325,29 @@ class PerfBridge(private val context: Context) : MethodChannel.MethodCallHandler
             val dst = j["dst"] as? String
             val px = (j["px"] as? Number)?.toInt() ?: 2560
             val quality = (j["quality"] as? Number)?.toInt() ?: 85
+            val watermark = j["watermark"] as? String
             if (src == null || dst == null) {
                 out.add(fail())
                 continue
             }
-            out.add(compressPhoto(src, dst, px.coerceAtLeast(640), quality.coerceIn(50, 95)))
+            out.add(compressPhoto(
+                src,
+                dst,
+                px.coerceAtLeast(640),
+                quality.coerceIn(50, 95),
+                watermark,
+            ))
         }
         return out
     }
 
-    private fun compressPhoto(src: String, dst: String, maxEdge: Int, quality: Int): Map<String, Any?> {
+    private fun compressPhoto(
+        src: String,
+        dst: String,
+        maxEdge: Int,
+        quality: Int,
+        watermark: String? = null,
+    ): Map<String, Any?> {
         var bmp: Bitmap? = null
         var scaled: Bitmap? = null
         try {
@@ -309,7 +361,7 @@ class PerfBridge(private val context: Context) : MethodChannel.MethodCallHandler
             // ② 原图长边已不超目标 → 不动它，原图直出（零画质损失）。
             //    Dart 侧见 skipped=true 会走复制原图路径。
             val longEdge = max(ow, oh)
-            if (longEdge <= maxEdge) {
+            if (longEdge <= maxEdge && watermark.isNullOrBlank()) {
                 return mapOf(
                     "ok" to true, "skipped" to true,
                     "w" to ow, "h" to oh, "bytes" to File(src).length(),
@@ -323,6 +375,7 @@ class PerfBridge(private val context: Context) : MethodChannel.MethodCallHandler
 
             val opts = BitmapFactory.Options().apply {
                 inSampleSize = sample
+                inMutable = true
                 // 交付照片用 ARGB_8888：RGB_565 是 16 位色，标签/箱号
                 // 这类文字边缘可能出现色带 —— 画质优先。
                 inPreferredConfig = Bitmap.Config.ARGB_8888
@@ -334,10 +387,19 @@ class PerfBridge(private val context: Context) : MethodChannel.MethodCallHandler
             val bLong = max(bw, bh).toFloat()
             val scale = if (bLong > maxEdge.toFloat()) maxEdge.toFloat() / bLong else 1.0f
 
-            val tw = if (scale < 1.0f) (bw * scale).roundToInt().coerceAtLeast(1) else bw
-            val th = if (scale < 1.0f) (bh * scale).roundToInt().coerceAtLeast(1) else bh
+            val orientation = readOrientation(src)
+            val transform = Matrix()
+            if (scale < 1.0f) transform.setScale(scale, scale)
+            applyOrientation(transform, orientation)
+            scaled = if (scale < 1.0f || orientation != ExifInterface.ORIENTATION_NORMAL) {
+                Bitmap.createBitmap(bmp, 0, 0, bw, bh, transform, true)
+            } else {
+                bmp
+            }
+            val tw = scaled.width
+            val th = scaled.height
 
-            scaled = if (scale < 1.0f) Bitmap.createScaledBitmap(bmp, tw, th, true) else bmp
+            if (!watermark.isNullOrBlank()) drawWatermark(scaled, watermark)
 
             val dir = File(dst).parentFile
             if (dir != null && !dir.exists() && !dir.mkdirs()) return fail()
@@ -362,6 +424,50 @@ class PerfBridge(private val context: Context) : MethodChannel.MethodCallHandler
                 bmp?.recycle()
             } catch (_: Throwable) {
             }
+        }
+    }
+
+    private fun drawWatermark(bitmap: Bitmap, text: String) {
+        val lines = text.lines().take(3)
+        if (lines.isEmpty()) return
+        val pad = (minOf(bitmap.width, bitmap.height) * 0.018f).coerceAtLeast(12f)
+        val textSize = (minOf(bitmap.width, bitmap.height) * 0.032f).coerceIn(22f, 54f)
+        val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.WHITE
+            this.textSize = textSize
+            typeface = android.graphics.Typeface.create(
+                android.graphics.Typeface.DEFAULT,
+                android.graphics.Typeface.BOLD,
+            )
+        }
+        val lineHeight = textSize * 1.25f
+        val shown = lines.map { line ->
+            var value = line
+            val maxWidth = bitmap.width - pad * 2
+            while (value.isNotEmpty() && paint.measureText(value) > maxWidth) {
+                value = value.drop(1)
+            }
+            value
+        }
+        val boxHeight = shown.size * lineHeight + pad * 1.5f
+        val box = RectF(
+            pad * 0.45f,
+            bitmap.height - boxHeight - pad * 0.45f,
+            pad * 0.45f + bitmap.width * 0.78f,
+            bitmap.height - pad * 0.45f,
+        )
+        val canvas = Canvas(bitmap)
+        val background = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.argb(150, 0, 0, 0)
+        }
+        canvas.drawRoundRect(box, pad * 0.35f, pad * 0.35f, background)
+        shown.forEachIndexed { index, line ->
+            canvas.drawText(
+                line,
+                box.left + pad,
+                box.top + pad + textSize + index * lineHeight,
+                paint,
+            )
         }
     }
 

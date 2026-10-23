@@ -84,18 +84,22 @@ class CompressJob {
     required this.dstPath,
     this.longEdge = 2560,
     this.quality = 85,
+    this.watermarkText,
   });
 
   final String srcPath;
   final String dstPath;
   final int longEdge;
   final int quality;
+  final String? watermarkText;
 
   Map<String, Object?> toMap() => {
         'src': srcPath,
         'dst': dstPath,
         'px': longEdge,
         'quality': quality,
+        if (watermarkText != null && watermarkText!.isNotEmpty)
+          'watermark': watermarkText,
       };
 }
 

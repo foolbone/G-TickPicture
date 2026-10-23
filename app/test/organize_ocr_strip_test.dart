@@ -138,8 +138,8 @@ void main() {
             (ref, id) async => const DuplicateReport.empty(),
           ),
           ocrPhotoStatsProvider.overrideWith((ref, key) => statsCtrl.stream),
-          // 未分组照片区块（v0.28.1）挂的也是一条 drift 流 —— 在 widget
-          // 测试里它会留下 drift 的缓存定时器，树销毁后触发
+          // 未分组照片区块挂的是一条 drift 流 —— 在 widget 测试里它会
+          // 留下 drift 的缓存定时器，树销毁后触发
           // 「A Timer is still pending」（本文件头注释写的同一个坑）。
           // 状态行测试不关心那块内容，直接喂空值。
           ungroupedPhotosProvider.overrideWith(

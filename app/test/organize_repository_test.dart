@@ -339,7 +339,7 @@ void main() {
   //
   // 根因是"查不到"而不是"刷新慢"：新照片 group_id 为 NULL，
   // 不在 photo_groups 表里，而待办流查的是那张表。
-  // 修复 = 用相册待分组数当信号 + regroupPending 加锁。
+  // 修复 = 用 watchPendingPhotoCount 当信号 + regroupPending 加锁。
   // 这两组测试锁住修复的两个要点。
   // ═════════════════════════════════════════════════════════
 
@@ -385,7 +385,7 @@ void main() {
   });
 
   // ═════════════════════════════════════════════════════════════
-  // 未分组照片流（v0.28.0 分组口径的配套，2026-10-23）
+  // 未分组照片流（v0.28.2 恢复时补回）
   //
   // 真机事故：普通拍摄默认不入组后，整理页只渲染「组」→ 照片拍进来了
   // 但页面上「0 组 · 0 张」。这条流是唯一的显示来源，必须钉住。
@@ -411,14 +411,13 @@ void main() {
     });
 
     test('未分组流只算预检照片（监装走照片墙）', () async {
-      final (sid, _) = await cameraSession(2, gapSec: 5);
+      await cameraSession(2, gapSec: 5);
       await organize.setPhotosCategory(
         [(await photos()).first.id],
         PhotoCategory.supervision,
       );
       final pending = await organize.watchUngroupedPhotos(projectId).first;
       expect(pending, hasLength(1), reason: '被标监装的那张不该出现在未分组里');
-      expect(sid, isNotEmpty);
     });
   });
 

@@ -120,6 +120,58 @@ Future<void> ensureSystemCaptureLedger(DatabaseConnectionUser db) async {
   );
 }
 
+Future<void> ensurePhotoSequenceCounters(DatabaseConnectionUser db) async {
+  await db.customStatement(
+    'CREATE TABLE IF NOT EXISTS photo_sequence_counters ('
+    'project_id TEXT NOT NULL PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE, '
+    'next_seq INTEGER NOT NULL CHECK (next_seq > 0))',
+  );
+}
+
+Future<void> ensureCaptureQueryIndexes(DatabaseConnectionUser db) async {
+  const indexes = [
+    (
+      'photos',
+      {'project_id', 'seq'},
+      'CREATE INDEX IF NOT EXISTS photos_project_seq ON photos (project_id, seq)',
+    ),
+    (
+      'photos',
+      {'project_id', 'group_id'},
+      'CREATE INDEX IF NOT EXISTS photos_project_group '
+          'ON photos (project_id, group_id)',
+    ),
+    (
+      'photos',
+      {'group_id', 'taken_at'},
+      'CREATE INDEX IF NOT EXISTS photos_group_taken ON photos (group_id, taken_at)',
+    ),
+    (
+      'photos',
+      {'project_id', 'taken_at'},
+      'CREATE INDEX IF NOT EXISTS photos_project_taken ON photos (project_id, taken_at)',
+    ),
+    (
+      'photos',
+      {'project_id', 'thumb_path', 'seq'},
+      'CREATE INDEX IF NOT EXISTS photos_project_thumb_seq '
+          'ON photos (project_id, thumb_path, seq)',
+    ),
+    (
+      'capture_sessions',
+      {'project_id', 'source', 'ended_at'},
+      'CREATE INDEX IF NOT EXISTS sessions_project_source_end '
+          'ON capture_sessions (project_id, source, ended_at)',
+    ),
+  ];
+  for (final (table, requiredColumns, sql) in indexes) {
+    final rows = await db.customSelect('PRAGMA table_info($table)').get();
+    final columns = rows.map((row) => row.read<String>('name')).toSet();
+    if (!columns.containsAll(requiredColumns)) continue;
+    await db.customStatement(sql);
+  }
+}
+
 /// 应用数据库。
 ///
 /// 只在 `lib/data/` 下被 import —— 由 tools/check_architecture.ps1 强制。
@@ -192,6 +244,7 @@ class AppDatabase extends _$AppDatabase {
   MigrationStrategy get migration => MigrationStrategy(
         onCreate: (m) async {
           await m.createAll();
+          await ensureCaptureQueryIndexes(this);
         },
         onUpgrade: (m, from, to) async {
           // v1 → v2（P4 诉求 1）：Items 增加箱号汇总额与原行数。
@@ -243,6 +296,7 @@ class AppDatabase extends _$AppDatabase {
           if (from < 5) {
             await rescueMisfiledPrecheckPhotos(this);
           }
+          await ensureCaptureQueryIndexes(this);
         },
         beforeOpen: (details) async {
           // 外键约束：项目删除时级联清掉子表，避免孤儿数据
@@ -252,6 +306,8 @@ class AppDatabase extends _$AppDatabase {
           await ensureSearchIndexVersion(this);
           // 系统相机收图账本（2026-10-21）：raw SQL 建表，幂等。
           await ensureSystemCaptureLedger(this);
+          await ensurePhotoSequenceCounters(this);
+          await ensureCaptureQueryIndexes(this);
         },
       );
 }

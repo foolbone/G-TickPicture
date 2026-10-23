@@ -16,8 +16,8 @@ import '../fs/project_paths.dart';
 ///
 /// 职责边界（很重要）：
 ///  · **分组是建议**：本类负责把照片聚成组、改组结构（合并/拆分/移出）。
-///    相册导入按批次整理；普通拍摄默认保持未分组，只有从组内补拍入口
-///    拍摄时才挂回目标组。显式调用分组时仍可按批次整理历史相机照片。
+///    2026-09-29 老板拍板后分组规则是**按批次**：一批（captureSession，
+///    相册一次导入或相机一段连拍）整批一组，不再按时序间隔拆分。
 ///    组表上的 `suggestedItemId` / `suggestionConf` / `suggestState`
 ///    系列字段它永远不碰 —— 那是 M4 的 SuggestService 专属。
 ///  · **归属是决定**：`itemId` / `confirmedAt` 只能由 AssignService 写 ——
@@ -91,10 +91,8 @@ class OrganizeRepository {
   // 按批次分组落库
   // ─────────────────────────────────────────────────────────
 
-  /// 把「还没有组」的照片按批次聚成组并落库。返回新建组数。
+  /// 把「还没有组」的照片按批次聚成组（一批一组）并落库。返回新建组数。
   ///
-  /// [includeCamera] 默认保持旧的显式分组行为；APP 的自动整理入口传
-  /// `false`，让普通拍摄保留在未分组状态。组内补拍由拍摄入口直接挂组。
   /// 串行化的重入外壳 —— 见 [_regroupLocks] 的说明。
   ///
   /// 前一次还没跑完时，本次调用排队等它结束再执行自己的那一轮。
@@ -500,6 +498,72 @@ class OrganizeRepository {
     });
   }
 
+  /// 从指定照片起，将同组后续照片一次性拆到新组。
+  Future<int> splitGroupFromPhoto(
+    String projectId,
+    String photoId,
+  ) async {
+    return _db.transaction(() async {
+      final photo = await (_db.select(_db.photos)
+            ..where((t) => t.id.equals(photoId) & t.projectId.equals(projectId)))
+          .getSingleOrNull();
+      final groupId = photo?.groupId;
+      if (photo == null || groupId == null) return 0;
+      if (photo.itemId != null || photo.state == PhotoState.confirmed.code) {
+        throw StateError('已确认归属的照片不允许拆分');
+      }
+      final group = await (_db.select(_db.photoGroups)
+            ..where((t) => t.id.equals(groupId) & t.projectId.equals(projectId)))
+          .getSingleOrNull();
+      if (group == null || group.category != PhotoCategory.precheck.code) {
+        throw StateError('只能拆分预检照片组');
+      }
+      if (group.itemId != null) throw StateError('已确认归属的照片组不允许拆分');
+
+      final photos = await (_db.select(_db.photos)
+            ..where((t) => t.groupId.equals(groupId))
+            ..orderBy([
+              (t) => OrderingTerm.asc(t.takenAt),
+              (t) => OrderingTerm.asc(t.seq),
+            ]))
+          .get();
+      final start = photos.indexWhere((p) => p.id == photoId);
+      if (start <= 0) return 0;
+      final moved = photos.sublist(start);
+      if (moved.any((p) =>
+          p.itemId != null || p.state == PhotoState.confirmed.code)) {
+        throw StateError('拆分范围包含已确认归属的照片');
+      }
+
+      final newGroupId = _uuid.v4();
+      final now = DateTime.now().millisecondsSinceEpoch;
+      final nextSeq = await _maxGroupSeq(projectId) + 1;
+      await _db.into(_db.photoGroups).insert(
+            PhotoGroupsCompanion.insert(
+              id: newGroupId,
+              projectId: projectId,
+              sessionId: group.sessionId,
+              seq: nextSeq,
+              coverPhotoId: Value(moved.first.id),
+              photoCount: Value(moved.length),
+              origin: Value(GroupOrigin.manual.code),
+              category: Value(PhotoCategory.precheck.code),
+              createdAt: now,
+            ),
+          );
+      await (_db.update(_db.photos)..where((t) => t.id.isIn(moved.map((p) => p.id).toList())))
+          .write(PhotosCompanion(groupId: Value(newGroupId)));
+
+      final remaining = photos.take(start).toList();
+      await (_db.update(_db.photoGroups)..where((t) => t.id.equals(groupId)))
+          .write(PhotoGroupsCompanion(
+        photoCount: Value(remaining.length),
+        coverPhotoId: Value(remaining.first.id),
+      ));
+      return moved.length;
+    });
+  }
+
   Future<int> _countPhotos(String groupId) async {
     final row = await _db.customSelect(
       'SELECT COUNT(*) AS c FROM photos WHERE group_id = ?',
@@ -531,8 +595,7 @@ class OrganizeRepository {
   /// 所以它不是"刷新慢"，是"查不到"。要让它出现，必须先跑一次
   /// [regroupPending] 把照片聚成组。
   ///
-  /// 这条流就是相册照片"该跑重组了"的信号。普通拍摄的未分组照片
-  /// 不应触发自动分组。
+  /// 这条流就是这个"该跑重组了"的信号：数值 > 0 就意味着有待入组的照片。
   /// 调用方（provider）拿它当触发器，一旦有新的未入组照片就补一轮分组。
   ///
   /// ⚠️ 它只**读** photos 表，不写任何东西 —— 分组仍然只由
@@ -902,13 +965,12 @@ class OrganizeRepository {
     return out;
   }
 
-  /// 未分组照片流（2026-10-23，v0.28.0 分组口径的配套）。
+  /// 未分组照片流（2026-10-23，v0.28.2 恢复时补回）。
   ///
-  /// v0.28.0 起**普通拍摄的照片默认留在「未分组」**（不自动成组），
-  /// 整理页的主列表只渲染「组」—— 不把未分组照片单独显示出来，用户
-  /// 拍完就会看到「0 组 · 0 张」+「照片都归好组了」，等于照片消失了
-  /// （10-23 真机反馈）。这条流就是那批照片的投影：预检、`group_id`
-  /// 为 NULL，按拍摄时间升序。
+  /// 普通拍摄的照片默认留在「未分组」（v0.27.0 起）—— 整理页主列表只
+  /// 渲染「组」，不把未分组照片单独显示出来，用户拍完就会看到
+  /// 「0 组 · 0 张」+「照片都归好组了」，等于照片消失了（10-23 真机）。
+  /// 这条流是那批照片的投影：预检、`group_id` 为 NULL，按拍摄时间升序。
   ///
   /// 只读——把它们变成组仍然只由 [regroupPending] 落库。
   Stream<List<GroupPhotoThumb>> watchUngroupedPhotos(String projectId) =>

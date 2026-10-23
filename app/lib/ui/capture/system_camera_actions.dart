@@ -33,6 +33,7 @@ import '../../domain/capture/camera_capture_service.dart';
 import '../../domain/capture/camera_preferences.dart';
 import '../../domain/capture/capture_service.dart';
 import '../../domain/capture/system_camera_service.dart';
+import '../../domain/model/enums.dart';
 import 'import_actions.dart' show requestGalleryPermission;
 
 /// 一次系统相机拍照的结局。
@@ -93,12 +94,14 @@ Future<CameraCaptureMode> _resolveCaptureMode(WidgetRef ref) async {
 /// 无泄漏）。`ingested` 是「原图路径 → 照片 id」的真源：UI 的张数与
 /// 少片对账只认它，绝不拿「收到几批」冒充「入库几张」。
 class _SessionAccount {
-  _SessionAccount(this.projectId, {this.groupId});
+  _SessionAccount(this.projectId,
+      {this.groupId, this.category = PhotoCategory.precheck});
 
   final String projectId;
 
   /// 组内补拍目标组（非空 = 收完挂回这个组）。
   final String? groupId;
+  final PhotoCategory category;
 
   /// 这场会话在 DB 里的 capture_session id（首批 startSession 后填）。
   String? captureSessionId;
@@ -126,7 +129,10 @@ Future<List<String>> _ingestShots({
   void Function(int ingested, int total)? onIngested,
 }) async {
   if (shots.isEmpty) return const [];
-  await svc.startSession(account.projectId);
+  await svc.startSession(
+    account.projectId,
+    newBatch: account.captureSessionId == null,
+  );
   account.captureSessionId ??= svc.activeSessionId;
   final ids = List<String?>.filled(shots.length, null);
   var done = 0;
@@ -143,9 +149,7 @@ Future<List<String>> _ingestShots({
         if (s.changed && known == null) {
           // 内存登记丢了（恢复路径），账本还记着 —— 仍走修复。
           try {
-            known = await ref
-                .read(captureRepositoryProvider)
-                .systemShotPhotoId(
+            known = await ref.read(captureRepositoryProvider).systemShotPhotoId(
                   projectId: account.projectId,
                   sourcePath: s.path,
                 );
@@ -179,6 +183,7 @@ Future<List<String>> _ingestShots({
             takenAtOverride: s.takenAt,
             move: false,
             galleryMirror: false,
+            category: account.category,
           );
           if (id.isNotEmpty) {
             ids[idx] = id;
@@ -219,10 +224,8 @@ Future<List<String>> _ingestShots({
 
 /// 启动系统相机拍一张，拍完收进当前采集批次。
 Future<(SystemShotOutcome, String)> _launchAndIngest(
-  WidgetRef ref,
-  String projectId,
-  CaptureService svc,
-) async {
+    WidgetRef ref, String projectId, CaptureService svc,
+    {PhotoCategory category = PhotoCategory.precheck}) async {
   final tempPath =
       await ref.read(systemCameraServiceProvider).newTempShotPath();
   SystemCameraLaunch.pendingPath = tempPath;
@@ -247,7 +250,15 @@ Future<(SystemShotOutcome, String)> _launchAndIngest(
       return (SystemShotOutcome.noImage, '');
     }
 
-    final id = await svc.captureFromFile(projectId, tempPath);
+    // A confirmed fallback shot is an explicit new capture action. Start its
+    // batch now (after the user actually took a photo), before ingestion can
+    // resume a recent session from another capture flow.
+    await svc.startSession(projectId, newBatch: true);
+    final id = await svc.captureFromFile(
+      projectId,
+      tempPath,
+      category: category,
+    );
     if (id.isEmpty) return (SystemShotOutcome.failed, '');
     return (SystemShotOutcome.shot, id);
   } on PlatformException catch (e) {
@@ -281,10 +292,28 @@ Future<String> recoverPendingSystemShot({
 Future<(SystemShotOutcome, List<String>, int)> _singleShotAsList(
   WidgetRef ref,
   String projectId,
-  CaptureService svc,
-) async {
-  final (outcome, id) = await _launchAndIngest(ref, projectId, svc);
+  CaptureService svc, {
+  String? intoGroupId,
+  PhotoCategory category = PhotoCategory.precheck,
+}) async {
+  final (outcome, id) = await _launchAndIngest(
+    ref,
+    projectId,
+    svc,
+    category: category,
+  );
   final ids = id.isEmpty ? const <String>[] : <String>[id];
+  if (intoGroupId != null && ids.isNotEmpty) {
+    try {
+      await ref.read(organizeRepositoryProvider).attachPhotosToGroup(
+            projectId,
+            intoGroupId,
+            ids,
+          );
+    } catch (e) {
+      Log.w('Capture', 'attach fallback shot to group failed :: $e');
+    }
+  }
   return (outcome, ids, ids.length);
 }
 
@@ -311,6 +340,7 @@ Future<(SystemShotOutcome, List<String>, int)> runSystemCameraSession({
   CaptureService? svc,
   void Function(int ingested, int total)? onProgress,
   String? intoGroupId,
+  PhotoCategory category = PhotoCategory.precheck,
 }) async {
   CameraCaptureService? owned;
   if (svc == null) {
@@ -321,10 +351,15 @@ Future<(SystemShotOutcome, List<String>, int)> runSystemCameraSession({
     );
     svc = owned;
   }
-  final account = _SessionAccount(projectId, groupId: intoGroupId);
+  final account = _SessionAccount(
+    projectId,
+    groupId: intoGroupId,
+    category: category,
+  );
   final seenPaths = <String>{};
   var likely = false;
   var sessionId = '';
+  var collectCompleted = false;
   try {
     // 会话收图的前提是能读媒体库。没有就退回单张（单张走 EXTRA_OUTPUT
     // 文件直收，不需要读权限，永远可用）。
@@ -334,13 +369,24 @@ Future<(SystemShotOutcome, List<String>, int)> runSystemCameraSession({
     } catch (_) {}
     if (!canRead) {
       Log.w('Capture', 'session fallback: no gallery read permission');
-      return _singleShotAsList(ref, projectId, svc);
+      final fallback = await _singleShotAsList(
+        ref,
+        projectId,
+        svc,
+        intoGroupId: intoGroupId,
+        category: category,
+      );
+      collectCompleted = true;
+      return fallback;
     }
 
     try {
       // ⚠️ 挂起标记先写：被杀发生在等的窗口里 —— 写晚了就等于没写。
       try {
-        await ref.read(cameraPreferencesProvider).savePendingSession(projectId);
+        await ref.read(cameraPreferencesProvider).savePendingSession(
+              projectId,
+              category: category,
+            );
       } catch (_) {}
       final (shots, diag, sid, likelyFlag) =
           await ref.read(systemCameraServiceProvider).launchSession();
@@ -377,8 +423,9 @@ Future<(SystemShotOutcome, List<String>, int)> runSystemCameraSession({
         var emptyStreak = 0;
         while (true) {
           await Future<void>.delayed(const Duration(milliseconds: 700));
-          final r =
-              await ref.read(systemCameraServiceProvider).collectLate(sessionId);
+          final r = await ref
+              .read(systemCameraServiceProvider)
+              .collectLate(sessionId);
           final fresh =
               r.shots.where((s) => !seenPaths.contains(s.path)).toList();
           seenPaths.addAll(r.shots.map((s) => s.path));
@@ -404,7 +451,6 @@ Future<(SystemShotOutcome, List<String>, int)> runSystemCameraSession({
           }
           if (sw.elapsed >= const Duration(seconds: 30)) break;
         }
-        unawaited(ref.read(systemCameraServiceProvider).endCollect(sessionId));
       }
 
       // ── 结局（全部来自入库实测）────────────────────────────
@@ -418,8 +464,10 @@ Future<(SystemShotOutcome, List<String>, int)> runSystemCameraSession({
           return (SystemShotOutcome.missed, const <String>[], seenPaths.length);
         }
         // 真没拍：静默收场，不建批次（空批次会在续接窗里被续上，添乱）。
+        collectCompleted = account.failed.isEmpty;
         return (SystemShotOutcome.cancelled, const <String>[], 0);
       }
+      collectCompleted = account.failed.isEmpty;
       return (
         SystemShotOutcome.shot,
         storedIds,
@@ -428,14 +476,29 @@ Future<(SystemShotOutcome, List<String>, int)> runSystemCameraSession({
     } on PlatformException catch (e) {
       // 会话拉不起来（NO_CAMERA_APP / MEDIA_QUERY_FAILED / 双启）——
       // 退回单张往返，别让升级把人拍个精光。
-      Log.w('Capture', 'session launch failed, fallback to single: '
-          '${e.code} / ${e.message}');
-      return _singleShotAsList(ref, projectId, svc);
+      Log.w(
+          'Capture',
+          'session launch failed, fallback to single: '
+              '${e.code} / ${e.message}');
+      final fallback = await _singleShotAsList(
+        ref,
+        projectId,
+        svc,
+        intoGroupId: intoGroupId,
+        category: category,
+      );
+      collectCompleted = true;
+      return fallback;
     }
   } catch (e) {
     Log.e('Capture', 'system camera session failed', e);
     return (SystemShotOutcome.failed, const <String>[], 0);
   } finally {
+    if (sessionId.isNotEmpty) {
+      try {
+        await ref.read(systemCameraServiceProvider).endCollect(sessionId);
+      } catch (_) {}
+    }
     if (owned != null) {
       try {
         // 一次性会话服务不等派生（缩略图/指纹），万一半路中断由
@@ -454,9 +517,11 @@ Future<(SystemShotOutcome, List<String>, int)> runSystemCameraSession({
         Log.w('Capture', 'end camera session failed :: $e');
       }
     }
-    try {
-      await ref.read(cameraPreferencesProvider).clearPendingSession();
-    } catch (_) {}
+    if (collectCompleted) {
+      try {
+        await ref.read(cameraPreferencesProvider).clearPendingSession();
+      } catch (_) {}
+    }
   }
 }
 
@@ -472,6 +537,7 @@ Future<(SystemShotOutcome?, List<String>, int)> openSystemCameraDirect({
   required String projectId,
   void Function(int ingested, int total)? onProgress,
   String? intoGroupId,
+  PhotoCategory category = PhotoCategory.precheck,
 }) async {
   final mode = await _resolveCaptureMode(ref);
   if (mode == CameraCaptureMode.builtin) {
@@ -508,6 +574,7 @@ Future<(SystemShotOutcome?, List<String>, int)> openSystemCameraDirect({
     projectId: projectId,
     onProgress: onProgress,
     intoGroupId: intoGroupId,
+    category: category,
   );
 }
 
@@ -519,16 +586,17 @@ Future<(SystemShotOutcome?, List<String>, int)> openSystemCameraDirect({
 /// 返回本次补收入库的张数（0 = 没有可收的）—— app.dart 据此给用户
 /// 「照片补回来了」的可见反馈。
 Future<int> recoverPendingCameraSession(
-  WidgetRef ref,
-  String projectId,
-  DateTime launchedAt,
-) async {
+    WidgetRef ref, String projectId, DateTime launchedAt,
+    {PhotoCategory category = PhotoCategory.precheck}) async {
   var recovered = 0;
   try {
-    final recovery = await ref.read(systemCameraServiceProvider).recoverSession();
+    final recovery =
+        await ref.read(systemCameraServiceProvider).recoverSession();
     if (recovery.diag.isNotEmpty) {
       try {
-        await ref.read(cameraPreferencesProvider).saveSessionDiag(recovery.diag);
+        await ref
+            .read(cameraPreferencesProvider)
+            .saveSessionDiag(recovery.diag);
       } catch (_) {}
     }
     var shots = recovery.shots;
@@ -546,17 +614,20 @@ Future<int> recoverPendingCameraSession(
       if (done.isNotEmpty) {
         final before = shots.length;
         shots = shots.where((s) => !done.contains(s.path)).toList();
-        Log.i('Capture', 'recovery filter: $before -> ${shots.length} '
-            '(${before - shots.length} already ingested)');
+        Log.i(
+            'Capture',
+            'recovery filter: $before -> ${shots.length} '
+                '(${before - shots.length} already ingested)');
       }
     }
     final svc = CameraCaptureService(
       ref.read(captureRepositoryProvider),
       gallery: ref.read(galleryServiceProvider),
       prefs: ref.read(cameraPreferencesProvider),
+      category: category,
     );
     try {
-      final account = _SessionAccount(projectId);
+      final account = _SessionAccount(projectId, category: category);
       // 首批入库（可能为空 —— 照片可能还没被媒体库索引完）。
       if (shots.isNotEmpty) {
         final ids = await _ingestShots(
@@ -567,8 +638,10 @@ Future<int> recoverPendingCameraSession(
         );
         recovered = ids.length;
         if (ids.isNotEmpty) {
-          Log.i('Capture', 'recovered ${ids.length}/${shots.length} shot(s) '
-              'after process death into $projectId');
+          Log.i(
+              'Capture',
+              'recovered ${ids.length}/${shots.length} shot(s) '
+                  'after process death into $projectId');
         }
       }
       // ── 晚到轮询（v0.24.19）────────────────────────────
@@ -584,8 +657,7 @@ Future<int> recoverPendingCameraSession(
           await Future<void>.delayed(const Duration(milliseconds: 700));
           final r =
               await ref.read(systemCameraServiceProvider).collectLate(sid);
-          final fresh =
-              r.shots.where((s) => !seen.contains(s.path)).toList();
+          final fresh = r.shots.where((s) => !seen.contains(s.path)).toList();
           seen.addAll(r.shots.map((s) => s.path));
           if (fresh.isEmpty && r.shots.isEmpty) {
             emptyStreak++;
@@ -607,10 +679,12 @@ Future<int> recoverPendingCameraSession(
           }
           if (sw.elapsed >= const Duration(seconds: 30)) break;
         }
-        unawaited(ref.read(systemCameraServiceProvider).endCollect(sid));
+        await ref.read(systemCameraServiceProvider).endCollect(sid);
         if (account.ingested.length > recovered) {
-          Log.i('Capture', 'recovery late poll: total '
-              '${account.ingested.length} ingested for $projectId');
+          Log.i(
+              'Capture',
+              'recovery late poll: total '
+                  '${account.ingested.length} ingested for $projectId');
         }
       }
       // 恢复 = 一次完整收尾：结束这次补收打开的批次。
@@ -626,6 +700,7 @@ Future<int> recoverPendingCameraSession(
     }
   } catch (e) {
     Log.w('Capture', 'pending session recovery failed :: $e');
+    rethrow;
   }
   return recovered;
 }
@@ -647,6 +722,7 @@ Future<(SystemShotOutcome?, List<String>, int)> runSystemCameraWithProgress({
   required WidgetRef ref,
   required String projectId,
   String? intoGroupId,
+  PhotoCategory category = PhotoCategory.precheck,
 }) async {
   if (await _resolveCaptureMode(ref) == CameraCaptureMode.builtin) {
     return (null, const <String>[], 0);
@@ -660,6 +736,23 @@ Future<(SystemShotOutcome?, List<String>, int)> runSystemCameraWithProgress({
   final state = ValueNotifier<(String, int, int)>(
     ('正在打开系统相机…', 0, 0),
   );
+  BuildContext? dialogContext;
+  var dialogOpen = true;
+
+  void releaseInteractionAfterFirstBatch(int ingestedCount) {
+    if (!dialogOpen || ingestedCount <= 0) return;
+    dialogOpen = false;
+    final ctx = dialogContext;
+    if (ctx != null && ctx.mounted) Navigator.of(ctx).pop();
+    if (context.mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text('首批 $ingestedCount 张已入库，正在核对晚到照片'),
+          duration: const Duration(seconds: 2),
+        ),
+      );
+    }
+  }
 
   void refresh() {
     if (ingested > 0) {
@@ -676,19 +769,18 @@ Future<(SystemShotOutcome?, List<String>, int)> runSystemCameraWithProgress({
   });
   final tSlow = Timer(const Duration(seconds: 5), () {
     if (ingested == 0 &&
-        (phase == _ProgressPhase.opening ||
-            phase == _ProgressPhase.backHint)) {
+        (phase == _ProgressPhase.opening || phase == _ProgressPhase.backHint)) {
       phase = _ProgressPhase.slowHint;
       state.value = ('正在收照片，请稍候…（相机保存有时偏慢）', 0, 0);
     }
   });
 
-  showDialog<void>(
+  unawaited(showDialog<void>(
     context: context,
     barrierDismissible: false,
-    builder: (ctx) => PopScope(
-      canPop: false,
-      child: Dialog(
+    builder: (ctx) {
+      dialogContext = ctx;
+      return Dialog(
         child: Padding(
           padding: const EdgeInsets.fromLTRB(20, 22, 20, 20),
           child: ValueListenableBuilder<(String, int, int)>(
@@ -721,15 +813,20 @@ Future<(SystemShotOutcome?, List<String>, int)> runSystemCameraWithProgress({
             ),
           ),
         ),
-      ),
-    ),
-  );
+      );
+    },
+  ));
+  // A fast cancellation (or an immediate platform error) can complete the
+  // camera future before the dialog builder has run. Let one frame install its
+  // route/context so the finally block can always close the right dialog.
+  await WidgetsBinding.instance.endOfFrame;
 
   try {
     return await openSystemCameraDirect(
       ref: ref,
       projectId: projectId,
       intoGroupId: intoGroupId,
+      category: category,
       onProgress: (i, t) {
         ingested = i;
         total = t;
@@ -737,6 +834,7 @@ Future<(SystemShotOutcome?, List<String>, int)> runSystemCameraWithProgress({
           phase = _ProgressPhase.ingesting;
         }
         refresh();
+        if (t > 0 && i >= t) releaseInteractionAfterFirstBatch(i);
       },
     );
   } finally {
@@ -745,7 +843,10 @@ Future<(SystemShotOutcome?, List<String>, int)> runSystemCameraWithProgress({
     state.dispose();
     // 撤卡。页面可能在等待期间被销毁（极端情况）—— 防御式 try。
     try {
-      if (context.mounted) Navigator.of(context).pop();
+      final ctx = dialogContext;
+      if (dialogOpen && ctx != null && ctx.mounted) {
+        Navigator.of(ctx).pop();
+      }
     } catch (_) {}
   }
 }

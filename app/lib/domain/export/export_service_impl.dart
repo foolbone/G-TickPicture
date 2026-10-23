@@ -15,6 +15,7 @@ import '../../data/db/database.dart';
 import '../../data/fs/project_paths.dart';
 import '../model/delivery_plan.dart';
 import '../model/delivery_readiness.dart';
+import '../model/enums.dart';
 import 'delivery_plan_builder.dart';
 import 'export_service.dart';
 import 'volume_planner.dart';
@@ -60,6 +61,20 @@ class ExportServiceImpl implements ExportService {
 
   final AppDatabase _db;
   static const _uuid = Uuid();
+
+  String _watermarkFor(DeliveryPlan plan, DeliveryPhoto photo) {
+    final time = DateTime.fromMillisecondsSinceEpoch(photo.takenAt);
+    final stamp = '${time.year.toString().padLeft(4, '0')}-'
+        '${time.month.toString().padLeft(2, '0')}-'
+        '${time.day.toString().padLeft(2, '0')} '
+        '${time.hour.toString().padLeft(2, '0')}:'
+        '${time.minute.toString().padLeft(2, '0')}';
+    final carton = (photo.carton ?? '').trim();
+    final context = carton.isEmpty
+        ? (photo.category == PhotoCategory.supervision ? '监装' : '未分箱')
+        : '箱号: $carton';
+    return '${plan.projectName}\n$context\n$stamp';
+  }
 
   @override
   Future<ExportPrecheck> precheck(
@@ -138,8 +153,9 @@ class ExportServiceImpl implements ExportService {
 
     // 压缩开 → 按长边 2560/q85 的经验系数估（0.45，宁大勿小）；
     // 原图直出的部分会高估 —— 空间检查宁可保守。
-    final payloadBytes =
-        options.compressPhotos ? (rawBytes * 0.45).round() : rawBytes;
+    final payloadBytes = (options.compressPhotos || options.includeWatermark)
+        ? (rawBytes * 0.45).round()
+        : rawBytes;
 
     // JPEG 已压缩，再压几乎无收益；留 0.5% + 64KB 给文本文件与 ZIP 目录项
     const overheadFloor = 64 * 1024;
@@ -184,8 +200,7 @@ class ExportServiceImpl implements ExportService {
     // 行为：只 Log + 写进 manifest，不提示、不拦截、不弹确认。
     // 现场要的是"点了就出包"，异常只写进 manifest 备查。
     if (!plan.canDeliver) {
-      Log.w('Export',
-          '归属完整性异常 orphanCount=${plan.orphanCount}，按拍板继续打包（留痕）');
+      Log.w('Export', '归属完整性异常 orphanCount=${plan.orphanCount}，按拍板继续打包（留痕）');
     }
 
     if (cancelled()) throw const ExportCancelled();
@@ -245,7 +260,14 @@ class ExportServiceImpl implements ExportService {
     }
 
     final compressFlags = List<bool>.filled(files.length, false);
-    if (options.compressPhotos && files.isNotEmpty) {
+    final transformCopies = options.compressPhotos || options.includeWatermark;
+    final watermarkByPath = options.includeWatermark
+        ? {
+            for (final photo in [...plan.packagePhotos, ...plan.unusedPhotos])
+              photo.sourcePath: _watermarkFor(plan, photo),
+          }
+        : const <String, String>{};
+    if (transformCopies && files.isNotEmpty) {
       const chunk = 8;
       final n = files.length;
       tick(0.05, '正在压缩照片 0 / $n');
@@ -254,7 +276,13 @@ class ExportServiceImpl implements ExportService {
         final end = start + chunk < n ? start + chunk : n;
         final jobs = [
           for (var i = start; i < end; i++)
-            CompressJob(srcPath: files[i][0], dstPath: files[i][1]),
+            CompressJob(
+              srcPath: files[i][0],
+              dstPath: files[i][1],
+              longEdge: options.compressPhotos ? 2560 : 2560,
+              quality: options.compressPhotos ? 85 : 92,
+              watermarkText: watermarkByPath[files[i][0]],
+            ),
         ];
         final results = await PerfBridge.compressPhotos(jobs);
         for (var k = 0; k < results.length; k++) {
@@ -262,6 +290,13 @@ class ExportServiceImpl implements ExportService {
           // ok && !skipped → 压缩产物已由原生写到 dst；
           // skipped（原图够小）/失败 → 保持 false，打包时复制原图。
           compressFlags[start + k] = r.ok && !r.skipped;
+          if (options.includeWatermark && !compressFlags[start + k]) {
+            throw StateError('取证水印生成失败，原图未修改；可关闭水印后重试');
+          }
+        }
+        if (options.includeWatermark &&
+            compressFlags.sublist(start, end).any((ok) => !ok)) {
+          throw StateError('取证水印生成失败，原图未修改；可关闭水印后重试');
         }
         tick(0.05 + 0.55 * end / n, '正在压缩照片 $end / $n');
       }
@@ -274,8 +309,9 @@ class ExportServiceImpl implements ExportService {
     // 放到后台 isolate 后：① UI 线程全程不阻塞 —— 进度照跳、取消可点，
     // 不会出现「点了打包 App 就假死」；② 重 IO 的临时缓冲不进 UI 堆。
     // 见 [_packEntry]。
-    tick(options.compressPhotos ? 0.60 : 0.05, '正在打包 0 / ${files.length}');
-    final zipBase = outRoot.path; // 单卷 → '<base>.zip'；多卷 → '<base>_第NN卷-共MM卷.zip'
+    tick(transformCopies ? 0.60 : 0.05, '正在打包 0 / ${files.length}');
+    final zipBase =
+        outRoot.path; // 单卷 → '<base>.zip'；多卷 → '<base>_第NN卷-共MM卷.zip'
     final manifestJson =
         const JsonEncoder.withIndent('  ').convert(_manifestOf(plan, options));
 
@@ -288,7 +324,7 @@ class ExportServiceImpl implements ExportService {
         manifestJson: manifestJson,
         files: files,
         compressFlags: compressFlags,
-        compressAttempted: options.compressPhotos,
+        compressAttempted: transformCopies,
         volumeLimit:
             options.splitVolumes ? options.volumeLimitBytes : 0, // 0 = 不分卷
         onProgress: tick,
@@ -312,8 +348,7 @@ class ExportServiceImpl implements ExportService {
       rethrow;
     }
 
-    final totalBytes =
-        volumes.fold<int>(0, (sum, v) => sum + v.bytes);
+    final totalBytes = volumes.fold<int>(0, (sum, v) => sum + v.bytes);
 
     // ── 完整性自检：包内照片数必须与计划一致 ──
     // 少一张都意味着"计划里有、包内没有"，那是数据交付事故。
@@ -546,7 +581,8 @@ class ExportServiceImpl implements ExportService {
       final probe = File(
         p.join(dir.path, '.probe_${DateTime.now().microsecondsSinceEpoch}'),
       );
-      await probe.writeAsBytes(Uint8List(AppConst.storageProbeBytes), flush: true);
+      await probe.writeAsBytes(Uint8List(AppConst.storageProbeBytes),
+          flush: true);
       await probe.delete();
       return -1;
     } catch (_) {

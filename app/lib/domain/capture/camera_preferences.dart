@@ -3,6 +3,8 @@ import 'dart:convert';
 import 'package:camera/camera.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import '../model/enums.dart';
+
 /// 相机画幅比例（09-26 老板诉求「画幅比例等设置，提高照片质量」）。
 enum CameraAspectRatio {
   /// 4:3 —— 传感器原生比例。映射 [ResolutionPreset.max]，
@@ -173,13 +175,18 @@ class CameraPreferences {
   ///
   /// 在 invoke `launchSession` **之前**写：invoke 的 future 要等收图完成
   /// 才回来，而被杀发生在等的那段窗口里 —— 写晚了就等于没写。
-  Future<void> savePendingSession(String projectId, {String? sessionId}) async {
+  Future<void> savePendingSession(
+    String projectId, {
+    String? sessionId,
+    PhotoCategory category = PhotoCategory.precheck,
+  }) async {
     await (await _prefs).setString(
       _kPendingSession,
       jsonEncode({
         'projectId': projectId,
         'at': DateTime.now().millisecondsSinceEpoch,
         if (sessionId != null && sessionId.isNotEmpty) 'sessionId': sessionId,
+        'category': category.code,
       }),
     );
   }
@@ -205,12 +212,12 @@ class CameraPreferences {
     }
   }
 
-  /// 取走未完结的会话（读后即清，防重复恢复）。无则 null。
-  Future<({String projectId, DateTime launchedAt})?> takePendingSession() async {
+  /// 读取未完结会话；只有恢复成功后才确认清除。
+  Future<({String projectId, DateTime launchedAt, PhotoCategory category})?>
+      pendingSession() async {
     final prefs = await _prefs;
     final raw = prefs.getString(_kPendingSession);
     if (raw == null) return null;
-    await prefs.remove(_kPendingSession);
     try {
       final m = jsonDecode(raw);
       if (m is! Map) return null;
@@ -220,10 +227,40 @@ class CameraPreferences {
       return (
         projectId: pid,
         launchedAt: DateTime.fromMillisecondsSinceEpoch(at),
+        category: PhotoCategory.fromCode(m['category'] as String?),
       );
     } catch (_) {
       return null;
     }
+  }
+
+  /// 旧调用兼容：读后即清。
+  Future<({String projectId, DateTime launchedAt, PhotoCategory category})?>
+      takePendingSession() async {
+    final pending = await pendingSession();
+    if (pending != null) {
+      await acknowledgePendingSession(
+        pending.projectId,
+        pending.launchedAt,
+      );
+    }
+    return pending;
+  }
+
+  Future<void> acknowledgePendingSession(
+    String projectId,
+    DateTime launchedAt,
+  ) async {
+    final prefs = await _prefs;
+    final raw = prefs.getString(_kPendingSession);
+    if (raw == null) return;
+    try {
+      final value = jsonDecode(raw);
+      if (value is Map && value['projectId'] == projectId &&
+          value['at'] == launchedAt.millisecondsSinceEpoch) {
+        await prefs.remove(_kPendingSession);
+      }
+    } catch (_) {}
   }
 
   /// 直接清挂起标记（正常流程收尾用 —— 拍了/没拍/降级/失败都算「完结」）。

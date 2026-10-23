@@ -1,5 +1,7 @@
 import 'dart:async';
 
+import '../model/enums.dart';
+
 /// 导入进度回调：`(已完成, 总数)`。
 ///
 /// 加它的理由（2026-09-29 全 App 性能排查）：导入 N 张要复制 N 份原图，
@@ -110,7 +112,7 @@ abstract interface class CaptureService {
   ///
   /// ⚠️ 若项目下已有**未结束**的批次，实现必须**续接**它而不是新开——
   /// 这是 §8.2「息屏/来电/切后台自动暂停、回来自动续接同一批次」的落点。
-  Future<String> startSession(String projectId);
+  Future<String> startSession(String projectId, {bool newBatch = false});
 
   /// 快门：拍一张并落盘。
   ///
@@ -139,6 +141,7 @@ abstract interface class CaptureService {
     DateTime? takenAtOverride,
     bool move = true,
     bool galleryMirror = true,
+    PhotoCategory? category,
   });
 
   /// 连拍：每 [intervalMs] 一张，共 [count] 张。
@@ -187,6 +190,7 @@ abstract interface class CaptureService {
     String? note,
     List<DateTime?>? takenAts,
     ImportProgress? onProgress,
+    PhotoCategory? category,
   });
 
   /// 补齐本项目缺失的缩略图，返回补上的张数。

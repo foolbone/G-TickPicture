@@ -88,15 +88,24 @@ class _GtickAppState extends ConsumerState<GtickApp> {
     // 自动补收反而有重复风险。
     try {
       final prefs = ref.read(cameraPreferencesProvider);
-      final pending = await prefs.takePendingSession();
+      final pending = await prefs.pendingSession();
       if (pending == null) return;
       final age = DateTime.now().difference(pending.launchedAt);
       if (age > const Duration(minutes: 15)) {
         Log.w('App', 'stale pending session dropped (age=$age)');
+        await prefs.acknowledgePendingSession(
+          pending.projectId,
+          pending.launchedAt,
+        );
         return;
       }
       final recovered = await recoverPendingCameraSession(
         ref,
+        pending.projectId,
+        pending.launchedAt,
+        category: pending.category,
+      );
+      await prefs.acknowledgePendingSession(
         pending.projectId,
         pending.launchedAt,
       );

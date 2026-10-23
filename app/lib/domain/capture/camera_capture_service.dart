@@ -48,9 +48,13 @@ class CameraCaptureService implements CaptureService {
   ///
   /// [prefs] 同理可空：null = 全部用默认值且不持久化（单测/老路径）。
   CameraCaptureService(this._repo,
-      {GalleryService? gallery, CameraPreferences? prefs})
+      {GalleryService? gallery,
+      CameraPreferences? prefs,
+      this.category = PhotoCategory.precheck})
       : _gallery = gallery,
         _prefs = prefs;
+
+  final PhotoCategory category;
 
   final CaptureRepository _repo;
 
@@ -440,11 +444,11 @@ class CameraCaptureService implements CaptureService {
   Stream<int> get photoCountStream => _countController.stream;
 
   @override
-  Future<String> startSession(String projectId) async {
+  Future<String> startSession(String projectId, {bool newBatch = false}) async {
     // 续接语义（APP 被杀续接 / 「退出对照清单 20 秒再进」的批次续接窗口）
     // 全部在仓储 [CaptureRepository.startSession] 里 —— 服务层只委托并
     // 恢复会话计数。photoCount > 0 即说明是续上的旧批次。
-    final id = await _repo.startSession(projectId);
+    final id = await _repo.startSession(projectId, newBatch: newBatch);
     _sessionId = id;
     final s = await _repo.getSession(id);
     _sessionCount = s?.photoCount ?? 0;
@@ -518,7 +522,7 @@ class CameraCaptureService implements CaptureService {
   ///      UI 是卡的（低配机上肉眼可见"点一下顿一下"）。
   ///
   /// 改法：**只 await 到取帧**，剩下的落盘/入库排进 [_sink] 串行队列，
-  /// 写文件本身在后台 isolate（见 `PhotoFileSink.writeRaw`）。
+  /// 写文件按流复制（见 `PhotoFileSink.copyRaw`）。
   /// 串行保证 seq 与入库顺序严格一致；`endSession`/`dispose` 前 drain
   /// 保证最后几张不会在关批次后才落盘。
   ///
@@ -539,17 +543,23 @@ class CameraCaptureService implements CaptureService {
         _burstDropped++;
         return null;
       }
+      _reportError(CaptureErrorKind.shot, 'camera is busy');
+      return null;
     }
 
     // ── ① 取帧：这段是唯一必须同步等的相机动作 ──
     final sw = Stopwatch()..start();
-    final Uint8List bytes;
+    _capturing = true;
+    final XFile shot;
     try {
-      final shot = await c.takePicture();
-      bytes = await shot.readAsBytes();
+      shot = await c.takePicture();
     } on CameraException catch (e) {
       Log.w('Capture', 'takePicture failed: ${e.code} / ${e.description}');
       _reportError(CaptureErrorKind.shot, '${e.code}/${e.description}');
+      return null;
+    } catch (e, st) {
+      Log.e('Capture', 'takePicture failed', e, st);
+      _reportError(CaptureErrorKind.shot, '$e');
       return null;
     } finally {
       // 锁在这里就放：相机已经出帧了，磁盘爱多慢慢去。
@@ -557,7 +567,7 @@ class CameraCaptureService implements CaptureService {
     }
 
     // 快门音（2026-10-08 老板诉求；v0.20.0 时机修正）：**取帧成功就响**
-    // —— 此时照片已在内存（相机已写完临时文件），"响 = 真的拍上了"
+    // —— 此时照片已写入相机临时文件，"响 = 真的拍上了"
     // 的口径不变，只是不再等落库入库（那还有 100~300ms，原生相机都是
     // 按下即响，晚响等于没响）。失败只记日志，绝不影响拍照。
     unawaited(
@@ -568,7 +578,8 @@ class CameraCaptureService implements CaptureService {
 
     final session = _sessionId ?? await startSession(projectId);
     final takenAt = DateTime.now();
-    final seq = _nextSeq++;
+    final seq = await _repo.allocateSeq(projectId);
+    _nextSeq = seq + 1;
     final done = Completer<String>();
 
     // ── ② 落盘 + 入库：串行队列，主线程不等 ──
@@ -578,7 +589,7 @@ class CameraCaptureService implements CaptureService {
         session: session,
         takenAt: takenAt,
         seq: seq,
-        bytes: bytes,
+        sourcePath: shot.path,
         sw: sw,
         done: done,
       ),
@@ -600,28 +611,36 @@ class CameraCaptureService implements CaptureService {
     required String session,
     required DateTime takenAt,
     required int seq,
-    required Uint8List bytes,
+    required String sourcePath,
     required Stopwatch sw,
     required Completer<String> done,
   }) async {
-    final w = await PhotoFileSink.writeRaw(
+    final w = await PhotoFileSink.copyRaw(
       projectId: projectId,
       sessionId: session,
       takenAt: takenAt,
       seq: seq,
-      bytes: bytes,
+      sourcePath: sourcePath,
     );
 
     // 入库（item_id 为空，state = unassigned）
-    final ids = await _repo.insertPhotos(projectId, [
-      NewPhoto(
-        sessionId: session,
-        filePath: w.filePath,
-        seq: seq,
-        takenAt: takenAt,
-        bytes: w.bytes,
-      ),
-    ]);
+    late final List<String> ids;
+    try {
+      ids = await _repo.insertPhotos(projectId, [
+        NewPhoto(
+          sessionId: session,
+          filePath: w.filePath,
+          seq: seq,
+          takenAt: takenAt,
+          bytes: w.bytes,
+          category: category,
+        ),
+      ]);
+    } catch (error) {
+      await _deleteQuietly(File(w.filePath));
+      rethrow;
+    }
+    await _deleteQuietly(File(sourcePath));
     final photoId = ids.first;
 
     _sessionCount++;
@@ -1219,6 +1238,7 @@ class CameraCaptureService implements CaptureService {
     String? note,
     List<DateTime?>? takenAts,
     ImportProgress? onProgress,
+    PhotoCategory? category,
   }) async {
     if (filePaths.isEmpty) return const [];
 
@@ -1232,8 +1252,8 @@ class CameraCaptureService implements CaptureService {
       note: note ?? '相册导入 ${filePaths.length} 张',
     );
 
-    var seq = await _repo.nextSeq(projectId);
     final batch = <NewPhoto>[];
+    final sequences = await _repo.allocateSeqs(projectId, filePaths.length);
 
     for (var i = 0; i < filePaths.length; i++) {
       final path = filePaths[i];
@@ -1262,6 +1282,8 @@ class CameraCaptureService implements CaptureService {
       // DATE_TAKEN，比 EXIF 更可靠，且省掉一次文件读取。
       final takenAt =
           override ?? await PhotoExif.takenAt(path) ?? stat.modified;
+      final seq = sequences[i];
+      _nextSeq = seq + 1;
 
       final ext = _ext(path);
       final dst = await ProjectPaths.importedFile(
@@ -1292,8 +1314,8 @@ class CameraCaptureService implements CaptureService {
         seq: seq,
         takenAt: takenAt,
         bytes: bytes,
+        category: category ?? this.category,
       ));
-      seq++;
       onProgress?.call(i + 1, filePaths.length);
     }
 
@@ -1366,8 +1388,12 @@ class CameraCaptureService implements CaptureService {
     DateTime? takenAtOverride,
     bool move = true,
     bool galleryMirror = true,
+    PhotoCategory? category,
   }) async {
     if (_disposed) return '';
+    final session = _sessionId ?? await startSession(projectId);
+    final seq = await _repo.allocateSeq(projectId);
+    _nextSeq = seq + 1;
 
     // ① 文件校验：个别 ROM 返回 RESULT_OK 却不写 EXTRA_OUTPUT 的文件。
     // 没文件 = 这张没拍上 —— 上报 shot 错误，**不结束批次**：用户正在
@@ -1389,7 +1415,6 @@ class CameraCaptureService implements CaptureService {
     // ② 批次：与 capture() 完全同口径 —— 当前 open camera 批次，没有就开。
     // startSession 内部命中 findOpenSession / findResumableSession，
     // 5 分钟窗口内回到采集页拍的照片仍属同一批（DB 语义零改动）。
-    final session = _sessionId ?? await startSession(projectId);
 
     // ③ 拍摄时刻：调用方覆盖值（连拍会话的 MediaStore DATE_TAKEN）→
     // EXIF（系统相机写的真快门时刻）→ 文件修改时间。
@@ -1433,7 +1458,6 @@ class CameraCaptureService implements CaptureService {
       }
     }
 
-    final seq = _nextSeq++;
     final ext = _ext(filePath);
     final dst = await ProjectPaths.importedFile(
       projectId: projectId,
@@ -1455,31 +1479,17 @@ class CameraCaptureService implements CaptureService {
     // 张」的第二种可能）。现在失败一律走 write 错误上报 + 返回空，
     // UI 会看到「收到 N 张、只存下 M 张」并指引去相册补收。
     var bytes = 0;
-    if (move) {
-      try {
-        final moved = await File(filePath).rename(dst);
-        bytes = await moved.length();
-      } catch (_) {
-        try {
-          await File(filePath).copy(dst);
-          bytes = await File(dst).length();
-        } catch (e) {
-          Log.e('Capture', 'system shot copy failed: $filePath', e);
-          await markFailed('copy failed: $e');
-          _reportError(CaptureErrorKind.write, '照片复制失败：$filePath');
-          return '';
-        }
-      }
-    } else {
-      try {
-        await File(filePath).copy(dst);
-        bytes = await File(dst).length();
-      } catch (e) {
-        Log.e('Capture', 'session shot copy failed: $filePath', e);
-        await markFailed('copy failed: $e');
-        _reportError(CaptureErrorKind.write, '会话照片复制失败：$filePath');
-        return '';
-      }
+    try {
+      bytes = await _copyToStagedFile(
+        filePath,
+        dst,
+        expectedSize: stat.size,
+      );
+    } catch (e) {
+      Log.e('Capture', 'system shot copy failed: $filePath', e);
+      await markFailed('copy failed: $e');
+      _reportError(CaptureErrorKind.write, '照片复制失败：$filePath');
+      return '';
     }
     if (bytes <= 0) {
       await markFailed('not landed: $filePath');
@@ -1490,54 +1500,39 @@ class CameraCaptureService implements CaptureService {
 
     // ⑤ 入库（item_id 为空，state = unassigned）—— 写失败按 §5.2
     // 「保存失败」处理：照片已经在项目目录里，但库没记上，必须明说。
-    List<String> ids;
     try {
-      ids = await _repo.insertPhotos(projectId, [
-        NewPhoto(
+      final photoId = await _repo.insertSystemShot(
+        projectId: projectId,
+        sourcePath: filePath,
+        photo: NewPhoto(
           sessionId: session,
           filePath: dst,
           seq: seq,
           takenAt: takenAt,
           bytes: bytes,
+          category: category ?? this.category,
         ),
-      ]);
+      );
+      if (move) await _deleteQuietly(File(filePath));
+      _sessionCount++;
+      _emitCount();
+      _lastShotController.add(photoId);
+
+      _derive(() => _enrich(projectId, photoId, dst));
+      if (galleryMirror) _derive(() => _toGallery(projectId, dst, takenAt));
+      _derive(() => _hashOne(photoId, dst));
+
+      sw.stop();
+      Log.i('Capture', 'system shot ingested in ${sw.elapsedMilliseconds}ms → $dst');
+      return photoId;
     } catch (e) {
       Log.e('Capture', 'system shot insert failed: $filePath', e);
       await markFailed('insert failed: $e');
-      // 行没插进去，落盘副本就是无主文件 —— 删掉，别留孤儿。
       await _deleteQuietly(File(dst));
       _reportError(CaptureErrorKind.write, '$e');
       return '';
     }
-    final photoId = ids.first;
-    try {
-      await _repo.markSystemShotStored(
-        projectId: projectId,
-        sourcePath: filePath,
-        photoId: photoId,
-      );
-    } catch (e) {
-      // 账本写失败不影响这张照片：主键已入库，重复收最多多一行
-      // （恢复时还能按路径再做一次判断）。
-      Log.w('Capture', 'ledger mark stored failed: $photoId :: $e');
-    }
 
-    _sessionCount++;
-    _emitCount();
-    _lastShotController.add(photoId);
-
-    // ⑥ 派生三连：缩略图 / 相册镜像 / 指纹 —— 与 _persist 完全同款，
-    // 全部不 await（失败各自由 backfill* 补救，绝不拖住下一张快门），
-    // 但登记进 [_derived]：dispose 会等它们收尾（直拍一次性服务）。
-    _derive(() => _enrich(projectId, photoId, dst));
-    if (galleryMirror) {
-      _derive(() => _toGallery(projectId, dst, takenAt));
-    }
-    _derive(() => _hashOne(photoId, dst));
-
-    sw.stop();
-    Log.i('Capture', 'system shot ingested in ${sw.elapsedMilliseconds}ms → $dst');
-    return photoId;
   }
 
   /// 重拷一张**已入库**照片的原图（v0.24.11 渐进式收图的修复路径）。
@@ -1661,6 +1656,35 @@ class CameraCaptureService implements CaptureService {
     try {
       if (await f.exists()) await f.delete();
     } catch (_) {}
+  }
+
+  static Future<int> _copyToStagedFile(
+    String sourcePath,
+    String destinationPath, {
+    required int expectedSize,
+  }) async {
+    final source = File(sourcePath);
+    final before = await source.length();
+    final part = File('$destinationPath.part');
+    IOSink? sink;
+    try {
+      sink = part.openWrite();
+      await sink.addStream(source.openRead());
+      await sink.flush();
+      await sink.close();
+      sink = null;
+      final sourceAfter = await source.length();
+      final copied = await part.length();
+      if (before != expectedSize || sourceAfter != expectedSize || copied != expectedSize) {
+        throw FileSystemException('source changed or staged copy is incomplete', sourcePath);
+      }
+      await part.rename(destinationPath);
+      return copied;
+    } catch (_) {
+      if (sink != null) await sink.close();
+      await _deleteQuietly(part);
+      rethrow;
+    }
   }
 
   static String _ext(String path) {

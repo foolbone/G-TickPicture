@@ -21,6 +21,8 @@ class ProjectRepository {
   static const String _summarySelect = r'''
     SELECT
       p.id, p.name, p.client, p.created_at, p.status,
+      MAX(p.created_at, COALESCE((SELECT MAX(ph.created_at) FROM photos ph
+        WHERE ph.project_id = p.id), p.created_at)) AS last_active_at,
       (SELECT COUNT(*) FROM items i
         WHERE i.project_id = p.id AND i.deleted_at IS NULL AND i.state = 'normal')  AS item_total,
       (SELECT COUNT(*) FROM items i
@@ -47,7 +49,7 @@ class ProjectRepository {
   Stream<List<ProjectSummary>> watchAll() {
     return _db
         .customSelect(
-          '$_summarySelect$_activeWhere ORDER BY p.created_at DESC',
+          '$_summarySelect$_activeWhere ORDER BY last_active_at DESC',
           readsFrom: {_db.projects, _db.items, _db.photos, _db.photoGroups},
         )
         .watch()
@@ -188,6 +190,7 @@ class ProjectRepository {
         name: r.read<String>('name'),
         client: r.readNullable<String>('client'),
         createdAt: DateTime.fromMillisecondsSinceEpoch(r.read<int>('created_at')),
+        lastActiveAt: DateTime.fromMillisecondsSinceEpoch(r.read<int>('last_active_at')),
         status: ProjectStatus.fromCode(r.read<String>('status')),
         itemTotal: r.read<int>('item_total'),
         itemDone: r.read<int>('item_done'),

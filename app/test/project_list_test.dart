@@ -157,14 +157,14 @@ void main() {
     await tester.pumpWidget(buildApp());
     await tester.pumpAndSettle();
 
-    // 默认最近新建：p3(09-25) > p2(09-20) > p1(09-01)
+    // 默认最近活跃；缺少活动时间的测试数据按创建时间排序。
     expect(
       tester.getTopLeft(find.text('预检-20260925')).dy <
           tester.getTopLeft(find.text('监装-太仓仓')).dy,
       isTrue,
     );
 
-    await tester.tap(find.text('最近新建'));
+    await tester.tap(find.text('最近活跃'));
     await tester.pumpAndSettle();
     await tester.tap(find.text('照片最多'));
     await tester.pumpAndSettle();

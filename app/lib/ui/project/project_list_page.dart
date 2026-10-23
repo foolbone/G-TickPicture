@@ -22,7 +22,7 @@ import '../widgets/stage_progress.dart';
 /// 五处改动，全部针对"项目多了以后"：
 ///   ① **紧凑行**：一屏 8~10 个，两行放完（名称 + 一行信息）；
 ///   ② **搜索**：匹配项目名与客户 —— 项目一多，唯一能直接捞出来的手段；
-///   ③ **排序**：最近新建 / 名称 / 照片最多；
+///   ③ **排序**：最近活跃 / 名称 / 照片最多；
 ///   ④ **已交付折叠**：干完的收进可展开区，活动项目永远排前面；
 ///   ⑤ **左滑归档 + 长按多选**：删除不必再钻两级 ⋯ 菜单。
 ///
@@ -37,10 +37,8 @@ class ProjectListPage extends ConsumerStatefulWidget {
 
 /// 排序方式。
 ///
-/// ⚠️ 刻意没有「最近更新」 —— Projects 表只有 createdAt，没有 updatedAt。
-/// 拿"最近新建"冒充"最近更新"会在用户按实际作业顺序找东西时指错地方。
 enum _SortMode {
-  recent('最近新建', Icons.schedule_outlined),
+  recent('最近活跃', Icons.schedule_outlined),
   name('名称', Icons.sort_by_alpha),
   photos('照片最多', Icons.photo_library_outlined);
 
@@ -85,7 +83,8 @@ class _ProjectListPageState extends ConsumerState<ProjectListPage> {
 
     switch (_sort) {
       case _SortMode.recent:
-        list.sort((a, b) => b.createdAt.compareTo(a.createdAt));
+        list.sort((a, b) =>
+            (b.lastActiveAt ?? b.createdAt).compareTo(a.lastActiveAt ?? a.createdAt));
         break;
       case _SortMode.name:
         list.sort((a, b) => a.name.compareTo(b.name));
@@ -94,7 +93,10 @@ class _ProjectListPageState extends ConsumerState<ProjectListPage> {
         // 照片数相同时再按时间，避免顺序每次渲染都抖。
         list.sort((a, b) {
           final c = b.photoTotal.compareTo(a.photoTotal);
-          return c != 0 ? c : b.createdAt.compareTo(a.createdAt);
+          return c != 0
+              ? c
+              : (b.lastActiveAt ?? b.createdAt)
+                  .compareTo(a.lastActiveAt ?? a.createdAt);
         });
         break;
     }
