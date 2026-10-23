@@ -427,13 +427,17 @@ async def main():
         # 6b「重跑」要弹确认（真会重置治理状态，不能不问就干）
         await click_in_row('VBT2', '重跑')
         await asyncio.sleep(1.2)
-        mb = await js("""(()=>{const m=document.querySelector(
-            '.el-message-box');return m?m.innerText:'';})()""")
+        # 🔴 取最上层那个 .el-message-box：关闭动画/上一步残留的框排在前面，
+        #    全局取第一个会读到上一步的文案（2026-10-24 串跑踩到，同 products）。
+        mb = await js("""(()=>{const bs=[...document.querySelectorAll('.el-message-box')];
+            const m=bs[bs.length-1];return m?m.innerText:'';})()""")
         chk('13 点「重跑」弹确认并说清影响', '重置为待治理' in str(mb)
             and '人工关联不受影响' in str(mb), str(mb).replace('\n', ' ')[:120])
-        await js("""(()=>{const b=[...document.querySelectorAll(
-            '.el-message-box__btns button')].find(x=>/取消|取 消/.test(x.innerText));
-            if(b) b.click();})()""")
+        await js("""(()=>{const bs=[...document.querySelectorAll('.el-message-box')];
+            const m=bs[bs.length-1]; if(!m) return false;
+            const b=[...m.querySelectorAll('.el-message-box__btns button')]
+              .find(x=>/取消|取 消/.test(x.innerText));
+            if(b){b.click(); return true;} return false;})()""")
         await asyncio.sleep(1.0)
         st = http_json('/api/batches') or {}
         chk('13b 取消后治理状态没被动（完成批仍 pending=0）',
@@ -443,13 +447,15 @@ async def main():
         # 6c「重试失败」：确认框 + 真发 retry_failed
         await click_in_row('失败', '重试失败')
         await asyncio.sleep(1.2)
-        mb2 = await js("""(()=>{const m=document.querySelector(
-            '.el-message-box');return m?m.innerText:'';})()""")
+        mb2 = await js("""(()=>{const bs=[...document.querySelectorAll('.el-message-box')];
+            const m=bs[bs.length-1];return m?m.innerText:'';})()""")
         chk('14 点「重试失败」弹确认（只重跑失败的）', '失败照片' in str(mb2),
             str(mb2).replace('\n', ' ')[:120])
-        await js("""(()=>{const b=[...document.querySelectorAll(
-            '.el-message-box__btns button')].find(x=>/确定|确 定/.test(x.innerText));
-            if(b) b.click();})()""")
+        await js("""(()=>{const bs=[...document.querySelectorAll('.el-message-box')];
+            const m=bs[bs.length-1]; if(!m) return false;
+            const b=[...m.querySelectorAll('.el-message-box__btns button')]
+              .find(x=>/确定|确 定/.test(x.innerText));
+            if(b){b.click(); return true;} return false;})()""")
         await asyncio.sleep(2.5)
         await drain()
         # 柜作业已并进柜页双视图 → 治理启动后去 /app/containers 进作业

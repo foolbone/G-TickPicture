@@ -33,8 +33,8 @@ import urllib.request
 import websockets
 
 EDGE = r'C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe'
-PORT = int(os.environ.get('PL_PORT', '8805'))
-CDP_PORT = int(os.environ.get('PL_CDP', '9365'))
+PORT = int(os.environ.get('PL_PORT', '8827'))
+CDP_PORT = int(os.environ.get('PL_CDP', '9387'))
 # 🔴 profile 目录带 pid：固定目录 + 上次崩溃残留的 Edge 会让 rmtree 静默失败、
 #    会话恢复把旧页面带回来（/json/list 抓到旧实例页面 → 新 PIDS 全 NOCARD）。
 HOME = os.path.join(tempfile.gettempdir(), 'pl_cdp_vue34_edge_%d' % os.getpid())

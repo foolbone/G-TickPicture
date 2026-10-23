@@ -27,8 +27,8 @@ import urllib.request
 import websockets
 
 EDGE = r'C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe'
-PORT = int(os.environ.get('PL_PORT', '8805'))
-CDP_PORT = int(os.environ.get('PL_CDP', '9365'))
+PORT = int(os.environ.get('PL_PORT', '8826'))
+CDP_PORT = int(os.environ.get('PL_CDP', '9386'))
 HOME = os.path.join(tempfile.gettempdir(), 'pl_cdp_miss_edge')
 DBHOME = os.path.join(tempfile.gettempdir(), 'pl_cdp_miss_db')
 SRCDIR = os.path.join(tempfile.gettempdir(), 'pl_cdp_miss_src')
@@ -50,6 +50,30 @@ def chk(name, cond, info=''):
           + ((' | ' + str(info)) if info else ''), flush=True)
     if not cond:
         fails.append(name)
+
+
+def _kill_port(port):
+    """清场：残留实例占着端口 → 新服务起不来，测试直接「隔离实例没起来」。
+
+    2026-10-24：wizard34 与 missing 都用 8805，串跑时上一个的 uvicorn 还没退，
+    missing 就整场跳过（假红）。与其它 cdp_vue_* 统一成「先清再起」。
+    """
+    try:
+        raw = subprocess.run(['netstat', '-ano'], stdout=subprocess.PIPE,
+                             stderr=subprocess.DEVNULL, timeout=20).stdout or b''
+    except Exception:  # noqa: BLE001
+        return
+    pids = set()
+    for line in raw.decode('utf-8', 'replace').splitlines():
+        parts = line.split()
+        if len(parts) < 5 or 'LISTENING' not in line:
+            continue
+        if parts[1].endswith(':%d' % port):
+            pids.add(parts[-1])
+    for pid in pids:
+        if pid.isdigit() and int(pid) != os.getpid():
+            subprocess.run(['taskkill', '/F', '/PID', pid],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
 def http_json(path, port=PORT, retries=40, timeout=8):
@@ -94,12 +118,17 @@ for i in range(N):
                 for _ in range(320 * 240)])
     im.save(os.path.join(d, 'P_%02d.jpg' % i), 'JPEG', quality=85)
 
+_kill_port(PORT)
+_kill_port(CDP_PORT)
 srv = subprocess.Popen(
     [PY, '-m', 'tools.productlib.server', '--port', str(PORT)],
     env={**os.environ, 'PL_HOME': DBHOME}, cwd=REPO,
     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 if not http_json('/api/ping'):
     print('[FAIL] 隔离实例没起来')
+    sys.exit(1)
+if srv.poll() is not None:
+    print('[FAIL] 服务进程启动后立刻退出（端口被占？）')
     sys.exit(1)
 
 code, c = _req('POST', '/api/containers',

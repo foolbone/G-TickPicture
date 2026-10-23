@@ -224,6 +224,19 @@ async def main():
             else:
                 print('[INFO] 治理抽屉没打开（可能该柜无治理入口）')
 
+            # ══ 导入照片弹窗：目录现在可以点「选择…」逐级挑（2026-10-24 老板）══
+            await js("""(()=>{const b=[...document.querySelectorAll('button')]
+                .find(x=>(x.innerText||'').replace(/\\s/g,'').includes('导入照片')); b&&b.click();})()""")
+            got_imp = await wait("!!document.querySelector('.el-dialog')", True, 10)
+            if got_imp:
+                await sleep(1.2)
+                await shot('03d_导入照片_可选目录.png')
+                await js("document.querySelectorAll('.el-dialog__headerbtn')"
+                         ".forEach(x=>x.click())")
+                await sleep(1.2)
+            else:
+                print('[WARN] 导入照片弹窗没打开')
+
             # ══ ③' 图片详情抽屉：同组连拍 / 全景图缩略图尺寸（老板 2026-10-23）══
             # ⚠️ 先确信治理抽屉关掉了：点遮罩在治理任务运行时关不掉，抽屉还在
             #    就会把「图片详情」这张截成治理面板（踩过）。用 close-btn + 等 .gov 消失。
