@@ -32,8 +32,8 @@ import websockets
 EDGE = r'C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe'
 PORT = int(os.environ.get('PL_PORT', '8807'))
 CDP_PORT = int(os.environ.get('PL_CDP', '9367'))
-HOME = os.path.join(tempfile.gettempdir(), 'pl_cdp_vuereview_edge')
-DBHOME = os.path.join(tempfile.gettempdir(), 'pl_cdp_vuereview_db')
+HOME = os.path.join(tempfile.gettempdir(), 'pl_cdp_vuereview_edge_%d' % os.getpid())
+DBHOME = os.path.join(tempfile.gettempdir(), 'pl_cdp_vuereview_db_%d' % os.getpid())
 BASE = 'http://127.0.0.1:%d' % PORT
 URL = BASE + '/app/review'
 PY = os.environ.get('PL_PY') or sys.executable
@@ -41,6 +41,45 @@ REPO = os.path.dirname(os.path.dirname(os.path.dirname(
     os.path.dirname(os.path.abspath(__file__)))))
 
 fails = []
+
+
+def _kill_port(port):
+    """清场：残留进程占着端口 → 新实例起不来，测试却连到旧进程的库上。
+
+    2026-10-24：14/15/15b 三项偶发红，事后复跑全绿，根因就是这层防护缺失
+    （上一轮被强杀的服务还占着 8807，`srv` 起不来但脚本不检查，界面读的是
+    另一次运行的库 → 候选数/产品数全对不上）。CDP 打旧进程 = 假绿/假红同源。
+    """
+    try:
+        raw = subprocess.run(['netstat', '-ano'], stdout=subprocess.PIPE,
+                             stderr=subprocess.DEVNULL, timeout=20).stdout or b''
+    except Exception:  # noqa: BLE001
+        return
+    # 🔴 别用 text=True：中文 Windows 表头是 GBK，reader 线程 UnicodeDecodeError
+    #    而主线程不抛 —— 清场被静默跳过。
+    pids = set()
+    for line in raw.decode('utf-8', 'replace').splitlines():
+        parts = line.split()
+        if len(parts) < 5 or 'LISTENING' not in line:
+            continue
+        if parts[1].endswith(':%d' % port):
+            pids.add(parts[-1])
+    for pid in pids:
+        if pid.isdigit() and int(pid) != os.getpid():
+            subprocess.run(['taskkill', '/F', '/PID', pid],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def _kill_tree(proc):
+    """terminate 只杀 launcher，浏览器子进程还活着 → profile 被占、下次会话恢复
+    把旧页面带回来（/json/list 抓到旧实例页面，断言全落空）。"""
+    try:
+        proc.terminate()
+        proc.wait(timeout=8)
+    except Exception:  # noqa: BLE001
+        pass
+    subprocess.run(['taskkill', '/F', '/T', '/PID', str(proc.pid)],
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
 def re_clock(t):
@@ -100,6 +139,8 @@ def post_file(path, fields, files, timeout=600):
         return e.code, {'raw': e.read().decode('utf8', 'replace')[:200]}
 
 
+_kill_port(PORT)
+_kill_port(CDP_PORT)
 shutil.rmtree(HOME, ignore_errors=True)
 shutil.rmtree(DBHOME, ignore_errors=True)
 os.makedirs(HOME, exist_ok=True)
@@ -117,6 +158,10 @@ for _ in range(60):
         time.sleep(0.5)
 else:
     print('[FAIL] 隔离实例没起来')
+    sys.exit(1)
+if srv.poll() is not None:
+    # uvicorn.run 无 reload，进程退出 = 真的没起来（端口被占的老实例不算数）
+    print('[FAIL] 服务进程启动后立刻退出（端口被占？）')
     sys.exit(1)
 
 # ── 造数据：1 柜 + 6 张照片，读出 3 个库里没有的编码 ──
@@ -200,7 +245,8 @@ chk('0l 批次下拉至少 1 项', len(bt.get('items') or []) >= 1, len(bt.get('
 
 edge = subprocess.Popen(
     [EDGE, '--headless=new', '--disable-gpu', '--no-sandbox',
-     '--no-proxy-server',
+     '--no-proxy-server', '--no-first-run', '--no-default-browser-check',
+     '--disable-extensions',
      '--remote-debugging-port=%d' % CDP_PORT, '--user-data-dir=' + HOME,
      '--window-size=1500,1200', URL],
     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -211,9 +257,9 @@ async def main():
         print('[FAIL] 调试端口未就绪'); return False
     page = next((t for t in (http_json('/json/list', port=CDP_PORT) or [])
                  if t.get('type') == 'page'
-                 and '/app/' in (t.get('url') or '')), None)
+                 and '/app/review' in (t.get('url') or '')), None)
     if not page:
-        print('[FAIL] 找不到 /app/ 的 page'); return False
+        print('[FAIL] 找不到 /app/review 的 page'); return False
 
     async with websockets.connect(page['webSocketDebuggerUrl'], max_size=None) as ws:
         _id = [0]
@@ -479,7 +525,14 @@ async def main():
 
 
 ok = asyncio.run(main())
-edge.terminate()
-srv.terminate()
+_kill_tree(edge)
+try:
+    srv.terminate()
+    srv.wait(timeout=8)
+except Exception:  # noqa: BLE001
+    pass
+shutil.rmtree(HOME, ignore_errors=True)
+if ok and not fails:
+    shutil.rmtree(DBHOME, ignore_errors=True)   # 失败时留着库便于复看
 print(('FAIL %d 项' % len(fails)) if fails else 'PASS')
 sys.exit(0 if ok and not fails else 1)

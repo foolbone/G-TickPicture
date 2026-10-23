@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""CDP 实跑：Vue 3 版柜作业 ③照片 / ④选图（vue3-frontend 分支）。
+"""CDP 实跑：Vue 3 版柜作业 ③照片 / ④选图（深链 /app/containers/:cid/:step）。
 
 覆盖点：
   ③ · 五档选项卡 + 徽章（待关联只算产品图）
@@ -35,10 +35,11 @@ import websockets
 EDGE = r'C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe'
 PORT = int(os.environ.get('PL_PORT', '8805'))
 CDP_PORT = int(os.environ.get('PL_CDP', '9365'))
-HOME = os.path.join(tempfile.gettempdir(), 'pl_cdp_vue34_edge')
+# 🔴 profile 目录带 pid：固定目录 + 上次崩溃残留的 Edge 会让 rmtree 静默失败、
+#    会话恢复把旧页面带回来（/json/list 抓到旧实例页面 → 新 PIDS 全 NOCARD）。
+HOME = os.path.join(tempfile.gettempdir(), 'pl_cdp_vue34_edge_%d' % os.getpid())
 DBHOME = os.path.join(tempfile.gettempdir(), 'pl_cdp_vue34_db')
 BASE = 'http://127.0.0.1:%d' % PORT
-URL = BASE + '/app/wizard'
 PY = os.environ.get('PL_PY') or sys.executable
 REPO = os.path.dirname(os.path.dirname(os.path.dirname(
     os.path.dirname(os.path.abspath(__file__)))))
@@ -103,6 +104,23 @@ shutil.rmtree(DBHOME, ignore_errors=True)
 os.makedirs(HOME, exist_ok=True)
 os.makedirs(DBHOME, exist_ok=True)
 
+
+def _kill_port(port):
+    """清掉占用端口的残留 uvicorn：上次崩溃留下的会让新实例绑不上，
+    测试悄悄打到旧库上假绿。netstat 中文表头是 GBK —— 按字节收再替换解码。"""
+    try:
+        out = subprocess.run(['netstat', '-ano'], capture_output=True).stdout
+        for line in out.decode('utf-8', 'replace').splitlines():
+            if (':%d ' % port) in line and 'LISTENING' in line:
+                for pid in line.split():
+                    if pid.isdigit():
+                        subprocess.run(['taskkill', '/F', '/PID', pid],
+                                       capture_output=True)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+_kill_port(PORT)
 srv = subprocess.Popen(
     [PY, '-m', 'tools.productlib.server', '--port', str(PORT)],
     env={**os.environ, 'PL_HOME': DBHOME}, cwd=REPO,
@@ -217,22 +235,32 @@ grp = {g['tag']: len(g['items']) for g in (sup.get('groups') or [])}
 chk('0f 监装候选分组（柜况/卡车都有）', grp.get('container_side') == 1 and grp.get('truck_head') == 1,
     grp)
 
+# 柜作业深链：/app/containers/<cid>/<step>（路由收敛后每柜每步唯一地址，
+# 深链自带 cid，不再需要 localStorage 锚点 + ?step= 的老式入口）
+DEEP = lambda step: BASE + '/app/containers/%s/%s' % (cid, step)
 edge = subprocess.Popen(
     [EDGE, '--headless=new', '--disable-gpu', '--no-sandbox',
      '--no-proxy-server',
      '--remote-debugging-port=%d' % CDP_PORT, '--user-data-dir=' + HOME,
-     '--window-size=1500,1100', URL],
+     '--window-size=1500,1100', DEEP('photos')],
     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
 async def main():
     if not http_json('/json/version', port=CDP_PORT, retries=40, timeout=3):
         print('[FAIL] 调试端口未就绪'); return False
-    page = next((t for t in (http_json('/json/list', port=CDP_PORT) or [])
-                 if t.get('type') == 'page'
-                 and '/app/' in (t.get('url') or '')), None)
+    # 🔴 必须按本次 cid 匹配页面：残留 Edge 会把旧实例页面带回来，
+    #    抓到旧页面 → 新 PIDS 全 NOCARD（假绿/假红家族病）。
+    page = None
+    for _ in range(40):
+        page = next((t for t in (http_json('/json/list', port=CDP_PORT) or [])
+                     if t.get('type') == 'page'
+                     and ('/app/containers/%s/' % cid) in (t.get('url') or '')), None)
+        if page:
+            break
+        await asyncio.sleep(0.5)
     if not page:
-        print('[FAIL] 找不到 /app/ 的 page'); return False
+        print('[FAIL] 找不到 /app/containers/%s/ 的 page' % cid); return False
 
     async with websockets.connect(page['webSocketDebuggerUrl'], max_size=None) as ws:
         _id = [0]
@@ -259,13 +287,8 @@ async def main():
 
         await cmd('Runtime.enable')
         await cmd('Page.enable')
-        # 锚点真源 = localStorage['plCid']。测试用 API 建柜，不会顺带落盘，
-        # 这里显式写一次再导航，否则深链 ?step=photos 会停在「未选柜」空态。
-        await asyncio.sleep(1.0)
-        await cmd('Runtime.evaluate',
-                  {'expression': "localStorage.setItem('plCid', %s)"
-                                 % json.dumps(str(cid))})
-        await cmd('Page.navigate', {'url': URL + '?step=photos'})
+        # 深链自带 cid（路由收敛后柜/步都由 URL 承载）—— Edge 启动时已经落在
+        # 目标步上，不再需要写 localStorage['plCid'] 锚点再导航。
         await asyncio.sleep(7.0)
         await drain()
 
@@ -440,7 +463,7 @@ async def main():
         await asyncio.sleep(0.6)
 
         # ════ ④ 选图 ════
-        await js("location.href='" + BASE + "/app/wizard?step=picks'")
+        await js("location.href='" + DEEP('picks') + "'")
         await asyncio.sleep(9.0)
         await drain()
         chk('16 ④两块选项卡',
@@ -507,7 +530,7 @@ async def main():
             await js("!localStorage.getItem('wizPicksSup:" + cid + "')") is True)
 
         # ════ ⑤ 端到端：picks 生效 ════
-        await js("location.href='" + BASE + "/app/wizard?step=report'")
+        await js("location.href='" + DEEP('report') + "'")
         await asyncio.sleep(6.0)
         await drain()
         await click_text('.wactions button', '生成 docx')
@@ -519,11 +542,13 @@ async def main():
             await js("document.querySelector('.gen-result').innerText"))
 
         # ════ 刷新 ════
-        await cmd('Page.navigate', {'url': URL})
+        # 新架构：每一步唯一地址，刷新精确回到原柜原步（不是笼统的 /app/wizard）。
+        await cmd('Page.navigate', {'url': DEEP('photos')})
         await asyncio.sleep(6.0)
         await drain()
-        chk('23 刷新仍落在 /app/wizard',
-            await js("location.pathname") == '/app/wizard', await js("location.pathname"))
+        chk('23 刷新后仍落在 /app/containers/<cid>/photos',
+            await js("location.pathname") == '/app/containers/%s/photos' % cid,
+            await js("location.pathname"))
         chk('23b 步骤条仍在', await js("document.querySelectorAll('.wstep').length") == 5)
 
         bad = [e for e in excs if 'favicon' not in json.dumps(e, ensure_ascii=False)]

@@ -33,8 +33,8 @@ import websockets
 EDGE = r'C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe'
 PORT = int(os.environ.get('PL_PORT', '8806'))
 CDP_PORT = int(os.environ.get('PL_CDP', '9366'))
-HOME = os.path.join(tempfile.gettempdir(), 'pl_cdp_vueprod_edge')
-DBHOME = os.path.join(tempfile.gettempdir(), 'pl_cdp_vueprod_db')
+HOME = os.path.join(tempfile.gettempdir(), 'pl_cdp_vueprod_edge_%d' % os.getpid())
+DBHOME = os.path.join(tempfile.gettempdir(), 'pl_cdp_vueprod_db_%d' % os.getpid())
 BASE = 'http://127.0.0.1:%d' % PORT
 URL = BASE + '/app/products'
 PY = os.environ.get('PL_PY') or sys.executable
@@ -96,6 +96,46 @@ def post_file(path, fields, files, timeout=600):
         return e.code, {'raw': e.read().decode('utf8', 'replace')[:200]}
 
 
+def _kill_port(port):
+    """清场：残留进程占着端口 → 新实例绑不上，测试悄悄打到旧进程的旧库上。
+
+    2026-10-24：19b/19c/22b 三项只在连着跑全量时红、单跑全绿，就是这层防护
+    缺失（数据库是固定目录 + 旧服务还活着）。CDP 打旧进程 = 假绿/假红同源。
+    """
+    try:
+        raw = subprocess.run(['netstat', '-ano'], stdout=subprocess.PIPE,
+                             stderr=subprocess.DEVNULL, timeout=20).stdout or b''
+    except Exception:  # noqa: BLE001
+        return
+    # 🔴 别用 text=True：中文 Windows 表头是 GBK，reader 线程 UnicodeDecodeError
+    #    而主线程不抛 —— 清场被静默跳过。
+    pids = set()
+    for line in raw.decode('utf-8', 'replace').splitlines():
+        parts = line.split()
+        if len(parts) < 5 or 'LISTENING' not in line:
+            continue
+        if parts[1].endswith(':%d' % port):
+            pids.add(parts[-1])
+    for pid in pids:
+        if pid.isdigit() and int(pid) != os.getpid():
+            subprocess.run(['taskkill', '/F', '/PID', pid],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def _kill_tree(proc):
+    """terminate 只杀 launcher，浏览器子进程还活着 → profile 被占、下次会话恢复
+    把旧页面带回来（/json/list 抓到旧实例页面，断言全落空）。"""
+    try:
+        proc.terminate()
+        proc.wait(timeout=8)
+    except Exception:  # noqa: BLE001
+        pass
+    subprocess.run(['taskkill', '/F', '/T', '/PID', str(proc.pid)],
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+_kill_port(PORT)
+_kill_port(CDP_PORT)
 shutil.rmtree(HOME, ignore_errors=True)
 shutil.rmtree(DBHOME, ignore_errors=True)
 os.makedirs(HOME, exist_ok=True)
@@ -113,6 +153,10 @@ for _ in range(60):
         time.sleep(0.5)
 else:
     print('[FAIL] 隔离实例没起来')
+    sys.exit(1)
+if srv.poll() is not None:
+    # uvicorn.run 无 reload，进程退出 = 真的没起来（端口被占的老实例不算数）
+    print('[FAIL] 服务进程启动后立刻退出（端口被占？）')
     sys.exit(1)
 
 # ── 造数据：1 柜 + 4 个产品 + 6 张照片 ──
@@ -226,9 +270,9 @@ async def main():
         print('[FAIL] 调试端口未就绪'); return False
     page = next((t for t in (http_json('/json/list', port=CDP_PORT) or [])
                  if t.get('type') == 'page'
-                 and '/app/' in (t.get('url') or '')), None)
+                 and '/app/products' in (t.get('url') or '')), None)
     if not page:
-        print('[FAIL] 找不到 /app/ 的 page'); return False
+        print('[FAIL] 找不到 /app/products 的 page'); return False
 
     async with websockets.connect(page['webSocketDebuggerUrl'], max_size=None) as ws:
         _id = [0]
@@ -482,13 +526,30 @@ async def main():
         await asyncio.sleep(1.2)
         chk('19 删除产品弹确认',
             await js("!!document.querySelector('.el-message-box')") is True)
+        _delcode = await js("""(()=>{const t=document.querySelector('.pd-head .pd-title .code');
+            return t?t.innerText.trim():'';})()""")
         await click_text('.el-message-box__btns button', '确定')
         await asyncio.sleep(3.5)
         await drain()
         n_after = await js("document.querySelectorAll('.prod-page .el-table__body-wrapper tr').length")
-        chk('19b 删除后列表少一行', n_after == n_before - 1, '%s → %s' % (n_before, n_after))
+        # 删除失败时 el-message 会挂「删除失败：…」，但行数/抽屉都还是原样 ——
+        # 只报行数等于让人猜，所以把三份证据一起打出来（2026-10-24）。
+        _ddiag = await js("""(()=>{
+            const msgs=[...document.querySelectorAll('.el-message')]
+              .map(m=>(m.innerText||'').trim()).slice(-3);
+            const mb=[...document.querySelectorAll('.el-message-box')];
+            return JSON.stringify({msgs:msgs,
+              nBox:mb.length,
+              boxTxt: mb.length? (mb[0].innerText||'').replace(/\\s+/g,' ').slice(0,80):'',
+              boxBtns: mb.length? [...mb[0].querySelectorAll('button')]
+                .map(b=>(b.innerText||'').trim()):[],
+              drawer: !!document.querySelector('.pd')});})()""")
+        _api_tot = (http_json('/api/products?limit=100') or {}).get('total')
+        chk('19b 删除后列表少一行', n_after == n_before - 1,
+            '%s → %s | 删的是 %s | 库内 total=%s | %s'
+            % (n_before, n_after, _delcode, _api_tot, _ddiag))
         chk('19c 删除后抽屉自动关',
-            await js("!document.querySelector('.pd')") is True)
+            await js("!document.querySelector('.pd')") is True, _ddiag)
 
         # ════ ⑦ 补关联 / 导入清单 ════
         await click_text('.prod-page .phead button', '补关联')
@@ -531,11 +592,18 @@ except Exception as e:  # noqa: BLE001
     res = False
 finally:
     try:
-        edge.terminate()
+        _kill_tree(edge)
     except Exception:  # noqa: BLE001
         pass
     if srv:
-        srv.terminate()
+        try:
+            srv.terminate()
+            srv.wait(timeout=8)
+        except Exception:  # noqa: BLE001
+            pass
+    shutil.rmtree(HOME, ignore_errors=True)
+    if res and not fails:
+        shutil.rmtree(DBHOME, ignore_errors=True)   # 失败时留着库便于复看
 
 print()
 print('PASS' if (res and not fails) else ('FAIL %d 项' % len(fails)))

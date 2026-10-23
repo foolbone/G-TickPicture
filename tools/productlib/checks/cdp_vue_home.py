@@ -4,7 +4,7 @@
 覆盖旧版 home.js + #tab-home 的核心行为：
   · 概览卡数字与 /api/stats 当场比对（数字同源：不做前端二次加工）
   · 覆盖率算式、多模态状态文案（未配置 → 降级运行）
-  · 快速开始五个入口真能跳到对应路由
+  · 快速开始两条主线入口真能跳到对应路由（2026-10-23 设计审查 4.1 改版）
   · 批次统计卡与 /api/batches 当场比对（含完成/失败/已关联三口径）
   · 批次明细表：进度标签/进度条/已关联列
   · 系统说明五步文案在
@@ -276,27 +276,46 @@ async def main():
             all(k in str(heads) for k in ('快速开始', '批次统计', '系统说明')), heads)
         btns = await js("""(()=>{const bs=[...document.querySelectorAll('.home-page .quick button')]
             .map(b=>b.innerText.trim()); return JSON.stringify(bs);})()""")
-        chk('8b 快速开始五个入口都在',
-            all(m in str(btns) for m in
-                ('①', '②', '③', '④', '⑤')), btns)
-        # 点「② 跑治理」应落在 /app/wizard
+        # 2026-10-23 设计审查 4.1：快速开始从「①~⑤ 五个跳转按钮」收敛成
+        # **两条主线**——单柜交付（进柜作业）+ 跨柜资产（产品库/照片库）。
+        # 旧五个按钮与真正的五步对不上、还得靠小字解释，是信息架构错了。
+        tracks = await js("""(()=>{const ts=[...document.querySelectorAll(
+            '.home-page .quick .track')].map(t=>t.innerText.trim());
+            return JSON.stringify(ts);})()""")
+        chk('8b 快速开始两条主线（单柜交付 + 跨柜资产）',
+            json.loads(tracks or '[]') == ['单柜交付', '跨柜资产'], tracks)
+        chk('8b2 三个入口都在（进入柜作业/产品库/照片库）',
+            all(m in str(btns) for m in ('进入柜作业', '产品库', '照片库')), btns)
+        chk('8b3 不再有与五步对不上的 ①~⑤ 跳转串',
+            not any(m in str(btns) for m in ('①', '②', '③', '④', '⑤')), btns)
+        # 单柜交付主线：「进入柜作业」→ 柜列表（柜作业挂在柜上，从柜进）
         await js("""(()=>{const b=[...document.querySelectorAll('.home-page .quick button')]
-            .find(x=>x.innerText.trim().startsWith('②')); if(b) b.click();})()""")
+            .find(x=>x.innerText.trim()==='进入柜作业'); if(b) b.click();})()""")
         await asyncio.sleep(2.5)
         await drain()
-        chk('9 点「② 跑治理」跳到柜作业',
-            '/app/wizard' in str(await js('location.pathname')),
+        chk('9 点「进入柜作业」跳到「柜」列表',
+            await js('location.pathname') == '/app/containers',
             await js('location.pathname'))
         await cmd('Page.navigate', {'url': URL})
         await asyncio.sleep(6.0)
         await drain()
-        # 点「③ 审核入库」应落在 /app/review
+        # 跨柜资产主线：产品库 / 照片库各自落到对应路由
         await js("""(()=>{const b=[...document.querySelectorAll('.home-page .quick button')]
-            .find(x=>x.innerText.trim().startsWith('③')); if(b) b.click();})()""")
+            .find(x=>x.innerText.trim()==='产品库'); if(b) b.click();})()""")
         await asyncio.sleep(2.5)
         await drain()
-        chk('9b 点「③ 审核入库」跳到新产品确认',
-            '/app/review' in str(await js('location.pathname')),
+        chk('9b 点「产品库」跳到产品库',
+            await js('location.pathname') == '/app/products',
+            await js('location.pathname'))
+        await cmd('Page.navigate', {'url': URL})
+        await asyncio.sleep(6.0)
+        await drain()
+        await js("""(()=>{const b=[...document.querySelectorAll('.home-page .quick button')]
+            .find(x=>x.innerText.trim()==='照片库'); if(b) b.click();})()""")
+        await asyncio.sleep(2.5)
+        await drain()
+        chk('9c 点「照片库」跳到照片库',
+            await js('location.pathname') == '/app/photos',
             await js('location.pathname'))
         await cmd('Page.navigate', {'url': URL})
         await asyncio.sleep(6.0)

@@ -36,11 +36,21 @@ def chk(name, cond, extra=''):
 tmp = tempfile.mkdtemp(prefix='pl_label_')
 
 # ── 1. label_region 纯函数 ──────────────────────────────────────
+# 🔴 2026-10-24：边距比例原来在本文件里写死 12%，`LABEL_REGION_PAD` 调到 0.3
+#    （单方向 det 要给 OCR 多留上下文；多方向合并走 PAD_MULTI 0.15）后这条一直
+#    是假红。改断言：**从常量取期望值**，验的是「按框尺寸等比外扩 + 边界 clamp」
+#    这个语义，不去钉某个百分比 —— 否则每次调参都要改测试。
 W, H = 3000, 4000
+_PAD = pipeline.LABEL_REGION_PAD
 r = pipeline.label_region([[100, 200, 800, 400]], W, H)
-chk('1a 单框 + 12% 边距', r is not None and
-    abs(r[0] - (100 - 84)) <= 1 and abs(r[1] - (200 - 24)) <= 1, r)
-chk('1b 单框判定成立（面积占 2.6% < 45%）', r is not None, r)
+_pw, _ph = int(700 * _PAD), int(200 * _PAD)
+chk('1a 单框 + %.0f%% 边距（与 LABEL_REGION_PAD 同源）' % (_PAD * 100),
+    r is not None and abs(r[0] - max(0, 100 - _pw)) <= 1
+    and abs(r[1] - max(0, 200 - _ph)) <= 1
+    and abs(r[2] - min(W, 800 + _pw)) <= 1
+    and abs(r[3] - min(H, 400 + _ph)) <= 1, r)
+chk('1b 单框判定成立（面积远小于上限 %.0f%%）' % (pipeline.LABEL_REGION_MAX_AREA * 100),
+    r is not None, r)
 r2 = pipeline.label_region([[0, 0, 2900, 3900]], W, H)      # 占比 94%
 chk('1c 占比过大 → None（文字满图不裁）', r2 is None, r2)
 r3 = pipeline.label_region([[10, 10, 80, 60]], W, H)        # 70×50 < 160px

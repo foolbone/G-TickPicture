@@ -33,11 +33,29 @@ CDP_PORT = int(os.environ.get('PL_CDP', '9371'))
 HOME = os.path.join(tempfile.gettempdir(), 'pl_cdp_vuepkg_edge')
 URL = BASE + '/app/'
 
+
+def base_json(path):
+    """打包实例自己的 API（端口与 CDP 不同，别拿 http_json 混用）。"""
+    try:
+        with urllib.request.urlopen(BASE + path, timeout=15) as r:
+            return json.loads(r.read().decode('utf-8'))
+    except Exception:  # noqa: BLE001
+        return {}
+
+
+# 柜作业改成 /containers/:cid/:step 后，深链必须带真柜号 —— 打包库里取照片
+# 最多的柜当样例（库空了退化成 /containers，标题仍应是「柜」）。
+_c0 = [c for c in (base_json('/api/containers?limit=200').get('items') or [])
+       if not c.get('is_uncategorized')]
+_c0.sort(key=lambda c: -(c.get('photos') or 0))
+WIZ_ROUTE = (('wizard', '/app/containers/%s/photos' % _c0[0]['id'], '柜作业')
+             if _c0 else ('wizard', '/app/containers', '柜'))
+
 ROUTES = [
     ('home', '/app/home', '首页'),
     ('photos', '/app/photos', '照片库'),
     ('containers', '/app/containers', '柜'),
-    ('wizard', '/app/wizard', '柜作业'),
+    WIZ_ROUTE,
     ('products', '/app/products', '产品库'),
     ('batches', '/app/batches', '照片批次'),
     ('report', '/app/report', '报告档案'),
@@ -192,7 +210,7 @@ async def main():
         # 来自扩展后台页，不是页面代码 —— 混进来会让每次跑都假红。
         console_err = [x for x in console_err
                        if 'runtime.lastError' not in x and 'message port closed' not in x.lower()]
-        chk('D1 侧栏九个入口都在（无 disabled 的「待迁移」）',
+        chk('D1 侧栏无「待迁移」置灰项（一级入口已收敛为概览+五支柱）',
             '待迁移' not in str(await ev('document.body.innerText')),
             await ev("""(()=>{const it=[...document.querySelectorAll('.app-aside li')];
                 return JSON.stringify(it.map(x=>x.innerText.trim()));})()"""))

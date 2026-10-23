@@ -1,15 +1,20 @@
 # -*- coding: utf-8 -*-
-"""CDP 实跑：Vue 3 版柜作业 /app/wizard（vue3-frontend 分支）。
+"""CDP 实跑：Vue 3 版柜作业 /app/containers/:cid/:step（2026-10-23 路由收敛后）。
 
-本轮迁移了 ①建柜 ②清单 ⑤报告（③照片 / ④选图 仍给旧版入口），逐条钉死：
-  · 首屏落地 + 菜单高亮 + 五步步骤条
-  · 空态（无柜）→ 建柜 → 自动成为当前柜并拉到 progress
+柜作业从「柜列表第二视图」改成**独立路由**：每个柜的每一步都有唯一地址，
+刷新/收藏/后退精确回到同一柜的同一步；旧入口 /app/wizard 做一次性重定向
+（router.js legacyWizardTarget：无 cid 落「柜」列表，带 cid+step 落对应步）。
+
+本轮逐条钉死：
+  · 旧入口 /app/wizard 无柜 → 重定向到「柜」列表（不是白屏/404）
+  · 柜列表空态 → 新建柜 → 自动进入新柜①，URL 落 /app/containers/<cid>/<step>
   · 步骤状态**派生自后端**：②清单 0 行 → ②未完成；有清单 → ②完成
   · ①柜信息编辑：改字段 → 脏计数 → 保存 → 落库（后端核对）
   · 未保存改动时切步骤要弹离开确认（脏计数不是摆设）
   · ②清单：导 Excel → 表格出行 → 改品名/核对 → 保存分流（产品库 + rows/check）
   · ⑤生成报告：清单与照片齐了才能生成 → 生成成功出结果卡 + 历史列表
-  · 刷新直落 /app/wizard（history 路由）、深链 ?step=checklist
+  · 深链 /app/containers/<cid>/checklist 直落②；柜地址不带 step 时按进度补规范步
+  · 刷新后仍落在原柜原步；旧深链 ?step=photos&cid= 重定向到新地址
   · 全程无 JS 异常
 
 ⚠️ 隔离实例 8804 / CDP 9364，不碰 8765。evaluate 顶层 const 跨调用残留，
@@ -35,7 +40,31 @@ CDP_PORT = int(os.environ.get('PL_CDP', '9364'))
 HOME = os.path.join(tempfile.gettempdir(), 'pl_cdp_vuewiz_edge')
 DBHOME = os.path.join(tempfile.gettempdir(), 'pl_cdp_vuewiz_db')
 BASE = 'http://127.0.0.1:%d' % PORT
+# 旧入口（兼容重定向探针用）；柜作业真路由是 /app/containers/<cid>/<step>
 URL = BASE + '/app/wizard'
+
+
+def deep(cid, step):
+    """柜作业深链：每柜每步唯一地址（路由收敛后 URL 就是真源）。"""
+    return '%s/app/containers/%s/%s' % (BASE, cid, step)
+
+
+def _kill_port(port):
+    """清掉占用端口的残留进程。上次崩溃留下的 uvicorn 会让新实例绑不上，
+    测试悄悄打到旧库上（假绿家族病）。netstat 中文表头是 GBK ——
+    按字节收再替换解码，reader 线程炸了不会抛主线程（老坑）。"""
+    try:
+        out = subprocess.run(['netstat', '-ano'], capture_output=True).stdout
+        for line in out.decode('utf-8', 'replace').splitlines():
+            if (':%d ' % port) in line and 'LISTENING' in line:
+                for pid in line.split():
+                    if pid.isdigit():
+                        subprocess.run(['taskkill', '/F', '/PID', pid],
+                                       capture_output=True)
+    except Exception:  # noqa: BLE001
+        pass
+
+
 PY = os.environ.get('PL_PY') or sys.executable
 REPO = os.path.dirname(os.path.dirname(os.path.dirname(
     os.path.dirname(os.path.abspath(__file__)))))
@@ -100,6 +129,7 @@ shutil.rmtree(DBHOME, ignore_errors=True)
 os.makedirs(HOME, exist_ok=True)
 os.makedirs(DBHOME, exist_ok=True)
 
+_kill_port(PORT)
 srv = subprocess.Popen(
     [PY, '-m', 'tools.productlib.server', '--port', str(PORT)],
     env={**os.environ, 'PL_HOME': DBHOME}, cwd=REPO,
@@ -208,16 +238,21 @@ async def main():
                 if(b) b.click();})()"""
                      % (json.dumps(sel), json.dumps(label)))
 
-        # ════ ① 首屏：无柜空态 ════
-        chk('1 标题带「柜作业」', '柜作业' in str(await js('document.title')),
+        # ════ ① 首屏：旧入口重定向到「柜」列表（2026-10-23 路由收敛）═══
+        # /app/wizard 现在是一次性重定向：无 cid → /app/containers（柜列表）；
+        # 带 cid+step → /app/containers/<cid>/<step>。旧书签不能白屏/404。
+        chk('1 旧入口 /app/wizard 重定向到「柜」列表',
+            await js('location.pathname') == '/app/containers',
+            await js('location.pathname'))
+        chk('1a 标题落在「柜」', '柜' in str(await js('document.title')),
             await js('document.title'))
         # 「柜作业」按 2026-10-08 老板要求并进「柜」页做第二视图，不再占
         # 侧栏一级项 —— 这里断言它作为**次级入口**高亮，而不是一级菜单项。
-        # 2026-10-23 信息架构收敛后：/wizard 不再是侧栏入口，它归到一级项「柜」
-        # （App.vue 的 active 把 /wizard 映射成 /containers）。所以这里要验的是
-        # 「从地址栏直接进作业页时，左侧仍然有一项是亮的、且亮的是柜」——
+        # 2026-10-23 信息架构收敛后：/wizard 重定向到 /containers/:cid/:step，
+        # App.vue 的 active 把 /containers/* 归到一级项「柜」。所以这里要验的是
+        # 「从旧地址进来时，左侧仍然有一项是亮的、且亮的是柜」——
         # 否则用户会觉得「我不是在任何一个模块里」。
-        chk('1b 直接进 /wizard 时，侧栏高亮落在「柜」这一项',
+        chk('1b 从旧入口进来，侧栏高亮落在「柜」这一项',
             await js("""(()=>{const a=document.querySelector('.app-menu .el-menu-item.is-active');
                 return a? (a.innerText||'').trim() : '';})()""") == '柜',
             await js("""(()=>{const a=document.querySelector('.app-menu .el-menu-item.is-active');
@@ -226,19 +261,16 @@ async def main():
             await js("document.querySelectorAll('.el-menu-item').length") == 6,
             await js("JSON.stringify([...document.querySelectorAll('.el-menu-item')]"
                      ".map(e=>e.innerText.trim()))"))
-        chk('1c 五步步骤条',
-            await js("document.querySelectorAll('.wstep').length") == 5,
-            await js("document.querySelectorAll('.wstep').length"))
-        steps_txt = await js("JSON.stringify([...document.querySelectorAll('.wstep .wt')]"
-                             ".map(e=>e.textContent))")
-        chk('1d 五步文案',
-            json.loads(steps_txt or '[]') == ['建柜', '导入清单', '照片', '选图', '生成报告'],
-            steps_txt)
-        chk('2 无柜空态（先建柜）',
-            await js("!!document.querySelector('.el-empty')") is True)
+        # 柜列表空态：没有柜时给的是「去新建」的空态，不是一张空白表格
+        chk('2 无柜空态（柜列表空态 + 引导文案）',
+            await js("!!document.querySelector('.el-empty')&&"
+                     "document.querySelector('.el-empty').innerText"
+                     ".includes('新建柜')") is True,
+            await js("(()=>{const e=document.querySelector('.el-empty');"
+                     "return e?e.innerText.trim():'无空态';})()"))
 
-        # ════ ② 建柜 ════
-        await click_text('button', '＋ 新建柜')
+        # ════ ② 建柜（柜列表头部的「新建柜」，与柜作业内共用同一弹窗）═══
+        await click_text('.phead button', '新建柜')
         await asyncio.sleep(1.5)
         chk('3 建柜弹窗打开',
             await js("!!document.querySelector('.el-dialog')") is True)
@@ -253,7 +285,25 @@ async def main():
         await click_text('.el-dialog__footer button', '创建')
         created = await wait("!!document.querySelector('.wstep')&&"
                              "!document.querySelector('.el-empty')", True)
-        chk('4 建柜成功 → 自动成为当前柜（不再空态）', created is True)
+        chk('4 建柜成功 → 自动进入新柜作业（不再空态）', created is True)
+        # 新架构：建柜后 URL 必须落到与柜绑定的规范地址（路由是真源，
+        #   不是留在柜列表让人再点一次柜号）。步骤由向导按进度推导：
+        #   新柜的①「建柜」建好即完成 → 落第一个未完成步②。
+        land = await js('location.pathname')
+        chk('4c 建柜后按进度落到第一个未完成步（①建好即完成 → ②清单）',
+            land.startswith('/app/containers/') and land.endswith('/checklist'),
+            land)
+        chk('4d 进作业后标题带「柜作业」',
+            '柜作业' in str(await js('document.title')),
+            await js('document.title'))
+        chk('1c 五步步骤条',
+            await js("document.querySelectorAll('.wstep').length") == 5,
+            await js("document.querySelectorAll('.wstep').length"))
+        steps_txt = await js("JSON.stringify([...document.querySelectorAll('.wstep .wt')]"
+                             ".map(e=>e.textContent))")
+        chk('1d 五步文案',
+            json.loads(steps_txt or '[]') == ['建柜', '导入清单', '照片', '选图', '生成报告'],
+            steps_txt)
 
         # 锚点应落到 WIZ01；progress 能拉到
         prog = http_json('/api/containers')
@@ -307,6 +357,13 @@ async def main():
                 return l.trim();})()"""))
 
         # ════ ③ ①柜信息编辑 ════
+        # 2026-10-23 路由收敛后，建柜落地的是「第一个未完成步」（新柜=②）；
+        # ①表单从步骤条第一颗进（URL 同步成 /containers/<cid>/container）。
+        await js("document.querySelectorAll('.wstep')[0].click()")
+        landed1 = await wait("(()=>{const t=document.querySelector('.whead .wtitle');"
+                             "return !!t && t.textContent.trim()==='建柜';})()", True)
+        chk('6g 点第①步落到建柜表单（URL 带 step）', landed1 is True,
+            await js('location.pathname'))
         # 2026-10-22 修：原断言找 .wd-h（旧版 DOM 类，Vue 迁移后①步就没有了，
         #   这条从迁移后起一直是假红）。现行判据：标题行是①建柜 + 表单在位。
         chk('7 当前步是①（柜信息表单可见）',
@@ -481,14 +538,12 @@ async def main():
             code == 200 and (r or {}).get('parsed') == 3,
             '%s %s' % (code, json.dumps(r, ensure_ascii=False)[:160]))
         # 前端自己导入一次，走真实的 API + 刷新链路（同一份端点，验证 UI 通路）
-        await cmd('Page.navigate', {'url': URL})
+        await cmd('Page.navigate', {'url': deep(wid, 'checklist')})
         await asyncio.sleep(6.0)
         await drain()
-        await js("location.href='"+BASE+"/app/wizard?step=checklist'")
-        await asyncio.sleep(5.0)
-        await drain()
         rows = await wait("document.querySelectorAll('.cl-table .el-table__row').length", 3)
-        chk('11 深链 ?step=checklist 直落②，表格 3 行', rows == 3, rows)
+        chk('11 深链 /app/containers/<cid>/checklist 直落②，表格 3 行',
+            rows == 3, rows)
         chk('11b 步骤条第②步已 done（清单有行了）',
             await js("document.querySelectorAll('.wstep.done').length>=2") is True)
 
@@ -528,7 +583,7 @@ async def main():
         chk('13 上传 3 张照片',
             code == 200 and (r or {}).get('added') == 3,
             '%s %s' % (code, json.dumps(r, ensure_ascii=False)[:120]))
-        await cmd('Page.navigate', {'url': URL + '?step=report'})
+        await cmd('Page.navigate', {'url': deep(wid, 'report')})
         await asyncio.sleep(6.0)
         await drain()
         chk('14 深链⑤：生成按钮可用（清单+照片齐了）',
@@ -550,8 +605,8 @@ async def main():
                    if x.get('container_no') == 'WIZ01'])
         chk('15c 报告档案里有这一份', nrp >= 1, nrp)
 
-        # ⑥③④ 旧版入口
-        await js("location.href='"+BASE+"/app/wizard?step=photos'")
+        # ③照片步骤：导入照片按钮并进了标题行（2026-10-20），不再有旧版入口
+        await js("location.href='" + deep(wid, 'photos') + "'")
         await asyncio.sleep(4.5)
         await drain()
         # 2026-10-22 修：导入照片按钮 2026-10-20 就并进了标题行 .wbtns
@@ -577,7 +632,7 @@ async def main():
         chk('16c 补 60 张照片（让网格可滚，否则 sticky 断言假绿）',
             code == 200 and (r or {}).get('added') >= 50,
             '%s %s' % (code, json.dumps(r, ensure_ascii=False)[:90]))
-        await cmd('Page.navigate', {'url': BASE + '/app/wizard?step=photos'})
+        await cmd('Page.navigate', {'url': deep(wid, 'photos')})
         await asyncio.sleep(6.0)
         await drain()
         n_card = await js("document.querySelectorAll('.shot-grid > *').length")
@@ -635,15 +690,31 @@ async def main():
         chk('16k ③「更多」纯文字（辅助）',
             str(bs.get('更多 ▾')) == 'rgba(0, 0, 0, 0)', str(bs.get('更多 ▾')))
 
-        # ════ ⑥ 刷新保持 ════
-        await cmd('Page.navigate', {'url': URL})
+        # ════ ⑥ 刷新保持 + 旧地址兼容 ════
+        # 新架构的核心承诺：每一步都有唯一地址，刷新/收藏/后退精确回到原柜原步。
+        await cmd('Page.navigate', {'url': deep(wid, 'photos')})
         await asyncio.sleep(5.5)
         await drain()
-        chk('17 刷新后仍落在 /app/wizard',
-            await js("location.pathname") == '/app/wizard',
+        chk('17 刷新后仍落在原柜原步（/app/containers/<cid>/photos）',
+            await js("location.pathname") == '/app/containers/%s/photos' % wid,
             await js("location.pathname"))
         chk('17b 刷新后步骤条仍在（不是空态）',
             await js("document.querySelectorAll('.wstep').length") == 5)
+        # 柜地址不带 step：按本地进度补成规范步（Wizard.applyRoute → replaceCanonical）
+        await cmd('Page.navigate', {'url': BASE + '/app/containers/%s' % wid})
+        await asyncio.sleep(5.0)
+        await drain()
+        canon = await js('location.pathname')
+        chk('17c 柜地址不带 step 时按进度补规范步',
+            canon == '/app/containers/%s/photos' % wid, canon)
+        # 旧深链（带 cid + step）一次性重定向到新地址，不白屏
+        await cmd('Page.navigate',
+                  {'url': BASE + '/app/wizard?step=photos&cid=%s' % wid})
+        await asyncio.sleep(5.0)
+        await drain()
+        chk('17d 旧深链 ?step=photos&cid= 重定向到新地址',
+            await js("location.pathname") == '/app/containers/%s/photos' % wid,
+            await js("location.pathname"))
 
         bad = [e for e in excs if 'favicon' not in json.dumps(e, ensure_ascii=False)]
         chk('18 全程无 JS 异常', not bad,

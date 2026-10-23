@@ -27,6 +27,12 @@ REAL = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(
     os.path.dirname(os.path.abspath(__file__))))),
     '9.13 5x40HQ', 'MIEU2012616.xlsx')
 
+# 🔴 2026-10-24：真实客户清单不随仓库分发。缺样本时**明确 SKIP**（退出码 2），
+#    而不是让 P0 断成 FAIL ——「本机没样本」和「功能坏了」必须能分开看。
+if not os.path.exists(REAL):
+    print('[SKIP] 缺真实清单：%s（客户样本不入库）' % REAL)
+    sys.exit(2)
+
 tmp = tempfile.mkdtemp(prefix='pl_rpath_')
 DATA = os.path.join(tmp, 'data')
 os.makedirs(DATA, exist_ok=True)
