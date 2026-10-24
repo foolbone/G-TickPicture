@@ -2,7 +2,14 @@
   <!-- 标准图编辑器（对应旧版 standard.js openStdEditor + index.html #stdEd）
        全屏覆盖：裁切 / 旋转 / 放大镜 / 等比，保存后 POST /api/standard-images。
        Esc 关闭；保存成功后可「打开该产品标准图」或跳「在产品库查看」。 -->
-  <div class="stdEd">
+  <!-- 2026-10-24 老板：点「制作标准图」看不到编辑页，被图片详情抽屉挡住。
+       主因是层级：原来写死 z-index:100，而 el-overlay / el-drawer 走 Element Plus
+       全局计数器（实测 2005），编辑器整块压在遮罩下面，只能透着半透明黑看到一点。
+       Teleport 到 body 是**防御性**的一并修掉另一类隐患：编辑器是从抽屉里挂载的，
+       抽屉若带 transform（滑入动画期间、或别的组件版本），fixed 元素会以它为包含块，
+       全屏覆盖就被裁成抽屉区域。挪到 body 从此不受祖先定位/层叠上下文影响。 -->
+  <Teleport to="body">
+  <div class="stdEd" :style="{ zIndex: zTop }">
     <div class="std-top">
       <span class="t">标准图编辑</span>
       <span class="faint sug">{{ sug }}</span>
@@ -50,6 +57,7 @@
       <span class="faint">{{ msg }}</span>
     </div>
   </div>
+  </Teleport>
 </template>
 
 <script setup>
@@ -62,9 +70,16 @@
  *   - 放大镜：跟随光标，从 work 画布采样 160/lv 区域，imageSmoothing 关掉留硬边。
  */
 import { ref, reactive, computed, onMounted, onBeforeUnmount } from 'vue'
-import { ElMessage } from 'element-plus'
+import { ElMessage, useZIndex } from 'element-plus'
 import { api, post } from '../api.js'
 import { kindName } from '../lib/core.js'
+
+/* 层级取 Element Plus 全局计数器里的**下一个号**：抽屉/遮罩用的是 2000+，
+   写死一个常量要么被盖住（100），要么把编辑器自己的下拉浮层压到下面（3000）。
+   取号在 setup 里做一次 —— 编辑器打开时抽屉已经在，号一定比它大；
+   编辑器内部的下拉浮层之后才取号，仍然会落在编辑器之上。 */
+const { nextZIndex } = useZIndex()
+const zTop = nextZIndex()
 
 const props = defineProps({
   pid: { type: String, required: true },
@@ -357,7 +372,9 @@ async function save() {
 
 <style scoped>
 .stdEd {
-  position: fixed; inset: 0; background: rgba(15, 18, 22, .92); z-index: 100;
+  position: fixed; inset: 0; background: rgba(15, 18, 22, .92);
+  /* 兜底值；实际层级由 :style 的 zIndex（EP 计数器取号）覆盖 */
+  z-index: 3000;
   display: flex; flex-direction: column; color: #fff;
 }
 .std-top, .std-bottom {

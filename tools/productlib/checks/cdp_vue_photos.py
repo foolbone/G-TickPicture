@@ -395,6 +395,7 @@ async def main():
         _f2 = await js("(document.querySelector('.dw-head .file')||{}).innerText||''")
         chk('13c2 🔴 点「下一张」真的换了照片', bool(_f2) and _f2 != _f1,
             '%s -> %s' % (_f1, _f2))
+
         # 显隐必须与分类联动：先统一改判为产品图 → 断言「建议关联」出现，
         # 再改判为包装 → 断言收起（2026-10-17 老板规则）。
         async def set_kind(label):
@@ -417,6 +418,42 @@ async def main():
         await set_kind('产品·有编码')
         has_cand = await js(LINK_H4)
         chk('13d 改判为产品图 → 出现「关联产品」区（含建议候选）', has_cand is True, has_cand)
+        # ════ 13e 制作标准图：编辑器必须盖在抽屉之上（老板 2026-10-24 报障）════
+        #  ⚠️ 「制作标准图」只在 isProduct（产品图）时渲染 —— 必须放在改判为产品图之后，
+        #     否则按钮不存在，断言会误报成「编辑器没出来」。
+        #  原来 .stdEd 写死 z-index:100 且没 Teleport —— 抽屉是 el-drawer(2000+)、
+        #  还带 transform（fixed 元素会被它当包含块）。结果点「制作标准图」只看到
+        #  抽屉，编辑器被整块压住：功能等于不存在。判据要断到**谁在最上层**，
+        #  不能只断「.stdEd 在 DOM 里」。
+        await js("""(()=>{const b=[...document.querySelectorAll('.dw-right button')]
+            .find(x=>(x.innerText||'').includes('制作标准图'));
+            if(b){b.click(); return 1;}
+            const h=[...document.querySelectorAll('.dw-right .el-collapse-item__header')]
+              .find(x=>(x.innerText||'').includes('更多'));
+            if(h){h.click();} return 0;})()""")
+        await asyncio.sleep(1.2)
+        await js("""(()=>{const b=[...document.querySelectorAll('.dw-right button')]
+            .find(x=>(x.innerText||'').includes('制作标准图')); if(b) b.click();})()""")
+        opened = await wait("!!document.querySelector('.stdEd')", True, 30)
+        chk('13e1 点「制作标准图」编辑器出现', opened is True)
+        await asyncio.sleep(2.5)
+        await drain()
+        box = await js("""(()=>{const e=document.querySelector('.stdEd'); if(!e) return '{}';
+            const r=e.getBoundingClientRect(); const cs=getComputedStyle(e);
+            const hit=document.elementFromPoint(innerWidth/2, innerHeight/2);
+            return JSON.stringify({parent:e.parentElement.tagName,
+              w:Math.round(r.width), h:Math.round(r.height),
+              vw:innerWidth, vh:innerHeight, z:cs.zIndex,
+              top: !!(hit && hit.closest('.stdEd'))});})()""")
+        _bd = json.loads(box) if isinstance(box, str) and box.startswith('{') else {}
+        chk('13e2 🔴 编辑器挂在 body 上（脱离抽屉的层叠/定位上下文）',
+            _bd.get('parent') == 'BODY', box)
+        chk('13e3 🔴 编辑器全屏且在最上层（屏幕中心点命中的是它）',
+            (_bd.get('w') or 0) >= (_bd.get('vw') or 0) - 4 and _bd.get('top') is True, box)
+        await js("""(()=>{const b=[...document.querySelectorAll('.stdEd button')]
+            .find(x=>(x.innerText||'').trim()==='关闭'); if(b) b.click();})()""")
+        await asyncio.sleep(1.2)
+        chk('13e4 关闭编辑器后回到抽屉', await js("!!document.querySelector('.dw-right')") is True)
 
         await set_kind('包装')
         chk('14 改判为「包装」→ 关联区联动收起', await js('!(%s)' % LINK_H4) is True)
