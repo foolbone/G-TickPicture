@@ -270,6 +270,13 @@ def _migrate(con):
                     " DEFAULT 'confirmed'")
         con.commit()
 
+    # 供应商（2026-10-24 需求1）：老库补列；表本身由 schema 的
+    # CREATE TABLE IF NOT EXISTS 建好（每次 connect 都会执行 script）。
+    ccols = {r[1] for r in con.execute('PRAGMA table_info(containers)')}
+    if 'supplier_id' not in ccols:
+        con.execute('ALTER TABLE containers ADD COLUMN supplier_id TEXT')
+        con.commit()
+
     pcols = {r[1] for r in con.execute('PRAGMA table_info(photos)')}
     if 'manual_skip' not in pcols:
         # 「跳过」是人工决策，老库补列后默认 0（未跳过）
@@ -937,17 +944,107 @@ def create_container(con, container_no, **fields):
         raise ContainerError('柜号已存在：%s' % no)
     ts = now_iso()
     cid = uuid.uuid4().hex[:12]
-    allowed = ('seal_no', 'arrival_at', 'departure_at', 'inspector',
+    allowed = ('seal_no', 'supplier_id', 'arrival_at', 'departure_at', 'inspector',
                'location', 'product_name', 'client_name', 'remark')
     vals = {k: (fields.get(k) or None) for k in allowed}
-    con.execute('INSERT INTO containers(id, container_no, seal_no, arrival_at,'
-                ' departure_at, inspector, location, product_name, client_name,'
-                ' remark, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)',
-                (cid, no, vals['seal_no'], vals['arrival_at'], vals['departure_at'],
-                 vals['inspector'], vals['location'], vals['product_name'],
-                 vals['client_name'], vals['remark'], ts, ts))
+    con.execute('INSERT INTO containers(id, container_no, seal_no, supplier_id,'
+                ' arrival_at, departure_at, inspector, location, product_name,'
+                ' client_name, remark, created_at, updated_at)'
+                ' VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)',
+                (cid, no, vals['seal_no'], vals['supplier_id'], vals['arrival_at'],
+                 vals['departure_at'], vals['inspector'], vals['location'],
+                 vals['product_name'], vals['client_name'], vals['remark'], ts, ts))
     con.commit()
     return dict(con.execute('SELECT * FROM containers WHERE id=?', (cid,)).fetchone())
+
+
+# ── 供应商（2026-10-24 老板需求 1）────────────────────────────────
+# 建柜时选一个，报告封面那块「Supplier / Contract person / Email / Website / Add」
+# 就按这条记录印；没选则回退到内置模板（SZAE 那套），老数据行为不变。
+SUPPLIER_FIELDS = ('name', 'contact', 'phone', 'email', 'website', 'address')
+
+
+def list_suppliers(con, q=''):
+    rows = con.execute(
+        'SELECT * FROM suppliers ORDER BY sort_no, name COLLATE NOCASE').fetchall()
+    out = [dict(r) for r in rows]
+    kw = (q or '').strip().lower()
+    if kw:
+        out = [s for s in out
+               if kw in (s.get('name') or '').lower()
+               or kw in (s.get('contact') or '').lower()]
+    # 用量：这个供应商被几个柜用过 —— 删之前先看有没有人用
+    use = {r['supplier_id']: r['n'] for r in con.execute(
+        'SELECT supplier_id, COUNT(*) n FROM containers'
+        ' WHERE IFNULL(supplier_id, \'\')<>\'\' GROUP BY supplier_id')}
+    for s in out:
+        s['used_by'] = use.get(s['id'], 0)
+    return out
+
+
+def get_supplier(con, sid):
+    r = con.execute('SELECT * FROM suppliers WHERE id=?', (sid,)).fetchone()
+    return dict(r) if r else None
+
+
+def create_supplier(con, name, **fields):
+    nm = (name or '').strip()
+    if not nm:
+        raise ContainerError('供应商名称不能为空')
+    if con.execute('SELECT 1 FROM suppliers WHERE name=?', (nm,)).fetchone():
+        raise ContainerError('供应商已存在：%s' % nm)
+    ts = now_iso()
+    sid = uuid.uuid4().hex[:12]
+    vals = {k: (fields.get(k) or None) for k in SUPPLIER_FIELDS}
+    vals['name'] = nm
+    con.execute(
+        'INSERT INTO suppliers(id, name, contact, phone, email, website, address,'
+        ' sort_no, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?)',
+        (sid, vals['name'], vals['contact'], vals['phone'], vals['email'],
+         vals['website'], vals['address'], int(fields.get('sort_no') or 0), ts, ts))
+    con.commit()
+    return get_supplier(con, sid)
+
+
+def update_supplier(con, sid, **fields):
+    cur = get_supplier(con, sid)
+    if not cur:
+        raise ContainerError('供应商不存在：%s' % sid)
+    sets, args = [], []
+    for k in SUPPLIER_FIELDS:
+        if k in fields:
+            sets.append('%s=?' % k)
+            args.append((fields.get(k) or None))
+    if 'sort_no' in fields:
+        sets.append('sort_no=?')
+        args.append(int(fields.get('sort_no') or 0))
+    if not sets:
+        return cur
+    nm = (fields.get('name') or cur['name'] or '').strip()
+    dup = con.execute('SELECT id FROM suppliers WHERE name=? AND id<>?',
+                      (nm, sid)).fetchone()
+    if dup:
+        raise ContainerError('供应商已存在：%s' % nm)
+    sets.append('updated_at=?')
+    args.extend([now_iso(), sid])
+    con.execute('UPDATE suppliers SET %s WHERE id=?' % ', '.join(sets), args)
+    con.commit()
+    return get_supplier(con, sid)
+
+
+def delete_supplier(con, sid):
+    """删供应商。被柜引用时**不删**，报清楚有几个柜在用 —— 静默把柜的
+    供应商清空会让已出的报告和界面说法不一致。"""
+    cur = get_supplier(con, sid)
+    if not cur:
+        raise ContainerError('供应商不存在：%s' % sid)
+    n = con.execute('SELECT COUNT(*) FROM containers WHERE supplier_id=?',
+                    (sid,)).fetchone()[0]
+    if n:
+        raise ContainerError('还有 %d 个柜在用这个供应商，先把柜改到别的供应商再删' % n)
+    con.execute('DELETE FROM suppliers WHERE id=?', (sid,))
+    con.commit()
+    return True
 
 
 # 建柜表单里「不常变」的那几个字段（2026-10-09 老板需求：记住上次输入）
@@ -1109,14 +1206,35 @@ def work_summary(segs):
             'scattered': any(s.get('wide') for s in segs)}
 
 
+def _date_only(v):
+    """把各种写法的日期归一成 YYYY-MM-DD（只用来筛选/显示，不改库）。
+
+    现场手填的到柜时间形态很杂：`2026-9-27`、`2026/09/27 09:12`、
+    `2026-09-27T09:12:00`。统一解析成零填充日期，才能跟筛选框的
+    `YYYY-MM-DD` 直接比字符串。
+    """
+    s = (v or '').strip().replace('/', '-')
+    if not s:
+        return ''
+    for sep in ('T', ' '):
+        s = s.split(sep)[0]
+    parts = s.split('-')
+    if len(parts) == 3 and all(p.isdigit() for p in parts):
+        return '%04d-%02d-%02d' % (int(parts[0]), int(parts[1]), int(parts[2]))
+    return s[:10]
+
+
 def list_containers(con, keyword='', date_from='', date_to=''):
     """柜列表。带照片/清单/报告生成的可选进度。
 
     逐个柜聚合而不是一条大 JOIN —— 柜数量是两位数级别，可读性优先
     （与 batches_stats 同一取舍）。
-    [date_from/date_to]（2026-10-18 老板需求 3）：按**作业日期**筛选 ——
-    柜内照片的拍摄日期（taken_at，预检/监装都算）。闭开区间：
-    from <= 日期 <= to（to 传日期当天包含）。
+    [date_from/date_to]（2026-10-24 老板需求 6 改口径）：按**到柜日期**
+    （containers.arrival_at）筛选，不再用「作业段」。原来筛的是照片拍摄
+    归并出的作业段，而列表列叫「作业时长」、筛选叫「作业日期」，
+    现场对不上账；现在筛的和列上显示的是同一个字段。闭区间
+    from <= 日期 <= to；没填到柜时间的柜在带筛选时不出现（如实：它没有
+    这个日期，不该硬塞进某一天）。
     """
     sql = 'SELECT * FROM containers'
     args = []
@@ -1145,19 +1263,16 @@ def list_containers(con, keyword='', date_from='', date_to=''):
             "SELECT COUNT(*) FROM photos p JOIN batches b ON b.id=p.batch_id"
             " WHERE b.container_id=? AND p.is_dup=0 AND p.photo_usage='监装'",
             (cid,)).fetchone()[0]
-        # 作业时长（2026-10-20）：作业段汇总，**不受日期筛选影响**；
-        # 筛选直接复用同一份起止，避免两套口径漂移。
+        # 作业时长（2026-10-20）：作业段汇总，只作展示，不再参与筛选
         d['work'] = work_summary(container_work_segments(con, cid))
+        # 到柜日期（2026-10-24 需求 6）：列表列 + 筛选口径，同一个字段
+        d['arrival_date'] = _date_only(d.get('arrival_at'))
         if date_from or date_to:
-            # 作业日期筛选：ISO 文本直接按字典序比较（taken_at 前 10 位是日期）
-            lo = (date_from or '') and (date_from.replace('/', '-')[:10])
-            hi = (date_to or '') and (date_to.replace('/', '-')[:10] + 'Z')
-            w = d['work'] or {}
-            lo_d = (w.get('from') or '')[:10]
-            hi_d = (w.get('to') or '')[:10]
-            if not lo_d or (lo and lo_d < lo) or (hi and hi_d > hi):
+            lo = _date_only(date_from)
+            hi = _date_only(date_to)
+            ad = d['arrival_date']
+            if not ad or (lo and ad < lo) or (hi and ad > hi):
                 continue
-            d['work_date'] = lo_d
         out.append(d)
     return out
 
@@ -1165,7 +1280,7 @@ def list_containers(con, keyword='', date_from='', date_to=''):
 def update_container(con, cid, **fields):
     """改柜元数据。空字符串视为「清空」→ 写 NULL（与项目撤销语义一致）。"""
     cur = _container_row(con, cid)
-    allowed = ('seal_no', 'arrival_at', 'departure_at', 'inspector',
+    allowed = ('seal_no', 'supplier_id', 'arrival_at', 'departure_at', 'inspector',
                'location', 'product_name', 'client_name', 'remark')
     sets, args = [], []
     for k in allowed:
@@ -6100,6 +6215,7 @@ def loading_report_data(con, container_id, reverse_checks=True, picks=None):
         'meta': {
             'container_no': cno,
             'seal_no': d.get('seal_no'),
+            'supplier': _container_supplier(con, d),
             'arrival_at': d.get('arrival_at'),
             'departure_at': d.get('departure_at'),
             'inspector': d.get('inspector'),
@@ -6129,6 +6245,45 @@ def loading_report_data(con, container_id, reverse_checks=True, picks=None):
         'conditions': conditions,
         'images': images,
     }
+
+
+def delete_checklist_batch(con, bid):
+    """删掉一份已导入的清单（批次 + 行快照）。
+
+    2026-10-24 老板需求 2。**产品主记录不动**：同一编码可能已被照片关联、
+    也可能被别的柜的清单用过，删清单 ≠ 删产品（那是「产品库」的动作）。
+    返回删了多少行，前端拿它写进确认提示与提示条。
+    """
+    b = con.execute('SELECT * FROM batches WHERE id=?', (bid,)).fetchone()
+    if b is None:
+        raise ContainerError('清单批次不存在：%s' % bid)
+    if (b['kind'] or '') != 'checklist':
+        raise ContainerError('这不是清单批次（kind=%s）' % b['kind'])
+    n = con.execute('SELECT COUNT(*) FROM checklist_rows WHERE batch_id=?',
+                    (bid,)).fetchone()[0]
+    con.execute('DELETE FROM checklist_rows WHERE batch_id=?', (bid,))
+    con.execute('DELETE FROM batches WHERE id=?', (bid,))
+    con.commit()
+    return {'deleted_rows': n, 'container_id': b['container_id']}
+
+
+def _container_supplier(con, d):
+    """报告用的供应商信息；没选或记录被删 → None（报告回退内置模板）。
+
+    老库/老柜没有 supplier_id 时不能抛异常 —— 报告必须照常出，缺的只是抬头
+    那一块退回 SZAE 默认文案。
+    """
+    try:
+        sid = d['supplier_id']
+    except (IndexError, KeyError):
+        return None
+    if not sid:
+        return None
+    r = con.execute('SELECT * FROM suppliers WHERE id=?', (sid,)).fetchone()
+    if r is None:
+        return None
+    return {k: r[k] for k in ('id', 'name', 'contact', 'phone', 'email',
+                              'website', 'address')}
 
 
 def _report_image_path(con, photo_id, images):
@@ -6162,3 +6317,79 @@ def _report_date():
     mon = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun',
            'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'][d.month - 1]
     return '%d%s %s, %d' % (d.day, suf, mon, d.year)
+
+
+def purge_photos(con, photo_ids):
+    """永久删除无效照片：记录 + 原始文件 + 一切引用（2026-10-24 需求 13）。
+
+    🔴 闸门：只允许删 `is_invalid=1` 的照片 —— 无效标记是人工确认过的
+    「这图没用」，永久删除必须踩在这道闸上，防止误删原件。
+    清理面（少一个都是悬挂引用）：
+      · photos 行
+      · links（照片-产品关联）
+      · ocr_tokens / cand_reject（该照片的读码与候选否决记录）
+      · standard_images（以这张照片为源的裁剪版）+ 对应文件
+      · 磁盘：原图（origin/ 或原地引用）、thumbs/<id>.jpg、view/<id>_*.jpg
+    返回删除汇总；文件缺失不算错（本来就缺失的照片正是这批的常客）。
+    """
+    ids = [str(x).strip() for x in (photo_ids or []) if str(x).strip()]
+    if not ids:
+        raise ContainerError('没有要删除的照片')
+    bad = []
+    rows = {}
+    for pid in ids:
+        r = con.execute('SELECT id, path, is_invalid FROM photos WHERE id=?',
+                        (pid,)).fetchone()
+        if r is None:
+            bad.append('%s（不存在）' % pid)
+            continue
+        if not (r['is_invalid'] or 0):
+            bad.append('%s（不是无效照片）' % pid)
+            continue
+        rows[pid] = r
+    if bad:
+        raise ContainerError('以下照片不能永久删除：%s' % '；'.join(bad[:8]))
+
+    root = _data_root(con)
+    files, freed = [], 0
+
+    def _rm(p):
+        nonlocal freed
+        if p and os.path.exists(p):
+            try:
+                sz = os.path.getsize(p)
+                os.remove(p)
+                files.append(p)
+                freed += sz
+            except OSError as e:
+                files.append('%s（删除失败：%s）' % (p, e))
+
+    qs = ','.join('?' * len(rows))
+    for pid, r in rows.items():
+        # ① 以这张照片为源的标准图：删记录 + 文件
+        for si in con.execute('SELECT id, file FROM standard_images'
+                              ' WHERE src_photo_id=?', (pid,)).fetchall():
+            _rm(si['file'])
+            con.execute('DELETE FROM standard_images WHERE id=?', (si['id'],))
+        # ② 关联与识别痕迹
+        con.execute('DELETE FROM links WHERE photo_id=?', (pid,))
+        con.execute('DELETE FROM ocr_tokens WHERE photo_id=?', (pid,))
+        con.execute('DELETE FROM cand_reject WHERE photo_id=?', (pid,))
+        # ③ 缓存图
+        _rm(os.path.join(root, 'thumbs', '%s.jpg' % pid))
+        vdir = os.path.join(root, 'view')
+        prefix = '%s_' % pid
+        if os.path.isdir(vdir):
+            for nm in os.listdir(vdir):
+                if nm.startswith(prefix):
+                    _rm(os.path.join(vdir, nm))
+        # ④ 原图（最后删 —— 万一中途抛错，记录还在，文件还在）
+        try:
+            full = resolve_photo_path(con, pid, r['path'])
+        except Exception:  # noqa: BLE001
+            full = None
+        _rm(full)
+        con.execute('DELETE FROM photos WHERE id=?', (pid,))
+    con.commit()
+    return {'deleted': len(rows), 'files_removed': len(files),
+            'freed_mb': round(freed / 1048576.0, 1), 'files': files[:20]}

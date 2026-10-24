@@ -200,3 +200,19 @@ def api_set_check_result(payload: dict):
         raise HTTPException(400, str(e))
     finally:
         c.close()
+
+
+@router.delete('/api/checklists/{bid}')
+def api_checklist_delete(bid: str):
+    """删除一份已导入的清单（2026-10-24 老板需求 2）。
+
+    只删批次 + 行快照，产品主记录保留 —— 见 store.delete_checklist_batch。
+    """
+    c = con()
+    try:
+        try:
+            return store.delete_checklist_batch(c, bid)
+        except store.ContainerError as e:
+            raise HTTPException(400, str(e))
+    finally:
+        c.close()

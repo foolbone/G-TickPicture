@@ -16,7 +16,7 @@
         <div class="toolbar">
           <el-input v-model="q" placeholder="搜柜号 / 封条号" clearable
                     style="width:200px" @keyup.enter="load" @clear="load" />
-          <span class="faint" title="按「作业时间」列的起止日期筛（照片拍摄时间归并出的作业段），不是建柜填的到柜/离柜时间">作业日期</span>
+          <span class="faint" title="按「到柜日期」（建柜时填的到柜时间）筛 —— 与列表「到柜日期」列是同一个字段。没填到柜时间的柜在带筛选时不出现。">到柜日期</span>
           <el-date-picker v-model="dateFrom" type="date" placeholder="从"
                           value-format="YYYY-MM-DD" style="width:140px" @change="load" />
           <span class="faint">至</span>
@@ -55,6 +55,20 @@
             <el-table-column prop="checklist_rows" label="清单行" width="90" align="right">
               <template #default="{ row }">
                 <span :class="{ faint: !row.checklist_rows }">{{ row.checklist_rows || 0 }}</span>
+              </template>
+            </el-table-column>
+            <!-- 到柜日期（2026-10-24 老板需求 6）：建柜时填的 arrival_at，
+                 与上面筛选条的「到柜日期」同一个字段，筛什么就显示什么。 -->
+            <el-table-column label="到柜日期" width="118">
+              <template #header>
+                <el-tooltip placement="top"
+                            content="建柜时填的「到柜时间」（containers.arrival_at），筛选条按它过滤">
+                  <span class="th-help">到柜日期</span>
+                </el-tooltip>
+              </template>
+              <template #default="{ row }">
+                <span v-if="row.arrival_date">{{ row.arrival_date }}</span>
+                <span v-else class="faint">未填</span>
               </template>
             </el-table-column>
             <el-table-column prop="photos" label="照片" width="80" align="right">

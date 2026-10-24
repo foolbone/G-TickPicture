@@ -301,10 +301,26 @@ CREATE INDEX IF NOT EXISTS idx_products_name ON products(name);
 -- 柜况 4 图（空柜/柜侧/封条/锁门）**不存这里**：它们是照片，
 -- 语义由 photos.supervision_tag 表达，每类取一张代表图即可 ——
 -- 再建槽位表等于给同一件事造第二个真相源。
+-- 供应商（2026-10-24 老板需求 1）：建柜时选一个，报告封面那块「供货方信息」
+-- 用它填，不再写死一家。字段按报告实际会印的内容收，不自造 CRM。
+CREATE TABLE IF NOT EXISTS suppliers (
+    id          TEXT PRIMARY KEY,
+    name        TEXT NOT NULL UNIQUE,      -- 供应商名称（报告首行）
+    contact     TEXT,                      -- 联系人
+    phone       TEXT,
+    email       TEXT,
+    website     TEXT,
+    address     TEXT,                      -- 地址（可多行，换行保留）
+    sort_no     INTEGER DEFAULT 0,         -- 列表顺序
+    created_at  TEXT NOT NULL,
+    updated_at  TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS containers (
     id            TEXT PRIMARY KEY,
     container_no  TEXT NOT NULL UNIQUE,   -- 柜号（ISO 6346，如 EMCU9914616）
     seal_no       TEXT,                   -- 封条号（报告区块④）
+    supplier_id   TEXT,                   -- 供应商（报告封面信息块）
     arrival_at    TEXT,                   -- 到柜时间
     departure_at  TEXT,                   -- 离柜时间
     inspector     TEXT,                   -- Inspector（报告区块②）

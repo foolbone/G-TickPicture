@@ -98,9 +98,16 @@
         <div v-for="g in photoGroups" :key="g.key" class="block">
           <div class="bgh">{{ g.name }} <span class="faint">· {{ g.items.length }} 张</span></div>
           <div class="shot-grid">
-            <PhotoCard v-for="(p, i) in g.items" :key="p.id" :photo="p" compact
-                      :prev-taken="i ? g.items[i - 1].taken_at : ''"
-                      @click="viewPhoto(p.id)" />
+            <div v-for="(p, i) in g.items" :key="p.id" class="ph-cell">
+              <PhotoCard :photo="p" compact
+                        :prev-taken="i ? g.items[i - 1].taken_at : ''"
+                        @click="viewPhoto(p.id)" />
+              <!-- 2026-10-24 老板需求 11：产品库里也能解除关联。
+                   hover 才出现，不挤版面；删的是 links 记录，照片本体不动。 -->
+              <el-button size="small" text type="danger" class="unlink-btn"
+                         title="解除这张照片与该产品的关联（照片不删）"
+                         @click.stop="unlinkOne(p)">解除</el-button>
+            </div>
           </div>
         </div>
 
@@ -462,6 +469,25 @@ async function delStd(sid) {
 }
 
 /* ── 关联 / 标记无关联 ── */
+/** 解除单张照片与本产品的关联（2026-10-24 需求 11）。
+ *  端点与照片详情抽屉里的「解除」同一个：DELETE /api/links。 */
+async function unlinkOne(p) {
+  try {
+    await ElMessageBox.confirm(
+      '解除这张照片与「' + props.code + '」的关联？\n\n照片不会被删除，'
+      + '解除后它会回到待关联队列。',
+      '解除关联', { type: 'warning', confirmButtonText: '解除', cancelButtonText: '取消' })
+  } catch { return }
+  try {
+    await del('/api/links', { code: props.code, photo_id: p.id })
+    ElMessage.success('已解除关联')
+    await loadOne(props.code)
+    changed()
+  } catch (e) {
+    ElMessage.error('解除失败：' + e.message)
+  }
+}
+
 async function linkOne(pid) {
   try {
     await post('/api/links', { photo_id: pid, code: props.code, by: 'web' })
@@ -626,4 +652,12 @@ watch(() => props.code, () => { dirty.value = false }, { immediate: true })
 .phint { font-size: 12px; margin: 4px 0 6px; }
 .faint { color: var(--el-text-color-secondary); font-size: 12px; }
 .muted { color: var(--el-text-color-regular); }
+</style>
+<style scoped>
+/* 解除关联按钮：hover 显形（2026-10-24 需求 11）。
+   .ph-cell 作为网格单元（原来是 PhotoCard 直接当格子），按钮浮在右上角。 */
+.ph-cell { position: relative; }
+.ph-cell .unlink-btn { position: absolute; right: 4px; top: 4px; z-index: 4;
+  opacity: 0; transition: opacity .15s; background: rgba(255,255,255,.85); }
+.ph-cell:hover .unlink-btn { opacity: 1; }
 </style>

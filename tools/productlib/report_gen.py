@@ -124,6 +124,10 @@ PHOTO_LONG_EDGE = 1200      # 嵌入分辨率（格宽 3.15" @300DPI ≈ 945px�
 PHOTO_QUALITY = 82          # JPEG 质量（取证用途，标签与箱号仍清晰）
 FONT_ASCII = 'Times New Roman'
 FONT_EA = '宋体'
+# 2026-10-24 老板需求 9「报告字体总体大一号」：所有字号在这一个点上统一放大，
+# 别去改几十处 size=8/9 的字面量（改漏一处就会有大有小）。1.1 倍 ≈ 9pt→10pt，
+# 8.5→9.4，22→24：整份报告统一抬一档而比例不变。
+FONT_SCALE = 1.1
 
 # 报告抬头默认模板（SZAE 那套）。可放 data/report_templates/<名>.json 覆盖。
 DEFAULT_TEMPLATE = {
@@ -180,14 +184,20 @@ def _set_run_font(run, size=None, bold=False, color=None):
     rf.set(qn('w:hAnsi'), FONT_ASCII)
     rf.set(qn('w:eastAsia'), FONT_EA)
     if size is not None:
-        run.font.size = Pt(size)
+        run.font.size = Pt(round(size * FONT_SCALE, 1))
     run.font.bold = bold
     if color is not None:
         run.font.color.rgb = RGBColor(*color)
 
 
 def _cell_text(cell, text, size=8, bold=False, align=None, color=None):
-    """往表格单元格里写一行（清掉默认空段落）。"""
+    """往表格单元格里写一行（清掉默认空段落）。
+
+    2026-10-24 老板需求 5「标题下方内容垂直居中」：python-docx 的单元格默认
+    **顶端对齐**，于是同一行里字数少的格子贴着上边、有照片/多行的格子撑满，
+    视觉上一排排内容全在飘。统一设成垂直居中。
+    """
+    cell.vertical_alignment = WD_CELL_VERTICAL_ALIGNMENT.CENTER
     cell.text = ''
     p = cell.paragraphs[0]
     if align is not None:
@@ -494,6 +504,7 @@ def _add_photo(cell, path, caption=None, missing_text='Not provided',
     [new_para] True = 新起一段落放图（同格多张时用；False 会并排在同一行，
         2026-10-18 柜况多选实测 bug）
     """
+    cell.vertical_alignment = WD_CELL_VERTICAL_ALIGNMENT.CENTER
     full = _resolve_photo_path(path)
     if not full or not os.path.exists(full):
         _cell_text(cell, missing_text, size=size, align=WD_ALIGN_PARAGRAPH.CENTER,
@@ -507,7 +518,6 @@ def _add_photo(cell, path, caption=None, missing_text='Not provided',
         return False
     pw, ph = (_fit_uniform(w, h, box_h) if box_h
               else _fit_box(w, h))
-    cell.vertical_alignment = WD_CELL_VERTICAL_ALIGNMENT.CENTER
     p = cell.add_paragraph() if new_para else cell.paragraphs[0]
     p.alignment = WD_ALIGN_PARAGRAPH.CENTER
     p.paragraph_format.space_before = Pt(0)
@@ -661,6 +671,32 @@ def _save_report(doc, out_path):
         return alt, True
 
 
+def _supplier_lines(meta, tpl):
+    """封面「供应商信息块」。
+
+    2026-10-24 老板需求 1：柜上选了供应商就按那条记录印（Supplier/联系人/
+    电话/邮箱/网站/地址），没选则回退模板里那套固定文案 —— 老报告不受影响。
+    地址里的换行逐行输出，Word 里就是多行地址。
+    """
+    sup = (meta or {}).get('supplier') or {}
+    name = (sup.get('name') or '').strip()
+    if not name:
+        return tpl['supplier']
+    lines = ['Supplier：' + name]
+    if (sup.get('contact') or '').strip():
+        lines.append('Contract person:' + sup['contact'].strip())
+    if (sup.get('phone') or '').strip():
+        lines.append('Tel:' + sup['phone'].strip())
+    if (sup.get('email') or '').strip():
+        lines.append('Email:' + sup['email'].strip())
+    if (sup.get('website') or '').strip():
+        lines.append('Website:' + sup['website'].strip())
+    addr = [x.strip() for x in (sup.get('address') or '').splitlines() if x.strip()]
+    for i, ln in enumerate(addr):
+        lines.append(('Add: ' + ln) if i == 0 else ln)
+    return lines
+
+
 def build_loading_report(data, out_path, template=None, long_edge=PHOTO_LONG_EDGE,
                          photo_root=None):
     """生成装柜报告 docx。
@@ -717,7 +753,7 @@ def build_loading_report(data, out_path, template=None, long_edge=PHOTO_LONG_EDG
     p.paragraph_format.space_after = Pt(4)
     _set_run_font(p.add_run(tpl['title_line2']), size=22, bold=True, color=NAVY)
     _rule_para(p, color='1F3864', sz=12, where='bottom')
-    for line in tpl['supplier']:
+    for line in _supplier_lines(meta, tpl):
         p = doc.add_paragraph()
         p.alignment = WD_ALIGN_PARAGRAPH.CENTER
         p.paragraph_format.space_after = Pt(0)
@@ -766,17 +802,16 @@ def build_loading_report(data, out_path, template=None, long_edge=PHOTO_LONG_EDG
     # 客户翻报告时「柜况 / 清单 / 核对 / 卡车」各占一段，不会挤在半页里。
     _page_break(doc)
     _section_title(doc, 'General Information', container_no)
-    t4 = doc.add_table(rows=3, cols=4)
+    # 2026-10-24 老板需求 10：删掉 Arrival / Departure time 一行（到离柜时间
+    # 不再进报告；柜列表仍保留这两列给内部看）。
+    t4 = doc.add_table(rows=2, cols=4)
     _set_table_borders(t4)
     _set_cell_margins(t4)
     _kv_row(t4, 0, [('Container numbers', container_no),
                     ('Seal numbers', meta.get('seal_no') or '')])
     _kv_row(t4, 1, [('Order Quantity', _qty_str(s.get('order_qty_display'))),
                     ('Available Quantity', _qty_str(s.get('loading_qty_display')))])
-    _kv_row(t4, 2, [('Arrival time', _fmt_en_date(meta.get('arrival_at')) or ''),
-                    ('Departure time',
-                     _fmt_en_date(meta.get('departure_at')) or '')])
-    for ri in range(3):        # 标签列淡底，数据可读性
+    for ri in range(2):        # 标签列淡底，数据可读性
         for ci in (0, 2):
             _shade_cell(t4.rows[ri].cells[ci], SUBHEAD_FILL)
     doc.add_paragraph()
@@ -888,7 +923,9 @@ def build_loading_report(data, out_path, template=None, long_edge=PHOTO_LONG_EDG
 
     # ── ⑥ Quantity check ──────────────────────────────────────
     _page_break(doc)
-    _section_title(doc, 'Quantity check', '%d photos' % len(checks))
+    # 2026-10-24 老板需求 3：标题后不再挂「N photos」——客户不关心张数，
+    # 而且这个数会被「重新选图」改来改去，写进报告反而像在对账。
+    _section_title(doc, 'Quantity check')
     _grid_photos(doc, checks,
                  lambda it: it.get('caption') or _caption_check(it),
                  tpl['not_provided'])
@@ -897,7 +934,7 @@ def build_loading_report(data, out_path, template=None, long_edge=PHOTO_LONG_EDG
     # ── ⑦ Truck picture ───────────────────────────────────────
     if trucks:
         _page_break(doc)
-        _section_title(doc, 'Truck picture', '%d photos' % len(trucks))
+        _section_title(doc, 'Truck picture')
         _grid_photos(doc, trucks,
                      lambda it: it.get('caption')
                      or [{'text': TRUCK_CAPTIONS.get(it.get('tag'), ''), 'size': 8,

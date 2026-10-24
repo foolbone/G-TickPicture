@@ -219,6 +219,11 @@
       <el-button size="small" text @click="bulkInvalid(0)">取消无效</el-button>
       <el-button size="small" @click="bulkIgnore(1)">本次忽略</el-button>
       <el-button size="small" text @click="bulkIgnore(0)">恢复忽略</el-button>
+      <!-- 2026-10-24 需求 13：无效照片批量永久删除（只在本档出现） -->
+      <el-button v-if="tab === 'invalid'" size="small" type="danger"
+                 :disabled="!selN"
+                 title="把已勾选的无效照片从库里和磁盘上永久删除（不可恢复）"
+                 @click="purgeSelected">永久删除</el-button>
       <!-- 2026-10-24 老板改口「还是分开吧」：改判下拉恢复 6 项逐键。 -->
       <el-select v-model="bulkKind" size="small" placeholder="改判分类…" style="width:160px">
         <el-option v-for="k in KIND_KEYS" :key="k" :label="KIND_LABELS[k]" :value="k" />
@@ -675,6 +680,33 @@ async function drawerStep(d) {
 }
 
 function toggleSelMode() { selSetMode(!sel.on) }
+
+/** 永久删除已勾选的无效照片（2026-10-24 需求 13）。同③，共用后端闸门。 */
+async function purgeSelected() {
+  const ids = [...sel.ids].map(String)
+  if (!ids.length) return
+  try {
+    await ElMessageBox.confirm(
+      '永久删除 ' + ids.length + ' 张无效照片？\n\n'
+      + '· 照片记录、与产品的关联、读码记录一起删除\n'
+      + '· 磁盘上的原始文件、缩略图、预览图一并删除\n'
+      + '· 不可恢复（「标记无效」可撤销，这一步不行）',
+      '永久删除无效照片', { type: 'error',
+        confirmButtonText: '永久删除', cancelButtonText: '取消' })
+  } catch { return }
+  let n = 0
+  try {
+    for (let i = 0; i < ids.length; i += 400) {
+      const r = await post('/api/photos/purge', { photo_ids: ids.slice(i, i + 400) })
+      n += r.deleted || 0
+    }
+    ElMessage.success('已永久删除 ' + n + ' 张（记录与文件）')
+    selClear()
+    load(true)
+  } catch (e) {
+    ElMessage.error('删除失败：' + e.message)
+  }
+}
 
 async function selectAllFiltered() {
   /* 全选当前筛选条件下的全部（跨页、含未加载的）—— 口径 = 筛选 + 当前档 */

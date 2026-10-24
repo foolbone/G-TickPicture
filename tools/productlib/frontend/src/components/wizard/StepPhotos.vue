@@ -171,6 +171,12 @@
       <el-button size="small" text @click="bulkInvalid(0)">取消无效</el-button>
       <el-button size="small" @click="bulkIgnore(1)">本次忽略</el-button>
       <el-button size="small" text @click="bulkIgnore(0)">恢复忽略</el-button>
+      <!-- 2026-10-24 需求 13：无效照片批量**永久删除**（记录+原始文件，不可恢复）。
+           只在「无效图片」档出现，闸门后端还有一道（非无效照片直接拒绝）。 -->
+      <el-button v-if="tab === 'invalid'" size="small" type="danger"
+                 :disabled="!s.ids.size"
+                 title="把已勾选的无效照片从库里和磁盘上永久删除（不可恢复）"
+                 @click="purgeSelected">永久删除</el-button>
       <!-- 2026-10-24 老板改口「还是分开吧」：改判下拉恢复 6 项逐键。 -->
       <el-select v-model="bulkKind" size="small" placeholder="改判分类…" style="width:150px">
         <el-option v-for="k in KIND_KEYS" :key="k" :label="KIND_LABELS[k]" :value="k" />
@@ -213,21 +219,22 @@
       </template>
     </el-dialog>
 
-    <!-- 重复图片 -->
+    <!-- 重复图片（2026-10-24 老板需求 8：自己选保留哪张）-->
     <el-dialog v-model="dupVisible" title="重复图片" width="880px">
       <div v-if="dupErr" class="err">{{ dupErr }}</div>
       <template v-else-if="dup">
-        <p>每组左边是<b>建议保留</b>的一张（已关联的优先），勾选的重复张将标记为<b>无效</b>。</p>
+        <p>
+          每组里<b>点一下你想保留的那张</b>（挂「保留」的就是它），其余自动进
+          「标为无效」的名单。默认保留后端建议的那张（已关联的优先）。
+        </p>
         <div v-for="(g, gi) in dup.groups || []" :key="gi" class="duprow">
-          <div class="dupcell keep">
-            <img loading="lazy" :src="g.keep.thumb" :title="g.keep.file" />
-            <span class="tag ok">建议保留{{ g.keep.linked ? ' · 已关联' : '' }}</span>
-          </div>
-          <div v-for="o in g.others" :key="o.id" class="dupcell">
-            <el-checkbox v-model="dupPicked" :label="String(o.id)">
-              <img loading="lazy" :src="o.thumb" :title="o.file" />
-            </el-checkbox>
-            <span class="tag" :title="kindTip(o.photo_kind)">{{ kindName(o.photo_kind) || '未分类' }}</span>
+          <div v-for="ph in dupGroupPhotos(g)" :key="ph.id" class="dupcell"
+               :class="{ keep: dupKeep[gi] === String(ph.id) }"
+               :title="ph.file + '（点=保留这张）'"
+               @click="dupKeep[gi] = String(ph.id)">
+            <img loading="lazy" :src="ph.thumb" :title="ph.file" />
+            <span v-if="dupKeep[gi] === String(ph.id)" class="tag ok">保留{{ ph.linked ? ' · 已关联' : '' }}</span>
+            <span v-else class="tag">将标为无效</span>
           </div>
         </div>
         <p v-if="dup.remaining" class="faint">
@@ -236,8 +243,8 @@
       </template>
       <template #footer>
         <el-button @click="dupVisible = false">取消</el-button>
-        <el-button type="danger" :loading="busy2" :disabled="!dupPicked.length" @click="doDup">
-          把勾选的标为无效（{{ dupPicked.length }}）
+        <el-button type="danger" :loading="busy2" :disabled="!dupInvalidIds.length" @click="doDup">
+          每组只保留选中的，其余标为无效（{{ dupInvalidIds.length }}）
         </el-button>
       </template>
     </el-dialog>
@@ -259,7 +266,7 @@
  * 待确认细分（监装照细分的人工确认）：数据源只有
  * /api/containers/{cid}/supervision-pending 一份 —— 树上计数、卡片操作行、
  * 「全部采用建议」按钮都从它出，前端不重算第二套。 */
-import { ref, computed, watch, onMounted, onBeforeUnmount, nextTick } from 'vue'
+import { ref, reactive, computed, watch, onMounted, onBeforeUnmount, nextTick } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { api, post, patch } from '../../api.js'
 import { bus, makeFilters, makeSel, selClear, selSetMode } from '../../lib/photosStore.js'
@@ -339,7 +346,7 @@ const mergedKinds = (kinds) => mergeKindCounts(kinds || {})
 const dupVisible = ref(false)
 const dup = ref(null)
 const dupErr = ref('')
-const dupPicked = ref([])
+const dupKeep = reactive({})   /* 组序号 -> 保留的照片 id（需求 8：自己选保留哪张） */
 const busy2 = ref(false)
 
 const supLabels = computed(() => (pend.value && pend.value.labels) || {})
@@ -635,7 +642,7 @@ async function onMore(cmd) {
   }
   dupErr.value = ''
   dup.value = null
-  dupPicked.value = []
+  Object.keys(dupKeep).forEach((k) => delete dupKeep[k])
   dupVisible.value = true
   try {
     dup.value = await api('/api/photos/dups?container_id=' + props.cid)
@@ -644,10 +651,13 @@ async function onMore(cmd) {
         ? '相似指纹还在计算（剩 ' + dup.value.remaining + ' 张），请稍后再点一次'
         : '没发现相似的重复照片'
     } else {
-      /* 默认全勾：建议保留张已由后端定好，其余就是重复的 */
-      ;(dup.value.groups || []).forEach((g) => {
-        (g.others || []).forEach((o) => dupPicked.value.push(String(o.id)))
+      /* 默认保留 = 后端建议的那张（keep）；其余默认进无效名单。
+         想换就点别的图 —— 需求 8 的「自己选保留哪张」。 */
+      const keepMap = {}
+      ;(dup.value.groups || []).forEach((g, gi) => {
+        keepMap[gi] = String(g.keep.id)
       })
+      Object.keys(keepMap).forEach((k) => { dupKeep[k] = keepMap[k] })
     }
   } catch (e) { dupErr.value = '读取失败：' + e.message }
 }
@@ -673,13 +683,59 @@ async function doClean() {
   }
 }
 
-async function doDup() {
-  busy2.value = true
+/* 每组的全部照片（keep + others），选保留用的 */
+function dupGroupPhotos(g) {
+  return [g.keep].concat(g.others || [])
+}
+/* 最终要标无效的 id = 每组里没被选为保留的那些 */
+const dupInvalidIds = computed(() => {
+  const out = []
+  ;(dup.value && dup.value.groups || []).forEach((g, gi) => {
+    dupGroupPhotos(g).forEach((ph) => {
+      if (String(ph.id) !== String(dupKeep[gi])) out.push(ph.id)
+    })
+  })
+  return out
+})
+
+/** 永久删除已勾选的无效照片（2026-10-24 需求 13）。
+ *  与「标记无效」的本质区别：这里连**原始文件**一起删，不可恢复。
+ *  后端只接受 is_invalid=1 的照片 —— 双保险，防误选。 */
+async function purgeSelected() {
+  const ids = [...s.ids].map(String)
+  if (!ids.length) return
+  try {
+    await ElMessageBox.confirm(
+      '永久删除 ' + ids.length + ' 张无效照片？\n\n'
+      + '· 照片记录、与产品的关联、读码记录一起删除\n'
+      + '· 磁盘上的原始文件、缩略图、预览图一并删除\n'
+      + '· 不可恢复（「标记无效」可撤销，这一步不行）',
+      '永久删除无效照片', { type: 'error',
+        confirmButtonText: '永久删除', cancelButtonText: '取消' })
+  } catch { return }
   let n = 0
   try {
-    for (let i = 0; i < dupPicked.value.length; i += 400) {
+    for (let i = 0; i < ids.length; i += 400) {
+      const r = await post('/api/photos/purge', { photo_ids: ids.slice(i, i + 400) })
+      n += r.deleted || 0
+    }
+    ElMessage.success('已永久删除 ' + n + ' 张（记录与文件）')
+    selClear(s)
+    reload()
+    emit('changed')
+  } catch (e) {
+    ElMessage.error('删除失败：' + e.message)
+  }
+}
+
+async function doDup() {
+  busy2.value = true
+  const ids = dupInvalidIds.value
+  let n = 0
+  try {
+    for (let i = 0; i < ids.length; i += 400) {
       const r = await post('/api/photos/invalid',
-        { photo_ids: dupPicked.value.slice(i, i + 400), invalid: true })
+        { photo_ids: ids.slice(i, i + 400), invalid: true })
       n += r.updated || 0
     }
     ElMessage.success('已把 ' + n + ' 张重复照片标为无效')

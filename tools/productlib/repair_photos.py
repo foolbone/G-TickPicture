@@ -131,19 +131,30 @@ class Row(object):
 
 
 def load_rows(con):
-    """读照片行。md5 / bytes 列在极老的库里可能不存在 —— 降级查询，不影响诊断。"""
+    """读照片行。md5 / bytes 列在极老的库里可能不存在 —— 降级查询，不影响诊断。
+
+    🔴 2026-10-24 老板需求 14「缺失统计与列表页对不上」：这里原来**全库**
+       都算，而列表页默认隐藏「无效照片」和「已忽略」—— 体检说缺 12 张，
+       列表里只有 8 张，差的正是这两类。口径统一成与列表默认视图一致：
+       **排除 is_invalid=1 与 photo_ignored=1 的行**（都已退出日常视图，
+       也不该再被补拷/回写）。
+    """
+    where = ('WHERE IFNULL(is_invalid,0)=0'
+             ' AND IFNULL(photo_ignored,0)=0')
     sql = ('SELECT id,path,govern_state,file,taken_at,batch_id,md5,bytes '
-           'FROM photos')
+           'FROM photos ' + where)
     try:
         return [Row(r) for r in con.execute(sql)]
     except sqlite3.OperationalError:
         pass
     try:
         return [Row(r) for r in con.execute(
-            'SELECT id,path,govern_state,file,taken_at,batch_id,md5 FROM photos')]
+            'SELECT id,path,govern_state,file,taken_at,batch_id,md5 FROM photos '
+            + where)]
     except sqlite3.OperationalError:
         return [Row(r) for r in con.execute(
-            'SELECT id,path,govern_state,file,taken_at,batch_id FROM photos')]
+            'SELECT id,path,govern_state,file,taken_at,batch_id FROM photos '
+            + where)]
 
 
 def classify(rows, root, maps):

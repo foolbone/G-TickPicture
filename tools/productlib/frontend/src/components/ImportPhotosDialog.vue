@@ -21,7 +21,13 @@
         </div>
       </el-form-item>
       <el-form-item label="或上传">
-        <input type="file" multiple accept="image/*" @change="onPickFiles" />
+        <div class="upstack">
+          <input type="file" multiple accept="image/*" @change="onPickFiles" />
+          <!-- 2026-10-24 老板需求 12：直接吃压缩包 —— App 交付的标准包
+               （内部 预检/{箱号}/ + 监装/）与普通图片 zip 都行，后端自动识别 -->
+          <input type="file" accept=".zip" @change="onPickZip" />
+          <span class="faint">第二格选 .zip：App 标准包 / 普通图片压缩包都可以</span>
+        </div>
       </el-form-item>
     </el-form>
     <DirPicker :model-value="pickerOpen" @update:model-value="pickerOpen = $event"
@@ -54,6 +60,7 @@ const emit = defineEmits(['update:modelValue', 'done'])
 
 const folder = ref('')
 const files = ref([])
+const zipFile = ref(null)
 const busy = ref(false)
 const cid = ref('')
 const pickerOpen = ref(false)
@@ -64,17 +71,22 @@ watch(() => props.modelValue, (on) => {
   cid.value = props.cid || ''
   folder.value = ''
   files.value = []
+  zipFile.value = null
   pickerOpen.value = false
   if (!opts.containers.length) loadContainerOptions()
 })
 
 function onPickFiles(e) { files.value = Array.from(e.target.files || []) }
+function onPickZip(e) { zipFile.value = (e.target.files || [])[0] || null }
 
 async function run() {
   const c = cid.value
   if (!c) { ElMessage.warning('请先选择柜'); return }
   const f = folder.value.trim()
-  if (!f && !files.value.length) { ElMessage.warning('请填目录，或选择要上传的文件'); return }
+  if (!f && !files.value.length && !zipFile.value) {
+    ElMessage.warning('请填目录、选图片文件，或选一个 .zip 压缩包')
+    return
+  }
   busy.value = true
   try {
     if (f) {
@@ -89,6 +101,19 @@ async function run() {
         ElMessage.warning('全部 ' + r.skipped + ' 张照片均已存在，未创建新批次')
       } else {
         ElMessage.success('导入完成：新增 ' + r.added + ' 张，重复跳过 ' + r.skipped)
+      }
+    } else if (zipFile.value) {
+      const fd = new FormData()
+      fd.append('file', zipFile.value)
+      fd.append('container_id', c)
+      const r = await upload('/api/photos/import-zip', fd)
+      if (r.mode === 'standard') {
+        ElMessage.success('标准包导入：新增 ' + r.added + ' 张，跳过 ' + r.skipped
+          + '（压缩包内 ' + (r.zip_files || 0) + ' 个文件）')
+      } else if (r.all_duplicate) {
+        ElMessage.warning('包内 ' + r.skipped + ' 张照片均已存在，未创建新批次')
+      } else {
+        ElMessage.success('压缩包导入：新增 ' + r.added + ' 张，重复跳过 ' + r.skipped)
       }
     } else {
       const fd = new FormData()
@@ -112,4 +137,5 @@ async function run() {
 /* 目录输入 + 「选择…」并排：按钮不吃 el-form-item 的整行宽 */
 .frow { display: flex; align-items: center; gap: 8px; width: 100%; }
 .frow .el-input { flex: 1; min-width: 0; }
+.upstack { display: flex; flex-direction: column; gap: 4px; }
 </style>

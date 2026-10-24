@@ -24,6 +24,13 @@
         <el-input v-model="nc.seal_no" placeholder="可后补，会进报告的柜况信息"
                   @keyup.enter="create" />
       </el-form-item>
+      <!-- 供应商（2026-10-24 需求1）：报告封面供货方信息按它印 -->
+      <el-form-item label="供应商">
+        <el-select v-model="nc.supplier_id" clearable filterable
+                   placeholder="可后补（不选则报告用默认抬头）" style="width:100%">
+          <el-option v-for="sp in suppliers" :key="sp.id" :label="sp.name" :value="sp.id" />
+        </el-select>
+      </el-form-item>
       <!-- 4 项不常变字段：带历史联想（form-defaults.recent）+ 上次取值预填 -->
       <el-form-item v-for="f in PREFILL" :key="f.key" :label="f.label">
         <el-autocomplete v-model="nc[f.key]" :fetch-suggestions="(q, cb) => cb(sugg(f.key, q))"
@@ -80,7 +87,9 @@ const ALL_FIELDS = ['seal_no', 'arrival_at', 'departure_at', ...PREFILL.map((f) 
 const nc = reactive({
   container_no: '', seal_no: '', client_name: '', inspector: '',
   location: '', product_name: '', arrival_at: '', departure_at: '',
+  supplier_id: '',
 })
+const suppliers = ref([])
 const recent = reactive({ client_name: [], inspector: [], location: [], product_name: [] })
 const prefillHint = ref('')
 const creating = ref(false)
@@ -102,6 +111,10 @@ function sugg(field, q) {
 /** 打开时预填：只动 4 项，其余清空。取不到就按空处理，**不许挡住建柜**。 */
 async function loadDefaults() {
   reset()
+  try {
+    const sp = await api('/api/suppliers')
+    suppliers.value = (sp && sp.items) || []
+  } catch { suppliers.value = [] }
   try {
     const d = await api('/api/containers/form-defaults')
     const last = d.last || {}, rec = d.recent || {}

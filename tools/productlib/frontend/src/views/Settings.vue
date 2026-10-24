@@ -44,6 +44,56 @@
         <span>{{ mode === 'frozen' ? '打包版（exe）' : mode === 'dev' ? '源码运行' : mode || '未知' }}</span>
       </div>
     </el-card>
+
+    <!-- 供应商（2026-10-24 老板需求 1）：建柜时选一个，报告封面那块
+         「Supplier / 联系人 / 邮箱 / 网站 / 地址」按它印。 -->
+    <el-card shadow="never">
+      <template #header>
+        <div class="phead">
+          <h3>供应商<span class="sub">建柜时选一个 —— 报告封面的供货方信息按它印</span></h3>
+          <span class="spacer"></span>
+          <el-button size="small" type="primary" @click="startSup()">新增供应商</el-button>
+        </div>
+      </template>
+      <el-table :data="sups" size="small" empty-text="还没有供应商 —— 不选也不影响出报告（用默认抬头）">
+        <el-table-column prop="name" label="名称" min-width="190" />
+        <el-table-column prop="contact" label="联系人" width="100" />
+        <el-table-column prop="phone" label="电话" width="130" />
+        <el-table-column prop="email" label="邮箱" min-width="170" />
+        <el-table-column label="在用柜" width="80">
+          <template #default="{ row }">
+            <span :class="{ faint: !row.used_by }">{{ row.used_by || 0 }}</span>
+          </template>
+        </el-table-column>
+        <el-table-column label="操作" width="118">
+          <template #default="{ row }">
+            <el-button size="small" text @click="startSup(row)">编辑</el-button>
+            <el-button size="small" text type="danger" @click="delSup(row)">删除</el-button>
+          </template>
+        </el-table-column>
+      </el-table>
+    </el-card>
+
+    <el-dialog v-model="supVisible" :title="supForm.id ? '编辑供应商' : '新增供应商'"
+               width="480px" :close-on-click-modal="false">
+      <el-form label-width="72px" @submit.prevent>
+        <el-form-item label="名称" required>
+          <el-input v-model="supForm.name" placeholder="报告首行印这个名字" />
+        </el-form-item>
+        <el-form-item label="联系人"><el-input v-model="supForm.contact" /></el-form-item>
+        <el-form-item label="电话"><el-input v-model="supForm.phone" /></el-form-item>
+        <el-form-item label="邮箱"><el-input v-model="supForm.email" /></el-form-item>
+        <el-form-item label="网站"><el-input v-model="supForm.website" /></el-form-item>
+        <el-form-item label="地址">
+          <el-input v-model="supForm.address" type="textarea" :rows="3"
+                    placeholder="可多行，报告里逐行印" />
+        </el-form-item>
+      </el-form>
+      <template #footer>
+        <el-button @click="supVisible = false">取消</el-button>
+        <el-button type="primary" :loading="supSaving" @click="saveSup">保存</el-button>
+      </template>
+    </el-dialog>
   </div>
 </template>
 
@@ -54,8 +104,8 @@
  * 一次性的业务动作（导出标准库）、可随时查的静态说明（字段规范/分类字典）、
  * 日常纠错（撤销跳过）都不该在这里 —— 它们各自归到被操作的对象旁边。
  */
-import { ref, onMounted } from 'vue'
-import { ElMessage } from 'element-plus'
+import { ref, reactive, onMounted } from 'vue'
+import { ElMessage, ElMessageBox } from 'element-plus'
 import { api, post } from '../api.js'
 
 const vBase = ref('')
@@ -66,6 +116,65 @@ const saving = ref(false)
 const testing = ref(false)
 const dataDir = ref('')
 const mode = ref('')
+
+/* ── 供应商 ── */
+const sups = ref([])
+const supVisible = ref(false)
+const supSaving = ref(false)
+const supForm = reactive({
+  id: '', name: '', contact: '', phone: '', email: '', website: '', address: '',
+})
+
+async function loadSups() {
+  try {
+    const d = await api('/api/suppliers')
+    sups.value = (d && d.items) || []
+  } catch { sups.value = [] }
+}
+function startSup(row) {
+  Object.assign(supForm, {
+    id: '', name: '', contact: '', phone: '', email: '', website: '', address: '',
+  })
+  if (row) Object.keys(supForm).forEach((k) => { supForm[k] = row[k] || '' })
+  supVisible.value = true
+}
+async function saveSup() {
+  if (!(supForm.name || '').trim()) { ElMessage.warning('名称不能为空'); return }
+  supSaving.value = true
+  try {
+    const body = JSON.stringify({ ...supForm })
+    const r = await fetch('/api/suppliers' + (supForm.id ? '/' + supForm.id : ''), {
+      method: supForm.id ? 'PUT' : 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body,
+    })
+    if (!r.ok) throw new Error((await r.json().catch(() => ({}))).detail || ('HTTP ' + r.status))
+    ElMessage.success(supForm.id ? '已保存' : '已新增')
+    supVisible.value = false
+    await loadSups()
+  } catch (e) {
+    ElMessage.error('保存失败：' + e.message)
+  } finally {
+    supSaving.value = false
+  }
+}
+async function delSup(row) {
+  try {
+    await ElMessageBox.confirm(
+      '删除供应商「' + row.name + '」？\n\n'
+      + (row.used_by ? '还有 ' + row.used_by + ' 个柜在用它，需先把这些柜改到别的供应商。' : '它还没被任何柜使用。'),
+      '删除供应商', { type: 'warning', confirmButtonText: '删除', cancelButtonText: '取消' })
+  } catch { return }
+  try {
+    const r = await fetch('/api/suppliers/' + row.id, { method: 'DELETE' })
+    const d = await r.json().catch(() => ({}))
+    if (!r.ok) throw new Error(d.detail || ('HTTP ' + r.status))
+    ElMessage.success('已删除')
+    await loadSups()
+  } catch (e) {
+    ElMessage.error('删除失败：' + e.message)
+  }
+}
 
 async function loadVision() {
   try {
@@ -112,6 +221,7 @@ async function loadPing() {
 onMounted(async () => {
   await loadVision()
   await loadPing()
+  await loadSups()
 })
 </script>
 

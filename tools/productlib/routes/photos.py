@@ -6,6 +6,7 @@
 import json
 import os
 import shutil
+import zipfile
 import sqlite3
 import time
 import uuid
@@ -1213,3 +1214,122 @@ def api_browse(path: str = ''):
     if parent == path:
         parent = None  # 已到盘符根目录
     return {'current': path, 'parent': parent, 'items': items}
+
+
+# ═══════════════════════════════════════════════════════════════════
+# 压缩包导入（2026-10-24 老板需求 12）
+# 两种包都吃：App 交付的标准包（内部是 预检/{箱号}/ + 监装/ 结构）与
+# 普通的图片压缩包（解出来就是一堆图 / 按箱号分的子目录）。
+# 判别用 store.scan_standard_folder —— 格式规则只有一个真源，不另写一套。
+# ═══════════════════════════════════════════════════════════════════
+
+def _zip_name(info):
+    """zip 里的文件名统一成中文可读。
+
+    Windows 资源管理器压缩的 zip，中文文件名是 **GBK** 且不打 UTF-8 标志位；
+    zipfile 会按 cp437 解出一串乱码 —— 照片记录里的来源文件名就全废了。
+    有 UTF-8 标志位（flag 0x800）的按原样，否则按 cp437→GBK 还原。
+    """
+    if info.flag_bits & 0x800:
+        return info.filename
+    try:
+        return info.filename.encode('cp437').decode('gbk')
+    except Exception:  # noqa: BLE001
+        return info.filename
+
+
+@router.post('/api/photos/import-zip')
+@retry_write
+def api_import_zip(file: UploadFile = File(...), container_id: str = Form(''),
+                   name: str = Form('')):
+    """导入一个 zip 压缩包（App 标准包或普通图片包）。
+
+    解压到 data/uploads/zips/<id>/ 再走既有导入链路（探测到标准结构走
+    import_standard_folder，否则 add_photos）。**普通包不解进库**：照片按
+    原地引用挂在 data 里，删了解压目录引用就断；标准包因为会把照片复制
+    进 origin/，解压目录用完即删，不留第二份。
+    """
+    cid = (container_id or '').strip()
+    if not cid:
+        raise HTTPException(400, '请先选择柜（先到「柜」页新建或选一个柜）')
+    fn = os.path.basename(file.filename or '')
+    if not fn.lower().endswith('.zip'):
+        raise HTTPException(400, '只支持 .zip 压缩包（其它格式先转成 zip）')
+    bid = uuid.uuid4().hex[:8]
+    zroot = os.path.join(UPLOAD_DIR, 'zips')
+    os.makedirs(zroot, exist_ok=True)
+    zip_path = os.path.join(zroot, bid + '.zip')
+    with open(zip_path, 'wb') as o:
+        shutil.copyfileobj(file.file, o)
+
+    dest = os.path.join(zroot, bid)
+    os.makedirs(dest, exist_ok=True)
+    base = os.path.realpath(dest)
+    extracted = 0
+    try:
+        with zipfile.ZipFile(zip_path) as zf:
+            for info in zf.infolist():
+                nm = _zip_name(info).replace('\\', '/')
+                if not nm or nm.endswith('/') or '/__MACOSX' in nm \
+                        or os.path.basename(nm).startswith('.'):
+                    continue
+                target = os.path.realpath(os.path.join(dest, nm))
+                if not (target == base or target.startswith(base + os.sep)):
+                    raise HTTPException(400, '压缩包里有不安全的路径：%s' % nm)
+                os.makedirs(os.path.dirname(target), exist_ok=True)
+                with zf.open(info) as f, open(target, 'wb') as o:
+                    shutil.copyfileobj(f, o)
+                extracted += 1
+        if not extracted:
+            raise HTTPException(400, '压缩包里没有文件')
+        c = con()
+        try:
+            try:
+                probe = store.scan_standard_folder(dest)
+            except Exception:  # noqa: BLE001
+                probe = []
+            if probe:
+                # ⚠️ import_standard_folder 没有 batch_name 参数（批次名固定
+                #    「标准采集-<顶层目录>」），多传会 TypeError → 500（实测踩过）。
+                r = store.import_standard_folder(
+                    c, dest, container_id=cid, copy_into_library=True)
+                r['mode'] = 'standard'
+                shutil.rmtree(dest, ignore_errors=True)   # 已复制进库，不留第二份
+            else:
+                # 普通包：批次名用压缩包文件名，别用解压目录的 uuid
+                stem = os.path.splitext(fn)[0]
+                r = store.add_photos(c, dest, batch_name=name or (stem + '（压缩包）'),
+                                     container_id=cid)
+                r['mode'] = 'plain'
+            r['zip_files'] = extracted
+            return r
+        except store.ContainerError as e:
+            raise HTTPException(400, str(e))
+        finally:
+            c.close()
+    finally:
+        try:
+            os.remove(zip_path)
+        except OSError:
+            pass
+
+
+@router.post('/api/photos/purge')
+@retry_write
+def api_photos_purge(payload: dict):
+    """永久删除无效照片：记录 + 原始文件 + 引用，不可恢复（2026-10-24 需求 13）。
+
+    body: {photo_ids: [...]}
+    🔴 只接受 is_invalid=1 的照片，闸门在 store.purge_photos 里，前端拦不全。
+    """
+    ids = payload.get('photo_ids') or []
+    if not isinstance(ids, list) or not ids:
+        raise HTTPException(400, '没有要删除的照片')
+    c = con()
+    try:
+        try:
+            return store.purge_photos(c, ids)
+        except store.ContainerError as e:
+            raise HTTPException(400, str(e))
+    finally:
+        c.close()

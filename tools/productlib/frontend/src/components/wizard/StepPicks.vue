@@ -20,8 +20,10 @@
         <div class="wpstat-row">
           <span class="wpstat-c"><b>{{ stats.codes_total }}</b><em>清单编码（种）</em></span>
           <span class="wpstat-c ok"><b>{{ stats.with_photo }}</b><em>有照片·命中（种）</em></span>
-          <span class="wpstat-c" :class="stats.missing ? 'warn' : 'ok'">
-            <b>{{ stats.missing }}</b><em>缺口（种）</em></span>
+          <span class="wpstat-c clickable" :class="stats.missing ? 'warn' : 'ok'"
+                :title="stats.missing ? '点开看缺哪几个编码' : '没有缺口'"
+                @click="stats.missing && (missOn = true)">
+            <b>{{ stats.missing }}</b><em>缺口（种）<template v-if="stats.missing"> · 查看</template></em></span>
           <span class="wpstat-rate">命中占比 <b>{{ stats.hit_rate }}%</b></span>
           <!-- 「已采用」是唯一客户端状态，单独一格，采用/清空后要跟着变 -->
           <span class="wpstat-c"><b :class="{ ok: pickN }">{{ codeN }}</b><em>已采用（{{ pickN }} 张）</em></span>
@@ -51,7 +53,8 @@
 
       <div class="wclbar" v-if="rp">
         <span class="faint">
-          命中 {{ hitN }} · 缺口 {{ missN }} · 已采用 {{ pickN }} 张
+          命中 {{ hitN }} · <a href="#" class="misslink" @click.prevent="missOn = true">缺口 {{ missN }}</a>
+          · 已采用 {{ pickN }} 张
         </span>
         <span class="spacer"></span>
         <span class="faint">自动选图</span>
@@ -136,11 +139,40 @@
               <span v-if="isSupPick(g.kind, g.tag, p.photo_id)" class="rec mine">
                 ✓{{ g.kind === 'cond' ? '④' : '⑦' }}</span>
               <span v-else-if="g.kind === 'cond' && i === 0" class="rec">自动</span>
+              <!-- 2026-10-24 老板：「其他监装没有自动选择」。后端在 trucks 未表态时
+                   其实把 ⑦ 的全部 tag（含其他监装）都放进报告，只是界面没标出来。
+                   这里如实标「自动」，让人一眼看到它在报告里。 -->
+              <span v-else-if="g.kind !== 'cond' && !supTouched()" class="rec"
+                    title="没在这里点选时，这张会自动进报告⑦">自动</span>
             </div>
           </div>
         </div>
       </div>
     </div>
+
+    <!-- 缺口清单（2026-10-24 老板需求 7）：不能只给一个数字，要说清缺哪个编码、
+         缺在哪（库内没这个码 / 有码但没照片 / 照片在别的批次）。数据源就是
+         下面列表用的同一份 rp.items（found=false 的那些），不另算一套。 -->
+    <el-dialog v-model="missOn" title="缺口清单" width="720px">
+      <div class="faint" style="margin-bottom:8px">
+        共 {{ missItems.length }} 个清单编码在本次检索范围里没有可用照片。
+        按「原因」列处理：库内没这个码 → 先导入产品；有码没照片 → 去③拍/导；
+        照片在别的批次 → 换自动选图策略或把批次加上。
+      </div>
+      <el-table :data="missItems" size="small" border max-height="420">
+        <el-table-column prop="code" label="编码" width="180" />
+        <el-table-column prop="name" label="品名" min-width="150">
+          <template #default="{ row }"><span class="faint">{{ row.name || '—' }}</span></template>
+        </el-table-column>
+        <el-table-column prop="reason" label="原因" min-width="220" />
+        <el-table-column label="库内照片" width="96" align="right">
+          <template #default="{ row }">{{ row.in_container == null ? '—' : row.in_container }}</template>
+        </el-table-column>
+      </el-table>
+      <template #footer>
+        <el-button @click="missOn = false">关闭</el-button>
+      </template>
+    </el-dialog>
 
     <!-- ⚠️ 属性名必须是 taken-at（PhotoViewer 的 prop 是 takenAt）。
          写成 :taken 不会报错、只是**静默不生效** —— ④里放大照片顶栏永远没有时间。 -->
@@ -201,6 +233,8 @@ const strategies = computed(() => {
 const pickN = computed(() => pickCount() + wiz.trucks.length + condCount())
 const codeN = computed(() => Object.keys(wiz.picks).length)
 const hitItems = computed(() => ((rp.value && rp.value.items) || []).filter((x) => x.found))
+const missOn = ref(false)
+const missItems = computed(() => ((rp.value && rp.value.items) || []).filter((x) => !x.found))
 const hitN = computed(() => hitItems.value.length)
 const missN = computed(() => ((rp.value && rp.value.items) || []).filter((x) => !x.found).length)
 const recN = computed(() => hitItems.value.filter((it) => recOf(it)).length)
@@ -483,4 +517,11 @@ defineExpose({
   background: rgba(0, 0, 0, .6); color: #fff; padding: 0 5px; border-radius: 3px;
 }
 .rec.mine { background: var(--el-color-primary); }
+</style>
+<style scoped>
+/* 缺口可点：统计条那格 + 工具栏里的小链接 */
+.wpstat-c.clickable { cursor: pointer; }
+.wpstat-c.clickable:hover b { text-decoration: underline; }
+.misslink { color: var(--el-color-warning); text-decoration: none; }
+.misslink:hover { text-decoration: underline; }
 </style>

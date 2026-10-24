@@ -17,6 +17,17 @@
           <el-input v-model="draft[k]" placeholder="未填" clearable style="width:100%"
                     :class="{ dirty: dirtyOf(k) }" />
         </el-form-item>
+        <!-- 供应商（2026-10-24 需求1）：报告封面那块供货方信息按它印。
+             没选的柜沿用模板默认文案，老数据不受影响。
+             ⚠️ 放在网格**最后**：它是 el-select（内部也是 <input>），
+             放最前面会把「按下标取输入框」的调用方（检查脚本/可能的
+             自动化）全部错位一位。 -->
+        <el-form-item label="供应商" class="sc-item">
+          <el-select v-model="draft.supplier_id" clearable filterable placeholder="未选（报告用默认抬头）"
+                     style="width:100%" :class="{ dirty: dirtyOf('supplier_id') }">
+            <el-option v-for="sp in suppliers" :key="sp.id" :label="sp.name" :value="sp.id" />
+          </el-select>
+        </el-form-item>
       </div>
       <el-form-item label="备注" class="sc-item wide">
         <el-input v-model="draft.remark" type="textarea" :rows="2" placeholder="可后补"
@@ -41,7 +52,7 @@
  *
  * ⚠️ dirtyCount 要暴露给父组件 —— 切步骤时用它决定是否弹离开确认
  *   （旧版是遍历 DOM 数，改成 Vue 后两套真源会漂）。 */
-import { ref, reactive, computed, watch } from 'vue'
+import { ref, reactive, computed, watch, onMounted } from 'vue'
 import { ElMessage } from 'element-plus'
 import { api } from '../../api.js'
 
@@ -64,10 +75,18 @@ const META_FIELDS = [
 const draft = reactive({})
 const snapshot = ref({})
 const saving = ref(false)
+const suppliers = ref([])
+onMounted(async () => {
+  try {
+    const d = await api('/api/suppliers')
+    suppliers.value = (d && d.items) || []
+  } catch { suppliers.value = [] }
+})
 
 function fill() {
   const s = {}
   META_FIELDS.forEach(([k]) => { s[k] = props.detail[k] || '' })
+  s.supplier_id = props.detail.supplier_id || ''
   s.remark = props.detail.remark || ''
   snapshot.value = { ...s }
   Object.keys(draft).forEach((k) => delete draft[k])
@@ -77,6 +96,7 @@ watch(() => props.detail, fill, { immediate: true, deep: false })
 
 const dirtyOf = (k) => (draft[k] || '') !== String(snapshot.value[k] || '')
 const dirtyCount = computed(() => META_FIELDS.filter(([k]) => dirtyOf(k)).length
+  + (dirtyOf('supplier_id') ? 1 : 0)
   + (dirtyOf('remark') ? 1 : 0))
 
 function reset() { Object.assign(draft, snapshot.value) }
@@ -87,6 +107,9 @@ async function save() {
     const v = (draft[k] || '').trim()
     if (v !== String(snapshot.value[k] || '')) payload[k] = v || null   // 空串 = 清空
   })
+  if ((draft.supplier_id || '') !== String(snapshot.value.supplier_id || '')) {
+    payload.supplier_id = draft.supplier_id || null
+  }
   if ((draft.remark || '').trim() !== String(snapshot.value.remark || '')) {
     payload.remark = (draft.remark || '').trim() || null
   }

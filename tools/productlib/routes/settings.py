@@ -67,3 +67,58 @@ def api_vision_test():
                 'file': os.path.basename(r['path'])}
     except Exception as e:  # noqa: BLE001
         raise HTTPException(500, '调用失败：%s' % e)
+
+
+# ═══════════════════════════════════════════════════════════════════
+# 供应商（2026-10-24 老板需求 1）
+# 建柜时选一个，报告封面那块信息用它印。刻意做成最简 CRUD：
+# 只有报告里会印的字段，不做联系人/报价/账期这些 CRM 概念。
+# ═══════════════════════════════════════════════════════════════════
+
+@router.get('/api/suppliers')
+def api_suppliers(q: str = ''):
+    c = con()
+    try:
+        items = store.list_suppliers(c, q)
+        return {'items': items, 'total': len(items)}
+    finally:
+        c.close()
+
+
+@router.post('/api/suppliers')
+def api_supplier_create(payload: dict):
+    c = con()
+    try:
+        try:
+            pl = dict(payload or {})
+            name = (pl.pop('name', '') or '')
+            return store.create_supplier(c, name, **pl)
+        except store.ContainerError as e:
+            raise HTTPException(400, str(e))
+    finally:
+        c.close()
+
+
+@router.put('/api/suppliers/{sid}')
+def api_supplier_update(sid: str, payload: dict):
+    c = con()
+    try:
+        try:
+            return store.update_supplier(c, sid, **payload)
+        except store.ContainerError as e:
+            raise HTTPException(400, str(e))
+    finally:
+        c.close()
+
+
+@router.delete('/api/suppliers/{sid}')
+def api_supplier_delete(sid: str):
+    c = con()
+    try:
+        try:
+            store.delete_supplier(c, sid)
+            return {'deleted': 1}
+        except store.ContainerError as e:
+            raise HTTPException(400, str(e))
+    finally:
+        c.close()

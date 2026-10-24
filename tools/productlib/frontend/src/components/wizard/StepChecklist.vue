@@ -15,6 +15,10 @@
                    @click="save">保存修改</el-button>
         <el-button size="small" :disabled="!dirtyCount" @click="reset">还原</el-button>
         <span class="faint">{{ dirtyCount ? ('有 ' + dirtyCount + ' 处未保存') : '' }}</span>
+        <!-- 2026-10-24 需求 2：导错了要能删掉重来 -->
+        <el-button size="small" type="danger" text :loading="deleting" @click="delBatch">
+          删除这份清单
+        </el-button>
       </div>
 
       <el-table v-if="total" :data="pageRows" size="small" border stripe class="cl-table">
@@ -83,7 +87,7 @@
  * 保存时按字段分流：name/spec → 产品库（唯一真源），loading_qty/check_result
  * → 本批次人工核对结论（端点一次写两个字段，要一起带）。 */
 import { ref, reactive, computed, watch } from 'vue'
-import { ElMessage } from 'element-plus'
+import { ElMessage, ElMessageBox } from 'element-plus'
 import { wiz, CL_PAGE } from '../../lib/wizardStore.js'
 import { loadChecklistRows, saveChecklistEdits } from '../../lib/checklist.js'
 
@@ -105,6 +109,41 @@ const pageRows = computed(() => {
 /* edits[seq] = {name, spec, loading_qty, check_result}（只存改过的） */
 const edits = reactive({})
 const saving = ref(false)
+const deleting = ref(false)
+
+/** 删掉当前这份已导入的清单（2026-10-24 需求 2）。
+ *  ⚠️ 只删清单本身；产品库里那些编码**不会被删**（可能已被照片关联、
+ *     也可能被别的柜用过），文案里必须写清，免得用户以为连带清了产品。 */
+async function delBatch() {
+  const b = batches.value.find((x) => x.id === wiz.clBatch)
+  if (!b) return
+  const rows = b.rows || 0
+  try {
+    await ElMessageBox.confirm(
+      '删除这份清单（' + (b.name || b.id) + '，' + rows + ' 行）？\n\n'
+      + '· 本柜的清单行与核对结论会一起删掉，报告里的 Packing list 会变空\n'
+      + '· 产品库里同编码的产品**不会删**（它们可能已被照片关联）\n'
+      + '· 删完可以重新导入',
+      '删除清单', { type: 'warning', confirmButtonText: '删除', cancelButtonText: '取消' })
+  } catch { return }
+  deleting.value = true
+  try {
+    const r = await fetch('/api/checklists/' + b.id, { method: 'DELETE' })
+    const d = await r.json().catch(() => ({}))
+    if (!r.ok) throw new Error(d.detail || ('HTTP ' + r.status))
+    ElMessage.success('已删除清单（' + (d.deleted_rows || rows) + ' 行）')
+    wiz.clBatch = ''
+    wiz.clFor = ''
+    wiz.clRows = []
+    wiz.clPage = 0
+    Object.keys(edits).forEach((k) => delete edits[k])
+    emit('saved')          // 让父级重拉 detail（批次列表/行数跟着变）
+  } catch (e) {
+    ElMessage.error('删除失败：' + e.message)
+  } finally {
+    deleting.value = false
+  }
+}
 
 function orig(row, f) {
   const v = row[f]

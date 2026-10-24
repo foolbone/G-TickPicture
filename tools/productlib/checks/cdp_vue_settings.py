@@ -228,8 +228,9 @@ async def main():
                 return h.innerText.trim();};
             const hs=[...document.querySelectorAll('.set-page h3')].map(t);
             return JSON.stringify(hs);})()""")
-        chk('4 设置页只有两块：多模态大模型 + 数据位置',
-            json.loads(heads or '[]') == ['多模态大模型', '数据位置'], heads)
+        # 2026-10-24 需求1 加了第三块「供应商」（建柜选 + 报告封面用）
+        chk('4 设置页只有三块：多模态大模型 + 数据位置 + 供应商',
+            json.loads(heads or '[]') == ['多模态大模型', '数据位置', '供应商'], heads)
         body = await js('document.body.innerText')
         # 🔴 迁走的四张卡：设置页里不该再出现（各自的新家在下面跨页断言）
         chk('4b 迁走的四块不在设置页',
