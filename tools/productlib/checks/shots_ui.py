@@ -189,7 +189,7 @@ async def main():
                 .find(x=>(x.textContent||'').trim()==='取消'); b&&b.click();})()""")
             await sleep(1.2)
 
-            # ══ ② 柜作业 ③ 照片分页（15 张 = 5 列 × 3 行）══
+            # ══ ② 柜作业 ③ 照片分页（18 张/页，2026-10-24 老板指定）══
             await js("""(()=>{const a=document.querySelector('.clink'); a&&a.click();})()""")
             await wait("document.querySelectorAll('.wstep').length >= 4")
             await sleep(2.0)
@@ -201,7 +201,7 @@ async def main():
             print('       ③ 首屏卡片=%s 页码数=%s' % (n_cards, n_pages))
             await js("document.querySelector('.wz-body, .wiz-body, .wbody')"
                      "&&document.querySelector('.wz-body, .wiz-body, .wbody').scrollTo(0,0)")
-            await shot('03_③每页15张.png')
+            await shot('03_③每页18张.png')
 
             # 治理抽屉：打开即见「范围 + 开始」（原来里面还套一层默认折叠的展开▾）
             await js("""(()=>{const b=[...document.querySelectorAll('button')]

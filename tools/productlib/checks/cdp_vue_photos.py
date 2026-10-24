@@ -379,6 +379,22 @@ async def main():
         chk('13c 抽屉有「已关联产品」区块（有历史关联或产品图才出现）',
             await js("""[...document.querySelectorAll('.dw-right h4')]
                 .some(h=>h.textContent.includes('已关联产品'))""") in (True, False))
+        # 🔴 2026-10-24 老板「详情页的下一页和上一页，可以允许翻页」的真因：
+        #    flagIds() 返回数字 id，抽屉拿 String(pid) 去 indexOf → 恒 -1 →
+        #    两个按钮**都是禁用的**。这里钉死「第一张时下一张可用 + 点了真换照片」。
+        _next_btn = """(()=>{const b=[...document.querySelectorAll('.dw-head button')]
+            .find(x=>(x.innerText||'').includes('下一张'));
+            return b ? (b.disabled ? 'disabled' : 'enabled') : 'missing';})()"""
+        chk('13c1 🔴 抽屉「下一张」不是禁用态（id 类型一致）',
+            await js(_next_btn) == 'enabled', await js(_next_btn))
+        _f1 = await js("(document.querySelector('.dw-head .file')||{}).innerText||''")
+        await js("""(()=>{const b=[...document.querySelectorAll('.dw-head button')]
+            .find(x=>(x.innerText||'').includes('下一张')); if(b) b.click();})()""")
+        await asyncio.sleep(2.5)
+        await drain()
+        _f2 = await js("(document.querySelector('.dw-head .file')||{}).innerText||''")
+        chk('13c2 🔴 点「下一张」真的换了照片', bool(_f2) and _f2 != _f1,
+            '%s -> %s' % (_f1, _f2))
         # 显隐必须与分类联动：先统一改判为产品图 → 断言「建议关联」出现，
         # 再改判为包装 → 断言收起（2026-10-17 老板规则）。
         async def set_kind(label):

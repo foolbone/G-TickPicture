@@ -232,6 +232,8 @@
 
     <!-- 照片详情抽屉 -->
     <PhotoDrawer v-if="drawerPid" :pid="drawerPid" :list="drawerList"
+                 :prev-more="drawerPrevMore" :next-more="drawerNextMore"
+                 :page-no="page" :page-total="maxPage"
                  @close="drawerPid = ''" @step="drawerStep" @goto="openDrawer" />
 
     <!-- 导入照片（与柜作业③共用一份实现） -->
@@ -285,7 +287,7 @@ const TABS = [
   { key: 'ignored', label: '已忽略', hint: '本次忽略的照片 —— 新产品暂不入库、退出关联队列；可在这里恢复' },
   { key: 'invalid', label: '无效图片', hint: '已标记无效的照片 —— 默认退出各工作队列，可在这里查看与撤销' },
 ]
-const PAGE = 60
+const PAGE = 18
 const GROUP_PAGE = 30
 
 const router = useRouter()
@@ -319,6 +321,10 @@ const seq = ref(0)
 const page = ref(1)
 const pageSize = ref(PAGE)
 const gridEl = ref(null)
+/** 总页数（抽屉顶部「第 p / P 页」与跨页翻张的边界判断共用） */
+const maxPage = computed(() => Math.max(1, Math.ceil((totalCount.value || 0) / limitNow())))
+const drawerPrevMore = computed(() => page.value > 1)
+const drawerNextMore = computed(() => page.value < maxPage.value)
 
 /** 分组视图里的分类汇总 → 归一到展示组（2026-10-24，与柜作业同一口径；
    当前 1:1 —— 老板改口「还是分开吧」，不再合并成「产品 ×4」）。 */
@@ -333,23 +339,16 @@ function offsetNow() {
   return (page.value - 1) * limitNow()
 }
 
-/** 按网格容器可用高度 / 一张卡片的实际高度算「一屏能放几张」。
- *  容器没渲染出来时退回兜底值，不猜 CSS 常量（卡片高度随缩放/主题变）。 */
+/** 每页张数：2026-10-24 老板指定 **18 张**（与柜作业③同一口径）。
+ *
+ *  ⚠️ 原来这里按「网格容器能放几张」动态算（10-20 的「一屏装下、不纵滚」）。
+ *     实测 1500×980 只量出 12 张、1920×1080 量出 16 张 —— 永远凑不到 18。
+ *     张数是老板给的**规格**，不是屏幕的函数：固定 18，宁可多一行也不改数。
+ *     保留 measurePageSize 这个入口（onResize / 重新加载后都会调），内部改成幂等
+ *     确权 —— 这样两处调用点不用各写一遍 if。
+ */
 function measurePageSize() {
-  const el = gridEl.value
-  if (!el || !el.clientWidth) return
-  const gap = 10                                    // 与 .shot-grid 的 gap 一致
-  // 可用高度 = 视口 - 网格容器顶边 - 底部页码行/边距。
-  // 别用 el.clientHeight：.grid-body 只有 min-height:200，量不出「还能放几行」。
-  const availH = Math.max(200,
-    window.innerHeight - el.getBoundingClientRect().top - 96)
-  const card = el.querySelector('.shot, .gcard, .pcard')
-  const cardH = card ? card.getBoundingClientRect().height : 170
-  if (!cardH) return
-  const cols = Math.max(1, Math.floor((el.clientWidth + gap) / (150 + gap)))
-  const rows = Math.max(2, Math.floor((availH + gap) / (cardH + gap)))
-  const n = cols * rows
-  if (n > 0 && n !== pageSize.value) pageSize.value = n
+  if (pageSize.value !== PAGE) pageSize.value = PAGE
 }
 
 try { view.value = localStorage.getItem('shotView') || 'full' } catch { view.value = 'full' }
@@ -538,10 +537,13 @@ async function loadCounts(mySeq) {
   } catch { /* 徽章失败就不显示，别影响照片本身 */ }
 }
 
-/* 角标要看哪些照片：分组视图下 items 为空，要看组内照片。 */
+/* 角标要看哪些照片：分组视图下 items 为空，要看组内照片。
+ * 🔴 必须统一成**字符串**：抽屉里 `props.pid` 是 String（卡片点击时 String(id)），
+ *    这里返回数字 id 的话 `list.indexOf(pid)` 恒为 -1 —— 上一张/下一张**两个按钮
+ *    都是禁用的**，老板看到的就是「详情页翻不动」（2026-10-24 实锤）。 */
 function flagIds() {
-  if (view.value !== 'group') return items.value.map((p) => p.id)
-  return groups.value.flatMap((g) => (g.photos || []).map((p) => p.id))
+  if (view.value !== 'group') return items.value.map((p) => String(p.id))
+  return groups.value.flatMap((g) => (g.photos || []).map((p) => String(p.id)))
 }
 
 async function load(reset) {
@@ -657,10 +659,19 @@ function openDrawer(pid) {
   drawerList.value = flagIds()
   drawerPid.value = pid
 }
-function drawerStep(d) {
+/** 抽屉里翻上一张 / 下一张；走到本页边界自动换页（2026-10-24 老板需求）。
+ *  下一页 → 落在新页第一张；上一页 → 落在最后一张。抽屉不关、上下文不断。 */
+async function drawerStep(d) {
   const i = drawerList.value.indexOf(drawerPid.value)
   const n = drawerList.value[i + d]
-  if (n) drawerPid.value = n
+  if (n) { drawerPid.value = n; return }
+  const want = page.value + d
+  if (want < 1 || want > maxPage.value) return
+  await goPage(want)
+  const ids = flagIds()
+  if (!ids.length) return
+  drawerList.value = ids
+  drawerPid.value = d > 0 ? ids[0] : ids[ids.length - 1]
 }
 
 function toggleSelMode() { selSetMode(!sel.on) }

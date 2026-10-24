@@ -44,7 +44,7 @@ PY = os.environ.get('PL_PY') or sys.executable
 REPO = os.path.dirname(os.path.dirname(os.path.dirname(
     os.path.dirname(os.path.abspath(__file__)))))
 
-N_PHOTOS = 20          # > 每页 15 张（StepPhotos 的 PAGE 常量），保证有第 2 页
+N_PHOTOS = 24          # > 每页 18 张（StepPhotos 的 PAGE 常量，2026-10-24 老板定），保证有第 2 页
 
 fails = []
 
@@ -306,8 +306,8 @@ async def main():
             pd.get('url'))
         chk('1 🔴 ③没有「加载更多」', (pd.get('moreBtn') or 0) == 0, pd.get('moreBtn'))
         chk('2 🔴 ③是页码分页', pd.get('hasPager') is True, pd.get('pagerTxt'))
-        chk('2b 第 1 页正好 15 张（PAGE 常量）', (pd.get('cards') or 0) == 15,
-            pd.get('cards'))
+        chk('2b 第 1 页正好 18 张（PAGE 常量，2026-10-24 老板指定）',
+            (pd.get('cards') or 0) == 18, pd.get('cards'))
         chk('3 🔴 页面不纵滚（一屏装下）',
             (pd.get('docSh') or 0) <= (pd.get('vh') or 0) + 8,
             'sh=%s vh=%s' % (pd.get('docSh'), pd.get('vh')))
@@ -334,10 +334,59 @@ async def main():
               n: document.querySelectorAll('.shot,.gcard').length});})()""")
         od = json.loads(onp) if isinstance(onp, str) and onp.startswith('{') else {}
         chk('5 页码高亮 = 2', od.get('cur') == '2', onp)
-        chk('5b 第 2 页是剩下的 5 张', od.get('n') == N_PHOTOS - 15, od.get('n'))
+        chk('5b 第 2 页是剩下的 %d 张' % (N_PHOTOS - 18), od.get('n') == N_PHOTOS - 18, od.get('n'))
         chk('5c 第 2 页也不纵滚',
             (od.get('docSh') or 0) <= (pd.get('vh') or 0) + 8,
             'sh=%s vh=%s' % (od.get('docSh'), pd.get('vh')))
+
+        # ── 详情抽屉跨页翻张（2026-10-24 老板：详情页的上一页/下一页要能翻页）──
+        #  判据不只是「按钮在」，而是：本页最后一张时「下一张」仍可用 → 点了真的
+        #  换到第 2 页第 1 张 → 再点「上一张」回到第 1 页第 18 张。
+        await js("""(()=>{const ls=[...document.querySelectorAll('.el-pager li')];
+            const l=ls.find(x=>x.innerText.trim()==='1'); if(l) l.click();})()""")
+        await asyncio.sleep(4.5)
+        await drain()
+        await js("""(()=>{const cs=document.querySelectorAll('.shot');
+            if(cs.length) cs[cs.length-1].click();})()""")
+        await wait("!!document.querySelector('.dw-head')", True, 30)
+        await asyncio.sleep(1.5)
+
+        async def dpos():
+            raw = await js("""(()=>{const b=[...document.querySelectorAll('.dw-head button')];
+                const p=b.find(x=>(x.innerText||'').includes('上一张'));
+                const n=b.find(x=>(x.innerText||'').includes('下一张'));
+                const t=(document.querySelector('.dw-head .dw-pos')||{}).innerText||'';
+                return JSON.stringify({pos:t.replace(/\\s+/g,' ').trim(),
+                  prev:p?!p.disabled:null, next:n?!n.disabled:null});})()""")
+            return json.loads(raw) if isinstance(raw, str) and raw.startswith('{') else {}
+
+        d1 = await dpos()
+        chk('5d 本页最后一张：位置显示 18 / 18 · 第 1 页，且「下一张」仍可用',
+            '18 / 18' in str(d1.get('pos')) and d1.get('next') is True, d1)
+        await js("""(()=>{const b=[...document.querySelectorAll('.dw-head button')]
+            .find(x=>(x.innerText||'').includes('下一张')); if(b) b.click();})()""")
+        await asyncio.sleep(3.5)
+        await drain()
+        d2 = await dpos()
+        cur2 = await js("""(()=>{const c=document.querySelector('.el-pager li.is-active');
+            return c?c.innerText.trim():'';})()""")
+        chk('5e 🔴 点「下一张」跨到第 2 页第 1 张（抽屉不关）',
+            str(d2.get('pos','')).startswith('1 / ') and '第 2' in str(d2.get('pos'))
+            and str(cur2) == '2', '%s | pager=%s' % (d2, cur2))
+        await js("""(()=>{const b=[...document.querySelectorAll('.dw-head button')]
+            .find(x=>(x.innerText||'').includes('上一张')); if(b) b.click();})()""")
+        await asyncio.sleep(3.5)
+        await drain()
+        d3 = await dpos()
+        cur3 = await js("""(()=>{const c=document.querySelector('.el-pager li.is-active');
+            return c?c.innerText.trim():'';})()""")
+        chk('5f 🔴 点「上一张」跨回第 1 页第 18 张',
+            '18 / 18' in str(d3.get('pos')) and str(cur3) == '1',
+            '%s | pager=%s' % (d3, cur3))
+        # 关抽屉，后面的治理断言按整页状态走
+        await js("""(()=>{const b=[...document.querySelectorAll('.dw-head button')]
+            .find(x=>(x.innerText||'').trim()==='关闭'); if(b) b.click();})()""")
+        await wait("!!document.querySelector('.dw-head')", False, 20)
 
         # ── 治理抽屉（2026-10-20 老板需求4 + 10-21 反馈「点了没反应」）──
         gov = await js("""(()=>{

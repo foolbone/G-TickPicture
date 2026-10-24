@@ -20,9 +20,19 @@
           <el-button size="small" :type="photo.is_invalid ? 'info' : 'warning'" @click="toggleInvalid">
             {{ photo.is_invalid ? '取消无效标记' : '标记为无效' }}</el-button>
         </template>
-        <el-button v-if="has" size="small" :disabled="idx <= 0" @click="$emit('step', -1)">← 上一张</el-button>
-        <span v-if="has" class="faint">{{ idx + 1 }} / {{ listLen }}</span>
-        <el-button v-if="has" size="small" :disabled="idx < 0 || idx >= listLen - 1" @click="$emit('step', 1)">下一张 →</el-button>
+        <!-- 上一张 / 下一张（2026-10-24 老板：走到本页边界要能继续翻到上/下一页）。
+             ⚠️ 可用性由 canPrev/canNext 决定，不能只看本页下标 —— 本页最后一张
+                之后还有下一页时按钮必须仍然可用，否则看着就是「翻不动」。 -->
+        <el-button v-if="has" size="small" :disabled="!canPrev" @click="$emit('step', -1)"
+                   :title="canPrev ? '上一张（到本页第一张会接着翻到上一页）' : '已经是第一张'">
+          ← 上一张</el-button>
+        <span v-if="has" class="faint dw-pos">
+          {{ idx + 1 }} / {{ listLen }}<template v-if="pageTotal > 1">
+            · 第 {{ pageNo }} / {{ pageTotal }} 页</template>
+        </span>
+        <el-button v-if="has" size="small" :disabled="!canNext" @click="$emit('step', 1)"
+                   :title="canNext ? '下一张（到本页最后一张会接着翻到下一页）' : '已经是最后一张'">
+          下一张 →</el-button>
         <el-button size="small" @click="$emit('close')">关闭</el-button>
       </div>
 
@@ -328,7 +338,14 @@ import CodeSuggest from './CodeSuggest.vue'
 
 const props = defineProps({
   pid: { type: String, required: true },
+  /** 本页照片 id（按网格当前顺序） */
   list: { type: Array, default: () => [] },
+  /** 本页之外还有上一页 / 下一页（翻到边界时按钮仍可用，交给父级换页） */
+  prevMore: { type: Boolean, default: false },
+  nextMore: { type: Boolean, default: false },
+  /** 当前页码 / 总页数（只用于顶部「第 p / P 页」，不影响翻页逻辑） */
+  pageNo: { type: Number, default: 1 },
+  pageTotal: { type: Number, default: 1 },
 })
 const emit = defineEmits(['close', 'step', 'goto'])
 
@@ -359,6 +376,9 @@ const stdLoading = ref(false)
 const idx = computed(() => props.list.indexOf(props.pid))
 const has = computed(() => props.list.length > 1)
 const listLen = computed(() => props.list.length)
+/** 能不能往前后翻一张：本页内还有 → 可以；本页到头但还有上/下一页 → 也可以。 */
+const canPrev = computed(() => idx.value > 0 || (idx.value >= 0 && props.prevMore))
+const canNext = computed(() => (idx.value >= 0 && idx.value < listLen.value - 1) || props.nextMore)
 
 const kind = computed(() => photo.value.photo_kind || 'unknown')
 const isProduct = computed(() => kind.value === 'label' || kind.value === 'product')

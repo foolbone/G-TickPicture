@@ -183,6 +183,8 @@
     </div>
 
     <PhotoDrawer v-if="drawerPid" :pid="drawerPid" :list="drawerList"
+                 :prev-more="drawerPrevMore" :next-more="drawerNextMore"
+                 :page-no="page" :page-total="maxPage"
                  @close="drawerPid = ''" @step="drawerStep" @goto="openDrawer" />
 
     <!-- 清单/包装清理 -->
@@ -280,12 +282,11 @@ const TABS = [
   { key: 'ignored', label: '已忽略', hint: '本次忽略的照片，可在这里恢复' },
   { key: 'invalid', label: '无效图片', hint: '已标记无效的照片 —— 清理/重复图确认的落脚点，可撤销' },
 ]
-/* 每页张数**固定**（2026-10-21 老板：显示分页、不要滚动条；2026-10-23 复核）。
- * ⚠️ 网格是 `auto-fill, minmax(160px,1fr)`，列数随宽度自适应 —— 常见 1440 屏下
- *    主区约 966px → **5 列**。所以取 5×3 = 15：整屏 3 行刚好填满，末页不留孤行。
- *    （原来 18 是照「6 列×3 行」写的，在 5 列下每页剩 3 张落单，最后一行空 2/5。）
- *    想改列数请先按实际视口量主区宽度，别拍脑袋对着注释改。 */
-const PAGE = 15
+/* 每页张数**固定**（2026-10-21 老板：显示分页、不要滚动条）。
+ * 🔴 2026-10-24 老板指定 **18 张/页**（原 15）。别再按「几列×几行刚好填满」
+ *    自己反推：网格是 auto-fill, minmax(160px,1fr)，列数随窗口宽度变（5~8 列），
+ *    任何固定列数的推算换个屏就不成立。老板要的是张数，就给张数。 */
+const PAGE = 18
 const CARTON_PAGE = 30
 
 /* ③ 自己一份筛选与勾选 */
@@ -314,9 +315,15 @@ function limitNow() {
 
 /** 跳页（1 起）。末页可能因标无效而空 —— 超范围自动夹住。 */
 /** 页码变了就重新取（el-pagination 用 v-model 双向绑定；单向 :current-page
- *  时外部改 page 控件不同步 —— 实测点第 2 页看着没反应）。 */
-watch(page, () => { load(true) })
+ *  时外部改 page 控件不同步 —— 实测点第 2 页看着没反应）。
+ *  lastLoad 存下来给抽屉跨页翻张用：等这一页真的取回来再切照片。 */
+let lastLoad = Promise.resolve()
+watch(page, () => { lastLoad = load(true) })
 const total = ref(0)
+/** 总页数（抽屉顶部「第 p / P 页」与跨页按钮的边界判断共用） */
+const maxPage = computed(() => Math.max(1, Math.ceil(total.value / limitNow())))
+const drawerPrevMore = computed(() => page.value > 1)
+const drawerNextMore = computed(() => page.value < maxPage.value)
 const seq = ref(0)
 const drawerPid = ref('')
 const drawerList = ref([])
@@ -489,10 +496,25 @@ function openDrawer(pid) {
   drawerList.value = flagIds()
   drawerPid.value = pid
 }
-function drawerStep(d) {
+/** 抽屉里翻上一张 / 下一张。
+ *
+ *  2026-10-24 老板：「详情页的下一页和上一页，可以允许翻页」——
+ *  原来只在本页 18 张里走，走到第 1 张 / 第 18 张就停住，看着像翻不动。
+ *  现在到边界自动换页：下一页 → 落在新页的**第一张**；上一页 → 落在**最后一张**。
+ *  换页后再把 drawerList 换成新页的 id，抽屉不关、上下文不断。 */
+async function drawerStep(d) {
   const i = drawerList.value.indexOf(drawerPid.value)
   const n = drawerList.value[i + d]
-  if (n) drawerPid.value = n
+  if (n) { drawerPid.value = n; return }
+  const want = page.value + d
+  if (want < 1 || want > maxPage.value) return
+  page.value = want                 // 触发 watch → load(true)，把 promise 存进 lastLoad
+  await nextTick()                  // 让 watch 先派发，否则 lastLoad 还是上一页的
+  await lastLoad
+  const ids = flagIds()
+  if (!ids.length) return
+  drawerList.value = ids
+  drawerPid.value = d > 0 ? ids[0] : ids[ids.length - 1]
 }
 
 async function selectAllFiltered() {
