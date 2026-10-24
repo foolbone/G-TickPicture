@@ -221,9 +221,10 @@
       <el-button size="small" text @click="bulkIgnore(0)">恢复忽略</el-button>
       <!-- 2026-10-24 需求 13：无效照片批量永久删除（只在本档出现） -->
       <el-button v-if="tab === 'invalid'" size="small" type="danger"
-                 :disabled="!selN"
+                 :disabled="!selN || !!purgeTxt"
                  title="把已勾选的无效照片从库里和磁盘上永久删除（不可恢复）"
                  @click="purgeSelected">永久删除</el-button>
+      <span v-if="purgeTxt" class="faint">{{ purgeTxt }}</span>
       <!-- 2026-10-24 老板改口「还是分开吧」：改判下拉恢复 6 项逐键。 -->
       <el-select v-model="bulkKind" size="small" placeholder="改判分类…" style="width:160px">
         <el-option v-for="k in KIND_KEYS" :key="k" :label="KIND_LABELS[k]" :value="k" />
@@ -275,6 +276,7 @@ import { api, post } from '../api.js'
 import {
   filters, opts, sel, bus, anchor,
   loadAllOptions, selIds, selSize, selHas, selToggle, selAddIds, selClear, selSetMode,
+  purgeAsync,
 } from '../lib/photosStore.js'
 import { qs, KIND_KEYS, KIND_LABELS, kindName, kindCls, kindTip, treeGroups, treeLabel, mergeKindCounts, fmtTaken, fmtGap, diffSec } from '../lib/core.js'
 import PhotoCard from '../components/PhotoCard.vue'
@@ -319,6 +321,7 @@ const repairVisible = ref(false)
 const miss = ref(null)
 const missingCount = computed(() => Number((miss.value || {}).missing || 0))
 const bulkKind = ref('')
+const purgeTxt = ref('')       /* 后台永久删除的进度文案 */
 const seq = ref(0)
 /* 页码分页（2026-10-20 老板：不要「加载更多」，用普通翻页，一屏装下不纵滚）。
    page 是当前页码；pageSize 由 measurePageSize() 按网格容器尺寸算出来，
@@ -694,17 +697,18 @@ async function purgeSelected() {
       '永久删除无效照片', { type: 'error',
         confirmButtonText: '永久删除', cancelButtonText: '取消' })
   } catch { return }
-  let n = 0
   try {
-    for (let i = 0; i < ids.length; i += 400) {
-      const r = await post('/api/photos/purge', { photo_ids: ids.slice(i, i + 400) })
-      n += r.deleted || 0
-    }
-    ElMessage.success('已永久删除 ' + n + ' 张（记录与文件）')
+    /* 大批量文件删除走后台任务 + 进度（~0.4s/个，同步会卡死界面） */
+    const r = await purgeAsync({ photo_ids: ids },
+      (done, total) => { purgeTxt.value = '正在删除 ' + done + ' / ' + total + ' 张…' })
+    ElMessage.success('已永久删除 ' + (r.deleted || 0)
+      + ' 张、' + (r.files_removed || 0) + ' 个文件（' + (r.freed_mb || 0) + ' MB）')
     selClear()
     load(true)
   } catch (e) {
     ElMessage.error('删除失败：' + e.message)
+  } finally {
+    purgeTxt.value = ''
   }
 }
 

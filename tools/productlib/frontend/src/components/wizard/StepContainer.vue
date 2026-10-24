@@ -14,7 +14,13 @@
     <el-form label-position="top" class="sc-form">
       <div class="sc-grid">
         <el-form-item v-for="[k, lb] in META_FIELDS" :key="k" :label="lb" class="sc-item">
-          <el-input v-model="draft[k]" placeholder="未填" clearable style="width:100%"
+          <!-- 2026-10-24 老板需求 1：到/离柜时间用标准日期时间控件，杜绝非法输入 -->
+          <el-date-picker v-if="k === 'arrival_at' || k === 'departure_at'"
+                          v-model="draft[k]" type="datetime" clearable
+                          placeholder="选择时间" style="width:100%"
+                          :class="{ dirty: dirtyOf(k) }"
+                          value-format="YYYY-MM-DD HH:mm" format="YYYY-MM-DD HH:mm" />
+          <el-input v-else v-model="draft[k]" placeholder="未填" clearable style="width:100%"
                     :class="{ dirty: dirtyOf(k) }" />
         </el-form-item>
         <!-- 供应商（2026-10-24 需求1）：报告封面那块供货方信息按它印。

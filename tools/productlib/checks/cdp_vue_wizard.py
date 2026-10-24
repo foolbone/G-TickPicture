@@ -257,8 +257,8 @@ async def main():
                 return a? (a.innerText||'').trim() : '';})()""") == '柜',
             await js("""(()=>{const a=document.querySelector('.app-menu .el-menu-item.is-active');
                 return a? (a.innerText||'').trim() : '无高亮';})()"""))
-        chk('1b2 侧栏一级项 6 个（概览 + 五支柱，次级入口已下线）',
-            await js("document.querySelectorAll('.el-menu-item').length") == 6,
+        chk('1b2 侧栏一级项 7 个（概览 + 五支柱 + 供应商，次级入口已下线）',
+            await js("document.querySelectorAll('.el-menu-item').length") == 7,
             await js("JSON.stringify([...document.querySelectorAll('.el-menu-item')]"
                      ".map(e=>e.innerText.trim()))"))
         # 柜列表空态：没有柜时给的是「去新建」的空态，不是一张空白表格

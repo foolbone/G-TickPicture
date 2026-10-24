@@ -224,8 +224,8 @@ async def main():
             await js('document.title'))
         n_row = await js("document.querySelectorAll('.ct-page .el-table__body-wrapper tr').length")
         chk('3 柜列表渲染出两行', n_row == 2, n_row)
-        chk('4 侧栏一级项恰好 6 个（概览 + 柜/产品库/照片库/报告/设置）',
-            await js("document.querySelectorAll('.el-menu-item').length") == 6,
+        chk('4 侧栏一级项恰好 7 个（概览 + 柜/产品库/照片库/报告/供应商/设置）',
+            await js("document.querySelectorAll('.el-menu-item').length") == 7,
             await js("JSON.stringify([...document.querySelectorAll('.el-menu-item')]"
                      ".map(e=>e.innerText.trim()))"))
         chk('4b 次级入口已下线（批次/新产品/柜作业不再占侧栏）',

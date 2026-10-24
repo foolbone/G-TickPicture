@@ -10,7 +10,7 @@
  *    徽章与「共 N 张」不允许各算各的。
  */
 import { reactive, ref } from 'vue'
-import { api } from '../api.js'
+import { api, post } from '../api.js'
 
 /* ── 全局柜锚点（旧版 core.js getCid/setCid）──
  * 只落 localStorage['plCid']，全站唯一真相源。柜作业/报告共用。
@@ -144,4 +144,27 @@ export async function loadContainerOptions() {
 /** 页面进入时拉齐三份下拉（并行，互不阻塞）。 */
 export function loadAllOptions() {
   return Promise.all([loadFieldOptions(), loadBatchOptions(), loadContainerOptions()])
+}
+
+
+/* ── 后台永久删除（2026-10-24）────────────────────────────────
+ * 文件删除被杀软实时扫描拖到 ~0.4s/个（实测 167 张 / 321 文件 = 178s），
+ * 同步请求会把界面卡到超时。与报告生成同一套「启动 + 轮询」。
+ * payload: {photo_ids:[...]}（无效照片闸门）或 {batch_id}（按批次删除）。
+ * resolve = 删除汇总 {deleted, files_removed, freed_mb}。 */
+export async function purgeAsync(payload, onProgress) {
+  const r = await post('/api/photos/purge-async', payload)
+  if (!r.started) throw new Error(r.reason || '无法启动删除任务')
+  for (;;) {
+    await new Promise((res) => setTimeout(res, 900))
+    const s = await api('/api/photos/purge-status').catch(() => null)
+    if (!s) continue
+    if (onProgress) {
+      try { onProgress(s.done || 0, s.total || 0, s.phase || '') } catch { /* 忽略 */ }
+    }
+    if (!s.running) {
+      if (s.error) throw new Error(s.error)
+      return s.result || {}
+    }
+  }
 }

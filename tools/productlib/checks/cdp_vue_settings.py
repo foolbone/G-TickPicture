@@ -228,9 +228,9 @@ async def main():
                 return h.innerText.trim();};
             const hs=[...document.querySelectorAll('.set-page h3')].map(t);
             return JSON.stringify(hs);})()""")
-        # 2026-10-24 需求1 加了第三块「供应商」（建柜选 + 报告封面用）
-        chk('4 设置页只有三块：多模态大模型 + 数据位置 + 供应商',
-            json.loads(heads or '[]') == ['多模态大模型', '数据位置', '供应商'], heads)
+        # 2026-10-24 晚：供应商升为一级功能（侧栏独立菜单），设置页回到两块
+        chk('4 设置页只有两块：多模态大模型 + 数据位置',
+            json.loads(heads or '[]') == ['多模态大模型', '数据位置'], heads)
         body = await js('document.body.innerText')
         # 🔴 迁走的四张卡：设置页里不该再出现（各自的新家在下面跨页断言）
         chk('4b 迁走的四块不在设置页',
@@ -347,6 +347,24 @@ async def main():
             await js("""JSON.stringify([...document.querySelectorAll('.el-tabs__item')]
                 .map(x=>(x.innerText||'').trim()))"""))
 
+        # 供应商独立页：侧栏菜单直达（建柜选 + 报告封面用）
+        await cmd('Page.navigate', {'url': BASE + '/app/suppliers'})
+        await asyncio.sleep(4.0)
+        await drain()
+        sup_heads = await js("""(()=>{const hs=[...document.querySelectorAll('.sup-page h3')].map(x=>x.innerText.trim());
+            return JSON.stringify(hs);})()""")
+        # h3 含副标题（「供应商建柜时选一个 —— …」），断前缀
+        chk('4c 供应商独立页（侧栏菜单 → /app/suppliers）',
+            (json.loads(sup_heads or '[]') or [''])[0].startswith('供应商'), sup_heads)
+        chk('4d 供应商页有列表与新增按钮',
+            await js("""(()=>{const pg=document.querySelector('.sup-page'); if(!pg) return false;
+              return !!pg.querySelector('.el-table') &&
+                [...pg.querySelectorAll('button')].some(b=>b.innerText.trim()==='新增供应商');})()""")
+            is True)
+        # 回到设置页收尾（本块放在最后，避免中途换页让后续断言读到未挂载完的页面）
+        await cmd('Page.navigate', {'url': BASE + '/app/settings'})
+        await asyncio.sleep(4.0)
+        await drain()
         chk('11 全程无 JS 异常', not excs, json.dumps(excs, ensure_ascii=False)[:300])
         return not fails
 

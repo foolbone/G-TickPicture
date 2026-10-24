@@ -174,9 +174,10 @@
       <!-- 2026-10-24 需求 13：无效照片批量**永久删除**（记录+原始文件，不可恢复）。
            只在「无效图片」档出现，闸门后端还有一道（非无效照片直接拒绝）。 -->
       <el-button v-if="tab === 'invalid'" size="small" type="danger"
-                 :disabled="!s.ids.size"
+                 :disabled="!s.ids.size || !!purgeTxt"
                  title="把已勾选的无效照片从库里和磁盘上永久删除（不可恢复）"
                  @click="purgeSelected">永久删除</el-button>
+      <span v-if="purgeTxt" class="faint">{{ purgeTxt }}</span>
       <!-- 2026-10-24 老板改口「还是分开吧」：改判下拉恢复 6 项逐键。 -->
       <el-select v-model="bulkKind" size="small" placeholder="改判分类…" style="width:150px">
         <el-option v-for="k in KIND_KEYS" :key="k" :label="KIND_LABELS[k]" :value="k" />
@@ -269,7 +270,7 @@
 import { ref, reactive, computed, watch, onMounted, onBeforeUnmount, nextTick } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { api, post, patch } from '../../api.js'
-import { bus, makeFilters, makeSel, selClear, selSetMode } from '../../lib/photosStore.js'
+import { bus, makeFilters, makeSel, selClear, selSetMode, purgeAsync } from '../../lib/photosStore.js'
 import { qs, KIND_KEYS, KIND_LABELS, kindName, kindCls, kindTip, mergeKindCounts } from '../../lib/core.js'
 import PhotoTree from '../PhotoTree.vue'
 import PhotoCard from '../PhotoCard.vue'
@@ -347,6 +348,7 @@ const dupVisible = ref(false)
 const dup = ref(null)
 const dupErr = ref('')
 const dupKeep = reactive({})   /* 组序号 -> 保留的照片 id（需求 8：自己选保留哪张） */
+const purgeTxt = ref('')       /* 后台永久删除的进度文案 */
 const busy2 = ref(false)
 
 const supLabels = computed(() => (pend.value && pend.value.labels) || {})
@@ -713,18 +715,19 @@ async function purgeSelected() {
       '永久删除无效照片', { type: 'error',
         confirmButtonText: '永久删除', cancelButtonText: '取消' })
   } catch { return }
-  let n = 0
   try {
-    for (let i = 0; i < ids.length; i += 400) {
-      const r = await post('/api/photos/purge', { photo_ids: ids.slice(i, i + 400) })
-      n += r.deleted || 0
-    }
-    ElMessage.success('已永久删除 ' + n + ' 张（记录与文件）')
+    /* 文件删除 ~0.4s/个（杀软扫描），大批量走后台任务 + 进度，别卡界面 */
+    const r = await purgeAsync({ photo_ids: ids },
+      (done, total) => { purgeTxt.value = '正在删除 ' + done + ' / ' + total + ' 张…' })
+    ElMessage.success('已永久删除 ' + (r.deleted || 0)
+      + ' 张、' + (r.files_removed || 0) + ' 个文件（' + (r.freed_mb || 0) + ' MB）')
     selClear(s)
     reload()
     emit('changed')
   } catch (e) {
     ElMessage.error('删除失败：' + e.message)
+  } finally {
+    purgeTxt.value = ''
   }
 }
 

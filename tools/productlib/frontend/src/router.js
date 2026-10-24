@@ -8,6 +8,7 @@ import Review from './views/Review.vue'
 import Batches from './views/Batches.vue'
 import Report from './views/Report.vue'
 import Settings from './views/Settings.vue'
+import Suppliers from './views/Suppliers.vue'
 import { anchor } from './lib/photosStore.js'
 
 const WIZARD_STEPS = ['container', 'checklist', 'photos', 'picks', 'report']
@@ -46,6 +47,7 @@ export const router = createRouter({
     { path: '/review', name: 'review', component: Review, meta: { title: '新产品确认' } },
     { path: '/batches', name: 'batches', component: Batches, meta: { title: '照片批次' } },
     { path: '/report', name: 'report', component: Report, meta: { title: '报告档案' } },
+    { path: '/suppliers', name: 'suppliers', component: Suppliers, meta: { title: '供应商' } },
     { path: '/settings', name: 'settings', component: Settings, meta: { title: '设置' } },
     { path: '/home', name: 'home', component: Home, meta: { title: '首页' } },
     // 以下不进侧栏一级项（对齐旧版信息架构），从页内视图/次级入口进：

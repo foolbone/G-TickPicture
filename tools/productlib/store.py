@@ -6267,6 +6267,63 @@ def delete_checklist_batch(con, bid):
     return {'deleted_rows': n, 'container_id': b['container_id']}
 
 
+def purge_rows_for_invalid(con, photo_ids):
+    """取「无效照片永久删除」的目标行（校验闸门，不删除）。
+
+    与 purge_photos 同一闸门：只允许 is_invalid=1。给后台删除任务用 ——
+    校验放在启动请求里做会让任务线程拿到过期数据，索性线程内重新校验。
+    """
+    ids = [str(x).strip() for x in (photo_ids or []) if str(x).strip()]
+    if not ids:
+        raise ContainerError('没有要删除的照片')
+    rows = {}
+    for pid in ids:
+        r = con.execute('SELECT id, path, is_invalid FROM photos WHERE id=?',
+                        (pid,)).fetchone()
+        if r is None or not (r['is_invalid'] or 0):
+            raise ContainerError('%s 不是无效照片，拒绝永久删除' % pid)
+        rows[pid] = r
+    return rows
+
+
+def purge_rows_for_batch(con, bid):
+    """取「按批次删除」的目标行（校验批次类型，不删除）。"""
+    b = con.execute('SELECT * FROM batches WHERE id=?', (bid,)).fetchone()
+    if b is None:
+        raise ContainerError('批次不存在：%s' % bid)
+    if (b['kind'] or '') != 'photos':
+        raise ContainerError('这不是照片批次（kind=%s）' % b['kind'])
+    rows = {r['id']: r for r in con.execute(
+        'SELECT id, path FROM photos WHERE batch_id=?', (bid,))}
+    return rows, dict(b)
+
+
+def delete_photo_batch(con, bid):
+    """删除一个**照片批次**：批次行 + 批内全部照片永久删除（记录+文件+引用）。
+
+    2026-10-24 老板需求：柜详情的批次列表允许按批次删除清单与对应照片，
+    永久删除不可恢复。闸门在两层：前端确认弹窗 + 这里只认 kind='photos'
+    （清单批次走 delete_checklist_batch，两边的「删什么」不会混）。
+    """
+    b = con.execute('SELECT * FROM batches WHERE id=?', (bid,)).fetchone()
+    if b is None:
+        raise ContainerError('批次不存在：%s' % bid)
+    if (b['kind'] or '') != 'photos':
+        raise ContainerError('这不是照片批次（kind=%s），清单批次走清单删除' % b['kind'])
+    ids = [r['id'] for r in con.execute(
+        'SELECT id FROM photos WHERE batch_id=?', (bid,))]
+    rows = {}
+    for pid in ids:
+        rows[pid] = con.execute('SELECT id, path FROM photos WHERE id=?',
+                                (pid,)).fetchone()
+    r = _purge_rows(con, rows) if rows else {'deleted': 0, 'files_removed': 0,
+                                             'freed_mb': 0}
+    con.execute('DELETE FROM batches WHERE id=?', (bid,))
+    con.commit()
+    return {'deleted_photos': r['deleted'], 'files_removed': r['files_removed'],
+            'freed_mb': r['freed_mb'], 'container_id': b['container_id']}
+
+
 def _container_supplier(con, d):
     """报告用的供应商信息；没选或记录被删 → None（报告回退内置模板）。
 
@@ -6349,7 +6406,19 @@ def purge_photos(con, photo_ids):
         rows[pid] = r
     if bad:
         raise ContainerError('以下照片不能永久删除：%s' % '；'.join(bad[:8]))
+    return _purge_rows(con, rows)
 
+    return _purge_rows(con, rows)
+
+
+def _purge_rows(con, rows, progress=None):
+    """把给定的 photos 行连文件带引用删干净（purge_photos / 按批次删除共用）。
+
+    [rows] {photo_id: sqlite Row(id, path, ...)} —— 调用方负责**闸门**
+    （purge_photos 限无效照片；按批次删除由「确认弹窗」把关）。
+    [progress] fn(done, total)：文件删除被杀软实时扫描拖到 ~0.4s/个
+    （实测 167 张 / 321 文件 = 178s），大批量必须走后台任务 + 进度反馈。
+    """
     root = _data_root(con)
     files, freed = [], 0
 
@@ -6364,8 +6433,15 @@ def purge_photos(con, photo_ids):
             except OSError as e:
                 files.append('%s（删除失败：%s）' % (p, e))
 
-    qs = ','.join('?' * len(rows))
+    _n = 0
+    _total = max(1, len(rows))
     for pid, r in rows.items():
+        _n += 1
+        if progress:
+            try:
+                progress(_n, _total)
+            except Exception:  # noqa: BLE001
+                pass
         # ① 以这张照片为源的标准图：删记录 + 文件
         for si in con.execute('SELECT id, file FROM standard_images'
                               ' WHERE src_photo_id=?', (pid,)).fetchall():

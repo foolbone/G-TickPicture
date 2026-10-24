@@ -152,12 +152,12 @@ async def main():
         chk('1 初始为展开态 216px',
             await js("Math.round(%s.getBoundingClientRect().width)" % ASIDE) == 216,
             await js("Math.round(%s.getBoundingClientRect().width)" % ASIDE))
-        chk('1b 展开态六项菜单都有文字（概览 + 五支柱）',
+        chk('1b 展开态七项菜单都有文字（概览 + 五支柱 + 供应商）',
             await js("""(()=>{const t=[...document.querySelectorAll(
                 '.app-menu .el-menu-item')].map(e=>(e.innerText||'').trim()
                 .split('\\n')[0]);
                 return JSON.stringify(t);})()""")
-            == '["概览","柜","产品库","照片库","报告档案","设置"]',
+            == '["概览","柜","产品库","照片库","报告档案","供应商","设置"]',
             await js("""(()=>{const t=[...document.querySelectorAll(
                 '.app-menu .el-menu-item')].map(e=>(e.innerText||'').trim()
                 .split('\\n')[0]);
@@ -179,7 +179,7 @@ async def main():
             await js("!!%s.classList.contains('el-menu--collapse')" % MENU) is True
             and await js("""(()=>{const t=[...document.querySelectorAll(
                 '.app-menu .el-menu-item')].map(e=>(e.innerText||'').trim());
-                return JSON.stringify(t);})()""") == '["","","","","",""]',
+                return JSON.stringify(t);})()""") == '["","","","","","",""]',
             await js("""(()=>{const t=[...document.querySelectorAll(
                 '.app-menu .el-menu-item')].map(e=>(e.innerText||'').trim());
                 return JSON.stringify(t);})()"""))
@@ -252,8 +252,8 @@ async def main():
         chk('5 再点一次展开回 216px',
             await js("Math.round(%s.getBoundingClientRect().width)" % ASIDE) == 216,
             await js("Math.round(%s.getBoundingClientRect().width)" % ASIDE))
-        chk('5b 展开后六项菜单都回来了（次级入口已下线，不再有 .app-sub）',
-            await js("document.querySelectorAll('.app-menu .el-menu-item').length") == 6
+        chk('5b 展开后七项菜单都回来了（次级入口已下线，不再有 .app-sub）',
+            await js("document.querySelectorAll('.app-menu .el-menu-item').length") == 7
             and await js("document.querySelectorAll('.app-sub').length") == 0,
             await js("document.querySelectorAll('.app-menu .el-menu-item').length"))
         chk('5c 展开后无横向溢出',

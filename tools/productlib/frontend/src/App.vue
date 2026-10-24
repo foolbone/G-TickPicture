@@ -45,6 +45,11 @@
         <el-menu-item index="/report" title="报告档案">
           <el-icon><Document /></el-icon><template #title>报告档案</template>
         </el-menu-item>
+        <!-- 2026-10-24 老板需求 2：供应商独立成一级功能（原来藏在设置页里，
+             建柜要选供应商还得跑到设置页去找）。 -->
+        <el-menu-item index="/suppliers" title="供应商">
+          <el-icon><OfficeBuilding /></el-icon><template #title>供应商</template>
+        </el-menu-item>
         <el-menu-item index="/settings" title="设置">
           <el-icon><Setting /></el-icon><template #title>设置</template>
         </el-menu-item>
@@ -75,7 +80,7 @@
 <script setup>
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import {
-  Odometer, Box, Goods, Picture, Document, Setting,
+  Odometer, Box, Goods, Picture, Document, Setting, OfficeBuilding,
   DArrowLeft, DArrowRight,
 } from '@element-plus/icons-vue'
 import { useRoute } from 'vue-router'

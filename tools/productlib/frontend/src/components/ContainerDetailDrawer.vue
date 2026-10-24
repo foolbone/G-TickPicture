@@ -20,7 +20,19 @@
           <h4>柜信息<span class="sub">进报告 General Information</span></h4>
           <div v-for="[k, lb] in META" :key="k" class="kv">
             <span class="k">{{ lb }}</span>
-            <el-input v-model="draft[k]" :placeholder="PH[k]" size="small" />
+            <!-- 2026-10-24 老板需求 1：到/离柜时间用标准日期时间控件 -->
+            <el-date-picker v-if="k === 'arrival_at' || k === 'departure_at'"
+                            v-model="draft[k]" type="datetime" clearable size="small"
+                            placeholder="选择时间" style="width:100%"
+                            value-format="YYYY-MM-DD HH:mm" format="YYYY-MM-DD HH:mm" />
+            <el-input v-else v-model="draft[k]" :placeholder="PH[k]" size="small" />
+          </div>
+          <!-- 供应商：与新建柜同一字段（报告封面供货方信息按它印） -->
+          <div class="kv"><span class="k">供应商</span>
+            <el-select v-model="draft.supplier_id" clearable filterable size="small"
+                       placeholder="未选（报告用默认抬头）" style="width:100%">
+              <el-option v-for="sp in suppliers" :key="sp.id" :label="sp.name" :value="sp.id" />
+            </el-select>
           </div>
           <div class="kv"><span class="k">REMARKS</span>
             <el-input v-model="draft.remark" type="textarea" :rows="2" size="small" placeholder="可后补" />
@@ -116,6 +128,7 @@
         <!-- ④ 批次（清单批次可展开核对行；照片批次跳照片库） -->
         <div class="block">
           <h4>批次（{{ d.batches.length }}）</h4>
+          <div v-if="delProgress" class="faint">{{ delProgress }}</div>
           <div v-if="!d.batches.length" class="faint">
             这个柜还没有任何批次 —— 去「照片库」导照片，或「产品库」导清单（记得选柜）。
           </div>
@@ -141,11 +154,14 @@
                 <span class="faint">{{ (row.created_at || '').replace('T', ' ').slice(0, 16) }}</span>
               </template>
             </el-table-column>
-            <el-table-column label="操作" width="110">
+            <el-table-column label="操作" width="170">
               <template #default="{ row }">
                 <el-button v-if="row.kind === 'checklist'" size="small" text @click="toggleRows(row)">
                   {{ rowsOpen[row.id] ? '收起核对' : '核对清单' }}</el-button>
                 <el-button v-else size="small" text @click="viewBatch(row)">看照片</el-button>
+                <!-- 2026-10-24 老板：按批次删除（清单行 / 照片连原始文件），永久不可恢复 -->
+                <el-button size="small" text type="danger" :loading="deleting === row.id"
+                           @click="delBatch(row)">删除</el-button>
               </template>
             </el-table-column>
             <template #append>
@@ -198,16 +214,16 @@
  * 元数据保存走 PUT /api/containers/{cid}（与向导①同一份端点，数字不漂）；
  * 清单行核对 POST /api/checklist/rows/check（只写人工结论，绝不自动填 PASS）。
  */
-import { ref, reactive, computed, watch, onBeforeUnmount } from 'vue'
+import { ref, reactive, computed, watch, onBeforeUnmount, onMounted } from 'vue'
 import { useRouter } from 'vue-router'
-import { ElMessage } from 'element-plus'
+import { ElMessage, ElMessageBox } from 'element-plus'
 import { api, post, put } from '../api.js'
-import { filters, bus } from '../lib/photosStore.js'
+import { filters, bus, purgeAsync } from '../lib/photosStore.js'
 import { fmtDur, fmtTaken, workRange, workDur } from '../lib/core.js'
 import PhotoViewer from './PhotoViewer.vue'
 
 const props = defineProps({ cid: { type: String, required: true } })
-const emit = defineEmits(['close', 'report'])
+const emit = defineEmits(['close', 'report', 'saved'])   // saved：父级重拉柜列表（批次/柜信息都可能变）
 
 const router = useRouter()
 
@@ -217,17 +233,26 @@ const COND = [
   ['container_seal', '封条（Seal No.）'],
   ['container_lock', '锁门（Locked door）'],
 ]
+/* 🔴 2026-10-24 老板：柜信息必须和新建柜相同 —— 字段集、中文标签、占位提示
+ *    都对齐 NewContainerDialog（含供应商下拉），别让两处各说各话。 */
 const META = [
-  ['seal_no', '封条号'], ['arrival_at', '到柜时间'], ['departure_at', '离柜时间'],
-  ['inspector', 'Inspector'], ['location', 'Location'], ['product_name', 'Product'],
-  ['client_name', 'Client'],
+  ['seal_no', '封条号'], ['client_name', '客户'], ['inspector', '检查员'],
+  ['location', '地点'], ['product_name', '货物名称'],
+  ['arrival_at', '到柜时间'], ['departure_at', '离柜时间'],
 ]
 const PH = {
-  seal_no: 'Seal No.', arrival_at: '2026-09-27 09:12', departure_at: '2026-09-27 18:40',
-  inspector: '', location: '', product_name: '', client_name: '',
+  seal_no: '可后补', arrival_at: '如 2026-09-27 09:12', departure_at: '如 2026-09-27 18:40',
+  inspector: '未填', location: '未填', product_name: '未填', client_name: '未填',
 }
 
 const loading = ref(false)
+const suppliers = ref([])
+onMounted(async () => {
+  try {
+    const sp = await api('/api/suppliers')
+    suppliers.value = (sp && sp.items) || []
+  } catch { suppliers.value = [] }
+})
 const d = ref(null)
 const draft = reactive({})
 const saving = ref(false)
@@ -269,6 +294,7 @@ async function load() {
     segLimit.value = 10
     Object.keys(draft).forEach((k) => delete draft[k])
     META.forEach(([k]) => { draft[k] = d.value[k] || '' })
+    draft.supplier_id = d.value.supplier_id || ''
     draft.remark = d.value.remark || ''
     saveMsg.value = ''
   } catch (e) {
@@ -280,6 +306,7 @@ watch(() => props.cid, load, { immediate: true })
 async function saveMeta() {
   const payload = {}
   META.forEach(([k]) => { payload[k] = (draft[k] || '').trim() || null })
+  payload.supplier_id = draft.supplier_id || null
   payload.remark = (draft.remark || '').trim() || null
   saving.value = true
   try {
@@ -291,6 +318,57 @@ async function saveMeta() {
   } catch (e) {
     saveMsg.value = '保存失败：' + e.message
   } finally { saving.value = false }
+}
+
+/* ── 批次删除（2026-10-24 老板需求）────────────────────────────
+ *  清单批次 → 只删清单行与核对结论（产品库产品不动）；
+ *  照片批次 → 批内照片**连原始文件**永久删除。两者都不可恢复，
+ *  确认弹窗把「删什么、删多少」写清楚，删除后整抽屉重拉。 */
+const deleting = ref('')
+const delProgress = ref('')
+async function delBatch(row) {
+  const isCl = row.kind === 'checklist'
+  const n = isCl ? (row.rows || 0) : (row.stats ? (row.stats.uniq || 0) : 0)
+  const tip = isCl
+    ? ('删除清单批次「' + (row.name || row.id) + '」（' + n + ' 行）？\n\n'
+       + '· 本批清单行与核对结论一起删除，报告 Packing list 随之变化\n'
+       + '· 产品库里同编码的产品不会删\n'
+       + '· 不可恢复')
+    : ('永久删除照片批次「' + (row.name || row.id) + '」（' + n + ' 张）？\n\n'
+       + '· 批内照片的记录、与产品的关联、读码记录一起删除\n'
+       + '· 磁盘上的原始文件、缩略图、预览图一并删除\n'
+       + '· 不可恢复')
+  try {
+    await ElMessageBox.confirm(tip, isCl ? '删除清单批次' : '永久删除照片批次',
+      { type: 'error', confirmButtonText: isCl ? '删除清单' : '永久删除',
+        cancelButtonText: '取消' })
+  } catch { return }
+  deleting.value = row.id
+  try {
+    if (isCl) {
+      /* 清单删除很快（纯库操作），同步即可 */
+      const r = await fetch('/api/checklists/' + row.id, { method: 'DELETE' })
+      const d = await r.json().catch(() => ({}))
+      if (!r.ok) throw new Error(d.detail || ('HTTP ' + r.status))
+      ElMessage.success('已删除清单（' + (d.deleted_rows || n) + ' 行）')
+    } else {
+      /* 照片批次：文件删除 ~0.4s/个（杀软扫描），必须走后台任务 + 进度 */
+      const r = await purgeAsync({ batch_id: row.id },
+        (done, total) => { delProgress.value = '正在删除 ' + done + ' / ' + total + ' 张…' })
+      ElMessage.success('已永久删除 ' + (r.deleted || 0)
+        + ' 张照片与 ' + (r.files_removed || 0) + ' 个文件（'
+        + (r.freed_mb || 0) + ' MB）')
+    }
+    rowsOpen[row.id] = false
+    delProgress.value = ''
+    await load()
+    emit('saved')
+  } catch (e) {
+    ElMessage.error('删除失败：' + e.message)
+  } finally {
+    deleting.value = ''
+    delProgress.value = ''
+  }
 }
 
 /* ── 清单行核对（行快照直接展开；结论显式保存）── */

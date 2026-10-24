@@ -37,12 +37,18 @@
                          clearable style="width:100%"
                          :placeholder="'可后补' + (recent[f.key] && recent[f.key].length ? '，可选历史' + f.label : '')" />
       </el-form-item>
-      <!-- ⚠️ 这三个每次必变：只做输入框，绝不预填（预填 = 替用户猜，猜错比空着危险） -->
+      <!-- ⚠️ 这两个每次必变：只做控件不预填（预填 = 替用户猜）。
+           2026-10-24 老板需求 1：改用标准日期时间选择控件，杜绝非法输入 ——
+           value-format 与库里的文本格式一致（YYYY-MM-DD HH:mm）。 -->
       <el-form-item label="到柜时间">
-        <el-input v-model="nc.arrival_at" placeholder="如 2026-09-27 09:12" />
+        <el-date-picker v-model="nc.arrival_at" type="datetime" clearable
+                        placeholder="选择到柜时间" style="width:100%"
+                        value-format="YYYY-MM-DD HH:mm" format="YYYY-MM-DD HH:mm" />
       </el-form-item>
       <el-form-item label="离柜时间">
-        <el-input v-model="nc.departure_at" placeholder="如 2026-09-27 18:40" />
+        <el-date-picker v-model="nc.departure_at" type="datetime" clearable
+                        placeholder="选择离柜时间" style="width:100%"
+                        value-format="YYYY-MM-DD HH:mm" format="YYYY-MM-DD HH:mm" />
       </el-form-item>
     </el-form>
     <template #footer>

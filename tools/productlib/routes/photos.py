@@ -6,6 +6,7 @@
 import json
 import os
 import shutil
+import threading
 import zipfile
 import sqlite3
 import time
@@ -904,6 +905,75 @@ def api_photos_repair(payload: dict):
 #    '/api/photos/{pid}' 会把 'supervision-tags' 当成 pid 吞掉
 #    （表现为：端点写对了、路由检查也绿，但 GET 返回的是照片详情的形状）。
 #    checks/routes.py 只校验「有没有这个端点」，抓不到这种顺序错位。
+# ═══════════════════════════════════════════════════════════════════
+# 永久删除的后台任务版（2026-10-24）。文件删除被杀软实时扫描拖到
+# ~0.4s/个（167 张 / 321 文件 = 178s），同步请求会让界面卡到超时 ——
+# 与报告生成同一套「启动 + 轮询」模式。同一时刻只允许一个删除任务。
+# ═══════════════════════════════════════════════════════════════════
+_PURGE_LOCK = threading.Lock()
+_PURGE_TASK = {'running': False, 'phase': '', 'done': 0, 'total': 0,
+               'result': None, 'error': '', 'started': 0.0}
+
+
+@router.post('/api/photos/purge-async')
+def api_purge_async(payload: dict):
+    """启动后台永久删除任务。
+
+    body: {photo_ids: [...]} —— 无效照片闸门
+       或 {batch_id: '...'}   —— 按照片批次删除（柜详情用）
+    返回 {started: true} 后轮询 GET /api/photos/purge-status。
+    """
+    with _PURGE_LOCK:
+        if _PURGE_TASK['running']:
+            return {'started': False,
+                    'reason': '还有一批照片正在删除（%d/%d），等它完成再操作'
+                              % (_PURGE_TASK.get('done') or 0, _PURGE_TASK.get('total') or 0)}
+        _PURGE_TASK.update(running=True, phase='准备…', done=0, total=0,
+                           result=None, error='', started=time.time())
+
+    def work():
+        c = con()
+        try:
+            batch_id = None
+            if payload.get('batch_id'):
+                rows, b = store.purge_rows_for_batch(c, payload['batch_id'])
+                batch_id = payload['batch_id']
+                _PURGE_TASK['phase'] = '删除批次「%s」' % (b.get('name') or '')
+            else:
+                rows = store.purge_rows_for_invalid(c, payload.get('photo_ids'))
+                _PURGE_TASK['phase'] = '删除无效照片'
+            _PURGE_TASK['total'] = len(rows)
+
+            def prog(done, total):
+                _PURGE_TASK['done'] = done
+                _PURGE_TASK['total'] = total
+
+            r = store._purge_rows(c, rows, progress=prog) if rows else \
+                {'deleted': 0, 'files_removed': 0, 'freed_mb': 0}
+            if batch_id:
+                # 🔴 批次行必须在照片删完后一起删，否则抽屉里留一个空批次
+                #    （实测踩过：照片删光、批次还在）
+                c.execute('DELETE FROM batches WHERE id=?', (batch_id,))
+                c.commit()
+            _PURGE_TASK['result'] = r
+        except Exception as e:  # noqa: BLE001 —— 闸门/校验错误也走 error 字段
+            _PURGE_TASK['error'] = str(e)[:300]
+        finally:
+            _PURGE_TASK['running'] = False
+            c.close()
+
+    threading.Thread(target=work, daemon=True).start()
+    return {'started': True}
+
+
+@router.get('/api/photos/purge-status')
+def api_purge_status():
+    """后台删除任务进度。running=false 且 error 非空 = 失败；result = 汇总。"""
+    t = dict(_PURGE_TASK)
+    t['elapsed'] = round(time.time() - (t.get('started') or time.time()), 1)
+    return t
+
+
 @router.get('/api/photos/{pid}')
 def api_photo(pid: str):
     c = con()
@@ -1329,6 +1399,24 @@ def api_photos_purge(payload: dict):
     try:
         try:
             return store.purge_photos(c, ids)
+        except store.ContainerError as e:
+            raise HTTPException(400, str(e))
+    finally:
+        c.close()
+
+
+@router.delete('/api/photos/batches/{bid}')
+@retry_write
+def api_photo_batch_delete(bid: str):
+    """按批次永久删除：批次行 + 批内全部照片（记录+原始文件+引用）。
+
+    2026-10-24 老板需求（柜详情批次列表）。清单批次另有
+    DELETE /api/checklists/{bid}（只删清单与核对结论）。
+    """
+    c = con()
+    try:
+        try:
+            return store.delete_photo_batch(c, bid)
         except store.ContainerError as e:
             raise HTTPException(400, str(e))
     finally:
