@@ -14,11 +14,8 @@ import 'package:g_tick_picture/ui/capture/widgets/shutter_button.dart';
 /// 就把这个动作发出去了 —— 少这一环，服务写得再对也没人调用它。
 void main() {
   group('预对焦规则', () {
-    test('没点过对焦点 → 用画面中心', () {
-      expect(
-        CameraCaptureService.focusTargetFor(null),
-        const Offset(0.5, 0.5),
-      );
+    test('没点过对焦点 → 不打断连续自动追焦', () {
+      expect(CameraCaptureService.focusTargetFor(null), isNull);
     });
 
     test('点过对焦点 → 复用它（那是用户刚指定的位置）', () {

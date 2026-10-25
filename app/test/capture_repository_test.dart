@@ -397,6 +397,15 @@ void main() {
       await repo.insertPhotos(projectId, [photo(sessionId: s, seq: 1)]);
       expect(await repo.watchPhotoCount(projectId).first, 1);
     });
+
+    test('首次入库自动进入待整理；已交付项目补拍后也会回到活动区', () async {
+      await projects.setStatus(projectId, ProjectStatus.done);
+      final s = await repo.startSession(projectId);
+      await repo.insertPhotos(projectId, [photo(sessionId: s, seq: 1)]);
+
+      final summary = await projects.watchOne(projectId).first;
+      expect(summary?.status, ProjectStatus.organizing);
+    });
   });
 
   // ═══════════════════════════════════════════════════════════

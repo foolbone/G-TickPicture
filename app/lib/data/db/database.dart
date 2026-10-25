@@ -128,6 +128,49 @@ Future<void> ensurePhotoSequenceCounters(DatabaseConnectionUser db) async {
   );
 }
 
+/// 协作包导入账本。
+///
+/// 三张表只服务离线协作，不参与普通照片流；用幂等 raw SQL 建表，避免
+/// 为一个低频功能重生成整份 drift 代码。照片与组本身仍写正式业务表。
+Future<void> ensureCollaborationLedger(DatabaseConnectionUser db) async {
+  await db.customStatement(
+    'CREATE TABLE IF NOT EXISTS collab_imports ('
+    'id TEXT NOT NULL PRIMARY KEY, '
+    'target_project_id TEXT NOT NULL, '
+    'bundle_id TEXT NOT NULL, '
+    'part_id TEXT NOT NULL, '
+    'part_number INTEGER NOT NULL, '
+    'part_total INTEGER NOT NULL, '
+    'source_project_id TEXT, '
+    'source_project_name TEXT, '
+    'operator TEXT, '
+    'imported_at INTEGER NOT NULL, '
+    'new_count INTEGER NOT NULL DEFAULT 0, '
+    'duplicate_count INTEGER NOT NULL DEFAULT 0, '
+    'UNIQUE (target_project_id, part_id))',
+  );
+  await db.customStatement(
+    'CREATE TABLE IF NOT EXISTS collab_photo_links ('
+    'part_id TEXT NOT NULL, '
+    'source_photo_id TEXT NOT NULL, '
+    'target_photo_id TEXT, '
+    'content_hash TEXT, '
+    'PRIMARY KEY (part_id, source_photo_id))',
+  );
+  await db.customStatement(
+    'CREATE TABLE IF NOT EXISTS collab_group_links ('
+    'source_project_id TEXT NOT NULL, '
+    'source_group_id TEXT NOT NULL, '
+    'target_project_id TEXT NOT NULL, '
+    'target_group_id TEXT NOT NULL, '
+    'PRIMARY KEY (source_project_id, source_group_id, target_project_id))',
+  );
+  await db.customStatement(
+    'CREATE INDEX IF NOT EXISTS collab_imports_project '
+    'ON collab_imports (target_project_id, imported_at)',
+  );
+}
+
 Future<void> ensureCaptureQueryIndexes(DatabaseConnectionUser db) async {
   const indexes = [
     (
@@ -307,6 +350,7 @@ class AppDatabase extends _$AppDatabase {
           // 系统相机收图账本（2026-10-21）：raw SQL 建表，幂等。
           await ensureSystemCaptureLedger(this);
           await ensurePhotoSequenceCounters(this);
+      await ensureCollaborationLedger(this);
           await ensureCaptureQueryIndexes(this);
         },
       );

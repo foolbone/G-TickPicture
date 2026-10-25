@@ -63,6 +63,12 @@ enum CaptureHintKind {
 
   /// 光线很差（低于 AppConst.veryLowLightLuma）—— 强提示。
   veryLowLight,
+
+  /// 画面细节极少，可能是失焦、镜头过近或被遮挡。
+  lowDetail,
+
+  /// 成片分辨率异常偏低，建议改用系统相机或检查机型兼容性。
+  lowResolution,
 }
 
 /// 一次状况提示。UI 拿 [hint] 直接显示（短暂 HUD，不打断拍摄）。
@@ -79,6 +85,10 @@ class CaptureHint {
         CaptureHintKind.lowLight =>
           '光线较暗 · 已自动提高曝光，仍暗建议开灯或换角度',
         CaptureHintKind.veryLowLight => '光线很差 · 建议开灯或换亮处再拍',
+        CaptureHintKind.lowDetail =>
+          '画面细节较少 · 可能未对准，建议点一下编码后重拍',
+        CaptureHintKind.lowResolution =>
+          '当前成片分辨率偏低 · 建议改用系统相机拍摄',
       };
 }
 
@@ -154,7 +164,7 @@ abstract interface class CaptureService {
   Future<void> switchCamera();
 
   /// 对焦/测光到预览坐标（0.0~1.0）。
-  Future<void> focusAt(double x, double y);
+  Future<bool> focusAt(double x, double y);
 
   /// 快门按下瞬间触发一次对焦（"半按对焦"，2026-10-09 现场快拍诉求）。
   ///

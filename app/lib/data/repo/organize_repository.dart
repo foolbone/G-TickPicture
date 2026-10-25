@@ -48,6 +48,10 @@ class OrganizeRepository {
   /// 等待期间新落的照片需要被这一轮补上。
   final _regroupLocks = <String, Future<int>>{};
 
+  /// 单一待分组池的并发锁。与按批次旧算法分开，避免自动重聚和手动
+  /// “整理成组”同时创建两个池组。
+  final _poolLocks = <String, Future<int>>{};
+
   // ── 补拍保护（2026-10-08 真机报错修复）─────────────────────
   //
   // 「补充照片」进行中的目标组。regroup 回收**未指派单张组**的规则与
@@ -90,6 +94,88 @@ class OrganizeRepository {
   // ─────────────────────────────────────────────────────────
   // 按批次分组落库
   // ─────────────────────────────────────────────────────────
+
+  /// 把所有尚未分组的预检照片放进**同一个**项目级汇集组。
+  ///
+  /// 这是当前产品规则：拍照或导入后不再按 captureSession 拆组。已有组
+  /// 一律不动，只处理 `group_id IS NULL`；新照片追加到最近一个**尚未
+  /// 命名**的池。用户给池指定箱号后，池即封组，下一批照片会新建一个
+  /// 新的“未分组”池。
+  /// 返回本次实际并入的照片数。
+  Future<int> ensurePendingPool(String projectId) {
+    final prev = _poolLocks[projectId] ?? Future<int>.value(0);
+    late final Future<int> next;
+    next = prev
+        .then(
+          (_) => _ensurePendingPoolOnce(projectId),
+          onError: (_) => _ensurePendingPoolOnce(projectId),
+        )
+        .whenComplete(() {
+      if (identical(_poolLocks[projectId], next)) {
+        _poolLocks.remove(projectId);
+      }
+    });
+    _poolLocks[projectId] = next;
+    return next;
+  }
+
+  Future<int> _ensurePendingPoolOnce(String projectId) async {
+    final orphans = await (_db.select(_db.photos)
+          ..where((t) =>
+              t.projectId.equals(projectId) &
+              t.groupId.isNull() &
+              t.category.equals(PhotoCategory.precheck.code))
+          ..orderBy([(t) => OrderingTerm.asc(t.takenAt)]))
+        .get();
+    if (orphans.isEmpty) return 0;
+
+    return _db.transaction(() async {
+      final existing = await (_db.select(_db.photoGroups)
+            ..where((t) =>
+                t.projectId.equals(projectId) &
+                t.category.equals(PhotoCategory.precheck.code) &
+                t.origin.equals(GroupOrigin.pool.code) &
+                t.carton.isNull() &
+                t.itemId.isNull())
+            ..orderBy([(t) => OrderingTerm.desc(t.seq)])
+            ..limit(1))
+          .getSingleOrNull();
+      final groupId = existing?.id ?? _uuid.v4();
+      if (existing == null) {
+        await _db.into(_db.photoGroups).insert(
+              PhotoGroupsCompanion.insert(
+                id: groupId,
+                projectId: projectId,
+                sessionId: orphans.first.sessionId,
+                seq: await _maxGroupSeq(projectId) + 1,
+                origin: Value(GroupOrigin.pool.code),
+                category: Value(PhotoCategory.precheck.code),
+                createdAt: DateTime.now().millisecondsSinceEpoch,
+              ),
+            );
+      }
+
+      await (_db.update(_db.photos)
+            ..where((t) => t.id.isIn(orphans.map((p) => p.id).toList())))
+          .write(PhotosCompanion(groupId: Value(groupId)));
+
+      final count = await _countPhotos(groupId);
+      final cover = await (_db.select(_db.photos)
+            ..where((t) => t.groupId.equals(groupId))
+            ..orderBy([(t) => OrderingTerm.asc(t.takenAt)])
+            ..limit(1))
+          .getSingleOrNull();
+      await (_db.update(_db.photoGroups)
+            ..where((t) => t.id.equals(groupId)))
+          .write(
+        PhotoGroupsCompanion(
+          photoCount: Value(count),
+          coverPhotoId: Value(cover?.id),
+        ),
+      );
+      return orphans.length;
+    });
+  }
 
   /// 把「还没有组」的照片按批次聚成组（一批一组）并落库。返回新建组数。
   ///
@@ -724,6 +810,7 @@ class OrganizeRepository {
         ocrFailedCount: failedCount,
         category: PhotoCategory.fromCode(g.category),
         carton: g.carton,
+        origin: GroupOrigin.fromCode(g.origin),
       );
     }).toList()
       ..sort((a, b) => a.takenAtMs.compareTo(b.takenAtMs));

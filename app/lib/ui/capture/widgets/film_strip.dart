@@ -23,12 +23,14 @@ class FilmStrip extends StatelessWidget {
     required this.items,
     this.count = 5,
     this.size = 54,
+    this.onTap,
   });
 
   /// 最近的照片（按时间倒序，最新在前）。每项是 (photoId, thumbPath)。
   final List<FilmFrame> items;
   final int count;
   final double size;
+  final ValueChanged<FilmFrame>? onTap;
 
   @override
   Widget build(BuildContext context) {
@@ -40,7 +42,12 @@ class FilmStrip extends StatelessWidget {
         mainAxisSize: MainAxisSize.min,
         children: [
           for (var i = 0; i < show.length; i++) ...[
-            _Frame(item: show[i], size: size, latest: i == 0),
+            _Frame(
+              item: show[i],
+              size: size,
+              latest: i == 0,
+              onTap: onTap == null ? null : () => onTap!(show[i]),
+            ),
             if (i != show.length - 1) const SizedBox(width: 6),
           ],
         ],
@@ -58,11 +65,17 @@ class FilmFrame {
 }
 
 class _Frame extends StatelessWidget {
-  const _Frame({required this.item, required this.size, required this.latest});
+  const _Frame({
+    required this.item,
+    required this.size,
+    required this.latest,
+    this.onTap,
+  });
 
   final FilmFrame item;
   final double size;
   final bool latest;
+  final VoidCallback? onTap;
 
   @override
   Widget build(BuildContext context) {
@@ -72,7 +85,9 @@ class _Frame extends StatelessWidget {
     // 文件在不在，交给 Image 的 errorBuilder 兜底即可，省掉同步 IO。
     final hasThumb = path != null;
 
-    return Container(
+    return GestureDetector(
+      onTap: onTap,
+      child: Container(
       width: size,
       height: size,
       decoration: BoxDecoration(
@@ -98,6 +113,7 @@ class _Frame extends StatelessWidget {
               errorBuilder: (_, __, ___) => const _ThumbPlaceholder(),
             )
           : const _ThumbPlaceholder(),
+      ),
     );
   }
 }

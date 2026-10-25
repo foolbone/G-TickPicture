@@ -25,6 +25,7 @@ import '../domain/capture/gallery_meta_service.dart';
 import '../domain/capture/gallery_service.dart';
 import '../domain/capture/native_gallery_service.dart';
 import '../domain/capture/system_camera_service.dart';
+import '../domain/collaboration/collaboration_service.dart';
 import '../domain/export/delivery_history.dart';
 import '../domain/export/delivery_plan_builder.dart';
 import '../domain/export/export_service.dart';
@@ -44,6 +45,8 @@ import '../domain/ocr/ocr_engine.dart';
 import '../domain/ocr/ocr_engine_factory.dart';
 import '../domain/photo/photo_deletion_service.dart';
 import '../domain/search/recent_searches.dart';
+import '../domain/storage/storage_cleanup_service.dart';
+import '../domain/storage/storage_usage.dart';
 import '../domain/suggest/suggest_pipeline.dart';
 
 // ═══════════════════════════════════════════════════════════════
@@ -156,6 +159,28 @@ final nativeGalleryServiceProvider = Provider<NativeGalleryService>(
 final cameraPreferencesProvider = Provider<CameraPreferences>(
   (ref) => CameraPreferences(),
 );
+
+/// 全 App 共用的一条「系统相机 / 内置相机」选择。
+///
+/// 偏好本身存在 SharedPreferences，但项目工作台、拍摄入口和采集页都需要
+/// 同一条可监听的当前值。否则从顶栏切到内置相机后，照片页仍可能显示旧
+/// 文案，长按入口也会写回旧值。
+final cameraCaptureModeProvider =
+    AsyncNotifierProvider<CameraCaptureModeController, CameraCaptureMode>(
+  CameraCaptureModeController.new,
+);
+
+class CameraCaptureModeController extends AsyncNotifier<CameraCaptureMode> {
+  @override
+  Future<CameraCaptureMode> build() =>
+      ref.watch(cameraPreferencesProvider).captureMode();
+
+  Future<void> select(CameraCaptureMode mode) async {
+    final prefs = ref.read(cameraPreferencesProvider);
+    await prefs.setCaptureMode(mode);
+    state = AsyncData(mode);
+  }
+}
 
 /// 系统相机拍照通道（2026-10-14 v0.22.0）。单例。
 ///
@@ -342,7 +367,8 @@ final gapItemsProvider = StreamProvider.family<List<ItemWithShot>, String>(
 );
 
 final allItemsProvider = StreamProvider.family<List<ItemWithShot>, String>(
-  (ref, projectId) => ref.watch(itemRepositoryProvider).watchByProject(projectId),
+  (ref, projectId) =>
+      ref.watch(itemRepositoryProvider).watchByProject(projectId),
 );
 
 /// 整理页待办流（M3 / §5.4）：未归属的组 + 组内缩略图。
@@ -362,11 +388,11 @@ final allItemsProvider = StreamProvider.family<List<ItemWithShot>, String>(
 ///      是"查不到"。
 ///
 /// 现在改成**数据驱动**：
-///   · 先 `await regroupPending`（补上相册导入积压），
+///   · 先 `await ensurePendingPool`（补上拍照/导入积压），
 ///   · 再 `yield* watchOpenGroups`（正常流），
-///   · 同时把「未入组相册照片数」这条信号流并进来 —— 只要它 > 0，
-///     说明又有新相册照片没入组，立刻补一轮。
-///   · 普通拍摄照片默认留在未分组；组内补拍直接写入目标组。
+///   · 同时把「未入组照片数」这条信号流并进来 —— 只要它 > 0，
+///     就把新照片追加到项目唯一的待分组池。
+///   · 组内补拍已有 groupId，不受影响。
 ///
 /// 因为 `regroupPending` 加了重入锁，这里多次触发是安全的。
 /// ═══════════════════════════════════════════════════════════════
@@ -389,13 +415,12 @@ final openGroupsProvider = StreamProvider.family<List<OpenGroup>, String>(
               onError: out.addError,
             );
 
-        // ③ 新相册导入信号：未入组数 > 0 就补一轮分组。普通拍照留在未分组，
-        //    只有从某组的“补充照片”入口拍摄时才直接进入目标组。
+        // ③ 新照片信号：未入组数 > 0 就追加到唯一汇集组。
         //    补组会写 photo_groups，订阅中的 watchOpenGroups 会自动推新值，
         //    所以这里**不需要**再手动重订阅。
-        //    用 `skip(1)` 是因为 watchPendingAlbumPhotoCount 会先推一个当前值 ——
+        //    用 `skip(1)` 是因为 watchPendingPhotoCount 会先推一个当前值 ——
         //    我们只关心"从 0 变成正数"这种**变化**。
-        pendingSub = repo.watchPendingAlbumPhotoCount(projectId).listen((count) {
+        pendingSub = repo.watchPendingPhotoCount(projectId).listen((count) {
           if (count > 0) _regroupQuietly(repo, projectId);
         });
       },
@@ -424,7 +449,7 @@ final openGroupsProvider = StreamProvider.family<List<OpenGroup>, String>(
 /// `try/catch(_) {}` 语义一致。
 Future<void> _regroupQuietly(OrganizeRepository repo, String projectId) async {
   try {
-    await repo.regroupPending(projectId, includeCamera: false);
+    await repo.ensurePendingPool(projectId);
   } catch (_) {
     // 建议层失败不影响浏览
   }
@@ -444,7 +469,8 @@ final assignedItemIdsProvider = StreamProvider.family<Set<String>, String>(
 /// 与 [openGroupsProvider] 并行的第二条流 —— 待办流回答"还剩什么没干"，
 /// 本流回答"已经干了什么、干得对不对"。撤销/改派走 AssignService，
 /// 组表一变两条流各自自动刷新。
-final assignedGroupsProvider = StreamProvider.family<List<AssignedGroup>, String>(
+final assignedGroupsProvider =
+    StreamProvider.family<List<AssignedGroup>, String>(
   (ref, projectId) =>
       ref.watch(organizeRepositoryProvider).watchAssignedGroups(projectId),
 );
@@ -455,9 +481,8 @@ final assignedGroupsProvider = StreamProvider.family<List<AssignedGroup>, String
 /// 它们不需要对应编码、不需要分组，只是躺在一个文件夹里等着打包。
 final supervisionPhotosProvider =
     StreamProvider.family<List<GroupPhotoThumb>, String>(
-  (ref, projectId) => ref
-      .watch(organizeRepositoryProvider)
-      .watchSupervisionPhotos(projectId),
+  (ref, projectId) =>
+      ref.watch(organizeRepositoryProvider).watchSupervisionPhotos(projectId),
 );
 
 /// 未分组照片流（2026-10-23）。
@@ -488,8 +513,8 @@ final cartonsProvider = FutureProvider.family<List<String>, String>(
 ///   · 整理页 OCR 状态行 ——「这些照片识别过了没有」的正面回答；
 ///   · 搜索页空态 —— 区分「没识别」与「没命中」。
 /// 只读 drift 流，照片状态一变自动推新。
-final ocrPhotoStatsProvider = StreamProvider.autoDispose
-    .family<OcrPhotoStats, String?>((ref, projectId) {
+final ocrPhotoStatsProvider =
+    StreamProvider.autoDispose.family<OcrPhotoStats, String?>((ref, projectId) {
   final db = ref.watch(appDatabaseProvider);
   final Stream<List<QueryRow>> rows;
   if (projectId == null) {
@@ -564,8 +589,8 @@ final bulkConfirmPreviewProvider =
 ///
 /// 切换后 UI 负责 invalidate（开关方法改的是 SharedPreferences +
 /// suggest_state，drift 流会自动刷新，但这个 FutureProvider 不会）。
-final ocrDisabledProvider = FutureProvider<bool>((ref) async =>
-    ref.watch(suggestPipelineProvider).isDisabledByUser);
+final ocrDisabledProvider = FutureProvider<bool>(
+    (ref) async => ref.watch(suggestPipelineProvider).isDisabledByUser);
 
 /// 交付就绪度（§6.3 的强制校验 + §5.5 的前置检查）。
 final deliveryReadinessProvider =
@@ -581,6 +606,11 @@ final exportServiceProvider = Provider<ExportService>(
   (ref) => ExportServiceImpl(ref.watch(appDatabaseProvider)),
 );
 
+/// 离线多人协作包的导出、预览与导入。
+final collaborationServiceProvider = Provider<CollaborationService>(
+  (ref) => CollaborationService(ref.watch(appDatabaseProvider)),
+);
+
 /// 交付记录读取（2026-10-20 v0.24.8，交付页「历史交付包」用）。
 final deliveryRepositoryProvider = Provider<DeliveryRepository>(
   (ref) => DeliveryRepository(ref.watch(appDatabaseProvider)),
@@ -590,10 +620,22 @@ final deliveryRepositoryProvider = Provider<DeliveryRepository>(
 ///
 /// 打包完成后要 invalidate 它 —— 否则刚打的包不会出现在历史里
 /// （交付页只在 initState/手动刷新时读）。
-final deliveryHistoryProvider = FutureProvider.autoDispose
-    .family<List<DeliveryHistoryItem>, String>(
+final deliveryHistoryProvider =
+    FutureProvider.autoDispose.family<List<DeliveryHistoryItem>, String>(
   (ref, projectId) =>
       ref.watch(deliveryRepositoryProvider).recentByProject(projectId),
+);
+
+/// 项目存储统计与安全清理（v1.3.0）。
+///
+/// 页面只在打开时扫描；清理后显式 invalidate，避免把旧体积继续挂在 UI 上。
+final storageCleanupServiceProvider = Provider<StorageCleanupService>(
+  (ref) => StorageCleanupService(ref.watch(deliveryRepositoryProvider)),
+);
+
+final storageSnapshotProvider =
+    FutureProvider.autoDispose.family<StorageSnapshot, String>(
+  (ref, projectId) => ref.watch(storageCleanupServiceProvider).scan(projectId),
 );
 
 /// 交付计划（文件名、缺口统计都在它里面算好）。
@@ -632,8 +674,9 @@ final storageAuditProvider =
 /// 这样 UI 层不必 import `lib/data/`（架构规则 2），
 /// 也无从看到 itemId（§5.2 采集期零判断，靠类型约束）。
 final latestThumbsProvider = StreamProvider.family<List<PhotoThumb>, String>(
-  (ref, projectId) =>
-      ref.watch(captureRepositoryProvider).watchLatestThumbs(projectId, limit: 5),
+  (ref, projectId) => ref
+      .watch(captureRepositoryProvider)
+      .watchLatestThumbs(projectId, limit: 5),
 );
 
 /// 项目内照片总数（采集页顶部参考值）。
@@ -641,7 +684,6 @@ final projectPhotoCountProvider = StreamProvider.family<int, String>(
   (ref, projectId) =>
       ref.watch(captureRepositoryProvider).watchPhotoCount(projectId),
 );
-
 
 // ═══════════════════════════════════════════════════════════════
 // 重复照片提示（2026-10-04 老板「同一组内、不同组间的照片不能重复」）

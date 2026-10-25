@@ -13,9 +13,11 @@ import '../../core/logger.dart';
 import '../../core/perf_bridge.dart';
 import '../../data/db/database.dart';
 import '../../data/fs/project_paths.dart';
+import '../../data/repo/delivery_repository.dart';
 import '../model/delivery_plan.dart';
 import '../model/delivery_readiness.dart';
 import '../model/enums.dart';
+import '../storage/storage_cleanup_service.dart';
 import 'delivery_plan_builder.dart';
 import 'export_service.dart';
 import 'volume_planner.dart';
@@ -57,9 +59,20 @@ import 'volume_planner.dart';
 ///   3. **进包的必须是 packagePhotos 全量**（已对应 + 预检未对应 + 监装）。
 ///      三堆分散在三个字段里，循环时漏一堆就等价于"少交付一批照片"。
 class ExportServiceImpl implements ExportService {
-  ExportServiceImpl(this._db);
+  ExportServiceImpl(
+    this._db, {
+    this.retainStagingDirectory = false,
+    this.enforceDeliveryRetention = true,
+  });
 
   final AppDatabase _db;
+
+  /// 默认只保留 ZIP。保留解压目录主要供需要检查包内布局的测试/诊断使用。
+  final bool retainStagingDirectory;
+
+  /// 成功后默认只保留最新一个交付包；历史 DB 行仍保留。
+  final bool enforceDeliveryRetention;
+
   static const _uuid = Uuid();
 
   String _watermarkFor(DeliveryPlan plan, DeliveryPhoto photo) {
@@ -225,9 +238,11 @@ class ExportServiceImpl implements ExportService {
     final looseCount = options.includeUnused ? plan.unusedPhotos.length : 0;
 
     final files = <List<String>>[];
+    final readablePhotoIds = <String>{};
     for (final ph in plan.packagePhotos) {
       final src = File(ph.sourcePath);
       if (!src.existsSync()) continue;
+      readablePhotoIds.add(ph.photoId);
       files.add([src.path, p.join(outRoot.path, ph.fileName)]);
     }
     if (options.includeUnused && looseCount > 0) {
@@ -312,8 +327,24 @@ class ExportServiceImpl implements ExportService {
     tick(transformCopies ? 0.60 : 0.05, '正在打包 0 / ${files.length}');
     final zipBase =
         outRoot.path; // 单卷 → '<base>.zip'；多卷 → '<base>_第NN卷-共MM卷.zip'
-    final manifestJson =
-        const JsonEncoder.withIndent('  ').convert(_manifestOf(plan, options));
+    final missingPhotos = [
+      for (final ph in plan.packagePhotos)
+        if (!readablePhotoIds.contains(ph.photoId)) ph,
+    ];
+    if (plan.packagePhotos.isNotEmpty && readablePhotoIds.isEmpty) {
+      throw StateError(
+        '没有可读取的源照片。请先在照片页检查文件是否仍在本机，'
+        '或从已保存的相册副本重新导入。',
+      );
+    }
+    final manifestJson = const JsonEncoder.withIndent('  ').convert(
+      _manifestOf(
+        plan,
+        options,
+        readablePhotoIds: readablePhotoIds,
+        missingPhotos: missingPhotos,
+      ),
+    );
 
     final List<DeliveryVolume> volumes;
     try {
@@ -350,36 +381,55 @@ class ExportServiceImpl implements ExportService {
 
     final totalBytes = volumes.fold<int>(0, (sum, v) => sum + v.bytes);
 
-    // ── 完整性自检：包内照片数必须与计划一致 ──
-    // 少一张都意味着"计划里有、包内没有"，那是数据交付事故。
-    // 判定口径：`files` 是**逐张经过 `existsSync()` 过滤后**的复制清单，
-    // 而 `_packEntry` 里每张都落盘（压缩产物或复制，失败即抛）——
-    // 所以「复制清单长度」就等价于「包里实际照片数」，无需再遍历目录。
-    if (files.length < plan.photoCount) {
-      throw StateError(
-        '打包中断：计划 ${plan.photoCount} 张，可读取的源文件只有 ${files.length} 张。'
-        '请检查存储空间后重试。',
-      );
-    }
+    final packedPhotoCount = options.includeRaw ? readablePhotoIds.length : 0;
 
     tick(1.0, '完成');
 
     // ── 落库（交付记录）──
     final deliveryId = _uuid.v4();
-    await _db.into(_db.deliveries).insert(
-          DeliveriesCompanion.insert(
-            id: deliveryId,
-            projectId: projectId,
-            createdAt: DateTime.now().millisecondsSinceEpoch,
-            optionsJson: jsonEncode(options.toJson()),
-            // DB 两个字段不迁移：zipPath 存第一卷（多卷时是卷 1），
-            // bytes 存全部卷的总和。
-            zipPath: Value(volumes.first.path),
-            bytes: Value(totalBytes),
-            itemCount: Value(plan.itemTotal),
-            photoCount: Value(plan.photoCount),
-          ),
-        );
+    await _db.transaction(() async {
+      await _db.into(_db.deliveries).insert(
+            DeliveriesCompanion.insert(
+              id: deliveryId,
+              projectId: projectId,
+              createdAt: DateTime.now().millisecondsSinceEpoch,
+              optionsJson: jsonEncode(options.toJson()),
+              // DB 两个字段不迁移：zipPath 存第一卷（多卷时是卷 1），
+              // bytes 存全部卷的总和。
+              zipPath: Value(volumes.first.path),
+              bytes: Value(totalBytes),
+              itemCount: Value(plan.itemTotal),
+              photoCount: Value(packedPhotoCount),
+            ),
+          );
+      // 成功的交付包一落库，项目就不再是「整理中」；用户可继续分享，
+      // 分享后由交付卡片上的单步动作确认「已交付」。
+      await (_db.update(_db.projects)..where((t) => t.id.equals(projectId)))
+          .write(ProjectsCompanion(
+        status: Value(ProjectStatus.delivering.code),
+      ));
+    });
+
+    // ZIP 已完成且交付记录已落库，解压目录只是生成过程中的中间产物。
+    // 先删当前目录，再按“保留最新”清掉旧包；任何清理失败都不影响本次
+    // 交付结果，文件可由存储空间页再次清理。
+    if (!retainStagingDirectory) {
+      try {
+        if (await outRoot.exists()) {
+          await outRoot.delete(recursive: true);
+        }
+      } catch (e) {
+        Log.w('Export', 'staging directory cleanup failed: $e');
+      }
+    }
+    if (enforceDeliveryRetention) {
+      try {
+        await StorageCleanupService(DeliveryRepository(_db))
+            .cleanupOldDeliveries(projectId);
+      } catch (e) {
+        Log.w('Export', 'superseded delivery cleanup failed: $e');
+      }
+    }
 
     return DeliveryResult(
       deliveryId: deliveryId,
@@ -387,8 +437,9 @@ class ExportServiceImpl implements ExportService {
       folderPath: outRoot.path,
       bytes: totalBytes,
       itemCount: plan.itemTotal,
-      photoCount: plan.photoCount,
+      photoCount: packedPhotoCount,
       volumes: volumes,
+      missingPhotoCount: missingPhotos.length,
     );
   }
 
@@ -396,67 +447,150 @@ class ExportServiceImpl implements ExportService {
   // 内部
   // ───────────────────────────────────────────────────────────
 
-  Map<String, Object?> _manifestOf(DeliveryPlan plan, ExportOptions options) =>
-      {
-        'generator': '集刻-采集',
-        // 2 = 09-27 起包内先分「预检 / 监装」两大部分，预检再按箱号分
-        'formatVersion': 2,
-        'layout': 'by-part',
-        // 预检内部：指定过箱号 → by-carton；一个箱号都没指定 → flat
-        'precheckLayout': (options.groupByCarton && plan.hasCartonData)
-            ? 'by-carton'
-            : 'flat',
-        'parts': {
-          'precheck': plan.precheckPhotoCount,
-          'supervision': plan.supervisionPhotos.length,
-        },
-        'summary': plan.toSummaryJson(),
-        'options': options.toJson(),
-        'items': [
-          for (final it in plan.items)
-            {
-              'seq': it.seq,
-              'code': it.code,
-              'name': it.name,
-              'spec': it.spec,
-              // 交付目录用的箱号 = 整理时**人指定**的那个
-              'carton': it.carton,
-              // 清单里写的箱号汇总（可能没有），仅作清单信息保留
-              'containerSummary': it.containerSummary,
-              'state': it.state,
-              'requiredPhotos': it.requiredPhotos,
-              'photoCount': it.photos.length,
-              'isGap': it.isGap,
-              'photos': [
-                for (final ph in it.photos)
+  Map<String, Object?> _manifestOf(
+    DeliveryPlan plan,
+    ExportOptions options, {
+    Set<String>? readablePhotoIds,
+    List<DeliveryPhoto> missingPhotos = const [],
+  }) {
+    bool readable(DeliveryPhoto photo) =>
+        readablePhotoIds == null || readablePhotoIds.contains(photo.photoId);
+    final packedPhotos = plan.packagePhotos.where(readable).toList();
+    final collaborationGroups = <String, DeliveryPhoto>{};
+    for (final photo in packedPhotos) {
+      final gid = photo.sourceGroupId;
+      if (gid != null && gid.isNotEmpty) {
+        collaborationGroups.putIfAbsent(gid, () => photo);
+      }
+    }
+    return {
+      'generator': '集刻-采集',
+      // 2 = 09-27 起包内先分「预检 / 监装」两大部分，预检再按箱号分
+      'formatVersion': 3,
+      'layout': 'by-part',
+      // 预检内部：指定过箱号 → by-carton；一个箱号都没指定 → flat
+      'precheckLayout':
+          (options.groupByCarton && plan.hasCartonData) ? 'by-carton' : 'flat',
+      'parts': {
+        'precheck': packedPhotos
+            .where((p) => p.category == PhotoCategory.precheck)
+            .length,
+        'supervision': packedPhotos
+            .where((p) => p.category == PhotoCategory.supervision)
+            .length,
+      },
+      'summary': {
+        ...plan.toSummaryJson(),
+        'photoCount': packedPhotos.length,
+        'precheckPhotoCount': packedPhotos
+            .where((p) => p.category == PhotoCategory.precheck)
+            .length,
+        'unmatchedCount': plan.unmatchedPhotos.where(readable).length,
+        'supervisionCount': plan.supervisionPhotos.where(readable).length,
+        'missingPhotoCount': missingPhotos.length,
+        'warning': missingPhotos.isEmpty
+            ? null
+            : '${missingPhotos.length} 张源文件不可读，未进入交付包',
+      },
+      'options': options.toJson(),
+      'items': [
+        for (final it in plan.items)
+          {
+            'seq': it.seq,
+            'code': it.code,
+            'name': it.name,
+            'spec': it.spec,
+            // 交付目录用的箱号 = 整理时**人指定**的那个
+            'carton': it.carton,
+            // 清单里写的箱号汇总（可能没有），仅作清单信息保留
+            'containerSummary': it.containerSummary,
+            'state': it.state,
+            'requiredPhotos': it.requiredPhotos,
+            'photoCount': it.photos.where(readable).length,
+            'isGap': it.isGap || it.photos.every((p) => !readable(p)),
+            'photos': [
+              for (final ph in it.photos)
+                if (readable(ph))
                   {
                     'fileName': ph.fileName,
                     'takenAt': ph.takenAt,
                     'index': ph.indexInItem,
                   },
-              ],
-            },
-        ],
-        // 预检里没对上编码的照片：跟着箱号走、用原始文件名
-        'unmatched': [
-          for (final ph in plan.unmatchedPhotos)
+            ],
+          },
+      ],
+      // 预检里没对上编码的照片：跟着箱号走、用原始文件名
+      'unmatched': [
+        for (final ph in plan.unmatchedPhotos)
+          if (readable(ph))
             {
               'fileName': ph.fileName,
               'originalName': ph.originalName,
               'carton': ph.carton,
               'takenAt': ph.takenAt,
             },
-        ],
-        // 监装：一个文件夹，与清单无关
-        'supervision': [
-          for (final ph in plan.supervisionPhotos)
+      ],
+      // 监装：一个文件夹，与清单无关
+      'supervision': [
+        for (final ph in plan.supervisionPhotos)
+          if (readable(ph))
             {
               'fileName': ph.fileName,
               'originalName': ph.originalName,
               'takenAt': ph.takenAt,
             },
+      ],
+      // 交付包同时是设备间协作包。接收方只用这一份标准 manifest
+      // 恢复照片、组、箱号、部类和拍摄时间，不再维护第二套包格式。
+      'collaboration': {
+        'schema': 'gtick.collaboration',
+        'version': 1,
+        'packageId': '${plan.projectId}:${plan.generatedAt}',
+        'operator': '交付包',
+        'photos': [
+          for (final ph in packedPhotos)
+            {
+              'sourcePhotoId': ph.photoId,
+              'file': ph.fileName.replaceAll(r'\', '/'),
+              'originalName': ph.originalName,
+              'takenAtMs': ph.takenAt,
+              // 交付允许压缩画质，清单中的源字节数不一定等于卷内文件；
+              // 导入端以 ZIP 条目实际大小为准，不制造假冲突。
+              'bytes': 0,
+              'contentHash':
+                  (options.compressPhotos || options.includeWatermark)
+                      ? ''
+                      : (ph.contentHash ?? ''),
+              'category': ph.category.code,
+              'sourceGroupId': ph.sourceGroupId,
+            },
         ],
-      };
+        'groups': [
+          for (final entry in collaborationGroups.entries)
+            {
+              'sourceGroupId': entry.key,
+              'sourceSeq': entry.value.sourceGroupSeq ?? 0,
+              'category': entry.value.category.code,
+              'carton': entry.value.carton,
+              'photoIds': [
+                for (final ph in plan.packagePhotos)
+                  if (ph.sourceGroupId == entry.key && readable(ph)) ph.photoId,
+              ],
+            },
+        ],
+      },
+      'missingPhotos': [
+        for (final ph in missingPhotos)
+          {
+            'photoId': ph.photoId,
+            'fileName': ph.originalName,
+            'category': ph.category.code,
+            'carton': ph.carton,
+            'takenAt': ph.takenAt,
+          },
+      ],
+    };
+  }
 
   /// 在**后台 isolate** 里完成「照片落盘 + manifest + 分卷 ZIP」。
   ///

@@ -21,7 +21,11 @@ class SerialQueue {
   int get pending => _pending;
 
   /// 排一个任务。[task] 抛出的错交给 [onError]，**不会**中断后续任务。
-  void add(Future<void> Function() task, {void Function(Object, StackTrace)? onError}) {
+  void add(
+    Future<void> Function() task, {
+    void Function(Object, StackTrace)? onError,
+    void Function()? onSettled,
+  }) {
     _pending++;
     _tail = _tail.then((_) async {
       try {
@@ -33,7 +37,10 @@ class SerialQueue {
           // onError 自己抛错也不能影响队列继续跑
         }
       }
-    }).whenComplete(() => _pending--);
+    }).whenComplete(() {
+      _pending--;
+      onSettled?.call();
+    });
   }
 
   /// 等队列排空。连续调用会一直等到当前最后一环结束。

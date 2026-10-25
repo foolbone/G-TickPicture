@@ -5,9 +5,12 @@ import '../domain/model/enums.dart';
 
 import '../ui/capture/capture_page.dart';
 import '../ui/checklist/checklist_import_page.dart';
+import '../ui/project/collaboration_page.dart';
 import '../ui/project/project_console_page.dart';
 import '../ui/project/project_list_page.dart';
+import '../ui/project/storage_page.dart';
 import '../ui/search/photo_search_page.dart';
+import '../ui/settings/backup_page.dart';
 
 /// 路由表。
 ///
@@ -32,10 +35,16 @@ class AppRoutes {
   static const String project = '/project';
   static const String import = 'import';
   static const String capture = 'capture';
+  static const String collabImport = 'collab-import';
+  static const String storage = 'storage';
 
   /// 按编码搜历史照片（2026-10-15 v0.24.0）。
   /// `?project=<id>` 可选 —— 有则只搜该项目，无则跨项目搜。
   static const String search = '/search';
+
+  /// 备份与恢复（2026-10-25 v0.29.0）。
+  /// 全局页面：App 私有目录卸载即删，备份必须落在用户自选的公共目录。
+  static const String backup = '/backup';
 }
 
 final GoRouter appRouter = GoRouter(
@@ -54,6 +63,12 @@ final GoRouter appRouter = GoRouter(
       builder: (context, state) => PhotoSearchPage(
         projectId: state.uri.queryParameters['project'],
       ),
+    ),
+    // 备份与恢复：字面量端点，必须排在 `/project/:id` 之前。
+    GoRoute(
+      path: AppRoutes.backup,
+      name: 'backup',
+      builder: (context, state) => const BackupPage(),
     ),
     GoRoute(
       path: '${AppRoutes.project}/:id',
@@ -82,6 +97,20 @@ final GoRouter appRouter = GoRouter(
             category: state.uri.queryParameters['category'] == 'supervision'
                 ? PhotoCategory.supervision
                 : PhotoCategory.precheck,
+          ),
+        ),
+        GoRoute(
+          path: AppRoutes.collabImport,
+          name: 'collab-import',
+          builder: (context, state) => CollaborationImportPage(
+            projectId: state.pathParameters['id']!,
+          ),
+        ),
+        GoRoute(
+          path: AppRoutes.storage,
+          name: 'storage',
+          builder: (context, state) => StoragePage(
+            projectId: state.pathParameters['id']!,
           ),
         ),
       ],

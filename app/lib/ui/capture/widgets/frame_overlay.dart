@@ -23,6 +23,7 @@ class FrameOverlay extends StatelessWidget {
     this.subHint = '不需要选货品 · 不需要输入',
     this.visible = true,
     this.grid = false,
+    this.showText = true,
   });
 
   final String hint;
@@ -33,6 +34,7 @@ class FrameOverlay extends StatelessWidget {
 
   /// 九宫格构图线。默认关。
   final bool grid;
+  final bool showText;
 
   @override
   Widget build(BuildContext context) {
@@ -42,41 +44,49 @@ class FrameOverlay extends StatelessWidget {
         duration: const Duration(milliseconds: 180),
         child: CustomPaint(
           painter: _FramePainter(showGrid: grid),
-          child: Center(
-            child: Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 28),
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  const SizedBox(height: 8),
-                  Text(
-                    hint,
-                    textAlign: TextAlign.center,
-                    style: const TextStyle(
-                      color: Colors.white,
-                      fontSize: 15,
-                      fontWeight: FontWeight.w600,
-                      shadows: [
-                        Shadow(blurRadius: 8, color: Color(0xCC000000)),
+          child: showText
+              ? Center(
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(horizontal: 28),
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        const SizedBox(height: 8),
+                        Text(
+                          hint,
+                          textAlign: TextAlign.center,
+                          style: const TextStyle(
+                            color: Colors.white,
+                            fontSize: 15,
+                            fontWeight: FontWeight.w600,
+                            shadows: [
+                              Shadow(
+                                blurRadius: 8,
+                                color: Color(0xCC000000),
+                              ),
+                            ],
+                          ),
+                        ),
+                        const SizedBox(height: 6),
+                        Text(
+                          subHint,
+                          textAlign: TextAlign.center,
+                          style: const TextStyle(
+                            color: Color(0xCCFFFFFF),
+                            fontSize: 12.5,
+                            shadows: [
+                              Shadow(
+                                blurRadius: 8,
+                                color: Color(0xCC000000),
+                              ),
+                            ],
+                          ),
+                        ),
                       ],
                     ),
                   ),
-                  const SizedBox(height: 6),
-                  Text(
-                    subHint,
-                    textAlign: TextAlign.center,
-                    style: const TextStyle(
-                      color: Color(0xCCFFFFFF),
-                      fontSize: 12.5,
-                      shadows: [
-                        Shadow(blurRadius: 8, color: Color(0xCC000000)),
-                      ],
-                    ),
-                  ),
-                ],
-              ),
-            ),
-          ),
+                )
+              : null,
         ),
       ),
     );
@@ -165,6 +175,7 @@ class FocusReticle extends StatefulWidget {
     required this.offset,
     this.side = 76,
     this.locked = false,
+    this.failed = false,
   });
 
   /// 预览归一化坐标（0~1）。
@@ -177,6 +188,7 @@ class FocusReticle extends StatefulWidget {
   /// 靠画面自己变清楚来判断，暗处/低对比（外包装、木箱、唛头）那一下
   /// 很难看出来。
   final bool locked;
+  final bool failed;
 
   @override
   State<FocusReticle> createState() => _FocusReticleState();
@@ -232,9 +244,11 @@ class _FocusReticleState extends State<FocusReticle>
                       height: widget.side,
                       decoration: BoxDecoration(
                         border: Border.all(
-                          color: widget.locked
-                              ? Colors.white
-                              : const Color(0xFFFFD24D),
+                          color: widget.failed
+                              ? const Color(0xFFFF7A59)
+                              : widget.locked
+                                  ? Colors.white
+                                  : const Color(0xFFFFD24D),
                           width: widget.locked ? 2.2 : 1.6,
                         ),
                         borderRadius: BorderRadius.circular(3),

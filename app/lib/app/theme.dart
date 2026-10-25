@@ -66,6 +66,54 @@ class AppTheme {
           color: Colors.white,
         ),
       ),
+      navigationBarTheme: NavigationBarThemeData(
+        backgroundColor: card,
+        elevation: 0,
+        height: 66,
+        indicatorColor: blueBg,
+        iconTheme: WidgetStateProperty.resolveWith((states) {
+          final selected = states.contains(WidgetState.selected);
+          return IconThemeData(
+            color: selected ? navy : textMuted,
+            size: selected ? 24 : 23,
+          );
+        }),
+        labelTextStyle: WidgetStateProperty.resolveWith((states) {
+          final selected = states.contains(WidgetState.selected);
+          return TextStyle(
+            color: selected ? navy : textMuted,
+            fontSize: 12,
+            fontWeight: selected ? FontWeight.w700 : FontWeight.w500,
+          );
+        }),
+      ),
+      segmentedButtonTheme: SegmentedButtonThemeData(
+        style: ButtonStyle(
+          minimumSize: const WidgetStatePropertyAll(Size(0, 38)),
+          padding: const WidgetStatePropertyAll(
+            EdgeInsets.symmetric(horizontal: 14),
+          ),
+          backgroundColor: WidgetStateProperty.resolveWith(
+            (states) => states.contains(WidgetState.selected) ? blueBg : card,
+          ),
+          foregroundColor: WidgetStateProperty.resolveWith(
+            (states) => states.contains(WidgetState.selected) ? navy : textMuted,
+          ),
+          side: WidgetStateProperty.resolveWith(
+            (states) => BorderSide(
+              color: states.contains(WidgetState.selected) ? blue : line,
+            ),
+          ),
+          textStyle: const WidgetStatePropertyAll(
+            TextStyle(fontSize: 13, fontWeight: FontWeight.w600),
+          ),
+        ),
+      ),
+      badgeTheme: const BadgeThemeData(
+        backgroundColor: amber,
+        textColor: Colors.white,
+        textStyle: TextStyle(fontSize: 10.5, fontWeight: FontWeight.w700),
+      ),
       cardTheme: CardThemeData(
         color: card,
         elevation: 0,

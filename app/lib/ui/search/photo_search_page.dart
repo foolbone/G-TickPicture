@@ -13,7 +13,7 @@ import '../../domain/model/photo_search_hit.dart';
 import '../../domain/search/code_norm.dart';
 import '../organize/photo_viewer_page.dart';
 
-/// 按产品编码搜历史照片（2026-10-15 v0.24.0）。
+/// 按产品编码或组箱号搜项目照片。
 ///
 /// 现场的真实提问是「上次那批 XXX 编码的照片在哪」—— 而人记得住的
 /// 往往**不是完整编码**：唛头被挡住时只剩**后几位**，或者只认得**中间
@@ -220,7 +220,7 @@ class _SearchField extends StatelessWidget {
             autofocus: true,
             textInputAction: TextInputAction.search,
             decoration: InputDecoration(
-              hintText: '输入产品编码（可只输后几位）',
+              hintText: '输入箱号或产品编码',
               prefixIcon: const Icon(Icons.qr_code_2_outlined, size: 20),
               suffixIcon: IconButton(
                 tooltip: '清空',
@@ -246,7 +246,7 @@ class _SearchField extends StatelessWidget {
               SizedBox(width: 4),
               Expanded(
                 child: Text(
-                  '不分区大小写、忽略 - 与空格；输后几位 / 中间几位都能找到',
+                    '箱号或编码都可以搜；不区分大小写，忽略 - 与空格',
                   style: TextStyle(
                     fontSize: 11.5,
                     color: AppTheme.textMuted,
@@ -312,9 +312,9 @@ class _IdlePane extends StatelessWidget {
         ],
         const _HintPane(
           icon: Icons.search,
-          title: '按产品编码找历史照片',
-          subtitle: '输入清单上的编码即可，例如 ABC-123；\n'
-              '只记得后几位（如 123）或中间几位也能搜。',
+          title: '按箱号或编码找照片',
+          subtitle: '例如 BOX-01 或 ABC-123；\n'
+              '编码只记得后几位、中间几位也能搜。',
         ),
       ],
     );
@@ -425,8 +425,11 @@ class _ResultPane extends ConsumerWidget {
           );
         }
         final projects = hits.map((h) => h.projectId).toSet().length;
-        final allUnconfirmed =
-            hits.every((h) => h.source != PhotoSearchSource.assigned);
+        final allUnconfirmed = hits.every(
+          (h) =>
+              h.source == PhotoSearchSource.suggested ||
+              h.source == PhotoSearchSource.ocr,
+        );
         return Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [

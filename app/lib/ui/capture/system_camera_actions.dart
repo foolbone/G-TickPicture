@@ -29,6 +29,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../app/providers.dart';
 import '../../core/async_limiter.dart';
 import '../../core/logger.dart';
+import '../../domain/backup/backup_auto.dart';
 import '../../domain/capture/camera_capture_service.dart';
 import '../../domain/capture/camera_preferences.dart';
 import '../../domain/capture/capture_service.dart';
@@ -215,6 +216,10 @@ Future<List<String>> _ingestShots({
       Log.w('Capture', 'attach shots to group failed :: $e');
     }
   }
+  // 拍完一批就惦记一次备份（2026-10-25）：内部按 10 分钟节流 +
+  // 授权目录判定，连拍一场也只打一次包。任何失败都静默 ——
+  // 备份是兜底，绝不能反过来影响拍照主链路。
+  unawaited(BackupAuto.maybeRun(ref));
   return out;
 }
 

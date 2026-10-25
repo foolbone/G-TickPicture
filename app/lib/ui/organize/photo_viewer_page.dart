@@ -119,6 +119,31 @@ class _PhotoViewerPageState extends ConsumerState<PhotoViewerPage> {
     Navigator.of(context).pop(_index);
   }
 
+  Future<void> _moveCurrentOutOfGroup() async {
+    final photos = widget.group.photos;
+    if (photos.isEmpty) return;
+    final current = photos[_index];
+    final messenger = ScaffoldMessenger.of(context);
+    try {
+      await ref
+          .read(organizeRepositoryProvider)
+          .movePhotoOut(widget.projectId, current.id);
+      if (!mounted) return;
+      ref.invalidate(openGroupsProvider(widget.projectId));
+      ref.invalidate(ungroupedPhotosProvider(widget.projectId));
+      messenger.showSnackBar(
+        const SnackBar(
+          content: Text('已移出本组，可在照片页重新归类'),
+          duration: Duration(seconds: 2),
+        ),
+      );
+      Navigator.of(context).pop(_index);
+    } catch (e) {
+      if (!mounted) return;
+      messenger.showSnackBar(SnackBar(content: Text('移出失败：$e')));
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final photos = widget.group.photos;
@@ -142,6 +167,12 @@ class _PhotoViewerPageState extends ConsumerState<PhotoViewerPage> {
           onPressed: () => Navigator.of(context).pop(_index),
         ),
         actions: [
+          if (total > 0 && widget.groupLabel == null)
+            IconButton(
+              icon: const Icon(Icons.drive_file_move_outline),
+              tooltip: '移出本组',
+              onPressed: _moveCurrentOutOfGroup,
+            ),
           if (total > 0)
             IconButton(
               icon: const Icon(Icons.delete_outline),

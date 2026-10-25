@@ -76,6 +76,9 @@ class DeliveryPlanBuilder {
       for (final g in groupRows)
         g.id: ((g.carton ?? '').trim().isEmpty) ? null : g.carton!.trim(),
     };
+    final groupSeqOf = <String, int>{
+      for (final g in groupRows) g.id: g.seq,
+    };
 
     String? cartonOfPhoto(Photo ph) =>
         (ph.groupId == null) ? null : cartonOf[ph.groupId];
@@ -205,6 +208,10 @@ class DeliveryPlanBuilder {
             category: PhotoCategory.fromCode(ph.category),
             carton: itemCarton,
             originalName: p.basename(ph.filePath),
+            contentHash: ph.contentHash,
+            sourceGroupId: ph.groupId,
+            sourceGroupSeq:
+                ph.groupId == null ? null : groupSeqOf[ph.groupId],
           ),
         );
       }
@@ -244,6 +251,10 @@ class DeliveryPlanBuilder {
           category: PhotoCategory.precheck,
           carton: carton,
           originalName: p.basename(ph.filePath),
+          contentHash: ph.contentHash,
+          sourceGroupId: ph.groupId,
+          sourceGroupSeq:
+              ph.groupId == null ? null : groupSeqOf[ph.groupId],
         ),
       );
     }
@@ -267,6 +278,10 @@ class DeliveryPlanBuilder {
           // 监装与箱号无关（老板：与清单无关，放一个文件夹即可）
           carton: null,
           originalName: p.basename(ph.filePath),
+          contentHash: ph.contentHash,
+          sourceGroupId: ph.groupId,
+          sourceGroupSeq:
+              ph.groupId == null ? null : groupSeqOf[ph.groupId],
         ),
       );
     }
@@ -289,6 +304,10 @@ class DeliveryPlanBuilder {
           category: PhotoCategory.fromCode(ph.category),
           carton: cartonOfPhoto(ph),
           originalName: p.basename(ph.filePath),
+          contentHash: ph.contentHash,
+          sourceGroupId: ph.groupId,
+          sourceGroupSeq:
+              ph.groupId == null ? null : groupSeqOf[ph.groupId],
         ),
       );
     }

@@ -165,6 +165,7 @@ class DeliveryResult {
     required this.itemCount,
     required this.photoCount,
     this.volumes = const [],
+    this.missingPhotoCount = 0,
   });
 
   final String deliveryId;
@@ -179,6 +180,9 @@ class DeliveryResult {
   final int bytes;
   final int itemCount;
   final int photoCount;
+
+  /// 数据库中存在、但打包时源文件不可读而未进包的张数。
+  final int missingPhotoCount;
 
   /// 分卷产物。空 = 旧记录（v0.11 及以前只有单 zip 字段）。
   final List<DeliveryVolume> volumes;

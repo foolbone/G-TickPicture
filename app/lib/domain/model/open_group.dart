@@ -37,6 +37,7 @@ class OpenGroup {
     // ── 部类与箱号（老板 2026-09-27 拍板）──
     this.category = PhotoCategory.precheck,
     this.carton,
+    this.origin = GroupOrigin.camera,
   });
 
   final String groupId;
@@ -94,6 +95,9 @@ class OpenGroup {
   /// 监装照片不看这个字段（监装不分箱，全部进一个文件夹）。
   final String? carton;
 
+  /// 组的生成来源。pool = 当前尚未命名的待分组汇集组。
+  final GroupOrigin origin;
+
   /// 组内识别**失败**的照片数（管道单张失败不终止的产物）。
   ///
   /// > 0 时组建议永远不会合成（组没"全部完成"），界面上的
@@ -125,6 +129,10 @@ class OpenGroup {
 
   /// 是否已指定箱号。空串当没指定 —— 输入框里只打了个空格不算。
   bool get hasCarton => (carton ?? '').trim().isNotEmpty;
+
+  /// 尚未命名、仍会继续接收新照片的汇集组。
+  bool get isPendingPool =>
+      origin == GroupOrigin.pool && !hasCarton;
 
   /// 首张缩略图路径（卡片封面）。
   String? get coverThumbPath =>

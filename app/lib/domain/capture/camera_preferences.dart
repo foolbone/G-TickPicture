@@ -148,13 +148,13 @@ class CameraPreferences {
     await (await _prefs).setBool(_kGrid, value);
   }
 
-  /// 拍后回看（2026-10-10 v0.19.0）。**默认开**。
+  /// 拍后回看。**默认关**。
   ///
-  /// 为什么默认开：拍完那张糊没糊，当场看一眼是系统相机的默认动作 ——
-  /// 收工才发现整批糊了，现场一天白跑。关掉留给"节奏优先"的人，
-  /// 不是为了让默认值变成关（与相册镜像开关同一取向，纪律 3）。
+  /// 内置相机连续拍货时，每张都全屏拦住会直接打断现场节奏；最新照片
+  /// 已常驻底部胶片条，需要检查时点缩略图即可回看。已经显式开启过
+  /// 回看的用户会保留自己的选择。
   Future<bool> reviewAfterShot() async =>
-      (await _prefs).getBool(_kReview) ?? true;
+      (await _prefs).getBool(_kReview) ?? false;
 
   Future<void> setReviewAfterShot(bool value) async {
     await (await _prefs).setBool(_kReview, value);

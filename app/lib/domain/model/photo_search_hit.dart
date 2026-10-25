@@ -65,6 +65,9 @@ class PhotoSearchHit {
 
 /// 命中编码的**来源**。权威度不同，UI 必须标注出来。
 enum PhotoSearchSource {
+  /// 用户为组指定的箱号。一个组内的照片都会命中同一个箱号。
+  carton,
+
   /// 归属编码 —— 人在整理阶段确认过的（`photos.itemId` → `items.code`）。
   ///
   /// 权威：这张照片属于这个编码，是人的决定。
@@ -80,15 +83,17 @@ enum PhotoSearchSource {
 
 /// 来源的可信度权重（用于排序，大 = 更可信）。
 extension PhotoSearchSourceWeight on PhotoSearchSource {
-  /// assigned 3 / suggested 2 / ocr 1。
+  /// assigned 4 / carton 3 / suggested 2 / ocr 1。
   int get weight => switch (this) {
-        PhotoSearchSource.assigned => 3,
+        PhotoSearchSource.assigned => 4,
+        PhotoSearchSource.carton => 3,
         PhotoSearchSource.suggested => 2,
         PhotoSearchSource.ocr => 1,
       };
 
   /// 结果卡片上的徽标文案。权威来源不标（没标 = 已确认）。
   String? get badge => switch (this) {
+        PhotoSearchSource.carton => '箱号',
         PhotoSearchSource.assigned => null,
         PhotoSearchSource.suggested => '建议',
         PhotoSearchSource.ocr => 'OCR',

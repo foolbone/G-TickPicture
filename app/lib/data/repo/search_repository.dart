@@ -91,7 +91,7 @@ class PhotoSearchRepository {
           'SELECT p.id AS pid, p.project_id AS pj, p.group_id AS gid, '
           'p.taken_at AS taken, p.thumb_path AS thumb, p.file_path AS fpath, '
           'i.code AS assigned_code, si.code AS suggested_code, '
-          'g.seq AS gseq, pr.name AS pname '
+          'g.seq AS gseq, g.carton AS carton, pr.name AS pname '
           'FROM photos p '
           'JOIN projects pr ON pr.id = p.project_id '
           'LEFT JOIN items i ON i.id = p.item_id '
@@ -121,6 +121,7 @@ class PhotoSearchRepository {
           thumbPath: r.read<String?>('thumb'),
           assignedCode: r.read<String?>('assigned_code'),
           suggestedCode: r.read<String?>('suggested_code'),
+          carton: r.read<String?>('carton'),
         ),
     ];
 
@@ -172,6 +173,7 @@ class PhotoSearchRepository {
       final best = _bestCandidate(
         q: q,
         assigned: c.assignedCode,
+        carton: c.carton,
         suggested: c.suggestedCode,
         ocrTexts: index.ocrByPhoto[c.photoId],
         confirmedOnly: confirmedOnly,
@@ -206,6 +208,7 @@ class PhotoSearchRepository {
   ({String code, PhotoSearchSource source, CodeMatchKind kind})? _bestCandidate({
     required String q,
     required String? assigned,
+    required String? carton,
     required String? suggested,
     required List<String>? ocrTexts,
     required bool confirmedOnly,
@@ -230,6 +233,7 @@ class PhotoSearchRepository {
     }
 
     consider(assigned, PhotoSearchSource.assigned);
+    consider(carton, PhotoSearchSource.carton);
     if (!confirmedOnly) {
       consider(suggested, PhotoSearchSource.suggested);
       for (final t in ocrTexts ?? const <String>[]) {
@@ -267,6 +271,7 @@ class _PhotoCandidate {
     this.thumbPath,
     this.assignedCode,
     this.suggestedCode,
+    this.carton,
   });
 
   final String photoId;
@@ -279,4 +284,5 @@ class _PhotoCandidate {
   final String? thumbPath;
   final String? assignedCode;
   final String? suggestedCode;
+  final String? carton;
 }

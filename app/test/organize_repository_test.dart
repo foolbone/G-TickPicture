@@ -139,6 +139,63 @@ void main() {
     ));
   }
 
+  group('ensurePendingPool · 全部未分组照片只放一组', () {
+    test('不同相机/相册批次进入同一个汇集组，后续照片继续追加', () async {
+      await cameraSession(2);
+      await albumSession([
+        DateTime(2026, 9, 23, 11),
+        DateTime(2026, 9, 23, 11, 1),
+      ]);
+
+      final moved = await organize.ensurePendingPool(projectId);
+      expect(moved, 4);
+      var allGroups = await groups();
+      expect(allGroups, hasLength(1));
+      expect(allGroups.single.origin, GroupOrigin.pool.code);
+      expect(allGroups.single.photoCount, 4);
+      expect(
+        (await photos()).every((p) => p.groupId == allGroups.single.id),
+        isTrue,
+      );
+
+      await cameraSessionExpired(1);
+      expect(await organize.ensurePendingPool(projectId), 1);
+      allGroups = await groups();
+      expect(allGroups, hasLength(1), reason: '新批次也追加到同一个池');
+      expect(allGroups.single.photoCount, 5);
+      expect(await organize.ensurePendingPool(projectId), 0);
+    });
+
+    test('当前未分组组一旦指定箱号即封组，下一批照片建立新的未分组组',
+        () async {
+      await cameraSessionExpired(2);
+      await organize.ensurePendingPool(projectId);
+      var allGroups = await groups();
+      expect(allGroups, hasLength(1));
+      final firstPool = allGroups.single;
+      expect(firstPool.origin, GroupOrigin.pool.code);
+
+      await organize.setGroupCarton(firstPool.id, 'BOX-01');
+      await cameraSessionExpired(2);
+      expect(await organize.ensurePendingPool(projectId), 2);
+
+      allGroups = await groups();
+      expect(allGroups, hasLength(2));
+      final secondPool =
+          allGroups.firstWhere((g) => g.id != firstPool.id);
+      expect(secondPool.origin, GroupOrigin.pool.code);
+      expect(secondPool.carton, isNull);
+
+      await cameraSessionExpired(1);
+      expect(await organize.ensurePendingPool(projectId), 1);
+      expect(await groups(), hasLength(2), reason: '未命名组继续接收新照片');
+      expect(
+        (await photos()).where((p) => p.groupId == secondPool.id).length,
+        3,
+      );
+    });
+  });
+
   // ═════════════════════════════════════════════════════════
   // regroupPending —— 相机批次（2026-09-29：一批一组）
   // ═════════════════════════════════════════════════════════

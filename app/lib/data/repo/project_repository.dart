@@ -168,6 +168,21 @@ class ProjectRepository {
             ..where((t) => t.projectId.equals(id)))
           .go();
 
+      // 协作账本是 raw SQL 表，不参与 drift 的级联删除。
+      await _db.customUpdate(
+        'DELETE FROM collab_group_links WHERE target_project_id = ?',
+        variables: [Variable.withString(id)],
+      );
+      await _db.customUpdate(
+        'DELETE FROM collab_photo_links WHERE part_id IN '
+        '(SELECT part_id FROM collab_imports WHERE target_project_id = ?)',
+        variables: [Variable.withString(id)],
+      );
+      await _db.customUpdate(
+        'DELETE FROM collab_imports WHERE target_project_id = ?',
+        variables: [Variable.withString(id)],
+      );
+
       // 项目行最后删
       await (_db.delete(_db.projects)..where((t) => t.id.equals(id))).go();
     });

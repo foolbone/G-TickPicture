@@ -103,8 +103,11 @@ class _CapturePageState extends ConsumerState<CapturePage>
   /// 现场快速拍时这是"可以拍了"的唯一信号 —— 没有它，点完屏幕只能靠
   /// 画面自己变清楚来判断，暗处/低对比时那一下很难看出来。
   var _reticleLocked = false;
+  var _reticleFailed = false;
   var _readyShots = 0; // 首张之前的快门次数（用于"准备中"文案）
   var _sessionStartedAt = DateTime.now();
+  var _frameHintsVisible = true;
+  var _pendingSaves = 0;
 
   // ── 相机控制面状态（09-26 老板诉求：变焦/画幅/闪光/网格）──
   FlashMode _flash = FlashMode.off;
@@ -117,6 +120,8 @@ class _CapturePageState extends ConsumerState<CapturePage>
   var _backLensCount = 1; // 后置镜头颗数（>1 才有"换广角"这件事）
   var _backLensPosition = 1; // 当前第几颗后置（1 起；0 = 当前是前置）
   double? _pinchBase; // 捏合起点时的倍率
+  double? _pendingZoomTarget;
+  var _zoomApplying = false;
   bool _switching = false; // 正在重建控制器（切画幅）
   String? _hudText; // 临时提示（倍率/闪光/画幅/失败），一抬手就淡出
   Timer? _hudTimer;
@@ -140,8 +145,8 @@ class _CapturePageState extends ConsumerState<CapturePage>
   /// 重拍删除进行中（防双击连删）。
   var _reviewBusy = false;
 
-  /// 「拍后回看」开关（偏好，默认开；_boot 时读一次）。
-  var _reviewEnabled = true;
+  /// 「拍后回看」开关（偏好，默认关；_boot 时读一次）。
+  var _reviewEnabled = false;
 
   // ── 手抖提示（2026-10-10 v0.19.0）────────────────────────
   /// 上次手抖提示的时刻（节流 4s：快门连按时只提示第一次）。
@@ -152,6 +157,7 @@ class _CapturePageState extends ConsumerState<CapturePage>
   StreamSubscription<String>? _thumbSub;
   StreamSubscription<CaptureError>? _errorSub;
   StreamSubscription<CaptureHint>? _hintSub;
+  StreamSubscription<int>? _saveSub;
   StreamSubscription<Object?>? _volumeKeySub;
 
   /// 画幅容器（预览区）的定位锚 —— 点击对焦按容器内坐标算。
@@ -182,6 +188,7 @@ class _CapturePageState extends ConsumerState<CapturePage>
     _thumbSub?.cancel();
     _errorSub?.cancel();
     _hintSub?.cancel();
+    _saveSub?.cancel();
     // 音量键：cancel 触发原生 onCancel → 音量调节恢复
     _volumeKeySub?.cancel();
     // 加速度计随页面离开立刻停（常开是实打实的耗电，R1b 续航指标）。
@@ -221,11 +228,15 @@ class _CapturePageState extends ConsumerState<CapturePage>
     // 拍照方式（2026-10-14 v0.22.0）：默认系统相机，内置是设置回退。
     var mode = CameraCaptureMode.system;
     try {
-      mode = await ref.read(cameraPreferencesProvider).captureMode();
+      mode = await ref.read(cameraCaptureModeProvider.future);
     } catch (_) {}
     if (!mounted) return;
     setState(() => _captureMode = mode);
 
+    // 存储探针与相机初始化互不依赖：先启动预检，权限/相机准备期间并行
+    // 完成 4MB 写探针。进入 ready 之前仍会等预检结论，所以不牺牲安全性。
+    final auditFuture =
+        ref.read(storageAuditProvider(widget.projectId).future);
     setState(() => _phase = _Phase.permission);
 
     // 权限：只在真正需要时才申请（§8.3）。
@@ -239,18 +250,6 @@ class _CapturePageState extends ConsumerState<CapturePage>
         });
         return;
       }
-    }
-
-    // 存储预检（§8.2）—— 采集前算，不是写失败才说。
-    // 查不到空间时保持沉默（StorageAudit.unknown）。
-    setState(() => _phase = _Phase.preflight);
-    final audit = await ref.read(storageAuditProvider(widget.projectId).future);
-    if (!audit.enough) {
-      setState(() {
-        _phase = _Phase.blocked;
-        _blocker = 'storage';
-      });
-      return;
     }
 
     // 相机初始化 —— §8.1「冷启动到可拍摄 ≤ 2.0s」的主要成本
@@ -276,6 +275,21 @@ class _CapturePageState extends ConsumerState<CapturePage>
           return;
         }
       }
+      var storageEnough = true;
+      try {
+        storageEnough = (await auditFuture).enough;
+      } catch (_) {
+        // 查不到空间时按既有纪律沉默放行。
+      }
+      if (!storageEnough) {
+        await svc.dispose();
+        if (!mounted) return;
+        setState(() {
+          _phase = _Phase.blocked;
+          _blocker = 'storage';
+        });
+        return;
+      }
       _camera = svc;
       _svc = svc;
       _wireService(svc);
@@ -288,7 +302,7 @@ class _CapturePageState extends ConsumerState<CapturePage>
       );
       _sessionStartedAt = DateTime.now();
 
-      var review = true;
+      var review = false;
       try {
         review = await ref.read(cameraPreferencesProvider).reviewAfterShot();
       } catch (_) {}
@@ -352,7 +366,16 @@ class _CapturePageState extends ConsumerState<CapturePage>
     _countSub = svc.photoCountStream.listen((n) {
       if (mounted) setState(() => _sessionCount = n);
     });
-    _shotSub = svc.lastShotStream.listen((_) => unawaited(_refreshFrames()));
+    _shotSub = svc.lastShotStream.listen((id) {
+      // 单拍、长按连拍、系统相机收图最终都经过入库流。组内补拍在这里
+      // 统一收集，松手取消连拍流订阅时也不会漏掉已经触发的照片。
+      if (widget.intoGroupId != null &&
+          id.isNotEmpty &&
+          !_groupShots.contains(id)) {
+        _groupShots.add(id);
+      }
+      unawaited(_refreshFrames());
+    });
     // 缩略图生成完成也刷一次（2026-10-08）：快门信号到达时 thumbPath 还是
     // NULL，胶片条会一直停在灰块 —— 真机反馈「拍照后缩略图不马上显示」。
     _thumbSub = svc.thumbReadyStream.listen((_) => unawaited(_refreshFrames()));
@@ -362,6 +385,9 @@ class _CapturePageState extends ConsumerState<CapturePage>
     // 状况提示（弱光等）—— 拍上了但环境值得知道。与错误同用 HUD 展示。
     _hintSub = svc.hintStream.listen((h) {
       if (mounted) _showHudFor(h.hint, const Duration(seconds: 3));
+    });
+    _saveSub = svc.saveStateStream.listen((count) {
+      if (mounted) setState(() => _pendingSaves = count);
     });
 
     // 手抖检测：页面可见期间采样（离开/切后台停，见 dispose/生命周期）。
@@ -391,6 +417,8 @@ class _CapturePageState extends ConsumerState<CapturePage>
     _errorSub = null;
     _hintSub?.cancel();
     _hintSub = null;
+    _saveSub?.cancel();
+    _saveSub = null;
     _volumeKeySub?.cancel();
     _volumeKeySub = null;
     final cam = _camera;
@@ -417,7 +445,7 @@ class _CapturePageState extends ConsumerState<CapturePage>
   /// 批次不断 —— startSession 会续接同一个 open 批次（5 分钟窗）。
   Future<void> _switchCaptureMode(CameraCaptureMode mode) async {
     if (mode == _captureMode || _systemLaunching) return;
-    await ref.read(cameraPreferencesProvider).setCaptureMode(mode);
+    await ref.read(cameraCaptureModeProvider.notifier).select(mode);
     setState(() {
       _captureMode = mode;
       // 切回系统相机 = 重新"进入即拍"（与首次进页同语义）。
@@ -466,6 +494,9 @@ class _CapturePageState extends ConsumerState<CapturePage>
   Future<void> _onShutter() async {
     final svc = _svc;
     if (svc == null || _phase != _Phase.ready) return;
+    if (_frameHintsVisible) {
+      setState(() => _frameHintsVisible = false);
+    }
     // 系统相机路径（2026-10-14 v0.22.0）：快门 = 拉起系统相机，
     // 拍完回来 ingest。取景/对焦/变焦/音量键全部委托。
     if (_captureMode == CameraCaptureMode.system) {
@@ -492,9 +523,6 @@ class _CapturePageState extends ConsumerState<CapturePage>
         // 相机偶发失败（对焦未完成等）—— 静默，不打扰。
         Log.d('CapturePage', 'capture returned empty');
       } else {
-        if (widget.intoGroupId != null) {
-          _groupShots.add(id);
-        }
         // 拍后回看（2026-10-10）：单拍才弹，连拍不弹（连拍拍的是同一件
         // 货的不同角度，逐张打断等于把连拍废掉）。开关在偏好里。
         unawaited(_maybeShowReview(id));
@@ -575,7 +603,6 @@ class _CapturePageState extends ConsumerState<CapturePage>
           // 直接入库，不弹「保留/重拍」回看（2026-10-14 v0.22.1，老板
           // 反馈"确认两次"）：取景画面用户刚在系统相机里亲眼看过，
           // 拍糊了重拍一张就行 —— 删图入口在整理页，采集期不拦截。
-          if (widget.intoGroupId != null) _groupShots.addAll(ids);
           // 入库张数以实测为准（ids 就是真入库的 id）。
           final stored = ids.length;
           if (shotCount > stored) {
@@ -650,6 +677,18 @@ class _CapturePageState extends ConsumerState<CapturePage>
     setState(() {
       _reviewPhotoId = photoId;
       _reviewPath = photo.filePath;
+    });
+  }
+
+  Future<void> _openFrameReview(FilmFrame frame) async {
+    if (_reviewPath != null) return;
+    final photo =
+        await ref.read(captureRepositoryProvider).getPhoto(frame.photoId);
+    if (!mounted || photo == null || _reviewPath != null) return;
+    setState(() {
+      _reviewPhotoId = photo.id;
+      _reviewPath = photo.filePath;
+      _reviewBusy = false;
     });
   }
 
@@ -732,11 +771,8 @@ class _CapturePageState extends ConsumerState<CapturePage>
       intervalMs: AppConst.burstIntervalMs,
     )
         .listen(
-      (id) {
-        // 组内补拍：连拍同样要收集（退出时挂组）
-        if (widget.intoGroupId != null && id.isNotEmpty) {
-          _groupShots.add(id);
-        }
+      (_) {
+        // id 已由 lastShotStream 统一收进组；这里仅消费完成信号。
       },
       onError: (Object e) => Log.w('CapturePage', 'burst: $e'),
       cancelOnError: false,
@@ -766,13 +802,21 @@ class _CapturePageState extends ConsumerState<CapturePage>
     setState(() {
       _reticle = Offset(x, y);
       _reticleLocked = false; // 黄框 = 对焦中
+      _reticleFailed = false;
     });
-    await svc.focusAt(x, y);
+    final focused = await svc.focusAt(x, y);
     if (!mounted) return;
 
-    // 合焦完成 → 白框。focusAt 是 await 到 AF 动作下发/完成的，
-    // 所以这个切换与镜头真的合上焦是同一时刻（不是定时假象）。
-    setState(() => _reticleLocked = true);
+    setState(() {
+      _reticleLocked = focused;
+      _reticleFailed = !focused;
+    });
+    if (!focused) {
+      _showHudFor(
+        '未合焦 · 请点一下编码或换远一点再拍',
+        const Duration(seconds: 2),
+      );
+    }
 
     // 指示方块自动消失
     await Future<void>.delayed(const Duration(milliseconds: 620));
@@ -1062,10 +1106,18 @@ class _CapturePageState extends ConsumerState<CapturePage>
                   ),
                   // 取景框 / 网格：按画幅区域画（不再画到黑边上）
                   if (_phase == _Phase.ready || _phase == _Phase.camera)
-                    FrameOverlay(visible: !_bursting, grid: _grid),
+                    FrameOverlay(
+                      visible: !_bursting,
+                      grid: _grid,
+                      showText: _frameHintsVisible,
+                    ),
                   // 对焦指示：坐标 = 容器内归一化 = 相机真实坐标
                   if (_reticle != null)
-                    FocusReticle(offset: _reticle!, locked: _reticleLocked),
+                    FocusReticle(
+                      offset: _reticle!,
+                      locked: _reticleLocked,
+                      failed: _reticleFailed,
+                    ),
                   // 点击对焦：局部坐标按容器算（旧实现按全屏算，预览被
                   // 裁剪时点击位置与相机收到的对焦点是错位的）
                   if (_phase == _Phase.ready)
@@ -1085,8 +1137,6 @@ class _CapturePageState extends ConsumerState<CapturePage>
 
   /// 顶部只有三样：返回、张数、时长（§4.3 的"顶部只有张数+时长"）。
   Widget _buildTopBar() {
-    final elapsed = DateTime.now().difference(_sessionStartedAt);
-
     return Padding(
       padding: const EdgeInsets.fromLTRB(8, 8, 12, 8),
       child: Row(
@@ -1117,6 +1167,17 @@ class _CapturePageState extends ConsumerState<CapturePage>
                   '张',
                   style: TextStyle(color: Color(0xCCFFFFFF), fontSize: 11.5),
                 ),
+                if (_pendingSaves > 0) ...[
+                  const SizedBox(width: 6),
+                  Text(
+                    '保存中 $_pendingSaves',
+                    style: const TextStyle(
+                      color: Color(0xFFFFD24D),
+                      fontSize: 10.5,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                ],
               ],
             ),
           ),
@@ -1140,16 +1201,7 @@ class _CapturePageState extends ConsumerState<CapturePage>
               ),
             )
           else
-            _GlassChip(
-              child: Text(
-                _fmtElapsed(elapsed),
-                style: const TextStyle(
-                  color: Color(0xCCFFFFFF),
-                  fontSize: 11.5,
-                  fontFeatures: [FontFeature.tabularFigures()],
-                ),
-              ),
-            ),
+            _SessionTimerChip(startedAt: _sessionStartedAt),
           const Spacer(),
           // 闪光 + 相机设置（09-26 老板诉求「变焦/画幅/提高照片质量」）。
           // 克制：只有两颗小钮，面板里也只放「画幅/网格线」两个真正
@@ -1199,7 +1251,10 @@ class _CapturePageState extends ConsumerState<CapturePage>
           if (_frames.isNotEmpty)
             Padding(
               padding: const EdgeInsets.only(bottom: 14),
-              child: FilmStrip(items: _frames),
+              child: FilmStrip(
+                items: _frames,
+                onTap: (frame) => unawaited(_openFrameReview(frame)),
+              ),
             ),
           Row(
             crossAxisAlignment: CrossAxisAlignment.center,
@@ -1209,7 +1264,31 @@ class _CapturePageState extends ConsumerState<CapturePage>
               // 与「进入全屏相机」同一级。这一页只留快门。
               // 理由：举着手机取景时，"选文件"的操作会挡住画面，
               // 也会让人在现场犹豫"现在该拍还是该导"。
-              const Spacer(),
+              SizedBox(
+                width: 96,
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    _GlassIconButton(
+                      icon: Icons.cameraswitch_outlined,
+                      compact: true,
+                      onTap: ready && _captureMode == CameraCaptureMode.builtin
+                          ? () => unawaited(_onSwitchCamera())
+                          : null,
+                    ),
+                    const SizedBox(height: 4),
+                    Text(
+                      _captureMode == CameraCaptureMode.system ? '系统相机' : '切换镜头',
+                      style: TextStyle(
+                        color: Colors.white.withValues(
+                          alpha: ready ? 0.72 : 0.3,
+                        ),
+                        fontSize: 10.5,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
               ShutterButton(
                 enabled: ready && !_systemLaunching,
                 busy: _bursting || _systemLaunching,
@@ -1238,26 +1317,43 @@ class _CapturePageState extends ConsumerState<CapturePage>
                     ? () {}
                     : () => unawaited(_onSwitchCamera()),
               ),
-              const Spacer(),
-              // 曝光补偿：左右两个小钮。不做滑杆 —— 滑杆要看着调。
-              // 仅内置路径（v0.22.0）：系统相机的曝光/HDR 是它自己的事。
-              if (_captureMode == CameraCaptureMode.builtin)
-                Column(
+              SizedBox(
+                width: 96,
+                child: _captureMode == CameraCaptureMode.builtin
+                    ? Column(
                   mainAxisSize: MainAxisSize.min,
                   children: [
-                    _GlassIconButton(
-                      icon: Icons.exposure_plus_1,
-                      onTap: ready ? () => _nudgeExposure(0.5) : null,
-                      compact: true,
+                    Row(
+                      mainAxisAlignment: MainAxisAlignment.center,
+                      children: [
+                        _GlassIconButton(
+                          icon: Icons.remove,
+                          onTap: ready ? () => _nudgeExposure(-0.5) : null,
+                          onLongPress: ready ? _resetExposure : null,
+                          compact: true,
+                        ),
+                        const SizedBox(width: 4),
+                        _GlassIconButton(
+                          icon: Icons.add,
+                          onTap: ready ? () => _nudgeExposure(0.5) : null,
+                          onLongPress: ready ? _resetExposure : null,
+                          compact: true,
+                        ),
+                      ],
                     ),
-                    const SizedBox(height: 8),
-                    _GlassIconButton(
-                      icon: Icons.exposure_minus_1,
-                      onTap: ready ? () => _nudgeExposure(-0.5) : null,
-                      compact: true,
+                    const SizedBox(height: 4),
+                    Text(
+                      'EV ${_formatEv(_svc is CameraCaptureService ? (_svc as CameraCaptureService).exposure : 0)}',
+                      style: const TextStyle(
+                        color: Color(0xCCFFFFFF),
+                        fontSize: 10.5,
+                        fontWeight: FontWeight.w600,
+                      ),
                     ),
                   ],
-                ),
+                )
+                    : const SizedBox.shrink(),
+              ),
             ],
           ),
           const SizedBox(height: 12),
@@ -1277,14 +1373,30 @@ class _CapturePageState extends ConsumerState<CapturePage>
     if (svc is! CameraCaptureService) return;
     final next = (svc.exposure + d).clamp(-4.0, 4.0);
     await svc.setExposureCompensation(next);
+    _showHudFor(
+      '曝光 ${_formatEv(svc.exposure)}',
+      const Duration(milliseconds: 900),
+    );
     if (mounted) setState(() {});
   }
+
+  Future<void> _resetExposure() async {
+    final svc = _svc;
+    if (svc is! CameraCaptureService) return;
+    await svc.setExposureCompensation(0);
+    _showHudFor('曝光已归零', const Duration(milliseconds: 900));
+    if (mounted) setState(() {});
+  }
+
+  static String _formatEv(double ev) =>
+      ev > 0 ? '+${ev.toStringAsFixed(1)}' : ev.toStringAsFixed(1);
 
   // ── 变焦（双指捏合 + 档位按钮）──────────────────────────
 
   void _onScaleStart(ScaleStartDetails d) {
     if (d.pointerCount < 2) return;
     _pinchBase = _camera?.zoom;
+    _pendingZoomTarget = null;
   }
 
   void _onScaleUpdate(ScaleUpdateDetails d) {
@@ -1292,15 +1404,40 @@ class _CapturePageState extends ConsumerState<CapturePage>
     if (d.pointerCount < 2 || _pinchBase == null) return;
     final svc = _camera;
     if (svc == null || _switching) return;
-    unawaited(svc.setZoom(_pinchBase! * d.scale));
-    _showHud('${svc.zoom.toStringAsFixed(1)}x');
-    if (mounted) setState(() => _zoom = svc.zoom);
+    _pendingZoomTarget =
+        (_pinchBase! * d.scale).clamp(svc.minZoom, svc.maxZoom);
+    unawaited(_flushZoomQueue(svc));
   }
 
   void _onScaleEnd(ScaleEndDetails d) {
     _pinchBase = null;
     _scheduleHudHide();
   }
+
+  /// 捏合事件每 8~16ms 一来，不能每一帧都越过平台通道再整页 setState。
+  /// 维护一个"最新目标"，同一时间只允许一个 setZoom 在途；完成后再消化
+  /// 最新值，拖动过程自然合并成少量有效更新。
+  Future<void> _flushZoomQueue(CameraCaptureService svc) async {
+    if (_zoomApplying) return;
+    _zoomApplying = true;
+    try {
+      while (mounted) {
+        final target = _pendingZoomTarget;
+        if (target == null) break;
+        _pendingZoomTarget = null;
+        if (!_shouldApplyZoom(_zoom, target)) continue;
+        await svc.setZoom(target);
+        if (!mounted) return;
+        setState(() => _zoom = svc.zoom);
+        _showHud('${svc.zoom.toStringAsFixed(1)}x');
+      }
+    } finally {
+      _zoomApplying = false;
+    }
+  }
+
+  static bool _shouldApplyZoom(double applied, double target) =>
+      (target - applied).abs() >= 0.03;
 
   Future<void> _applyZoomStep(double step) async {
     final svc = _camera;
@@ -1711,22 +1848,78 @@ class _GlassChip extends StatelessWidget {
   }
 }
 
+/// 独立走秒的会话计时。只重建这一枚 chip，不触发相机预览整棵树重建。
+class _SessionTimerChip extends StatefulWidget {
+  const _SessionTimerChip({required this.startedAt});
+
+  final DateTime startedAt;
+
+  @override
+  State<_SessionTimerChip> createState() => _SessionTimerChipState();
+}
+
+class _SessionTimerChipState extends State<_SessionTimerChip> {
+  Timer? _timer;
+  late Duration _elapsed;
+
+  @override
+  void initState() {
+    super.initState();
+    _elapsed = DateTime.now().difference(widget.startedAt);
+    _timer = Timer.periodic(const Duration(seconds: 1), (_) => _tick());
+  }
+
+  @override
+  void didUpdateWidget(covariant _SessionTimerChip oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.startedAt != widget.startedAt) _tick();
+  }
+
+  void _tick() {
+    if (!mounted) return;
+    setState(() => _elapsed = DateTime.now().difference(widget.startedAt));
+  }
+
+  @override
+  void dispose() {
+    _timer?.cancel();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return _GlassChip(
+      child: Text(
+        _CapturePageState._fmtElapsed(_elapsed),
+        style: const TextStyle(
+          color: Color(0xCCFFFFFF),
+          fontSize: 11.5,
+          fontFeatures: [FontFeature.tabularFigures()],
+        ),
+      ),
+    );
+  }
+}
+
 class _GlassIconButton extends StatelessWidget {
   const _GlassIconButton({
     required this.icon,
     this.onTap,
+    this.onLongPress,
     this.compact = false,
   });
 
   final IconData icon;
   final VoidCallback? onTap;
+  final VoidCallback? onLongPress;
   final bool compact;
 
   @override
   Widget build(BuildContext context) {
-    final side = compact ? 42.0 : AppTheme.minTapTarget;
+    final side = compact ? AppTheme.minTapTarget : 52.0;
     return InkWell(
       onTap: onTap,
+      onLongPress: onLongPress,
       customBorder: const CircleBorder(),
       child: Container(
         width: side,
@@ -1830,6 +2023,7 @@ extension CaptureSourceLabel on CaptureSource {
   String get captureLabel => switch (this) {
         CaptureSource.camera => '现场拍摄',
         CaptureSource.album => '相册导入',
+        CaptureSource.collaboration => '协作导入',
       };
 }
 

@@ -314,6 +314,13 @@ class CaptureRepository {
     List<NewPhoto> photos,
   ) async {
     final ids = <String>[];
+    // 第一次入库即进入「待整理」。若项目此前已标记交付，又补拍/补导了
+    // 照片，也把它拉回活动区，避免首页仍显示已交付而现场其实还有新图。
+    await (_db.update(_db.projects)
+          ..where((t) => t.id.equals(projectId)))
+        .write(ProjectsCompanion(
+      status: Value(ProjectStatus.organizing.code),
+    ));
     for (final p in photos) {
       final id = _uuid.v4();
       ids.add(id);

@@ -90,6 +90,9 @@ class DeliveryPhoto {
     this.category = PhotoCategory.precheck,
     this.carton,
     this.originalName = '',
+    this.contentHash,
+    this.sourceGroupId,
+    this.sourceGroupSeq,
   });
 
   final String photoId;
@@ -138,6 +141,15 @@ class DeliveryPhoto {
   /// 保留它拍出来时的名字，报告员还能按时间/相册顺序对照，
   /// 而不是变成一堆看不出来源的序号。
   final String originalName;
+
+  /// 原照片内容指纹；为空时导入端会重新计算。
+  final String? contentHash;
+
+  /// 原项目中的组标识，用于交付包回导时恢复分组。
+  final String? sourceGroupId;
+
+  /// 原项目中的组序号（仅展示/排序，导入端会重新编号）。
+  final int? sourceGroupSeq;
 
   String get displayName =>
       (itemName == null || itemName!.isEmpty) ? itemCode : itemName!;

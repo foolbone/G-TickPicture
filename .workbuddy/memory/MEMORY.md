@@ -4,10 +4,12 @@
 - 仓库预检监装 Android 取证工具（Flutter 3.29 + Riverpod + drift，minSdk26）+ Web 端 productlib（FastAPI+SQLite+PyInstaller 绿色包，tools/productlib/，零 App 发版）。细节看当日 daily log。
 - Flutter `D:\dev\flutter`；SDK `D:\dev\Android\SDK`；JDK21；agent 跑 flutter 必走 tools/run_unsandboxed.ps1（EXIT= 行才权威）。
 - Python `C:/Users/Bone/.workbuddy/binaries/python/versions/3.13.12/python.exe`；productlib 源码服务 8765。
+- productlib 双安装：主装版 `D:\集刻产品库\集刻产品库.exe`（端口 8766，老板实际用，data=`D:\集刻产品库\data`）与验证测试版 `D:\集刻产品库_验证测试版\`（8765）；端口避让做在 exe 内（8765 占用则落 8766）。**agent 沙箱留不住常驻服务**（schtasks 拉黑/Start-Process 被挡/cmd start 随命令回收）——最终验证要「拉活+校验」写在同一条命令里，常驻只能用户双击启动。
+- **多会话同工作树**：别人的分支切换会把未提交改动卷进自动 checkpoint 提交（2026-10-22 实证，改动在 `dcd2940` 找回）——**小步快提交**，长任务动手前先 `git log`/`git status` 确认 HEAD 没被别人动过。
 
 ## 核心原则
 - 三段式物理隔离（采集→对应→交付）；采集期零智能；归属 itemId 只 AssignService 写。
-- 分组=按批次一组（5min 续接窗口）；原始文件永不改名；措辞禁「现场未见」。
+- **分组口径（2026-10-23 起 v0.28.0）**：**普通拍摄默认留在「未分组」**，不自动成组；只有**相册导入**按「一次导入一组」自动成组；组内补拍直接写入目标组。`regroupPending(projectId, {includeCamera})` 默认 true 保留显式整理旧行为，App 自动整理入口一律传 false；自动补组信号用 `watchPendingAlbumPhotoCount`（只算 album 来源），`watchPendingPhotoCount` 仅作诊断。原始文件永不改名；措辞禁「现场未见」。
 - **App 照片命名 = 连拍判据第一手证据**：`yyyyMMdd_HHmmss_000NN.jpg`（时间戳=快门时刻，末段=会话连拍序号），交付结构 `预检/<箱号>/xxx.jpg`。同件货照片 = 同箱号目录 + 秒级~分钟级时间窗 + 连拍序号相邻。三条硬教训：
   ① `import_seq` 是文件扫描顺序、跨箱号跳跃，禁取「邻居」；按目录键建索引（carton_no > dirname(path)，import_standard_folder 的 file 列只有 basename，靠它判目录=全库同目录）。
   ② 时间窗按文件名形态分档，不看 `time_src` 列——App 命名也是 'filename' 但快门时刻可信（300s），微信命名/mtime 才放宽（1800s）。看秒差用 `time_trustworthy()`。
@@ -52,6 +54,8 @@
 - **分类体系**：photo_usage 01 监装/02 预检/03 其他 → photo_kind 0201–0205 / supervision_tag 0101–0107；键是存储口径永不变，改只改显示文案（core.js KIND_LABELS + drawer.js SUPTAGS）；**编号不上 UI**。
 - **性能缓存**：cand_code_map 内存 TTL + 落盘 `_cand_cache.json`，内容戳带逻辑版本号 + photo_usage 维度 + threading 锁；invalidate 同步清盘。预览图慢主成本是 PIL thumbnail 解码大图。
 - CSS 陷阱：flex 容器包 img 会裂开——容器高度跟着受限图片走就用 `display:block;line-height:0` + img `margin:0 auto`，改前用 CDP 量盒模型。
+- **功能入口禁止用数据状态当 v-if / disabled 条件**（2026-10-23 两连翻车）。① 按钮 `v-if="miss.missing"` 只在有缺失时才渲染 → 健康机器上整个功能「不存在」，老板报「没看到一键补拷功能」；② 主按钮禁用条件含 `srcDirty || !scan || !scan.name_hit` → 扫描慢/无命中/扫描报错三种情况按钮永久灰，报「选了目录点不了」。正确口径：**入口常驻**（无问题时退成中性文案，如「照片体检」），**禁用只看「有没有前置输入 + 是否正在忙」**，辅助统计一律不做闸门（后端动作自己要能独立跑完）。同理：统计/预检失败必须显示原因，不能 catch 静默置 null。
+- **界面验完之后要对「正在跑的实例」再取一次证**：单测和 e2e 都跑在自己造的隔离库里，全绿也不代表用户那台机器看得见。有 `checks/probe_missing_ui.py` 这类只读探针（查实际加载的 js 名 / 接口返回 / DOM 文案 / JS 异常 / 截图），现场说「没看到」时先用它。
 
 ## App 端系统相机拍照收图（v0.24.17+ v2 架构，feat/system-camera-v2）
 - **v2 = 同步契约 + 拉模式**（12~16 的「返回即回 App + native→Dart 反向推送」连续四版真机翻车后推倒重来）：launchSession 相机返回后同步收首批（≤2s）随结果返回；晚到照片 Dart 每 700ms 调 collectLate 拉差集（changed=true 走修复重拷）；连续 3 空轮且 ≥5s 或 30s 上限收口；endCollect 释放上下文（120s 自清兜底）。**无推送、无会话状态机、无广播流**；结局 missed（大概率拍了但 0 收到，必须明说）。
@@ -59,7 +63,7 @@
 - **collectLate 差集必须含媒体库增量**，不能只看 fs 扫描（相机写到没扫到的目录时晚到永远收不到）。
 - **onActivityResult 对称分支的清理必须成对审查（v0.24.18）**：会话分支漏清 pendingResult → 首场之后所有 launch/launchSession 永远 ALREADY_RUNNING，「拍照按钮永远进不去」且 Dart 降级单张也死。
 - diag 三数口径「媒体库 可用/快照/fs」+ EOI 豁免张数，随 launchSession/recoverSession 回传落「关于」面板——现场排障截图即可定位。
-- ingest：move:false、galleryMirror:false；一次性服务 dispose(awaitDerived:false)；并发上限 3 且前置 startSession（5min resumable = 一批一组）。
+- ingest：move:false、galleryMirror:false；一次性服务 dispose(awaitDerived:false)；并发上限 3 且前置 startSession（5min resumable = 同一批次的续接窗口；注意 2026-10-23 起普通拍摄不再自动成组）。
 - **进程被杀恢复**：收图三要素写原生 SP("syscam_pending")，启动 recoverSession 全量重收，DB 账本 system_capture_shots 按 source_path 过滤防重复。
 - **native→Dart 反向 invoke 必须主线程**（v0.24.13 教训，v2 已无推送通道但规则仍在）：FlutterJNI.dispatchPlatformMessage 有 ensureRunningOnMainThread 硬断言；线程前提要落到引擎源码，不能信注释。
 - **卓易通（鸿蒙 NEXT 兼容层）不受支持**：相机桥写不进 App 私有目录；现场取证用普通 Android 手机。
@@ -67,6 +71,7 @@
 
 ## 版本管理
 - tools/release.ps1 -Bump（内部已调 run_unsandboxed，外面别再包）；六道门禁；签名密钥不入库。
+- **接「打包发版」先核对基线（2026-10-23 重大事故）**：`git tag --sort=-creatordate | head` 与 `app/pubspec.yaml` 的 version 必须同代。仓库曾被重置成 **v0.24.19 快照**，pubspec 落后于已发 v0.27.0+58；从旧快照构建直接覆盖掉 v0.25~v0.27 共 30 个文件/1400 行（含「拍监装照」）→ 只能靠 v0.28.2 全量 checkout v0.27.0 的 app/ 恢复。**pubspec 与最新 tag 不一致时先问以哪个为准，绝不在落后基线上构建。**
 - **release 中止后重发先回滚 pubspec 到上一版**（中止前已改写，直接重跑会跳号）。
 - **构建必须在版本号写入之后**：先手改 pubspec → 构建 → release.ps1 `-Bump none` → 手动归档 APK。先 build 后发版=APK 内部还是旧版本号（踩两次）。
 - **-CommitPaths 别用宽目录**；提交前核对 `git diff --cached --name-only`。

@@ -2,11 +2,13 @@ package com.gtick.g_tick_picture
 
 import android.content.Intent
 import android.view.KeyEvent
+import com.gtick.g_tick_picture.backup.BackupBridge
 import com.gtick.g_tick_picture.camera.SystemCameraBridge
 import com.gtick.g_tick_picture.gallery.GalleryBridge
 import com.gtick.g_tick_picture.perf.PerfBridge
 import com.gtick.g_tick_picture.ppocr.PpOcrBridge
 import com.gtick.g_tick_picture.sensor.SensorBridge
+import com.gtick.g_tick_picture.storage.StorageBridge
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.EventChannel
@@ -32,11 +34,18 @@ class MainActivity : FlutterActivity() {
     private var galleryBridge: GalleryBridge? = null
     private var perfBridge: PerfBridge? = null
     private var sensorBridge: SensorBridge? = null
+    private var storageBridge: StorageBridge? = null
 
     // ── 系统相机拍照（2026-10-14 v0.22.0「拍照委托系统相机」）─────────
     // Dart 给临时文件路径 → 本桥拉起 ACTION_IMAGE_CAPTURE → 挂起
     // MethodChannel.Result → onActivityResult 回来再完成。
     private var systemCameraBridge: SystemCameraBridge? = null
+
+    // ── 卸载保留的备份目录（2026-10-25「卸载后数据要还在」）──────────
+    // Dart 侧点「选择备份目录」→ 本桥拉起 ACTION_OPEN_DOCUMENT_TREE，
+    // 持久化授权后所有读写走 SAF。App 私有目录卸载即删，所以备份必须
+    // 落在用户可见的公共目录里。
+    private var backupBridge: BackupBridge? = null
 
     // ── 音量键快门（2026-10-12 v0.20.0，对标原生相机标配）─────────
     // Dart 侧采集页可见时 listen（volumeKeyActive=true）→ 音量上下键
@@ -72,6 +81,12 @@ class MainActivity : FlutterActivity() {
         sensorBridge = sensor
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, SENSOR_CHANNEL)
             .setMethodCallHandler(sensor)
+
+        // 存储空间页只读文件系统可用字节；拿不到时 Dart 侧保持“未知”。
+        val storage = StorageBridge(applicationContext)
+        storageBridge = storage
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, STORAGE_CHANNEL)
+            .setMethodCallHandler(storage)
 
         // 音量键快门事件流（采集页 listen 时才拦截，见 onKeyDown）。
         EventChannel(flutterEngine.dartExecutor.binaryMessenger, KEYS_CHANNEL)
@@ -130,11 +145,17 @@ class MainActivity : FlutterActivity() {
                     else -> result.notImplemented()
                 }
             }
+
+        // 卸载保留的备份（SAF 目录授权 + 快照 zip 读写 + 进度流）。
+        val backup = BackupBridge(this, flutterEngine.dartExecutor.binaryMessenger)
+        backupBridge = backup
     }
 
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         // 先给系统相机桥过一遍（它只认自己的 requestCode，其余原样放行）。
         systemCameraBridge?.onActivityResult(requestCode, resultCode, data)
+        // 备份目录选择器同理：只认自己的 requestCode。
+        backupBridge?.onActivityResult(requestCode, resultCode, data)
         super.onActivityResult(requestCode, resultCode, data)
     }
 
@@ -164,7 +185,9 @@ class MainActivity : FlutterActivity() {
         perfBridge = null
         sensorBridge?.shutdown()
         sensorBridge = null
+        storageBridge = null
         systemCameraBridge = null
+        backupBridge = null
         volumeKeyActive = false
         volumeKeySink = null
         super.cleanUpFlutterEngine(flutterEngine)
@@ -175,7 +198,10 @@ class MainActivity : FlutterActivity() {
         const val GALLERY_CHANNEL = "gtick/gallery"
         const val PERF_CHANNEL = "gtick/perf"
         const val SENSOR_CHANNEL = "gtick/sensors"
+        const val STORAGE_CHANNEL = "gtick/storage"
         const val KEYS_CHANNEL = "gtick/keys"
         const val SYSTEM_CAMERA_CHANNEL = "gtick/system_camera"
+        const val BACKUP_CHANNEL = "gtick/backup"
+        const val BACKUP_PROGRESS_CHANNEL = "gtick/backup_progress"
     }
 }

@@ -116,7 +116,7 @@ class _ProjectListPageState extends ConsumerState<ProjectListPage> {
   Future<void> _archiveOne(ProjectSummary s) async {
     await ref.read(projectRepositoryProvider).softDelete(s.id);
     if (!mounted) return;
-    _scaffold('已把「${s.name}」移到回收站', undo: s.id, name: s.name);
+    _scaffold('已把「${s.name}」移到回收站', undoIds: [s.id]);
   }
 
   Future<void> _archiveSelected(List<ProjectSummary> all) async {
@@ -127,9 +127,11 @@ class _ProjectListPageState extends ConsumerState<ProjectListPage> {
     final n = targets.length;
     final repo = ref.read(projectRepositoryProvider);
     final failed = <String>[];
+    final archived = <String>[];
     for (final s in targets) {
       try {
         await repo.softDelete(s.id);
+        archived.add(s.id);
       } catch (_) {
         failed.add(s.name);
       }
@@ -140,22 +142,26 @@ class _ProjectListPageState extends ConsumerState<ProjectListPage> {
       failed.isEmpty
           ? '已把 $n 个项目移到回收站'
           : '$n 个里 ${failed.length} 个失败：${failed.join('、')}',
-      undo: targets.length == 1 ? targets.first.id : null,
-      name: targets.length == 1 ? targets.first.name : null,
+      undoIds: archived,
     );
   }
 
-  void _scaffold(String text, {String? undo, String? name}) {
+  void _scaffold(String text, {List<String> undoIds = const []}) {
+    final canUndo = undoIds.isNotEmpty;
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(
         content: Text(text),
         duration: const Duration(seconds: 4),
-        action: undo == null
+        action: !canUndo
             ? null
             : SnackBarAction(
                 label: '撤销',
-                onPressed: () =>
-                    ref.read(projectRepositoryProvider).restore(undo),
+                onPressed: () async {
+                  final repo = ref.read(projectRepositoryProvider);
+                  for (final id in undoIds) {
+                    await repo.restore(id);
+                  }
+                },
               ),
       ),
     );
@@ -224,6 +230,14 @@ class _ProjectListPageState extends ConsumerState<ProjectListPage> {
               tooltip: '刷新',
               onPressed: () => ref.invalidate(projectListProvider),
               icon: const Icon(Icons.refresh),
+            ),
+            // 备份与恢复（2026-10-25）：放首页是因为「卸载后数据还在吗」
+            // 是 App 级的顾虑，跟具体哪个项目无关；而且人找备份入口时
+            // 通常正站在首页。
+            IconButton(
+              tooltip: '备份与恢复',
+              onPressed: () => context.push(AppRoutes.backup),
+              icon: const Icon(Icons.backup_outlined),
             ),
           ],
         ],
@@ -309,6 +323,9 @@ class _ProjectListPageState extends ConsumerState<ProjectListPage> {
             return Dismissible(
               key: ValueKey('project-${s.id}'),
               direction: DismissDirection.endToStart,
+              dismissThresholds: const {
+                DismissDirection.endToStart: 0.55,
+              },
               background: Container(
                 alignment: Alignment.centerRight,
                 padding: const EdgeInsets.only(right: 20),

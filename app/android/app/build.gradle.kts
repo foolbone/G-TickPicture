@@ -115,6 +115,14 @@ dependencies {
     //    tools/fetch_ppocr_model.ps1 下载。缺文件不会编译失败，
     //    但运行时会自动回退 ML Kit（PpOcrEngine.create 返回 null）。
     implementation("com.microsoft.onnxruntime:onnxruntime-android:1.21.1")
+
+    // ── 卸载保留的备份（2026-10-25）────────────────────────────
+    // SAF 目录授权后的文件/目录操作。用 androidx.documentfile 而不是
+    // 自己拼 DocumentsContract 的 children URI：DocumentFile 内部处理了
+    // DocumentsContract / MediaDocumentsProvider / ExternalStorageProvider
+    // 三种 provider 的差异，且 findFile/createDirectory 都是懒查询
+    // （不会一次 list 整个树）。App 私有目录卸载即删，备份必须走公共目录。
+    implementation("androidx.documentfile:documentfile:1.0.1")
 }
 
 flutter {

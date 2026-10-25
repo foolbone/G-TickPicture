@@ -75,7 +75,10 @@ enum ItemState {
 
 enum CaptureSource {
   camera('camera'),
-  album('album');
+  album('album'),
+
+  /// 其他成员通过协作包导入的照片。
+  collaboration('collaboration');
 
   const CaptureSource(this.code);
   final String code;
@@ -204,7 +207,13 @@ enum GroupOrigin {
   album('album'),
 
   /// 用户手动合并/拆分产生
-  manual('manual');
+  manual('manual'),
+
+  /// 来自其他成员的协作包。
+  collaboration('collaboration'),
+
+  /// 项目里唯一的人工汇集槽：所有尚未分组的照片都放这里。
+  pool('pool');
 
   const GroupOrigin(this.code);
   final String code;

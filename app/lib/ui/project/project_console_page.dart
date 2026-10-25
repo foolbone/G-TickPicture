@@ -10,6 +10,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import '../../app/providers.dart';
 import '../../app/router.dart';
 import '../../app/theme.dart';
+import '../../domain/capture/camera_preferences.dart';
 import '../../domain/capture/gallery_service.dart';
 import '../../domain/export/delivery_history.dart';
 import '../../domain/export/delivery_share.dart';
@@ -17,7 +18,9 @@ import '../../domain/export/export_service.dart';
 import '../../domain/export/export_service_impl.dart';
 import '../../domain/model/delivery_plan.dart';
 import '../../domain/model/delivery_readiness.dart';
+import '../../domain/model/enums.dart';
 import '../../domain/model/project_summary.dart';
+import '../capture/camera_mode_actions.dart';
 import '../organize/organize_page.dart';
 import '../widgets/stage_progress.dart';
 import 'about_sheet.dart';
@@ -183,6 +186,31 @@ class _ProjectConsolePageState extends ConsumerState<ProjectConsolePage> {
     }
   }
 
+  Future<void> _pickCameraMode() async {
+    final mode = await showCameraModePicker(
+      context,
+      selected: ref.read(cameraCaptureModeProvider).valueOrNull,
+    );
+    if (mode == null || !mounted) return;
+    try {
+      await ref.read(cameraCaptureModeProvider.notifier).select(mode);
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            mode == CameraCaptureMode.builtin ? '已切换为内置相机' : '已切换为系统相机',
+          ),
+          duration: const Duration(seconds: 2),
+        ),
+      );
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('切换拍照方式失败：$e')),
+      );
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final async = ref.watch(projectSummaryProvider(widget.projectId));
@@ -254,6 +282,22 @@ class _ProjectConsolePageState extends ConsumerState<ProjectConsolePage> {
                     _mergeIntoOtherProject(summary);
                   } else if (v == 'about') {
                     openAboutSheet(context);
+                  } else if (v == 'cameraMode') {
+                    unawaited(_pickCameraMode());
+                  } else if (v == 'collabImport') {
+                    context.push(
+                      '${AppRoutes.project}/${widget.projectId}/'
+                      '${AppRoutes.collabImport}',
+                    );
+                  } else if (v == 'search') {
+                    context.push(
+                      '${AppRoutes.search}?project=${widget.projectId}',
+                    );
+                  } else if (v == 'storage') {
+                    context.push(
+                      '${AppRoutes.project}/${widget.projectId}/'
+                      '${AppRoutes.storage}',
+                    );
                   }
                 },
                 itemBuilder: (_) => [
@@ -283,6 +327,36 @@ class _ProjectConsolePageState extends ConsumerState<ProjectConsolePage> {
                       ],
                     ),
                   ),
+                  const PopupMenuItem(
+                    value: 'cameraMode',
+                    child: Row(
+                      children: [
+                        Icon(Icons.camera_enhance_outlined, size: 18),
+                        SizedBox(width: 8),
+                        Text('拍照方式（系统 / 内置）'),
+                      ],
+                    ),
+                  ),
+                  const PopupMenuItem(
+                    value: 'collabImport',
+                    child: Row(
+                      children: [
+                        Icon(Icons.file_download_outlined, size: 18),
+                        SizedBox(width: 8),
+                        Text('导入交付包'),
+                      ],
+                    ),
+                  ),
+                  const PopupMenuItem(
+                    value: 'search',
+                    child: Row(
+                      children: [
+                        Icon(Icons.search, size: 18),
+                        SizedBox(width: 8),
+                        Text('搜索箱号 / 编码'),
+                      ],
+                    ),
+                  ),
                   // 「搜索本项目照片」已移到首页（2026-10-20 老板：「把项目里
                   // 的按编码搜索操作放到外面」）—— 找照片的起点常是「记不清
                   // 在哪个项目拍的」，限制在本项目反而挡路。首页入口见
@@ -294,6 +368,16 @@ class _ProjectConsolePageState extends ConsumerState<ProjectConsolePage> {
                         Icon(Icons.photo_album_outlined, size: 18),
                         SizedBox(width: 8),
                         Text('拍照同步到手机相册'),
+                      ],
+                    ),
+                  ),
+                  const PopupMenuItem(
+                    value: 'storage',
+                    child: Row(
+                      children: [
+                        Icon(Icons.storage_outlined, size: 18),
+                        SizedBox(width: 8),
+                        Text('存储空间'),
                       ],
                     ),
                   ),
@@ -523,6 +607,8 @@ class _DeliverTabState extends ConsumerState<_DeliverTab> {
 
   DeliveryResult? _lastResult;
 
+  var _markingDelivered = false;
+
   @override
   Widget build(BuildContext context) {
     final async = ref.watch(deliveryReadinessProvider(widget.projectId));
@@ -542,6 +628,8 @@ class _DeliverTabState extends ConsumerState<_DeliverTab> {
     final planAsync = ref.watch(deliveryPlanProvider(widget.projectId));
     final plan = planAsync.valueOrNull;
     final packing = _packing;
+    final project =
+        ref.watch(projectSummaryProvider(widget.projectId)).valueOrNull;
 
     // 指派下线后「已对应编码」恒为 0，所以不再单独列这一堆 ——
     // 显示一个永远是 0 的行纯属占地方。
@@ -637,6 +725,35 @@ class _DeliverTabState extends ConsumerState<_DeliverTab> {
         ),
 
         const SizedBox(height: 10),
+        Container(
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
+          decoration: BoxDecoration(
+            color: AppTheme.blueBg,
+            borderRadius: BorderRadius.circular(8),
+            border: Border.all(
+              color: AppTheme.blue.withValues(alpha: 0.22),
+            ),
+          ),
+          child: const Row(
+            children: [
+              Icon(Icons.groups_2_outlined, size: 17, color: AppTheme.blue),
+              SizedBox(width: 7),
+              Expanded(
+                child: Text(
+                  '交付包同时就是协作包。其他成员可在自己的项目里'
+                  '通过「导入交付包」直接整合照片、组和箱号。',
+                  style: TextStyle(
+                    fontSize: 11.8,
+                    color: AppTheme.textMain,
+                    height: 1.5,
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+
+        const SizedBox(height: 10),
 
         // ── 勾选项（§4.3 P9）──
         Card(
@@ -668,15 +785,6 @@ class _DeliverTabState extends ConsumerState<_DeliverTab> {
                     onChanged: (v) =>
                         _updateOptions(_copyOptions(groupByCarton: v)),
                   ),
-                _OptionSwitch(
-                  title: '照片清单文件',
-                  subtitle: null,
-                  value: _options.includeManifest,
-                  enabled: packing == null,
-                  hint: '给程序读的完整记录（manifest.json），不用于人工核对。',
-                  onChanged: (v) =>
-                      _updateOptions(_copyOptions(includeManifest: v)),
-                ),
                 _OptionSwitch(
                   title: '含未使用照片',
                   subtitle: null,
@@ -779,6 +887,9 @@ class _DeliverTabState extends ConsumerState<_DeliverTab> {
             sentVolumes: _sentVolumes,
             onShareVolume: _shareVolume,
             onShareAll: _shareAllVolumes,
+            markingDelivered: _markingDelivered,
+            onMarkDelivered:
+                project?.status == ProjectStatus.done ? null : _markDelivered,
           ),
         ],
 
@@ -846,6 +957,12 @@ class _DeliverTabState extends ConsumerState<_DeliverTab> {
         _packing = null;
         _lastResult = result;
       });
+      if (result.missingPhotoCount > 0) {
+        _toast(
+          '已生成 ${result.photoCount} 张；'
+          '${result.missingPhotoCount} 张源文件缺失，未进入包内',
+        );
+      }
       // 新包已落库 —— 刷新「历史交付包」，否则列表里还是打之前那几个
       // （v0.24.8：交付记录要退出重进也看得到）。
       ref.invalidate(deliveryHistoryProvider(widget.projectId));
@@ -1000,6 +1117,28 @@ class _DeliverTabState extends ConsumerState<_DeliverTab> {
       }
     } catch (e) {
       if (mounted) _showError('分享失败：$e');
+    }
+  }
+
+  Future<void> _markDelivered() async {
+    if (_markingDelivered) return;
+    setState(() => _markingDelivered = true);
+    try {
+      await ref
+          .read(projectRepositoryProvider)
+          .setStatus(widget.projectId, ProjectStatus.done);
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('项目已标记为已交付，可在首页「已交付」区找到'),
+          duration: Duration(seconds: 3),
+        ),
+      );
+    } catch (e) {
+      if (!mounted) return;
+      _showError('标记已交付失败：$e');
+    } finally {
+      if (mounted) setState(() => _markingDelivered = false);
     }
   }
 
@@ -1348,6 +1487,8 @@ class _DoneCard extends StatelessWidget {
     required this.sentVolumes,
     required this.onShareVolume,
     required this.onShareAll,
+    required this.markingDelivered,
+    required this.onMarkDelivered,
   });
 
   final DeliveryResult result;
@@ -1361,10 +1502,16 @@ class _DoneCard extends StatelessWidget {
   /// 一次发送全部（ACTION_SEND_MULTIPLE —— **不含微信**）。
   final VoidCallback onShareAll;
 
+  final bool markingDelivered;
+
+  /// 发过至少一卷后显示的收尾动作；项目已交付时传 null 隐藏。
+  final Future<void> Function()? onMarkDelivered;
+
   @override
   Widget build(BuildContext context) {
     final mb = result.bytes / (1024 * 1024);
     final volumes = result.volumes;
+    final markDelivered = onMarkDelivered;
 
     return Card(
       color: AppTheme.greenBg,
@@ -1398,6 +1545,17 @@ class _DoneCard extends StatelessWidget {
                 height: 1.6,
               ),
             ),
+            if (result.missingPhotoCount > 0) ...[
+              const SizedBox(height: 6),
+              Text(
+                '${result.missingPhotoCount} 张源文件不可读，已跳过并记入清单。',
+                style: const TextStyle(
+                  fontSize: 12,
+                  color: AppTheme.orange,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+            ],
             const SizedBox(height: 13),
 
             // ── 单卷：一个按钮搞定，与以前完全一致 ──
@@ -1468,6 +1626,49 @@ class _DoneCard extends StatelessWidget {
                       const Icon(Icons.drive_folder_upload_outlined, size: 17),
                   label: const Text('一次发送全部（走网盘 / 邮件，不含微信）',
                       style: TextStyle(fontSize: 12)),
+                ),
+              ),
+            ],
+            if (sentVolumes.isNotEmpty && markDelivered != null) ...[
+              const SizedBox(height: 8),
+              Container(
+                width: double.infinity,
+                padding: const EdgeInsets.fromLTRB(10, 8, 10, 8),
+                decoration: BoxDecoration(
+                  color: AppTheme.card,
+                  borderRadius: BorderRadius.circular(8),
+                  border: Border.all(color: AppTheme.green),
+                ),
+                child: Row(
+                  children: [
+                    const Expanded(
+                      child: Text(
+                        '已经发给客户？标记后项目会收进首页「已交付」。',
+                        style: TextStyle(
+                          fontSize: 12,
+                          height: 1.45,
+                          color: AppTheme.textMain,
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    FilledButton.tonalIcon(
+                      onPressed:
+                          markingDelivered ? null : () => markDelivered(),
+                      style: FilledButton.styleFrom(
+                        foregroundColor: AppTheme.green,
+                        visualDensity: VisualDensity.compact,
+                      ),
+                      icon: markingDelivered
+                          ? const SizedBox(
+                              width: 15,
+                              height: 15,
+                              child: CircularProgressIndicator(strokeWidth: 2),
+                            )
+                          : const Icon(Icons.task_alt, size: 17),
+                      label: const Text('标记已交付'),
+                    ),
+                  ],
                 ),
               ),
             ],

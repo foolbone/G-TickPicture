@@ -12,6 +12,7 @@ import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:g_tick_picture/data/fs/photo_file_sink.dart';
+import 'package:g_tick_picture/data/fs/project_paths.dart';
 import 'package:image/image.dart' as img;
 import 'package:path/path.dart' as p;
 
@@ -22,9 +23,11 @@ void main() {
 
   setUp(() async {
     temp = await Directory.systemTemp.createTemp('gtick_luma_test');
+    ProjectPaths.overrideRootForTest(temp);
   });
 
   tearDown(() async {
+    ProjectPaths.overrideRootForTest(null);
     try {
       if (await temp.exists()) await temp.delete(recursive: true);
     } catch (_) {/* 临时目录删不掉不影响结论 */}
@@ -90,5 +93,44 @@ void main() {
         fail('原图被修改 @byte $i —— luma 统计污染了取证原件');
       }
     }
+  });
+
+  test('内置相机缓存同盘落盘优先 move，成功后不残留源文件', () async {
+    final src = await makeJpg(
+      'camera_cache.jpg',
+      img.Image(width: 32, height: 24)..clear(img.ColorRgb8(80, 90, 100)),
+    );
+
+    final result = await PhotoFileSink.copyRaw(
+      projectId: 'p1',
+      sessionId: 's1',
+      takenAt: DateTime(2026, 10, 23, 18),
+      seq: 1,
+      sourcePath: src,
+    );
+
+    expect(await File(result.filePath).exists(), isTrue);
+    expect(await File(src).exists(), isFalse,
+        reason: '同盘成功 rename 后，cache 源文件应已被移走');
+    expect(await File(result.filePath).length(), result.bytes);
+  });
+
+  test('缩略图质量抽样能区分纯色与高细节画面', () {
+    final flat = img.Image(width: 64, height: 64)
+      ..clear(img.ColorRgb8(128, 128, 128));
+    final flatQ = PhotoFileSink.analyzeImage(flat);
+    expect(flatQ.likelyLowDetail, isTrue);
+
+    final detailed = img.Image(width: 64, height: 64);
+    for (var y = 0; y < 64; y++) {
+      for (var x = 0; x < 64; x++) {
+        final white = (x ~/ 4 + y ~/ 4).isEven;
+        detailed.setPixelRgb(x, y, white ? 245 : 15, white ? 245 : 15,
+            white ? 245 : 15);
+      }
+    }
+    final detailedQ = PhotoFileSink.analyzeImage(detailed);
+    expect(detailedQ.edgeMean, greaterThan(flatQ.edgeMean));
+    expect(detailedQ.likelyLowDetail, isFalse);
   });
 }

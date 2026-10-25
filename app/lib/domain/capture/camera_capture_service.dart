@@ -152,8 +152,12 @@ class CameraCaptureService implements CaptureService {
   final _lastShotController = StreamController<String>.broadcast();
   final _thumbReadyController = StreamController<String>.broadcast();
   final _errorController = StreamController<CaptureError>.broadcast();
+  final _saveStateController = StreamController<int>.broadcast();
   var _capturing = false;
   var _disposed = false;
+  var _lowResolutionHinted = false;
+  var _lowDetailHinted = false;
+  var _qualityChecks = 0;
 
   /// 落盘 + 入库的串行队列（2026-10-09 拍照流水线）。
   ///
@@ -172,6 +176,9 @@ class CameraCaptureService implements CaptureService {
 
   /// 还在写盘/入库的张数。UI 用它显示"正在保存…"。
   int get pendingSaves => _sink.pending;
+
+  /// 保存队列深度变化流；0 = 全部落盘并入库。
+  Stream<int> get saveStateStream => _saveStateController.stream;
 
   /// 用户是否手动指定过对焦点。连拍时据此决定要不要锁焦（并在 UI 上说明）。
   bool get hasFocusPoint => _focusPoint != null;
@@ -450,6 +457,9 @@ class CameraCaptureService implements CaptureService {
     // 恢复会话计数。photoCount > 0 即说明是续上的旧批次。
     final id = await _repo.startSession(projectId, newBatch: newBatch);
     _sessionId = id;
+    _lowResolutionHinted = false;
+    _lowDetailHinted = false;
+    _qualityChecks = 0;
     final s = await _repo.getSession(id);
     _sessionCount = s?.photoCount ?? 0;
     if (_sessionCount > 0) {
@@ -549,6 +559,7 @@ class CameraCaptureService implements CaptureService {
 
     // ── ① 取帧：这段是唯一必须同步等的相机动作 ──
     final sw = Stopwatch()..start();
+    final capturedAtHint = DateTime.now();
     _capturing = true;
     final XFile shot;
     try {
@@ -577,7 +588,6 @@ class CameraCaptureService implements CaptureService {
     );
 
     final session = _sessionId ?? await startSession(projectId);
-    final takenAt = DateTime.now();
     final seq = await _repo.allocateSeq(projectId);
     _nextSeq = seq + 1;
     final done = Completer<String>();
@@ -587,7 +597,7 @@ class CameraCaptureService implements CaptureService {
       () => _persist(
         projectId: projectId,
         session: session,
-        takenAt: takenAt,
+        capturedAtHint: capturedAtHint,
         seq: seq,
         sourcePath: shot.path,
         sw: sw,
@@ -598,7 +608,9 @@ class CameraCaptureService implements CaptureService {
         _reportError(CaptureErrorKind.write, '$e');
         if (!done.isCompleted) done.complete('');
       },
+      onSettled: _emitSaveState,
     );
+    _emitSaveState();
     return done.future;
   }
 
@@ -609,12 +621,14 @@ class CameraCaptureService implements CaptureService {
   Future<void> _persist({
     required String projectId,
     required String session,
-    required DateTime takenAt,
+    required DateTime capturedAtHint,
     required int seq,
     required String sourcePath,
     required Stopwatch sw,
     required Completer<String> done,
   }) async {
+    // EXIF 是相机真实快门时刻；读不到才回落到按下快门附近的本地时间。
+    final takenAt = await PhotoExif.takenAt(sourcePath) ?? capturedAtHint;
     final w = await PhotoFileSink.copyRaw(
       projectId: projectId,
       sessionId: session,
@@ -638,6 +652,9 @@ class CameraCaptureService implements CaptureService {
       ]);
     } catch (error) {
       await _deleteQuietly(File(w.filePath));
+      // 原图已经完整复制/移动出来，但入库失败时不能把相机缓存再留一份。
+      // 若是复制失败，_persist 根本不会走到这里，源文件仍保留作兜底。
+      await _deleteQuietly(File(sourcePath));
       rethrow;
     }
     await _deleteQuietly(File(sourcePath));
@@ -712,6 +729,26 @@ class CameraCaptureService implements CaptureService {
       // 的定量验证；比例偏差 >8% 的机型要在真机矩阵里标注复核。
       Log.d('Capture', 'capture size ${size.width}x${size.height}'
           ' (${(size.width / size.height).toStringAsFixed(3)})');
+      final megapixels = size.width * size.height / 1000000;
+      if (!_lowResolutionHinted && megapixels < 4.0) {
+        _lowResolutionHinted = true;
+        _emitHint(
+          CaptureHintKind.lowResolution,
+          'capture=${size.width}x${size.height}',
+        );
+      }
+      if (!_lowDetailHinted && _qualityChecks < 3) {
+        _qualityChecks++;
+        final quality = await PhotoFileSink.analyzeThumbnail(dst);
+        if (quality != null && quality.likelyLowDetail) {
+          _lowDetailHinted = true;
+          _emitHint(
+            CaptureHintKind.lowDetail,
+            'edge=${quality.edgeMean.toStringAsFixed(2)} '
+                'luma=${quality.luma}',
+          );
+        }
+      }
       // 弱光判定 + 暗光自动曝光补偿（2026-10-10）：亮度是生成缩略图时
       // 原生/isolate 顺算的，这里零成本拿到。没量到（null）就当不知道。
       _onLumaMeasured(size.luma);
@@ -876,26 +913,51 @@ class CameraCaptureService implements CaptureService {
     final n = count.clamp(1, AppConst.burstMaxPhotos);
     _burstDropped = 0;
     await _lockFocusForBurst();
+    final pending = <Future<String?>>[];
+    var finishedNormally = false;
     try {
       for (var i = 0; i < n; i++) {
-        final id = await _shoot(projectId, skipIfBusy: true);
-        if (id != null && id.isNotEmpty) yield id;
+        // 取帧由相机硬件决定，落盘/入库由 _sink 串行消化。这里不能
+        // `await _shoot`：那会把 SQLite 与文件复制耗时塞进 400ms 连拍
+        // 节拍，快门响应会一节一节变慢。先启动取帧，再按节拍发下一张；
+        // 入库 id 在队列完成后统一回传。
+        pending.add(_shoot(projectId, skipIfBusy: true));
         if (i < n - 1) {
           await Future<void>.delayed(Duration(milliseconds: intervalMs));
         }
       }
-    } finally {
-      await _unlockFocusAfterBurst();
-      // 丢张必须在连拍**结束后**一次性报：逐张提示会在 400ms 的节奏里
-      // 刷屏，用户根本来不及看，结束时的汇总才有意义。
-      if (_burstDropped > 0) {
-        _reportError(
-          CaptureErrorKind.burstDropped,
-          'burst dropped $_burstDropped',
-          count: _burstDropped,
-        );
+      for (final next in pending) {
+        final id = await next;
+        if (id != null && id.isNotEmpty) yield id;
       }
-      _burstDropped = 0;
+      finishedNormally = true;
+    } finally {
+      Future<void> settle() async {
+        // 用户松手会取消下游订阅，但已经触发的取帧仍应完整入库。
+        // 先等这些 future 收口，再恢复 AF/AE，绝不把失败留给下一场。
+        try {
+          await Future.wait(pending);
+        } finally {
+          await _unlockFocusAfterBurst();
+          // 丢张在连拍结束后一次性报，避免 400ms 节奏里刷屏。
+          if (_burstDropped > 0) {
+            _reportError(
+              CaptureErrorKind.burstDropped,
+              'burst dropped $_burstDropped',
+              count: _burstDropped,
+            );
+          }
+          _burstDropped = 0;
+        }
+      }
+
+      if (finishedNormally) {
+        await settle();
+      } else {
+        // 提前松手时 async* 会立即取消生成器；不要让取消等待整条队列。
+        // 在后台收尾，页面仍可马上继续拍照。
+        unawaited(settle());
+      }
     }
   }
 
@@ -953,18 +1015,20 @@ class CameraCaptureService implements CaptureService {
   }
 
   @override
-  Future<void> focusAt(double x, double y) async {
+  Future<bool> focusAt(double x, double y) async {
     final c = _controller;
-    if (c == null || !c.value.isInitialized) return;
+    if (c == null || !c.value.isInitialized) return false;
     _focusPoint = Offset(x.clamp(0.0, 1.0), y.clamp(0.0, 1.0));
     try {
       await c.setFocusPoint(_focusPoint!);
       await c.setExposurePoint(_focusPoint!);
       // 锁一次 AE/AF，避免"对上了又跑掉"
       await c.setFocusMode(FocusMode.auto);
+      return true;
     } catch (e) {
       // 部分机型不支持任意点对焦 —— 静默降级为中央对焦，不打扰用户。
       Log.d('Capture', 'focusAt unsupported: $e');
+      return false;
     }
   }
 
@@ -984,23 +1048,27 @@ class CameraCaptureService implements CaptureService {
   Future<void> prepareFocus() async {
     final c = _controller;
     if (c == null || !c.value.isInitialized) return;
+    final target = _focusPoint;
+    // 用户从未点选焦点时，CameraX 的连续自动对焦（CAF）已经在工作。
+    // 按下快门再下发中心点会重置 AF 扫描，80~120ms 后的快门反而更容易
+    // 拍糊。只有用户明确点过位置时才复用该点做半按对焦。
+    if (target == null) return;
     final now = DateTime.now();
     if (!shouldPrepareFocus(_lastPrepareAt, now)) return;
     _lastPrepareAt = now;
     try {
-      await c.setFocusPoint(focusTargetFor(_focusPoint));
+      await c.setFocusPoint(target);
     } catch (e) {
       // 不支持任意点对焦的机型：静默退回全画面连续 AF。
       Log.d('Capture', 'prepareFocus unsupported: $e');
     }
   }
 
-  /// 预对焦点：有用户点过的对焦点就复用它（那是刚被指定的位置），
-  /// 否则用画面中心。
+  /// 预对焦点：只复用用户明确点过的位置；null = 继续信任连续自动追焦。
   ///
   /// 抽成静态纯函数是为了单测能直接验 —— 本类的实例方法依赖真相机。
   @visibleForTesting
-  static Offset focusTargetFor(Offset? last) => last ?? const Offset(0.5, 0.5);
+  static Offset? focusTargetFor(Offset? last) => last;
 
   /// 节流判定：距上次预对焦不足 [prepareFocusThrottle] 就不再触发。
   @visibleForTesting
@@ -1725,10 +1793,17 @@ class CameraCaptureService implements CaptureService {
     await _thumbReadyController.close();
     await _errorController.close();
     await _hintController.close();
+    await _saveStateController.close();
   }
 
   void _emitCount() {
     if (!_countController.isClosed) _countController.add(_sessionCount);
+  }
+
+  void _emitSaveState() {
+    if (!_saveStateController.isClosed) {
+      _saveStateController.add(_sink.pending);
+    }
   }
 
   /// 供 UI 在首帧显示（避免要等第一次快门才有数）。

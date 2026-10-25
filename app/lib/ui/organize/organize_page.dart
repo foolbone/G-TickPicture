@@ -8,10 +8,12 @@ import 'package:go_router/go_router.dart';
 import '../../app/providers.dart';
 import '../../app/router.dart';
 import '../../app/theme.dart';
+import '../../domain/capture/camera_preferences.dart';
 import '../../domain/model/enums.dart';
 import '../../domain/model/open_group.dart';
 import '../../domain/model/project_summary.dart';
 import '../../domain/suggest/suggest_service.dart';
+import '../capture/camera_mode_actions.dart';
 import '../capture/import_actions.dart';
 import '../capture/system_camera_actions.dart';
 import '../widgets/stage_progress.dart';
@@ -134,14 +136,13 @@ class _OrganizePageState extends ConsumerState<OrganizePage> {
 
   /// 下拉刷新（P4 · 诉求 3 的手动兜底）。
   ///
-  /// 先补一轮分组（把刚拍还没入组的照片聚起来），再让待办流重新读一次。
-  /// `regroupPending` 有重入锁，与自动路径并发也不会重复建组。
+  /// 先把所有未分组照片追加到唯一汇集组，再让待办流重新读一次。
   Future<void> _manualRefresh() async {
     final messenger = ScaffoldMessenger.of(context);
     try {
       final n = await ref
           .read(organizeRepositoryProvider)
-          .regroupPending(widget.projectId, includeCamera: false);
+          .ensurePendingPool(widget.projectId);
       // provider 是 family 流的，补组写库后 watchOpenGroups 会自动推新值；
       // 但 invalidate 一次能确保「下拉」这个动作有确定的反馈。
       ref.invalidate(openGroupsProvider(widget.projectId));
@@ -156,7 +157,7 @@ class _OrganizePageState extends ConsumerState<OrganizePage> {
       messenger.showSnackBar(
         SnackBar(
           content: Text(
-            n > 0 ? '相册照片已整理出 $n 组' : '已刷新；新拍照片保持未分组',
+            n > 0 ? '已将 $n 张未分组照片放入同一组' : '已刷新；没有未分组照片',
           ),
           duration: const Duration(seconds: 2),
         ),
@@ -167,22 +168,19 @@ class _OrganizePageState extends ConsumerState<OrganizePage> {
     }
   }
 
-  /// 把未分组照片按批次聚成组（未分组区块的「整理成组」按钮）。
-  ///
-  /// 与下拉刷新（`includeCamera: false`，只整理相册照片）不同：这里是
-  /// 用户**明确要**给刚拍的那批照片建组，所以走默认口径（含相机批次）。
+  /// 把全部未分组照片放入同一个项目汇集组。
   Future<void> _regroupUngrouped() async {
     final messenger = ScaffoldMessenger.of(context);
     try {
       final n = await ref
           .read(organizeRepositoryProvider)
-          .regroupPending(widget.projectId);
+          .ensurePendingPool(widget.projectId);
       ref.invalidate(openGroupsProvider(widget.projectId));
       ref.invalidate(ungroupedPhotosProvider(widget.projectId));
       if (!mounted) return;
       messenger.showSnackBar(
         SnackBar(
-          content: Text(n > 0 ? '已整理出 $n 组（每批一组）' : '没有可整理的照片'),
+          content: Text(n > 0 ? '已将 $n 张未分组照片放入同一组' : '没有可整理的照片'),
           duration: const Duration(seconds: 2),
         ),
       );
@@ -473,6 +471,33 @@ class _OrganizePageState extends ConsumerState<OrganizePage> {
     }
   }
 
+  Future<void> _pickCameraMode() async {
+    final picked = await showCameraModePicker(
+      context,
+      selected: ref.read(cameraCaptureModeProvider).valueOrNull,
+    );
+    if (picked == null || !mounted) return;
+    try {
+      await ref.read(cameraCaptureModeProvider.notifier).select(picked);
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            picked == CameraCaptureMode.builtin
+                ? '已切换为内置相机，点「拍照入库」进入 App 取景'
+                : '已切换为系统相机，点「拍照入库」直接打开系统相机',
+          ),
+          duration: const Duration(seconds: 2),
+        ),
+      );
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('切换拍照方式失败：$e')),
+      );
+    }
+  }
+
   /// 系统直拍的结局提示（照片页无 HUD，用 SnackBar；cancelled 静默不提示
   /// —— 用户反悔不是错误）。文案说清"拍了没有、没拍上怎么办"。
   /// v0.24.2 连拍会话：一次能收多张，count > 1 时文案带张数。
@@ -709,65 +734,24 @@ class _OrganizePageState extends ConsumerState<OrganizePage> {
   /// 清单里的箱号列只作为清单信息保留，不参与分箱。
   Future<void> _setCarton(OpenGroup g) async {
     final groups = [...(ref.read(openGroupsProvider(widget.projectId)).valueOrNull ?? const <OpenGroup>[])];
-    var groupIndex = groups.indexWhere((item) => item.groupId == g.groupId);
-    var current = g;
-    final messenger = ScaffoldMessenger.of(context);
-    while (mounted) {
-      final result = await showModalBottomSheet<_CartonSheetResult>(
-        context: context,
-        isScrollControlled: true,
-        shape: const RoundedRectangleBorder(
-          borderRadius: BorderRadius.vertical(top: Radius.circular(14)),
-        ),
-        builder: (ctx) => _CartonSheet(
-          projectId: widget.projectId,
-          current: current.carton,
-          photoCount: current.photos.length,
-          hasNext: groupIndex >= 0 &&
-              groups.skip(groupIndex + 1).any((item) =>
-                  (item.carton ?? '').trim().isEmpty),
-        ),
-      );
-      if (result == null || !mounted) return;
-      if (result.saveNext && result.value.trim().isEmpty) {
-        messenger.showSnackBar(
-          const SnackBar(content: Text('先输入箱号，再保存并继续')),
-        );
-        continue;
-      }
-      try {
-        await ref
-            .read(organizeRepositoryProvider)
-            .setGroupCarton(current.groupId, result.value);
-        ref.invalidate(cartonsProvider(widget.projectId));
-        if (!mounted) return;
-        if (!result.saveNext) {
-          messenger.showSnackBar(
-            SnackBar(
-              content: Text(result.value.isEmpty
-                  ? '已清除箱号'
-                  : '已归入「${result.value}」箱'),
-              duration: const Duration(seconds: 2),
-            ),
-          );
-          return;
-        }
-        OpenGroup? next;
-        for (var i = groupIndex + 1; i < groups.length; i++) {
-          final item = groups[i];
-          if ((item.carton ?? '').trim().isEmpty) {
-            groupIndex = i;
-            next = item;
-            break;
-          }
-        }
-        if (next == null) return;
-        current = next;
-      } catch (e) {
-        messenger.showSnackBar(SnackBar(content: Text('设置失败：$e')));
-        return;
-      }
-    }
+    final saved = await showModalBottomSheet<String>(
+      context: context,
+      isScrollControlled: true,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(14)),
+      ),
+      builder: (ctx) => _CartonSheet(
+        projectId: widget.projectId,
+        groups: groups,
+        initialGroupId: g.groupId,
+      ),
+    );
+    if (saved == null || !mounted) return;
+    ref.invalidate(cartonsProvider(widget.projectId));
+    ref.invalidate(openGroupsProvider(widget.projectId));
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(content: Text(saved), duration: const Duration(seconds: 2)),
+    );
   }
 
   /// 把一组照片标为**监装**（装柜过程，与清单无关）。
@@ -918,6 +902,9 @@ class _OrganizePageState extends ConsumerState<OrganizePage> {
   Widget build(BuildContext context) {
     final groups = ref.watch(openGroupsProvider(widget.projectId));
     final s = widget.summary;
+    final captureMode =
+        ref.watch(cameraCaptureModeProvider).valueOrNull ??
+            CameraCaptureMode.system;
 
     // 状态条用的三个数**直接从列表算**，不再另开流。
     // 指派下线后已没有"正视组/把组从列表移走"这回事 ——
@@ -964,21 +951,58 @@ class _OrganizePageState extends ConsumerState<OrganizePage> {
                   flex: 3,
                   child: SizedBox(
                     height: 46,
-                    child: FilledButton.icon(
-                      onPressed: _captureCollecting ? null : _openCamera,
-                      style: FilledButton.styleFrom(
-                        backgroundColor: AppTheme.accent,
+                    child: Semantics(
+                      hint: '长按切换系统相机 / 内置相机',
+                      child: GestureDetector(
+                        behavior: HitTestBehavior.opaque,
+                        onLongPress:
+                            _captureCollecting ? null : _pickCameraMode,
+                        child: FilledButton.icon(
+                          onPressed: _captureCollecting ? null : _openCamera,
+                          style: FilledButton.styleFrom(
+                            backgroundColor: AppTheme.accent,
+                          ),
+                          icon: _captureCollecting
+                              ? const SizedBox(
+                                  width: 18,
+                                  height: 18,
+                                  child:
+                                      CircularProgressIndicator(strokeWidth: 2),
+                                )
+                              : const Icon(Icons.photo_camera, size: 19),
+                          label: _captureCollecting
+                              ? const Text('正在收照片…')
+                              : Row(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    Text(
+                                      _sectionIndex == 1 ? '拍监装照' : '拍照入库',
+                                    ),
+                                    if (captureMode ==
+                                        CameraCaptureMode.builtin) ...[
+                                      const SizedBox(width: 5),
+                                      Container(
+                                        padding: const EdgeInsets.symmetric(
+                                          horizontal: 5,
+                                          vertical: 1,
+                                        ),
+                                        decoration: BoxDecoration(
+                                          color: Colors.white.withValues(
+                                            alpha: 0.18,
+                                          ),
+                                          borderRadius:
+                                              BorderRadius.circular(4),
+                                        ),
+                                        child: const Text(
+                                          '内置',
+                                          style: TextStyle(fontSize: 10),
+                                        ),
+                                      ),
+                                    ],
+                                  ],
+                                ),
+                        ),
                       ),
-                      icon: _captureCollecting
-                          ? const SizedBox(
-                              width: 18,
-                              height: 18,
-                              child: CircularProgressIndicator(strokeWidth: 2),
-                            )
-                          : const Icon(Icons.photo_camera, size: 19),
-                      label: Text(_captureCollecting
-                          ? '正在核对尾图…'
-                          : (_sectionIndex == 1 ? '拍监装照' : '拍照入库')),
                     ),
                   ),
                 ),
@@ -1225,7 +1249,7 @@ class _StatusStrip extends StatelessWidget {
                   minimumSize: Size.zero,
                   tapTargetSize: MaterialTapTargetSize.shrinkWrap,
                   foregroundColor:
-                      sortByCarton ? AppTheme.accent : AppTheme.textMuted,
+                      sortByCarton ? AppTheme.blue : AppTheme.textMuted,
                 ),
                 icon: Icon(
                   sortByCarton ? Icons.inventory_2 : Icons.sort,
@@ -1245,7 +1269,7 @@ class _StatusStrip extends StatelessWidget {
                 minimumSize: Size.zero,
                 tapTargetSize: MaterialTapTargetSize.shrinkWrap,
                 foregroundColor:
-                    mergeMode ? AppTheme.accent : AppTheme.textMuted,
+                    mergeMode ? AppTheme.blue : AppTheme.textMuted,
               ),
               icon: Icon(mergeMode ? Icons.close : Icons.merge, size: 15),
               label: Text(
@@ -1289,7 +1313,7 @@ class _OcrStrip extends ConsumerWidget {
     if (p != null && p.total > 0 && !p.finished) {
       return _OcrLine(
         icon: Icons.document_scanner_outlined,
-        color: AppTheme.accent,
+        color: AppTheme.blue,
         text: '正在识别 ${p.done}/${p.total}…',
         trailing: SizedBox(
           width: 72,
@@ -1529,6 +1553,11 @@ class _GroupCard extends StatelessWidget {
     final underShot = n < 2; // §5.3.1：单张组提示"可能漏拍"
     final cartonLabel = (g.carton ?? '').trim();
     final hasCarton = cartonLabel.isNotEmpty;
+    final groupName = hasCarton
+        ? '箱号 $cartonLabel'
+        : g.isPendingPool
+            ? '未分组'
+            : '第 ${g.seq} 组';
 
     final card = Card(
       // margin 放在外层 Padding 里（见下方拖拽分支）——
@@ -1539,7 +1568,7 @@ class _GroupCard extends StatelessWidget {
       shape: RoundedRectangleBorder(
         borderRadius: BorderRadius.circular(11),
         side: BorderSide(
-          color: picked ? AppTheme.accent : AppTheme.line,
+          color: picked ? AppTheme.blue : AppTheme.line,
           width: picked ? 2 : 1,
         ),
       ),
@@ -1560,14 +1589,14 @@ class _GroupCard extends StatelessWidget {
                           ? Icons.check_box
                           : Icons.check_box_outline_blank,
                       size: 19,
-                      color: picked ? AppTheme.accent : AppTheme.textMuted,
+                      color: picked ? AppTheme.blue : AppTheme.textMuted,
                     )
                   else
                     const Icon(Icons.photo_library_outlined,
                         size: 17, color: AppTheme.textMuted),
                   const SizedBox(width: 7),
                   Text(
-                    '第 ${g.seq} 组',
+                    groupName,
                     style: const TextStyle(
                       fontSize: 13.5,
                       fontWeight: FontWeight.w700,
@@ -1671,58 +1700,70 @@ class _GroupCard extends StatelessWidget {
               ),
               // （建议层 / 一键确认已随 OCR 与指派一并下线，2026-10-01。）
               const SizedBox(height: 9),
-                // ── 第一主按钮：指定箱号（2026-09-29 老板拍板）──
-                // 箱号是每组的主要操作，从角标 chip 升级为卡片第一主按钮。
-                // 未指定时 accent 高亮引导；已指定时换蓝底并带箱号名。
-                SizedBox(
-                  width: double.infinity,
-                  height: 42,
-                  child: FilledButton.icon(
-                    onPressed: onSetCarton,
-                    style: FilledButton.styleFrom(
-                      backgroundColor:
-                          hasCarton ? AppTheme.blue : AppTheme.accent,
-                    ),
-                    icon: const Icon(Icons.inventory_2, size: 17),
-                    label: Text(
-                      hasCarton ? '箱号：$cartonLabel · 点击修改' : '指定箱号',
-                      style: const TextStyle(
-                          fontSize: 13.5, fontWeight: FontWeight.w700),
-                    ),
-                  ),
-                ),
-                const SizedBox(height: 6),
-                // ── 次按钮行 ──
-                // 2026-10-01：指派下线后这行只剩「添加照片」，两个半宽按钮
-                // 变成孤零零一个半宽 —— 索性让它占满整行，卡片也矮了一截。
-                // 2026-10-08 真机反馈「按钮偏小」：36→42 与箱号按钮同高，
-                // 字号 12→13.5 —— 这两个按钮是现场唯一的手动入口，触达
-                // 面积不能比主按钮还小一截。
-                Row(
-                  children: [
-                    Expanded(
-                      child: SizedBox(
-                        height: 42,
-                        child: OutlinedButton.icon(
-                          onPressed: onAddPhotos,
-                          style: OutlinedButton.styleFrom(
-                            foregroundColor: AppTheme.textMain,
-                            side: BorderSide(
-                              color: AppTheme.line.withValues(alpha: 0.9),
-                            ),
-                            padding: const EdgeInsets.symmetric(horizontal: 6),
+              // 两个操作并排，省掉第二行 48dp 的高度。箱号用语义色区分
+              // 进度：待填写为浅蓝，已填写为浅绿；朱砂只留给最高优先动作。
+              Row(
+                children: [
+                  Expanded(
+                    flex: 3,
+                    child: SizedBox(
+                      height: 42,
+                      child: FilledButton(
+                        onPressed: onSetCarton,
+                        style: FilledButton.styleFrom(
+                          backgroundColor:
+                              hasCarton ? AppTheme.greenBg : AppTheme.blueBg,
+                          foregroundColor:
+                              hasCarton ? AppTheme.green : AppTheme.navy,
+                          side: BorderSide(
+                            color: hasCarton ? AppTheme.green : AppTheme.blue,
                           ),
-                          icon: const Icon(Icons.add_photo_alternate_outlined,
-                              size: 17),
-                          label: const Text('补充照片',
-                              style: TextStyle(
-                                  fontSize: 13.5,
-                                  fontWeight: FontWeight.w700)),
+                          padding: const EdgeInsets.symmetric(horizontal: 8),
+                        ),
+                        child: Text(
+                          hasCarton
+                              ? '箱号：$cartonLabel  ·  修改'
+                              : '指定箱号',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(
+                            fontSize: 14,
+                            fontWeight: FontWeight.w700,
+                          ),
                         ),
                       ),
                     ),
-                  ],
-                ),
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    flex: 2,
+                    child: SizedBox(
+                      height: 42,
+                      child: OutlinedButton.icon(
+                        onPressed: onAddPhotos,
+                        style: OutlinedButton.styleFrom(
+                          foregroundColor: AppTheme.navy,
+                          side: const BorderSide(color: AppTheme.line),
+                          padding: const EdgeInsets.symmetric(horizontal: 6),
+                        ),
+                        icon: const Icon(
+                          Icons.add_photo_alternate_outlined,
+                          size: 17,
+                        ),
+                        label: const Text(
+                          '补拍/导入',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            fontSize: 13,
+                            fontWeight: FontWeight.w700,
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                ],
+              ),
                 // 「标为监装」是低频操作（一个项目标不了几次），从动作区
                 // 收进右上角「更多」菜单，把按钮位让给箱号。
             ],
@@ -1765,7 +1806,7 @@ class _GroupCard extends StatelessWidget {
                 borderRadius: BorderRadius.circular(11),
                 // 悬停高亮：告诉人"松手会并到这里"
                 border: Border.all(
-                  color: hovering ? AppTheme.accent : Colors.transparent,
+                  color: hovering ? AppTheme.blue : Colors.transparent,
                   width: 2,
                 ),
               ),
@@ -1798,7 +1839,7 @@ class _DragFeedback extends StatelessWidget {
         decoration: BoxDecoration(
           color: AppTheme.card,
           borderRadius: BorderRadius.circular(10),
-          border: Border.all(color: AppTheme.accent, width: 2),
+          border: Border.all(color: AppTheme.blue, width: 2),
           boxShadow: const [
             BoxShadow(color: Color(0x33000000), blurRadius: 10),
           ],
@@ -1947,7 +1988,7 @@ class _MergeBar extends StatelessWidget {
           FilledButton(
             onPressed: ready ? onMerge : null,
             style: FilledButton.styleFrom(
-              backgroundColor: AppTheme.accent,
+              backgroundColor: AppTheme.blue,
             ),
             child: const Text('合并所选'),
           ),
@@ -2493,21 +2534,16 @@ class _SupervisionTile extends StatelessWidget {
 
 /// 「指定箱号」面板：输入新箱号 + 选已用过的箱号 + 清除。
 ///
-/// 返回：新箱号字符串（'' = 清除），null = 取消。
-typedef _CartonSheetResult = ({String value, bool saveNext});
-
 class _CartonSheet extends ConsumerStatefulWidget {
   const _CartonSheet({
     required this.projectId,
-    required this.current,
-    required this.photoCount,
-    required this.hasNext,
+    required this.groups,
+    required this.initialGroupId,
   });
 
   final String projectId;
-  final String? current;
-  final int photoCount;
-  final bool hasNext;
+  final List<OpenGroup> groups;
+  final String initialGroupId;
 
   @override
   ConsumerState<_CartonSheet> createState() => _CartonSheetState();
@@ -2515,25 +2551,47 @@ class _CartonSheet extends ConsumerStatefulWidget {
 
 class _CartonSheetState extends ConsumerState<_CartonSheet> {
   late final TextEditingController _ctrl;
+  late final FocusNode _focusNode;
+  late int _index;
+  var _saving = false;
+  final _savedValues = <String>[];
+
+  OpenGroup get _group => widget.groups[_index];
 
   @override
   void initState() {
     super.initState();
-    _ctrl = TextEditingController(text: widget.current ?? '');
+    _index = widget.groups.indexWhere(
+      (g) => g.groupId == widget.initialGroupId,
+    );
+    if (_index < 0) _index = 0;
+    final current = widget.groups[_index].carton?.trim() ?? '';
+    _ctrl = TextEditingController(text: current);
+    _focusNode = FocusNode();
   }
 
   @override
   void dispose() {
     _ctrl.dispose();
+    _focusNode.dispose();
     super.dispose();
   }
 
   @override
   Widget build(BuildContext context) {
     final used = ref.watch(cartonsProvider(widget.projectId));
-    final list = used.valueOrNull ?? const <String>[];
-    final recommended = _nextCarton(list.isEmpty ? null : list.last);
+    final list = <String>{
+      ...(_savedValues),
+      ...(used.valueOrNull ?? const <String>[]),
+    }.toList(growable: false);
+    final recommended = _recommendedNextCarton(
+      _group.carton?.trim().isNotEmpty == true
+          ? _group.carton!.trim()
+          : (list.isEmpty ? null : list.last),
+    );
     final bottom = MediaQuery.of(context).viewInsets.bottom;
+    final currentCarton = _group.carton?.trim() ?? '';
+    final hasNext = _nextEmptyGroupIndex() != null;
 
     return Padding(
       padding: EdgeInsets.fromLTRB(16, 14, 16, 16 + bottom),
@@ -2548,7 +2606,8 @@ class _CartonSheetState extends ConsumerState<_CartonSheet> {
               const SizedBox(width: 8),
               Expanded(
                 child: Text(
-                  '指定箱号（${widget.photoCount} 张）',
+                  '指定箱号 · 第 ${_group.seq} 组'
+                  '（${_group.photos.length} 张）',
                   style: const TextStyle(
                     fontSize: 15,
                     fontWeight: FontWeight.w700,
@@ -2575,16 +2634,18 @@ class _CartonSheetState extends ConsumerState<_CartonSheet> {
           const SizedBox(height: 10),
           TextField(
             controller: _ctrl,
-            autofocus: widget.current == null,
-            textInputAction: TextInputAction.done,
+            focusNode: _focusNode,
+            autofocus: currentCarton.isEmpty,
+            textInputAction:
+                hasNext ? TextInputAction.next : TextInputAction.done,
             decoration: const InputDecoration(
               hintText: '例如：箱A / BOX-0012',
               isDense: true,
               border: OutlineInputBorder(),
             ),
-            onSubmitted: (v) => Navigator.of(context).pop(
-              (value: v.trim(), saveNext: false),
-            ),
+            onSubmitted: hasNext
+                ? (_) => _save(saveNext: true)
+                : (_) => _save(saveNext: false),
           ),
           if (recommended != null) ...[
             const SizedBox(height: 8),
@@ -2621,28 +2682,27 @@ class _CartonSheetState extends ConsumerState<_CartonSheet> {
           const SizedBox(height: 12),
           Row(
             children: [
-              if (widget.current != null)
+              if (currentCarton.isNotEmpty)
                 TextButton(
-                  onPressed: () => Navigator.of(context).pop(
-                    (value: '', saveNext: false),
-                  ),
+                  onPressed: _saving ? null : _clear,
                   child: const Text('清除箱号'),
                 ),
               const Spacer(),
               FilledButton(
-                onPressed: () => Navigator.of(context).pop(
-                  (value: _ctrl.text.trim(), saveNext: false),
+                onPressed: _saving ? null : () => _save(saveNext: false),
+                style: FilledButton.styleFrom(
+                  backgroundColor: AppTheme.blue,
                 ),
-                style: FilledButton.styleFrom(backgroundColor: AppTheme.accent),
-                child: const Text('保存'),
+                child: Text(_saving ? '保存中…' : '保存'),
               ),
-              if (widget.hasNext) ...[
+              if (hasNext) ...[
                 const SizedBox(width: 8),
-                FilledButton.tonal(
-                  onPressed: () => Navigator.of(context).pop(
-                    (value: _ctrl.text.trim(), saveNext: true),
+                FilledButton(
+                  onPressed: _saving ? null : () => _save(saveNext: true),
+                  style: FilledButton.styleFrom(
+                    backgroundColor: AppTheme.accent,
                   ),
-                  child: const Text('保存并填下一组'),
+                  child: const Text('保存并填下一组 →'),
                 ),
               ],
             ],
@@ -2652,7 +2712,72 @@ class _CartonSheetState extends ConsumerState<_CartonSheet> {
     );
   }
 
-  String? _nextCarton(String? value) {
+  int? _nextEmptyGroupIndex() {
+    for (var i = _index + 1; i < widget.groups.length; i++) {
+      if ((widget.groups[i].carton ?? '').trim().isEmpty) return i;
+    }
+    return null;
+  }
+
+  Future<void> _clear() async {
+    await _persistAndMaybeContinue('', saveNext: false);
+  }
+
+  Future<void> _save({required bool saveNext}) async {
+    final value = _ctrl.text.trim();
+    if (saveNext && value.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('先输入箱号，再保存并继续')),
+      );
+      return;
+    }
+    await _persistAndMaybeContinue(value, saveNext: saveNext);
+  }
+
+  Future<void> _persistAndMaybeContinue(
+    String value, {
+    required bool saveNext,
+  }) async {
+    if (_saving) return;
+    setState(() => _saving = true);
+    try {
+      await ref
+          .read(organizeRepositoryProvider)
+          .setGroupCarton(_group.groupId, value);
+      ref.invalidate(cartonsProvider(widget.projectId));
+      if (value.isNotEmpty && !_savedValues.contains(value)) {
+        _savedValues.add(value);
+      }
+      if (!mounted) return;
+
+      final next = saveNext ? _nextEmptyGroupIndex() : null;
+      if (next != null) {
+        setState(() {
+          _index = next;
+          _ctrl.text = widget.groups[next].carton ?? '';
+          _ctrl.selection = TextSelection.collapsed(
+            offset: _ctrl.text.length,
+          );
+          _saving = false;
+        });
+        // 同一个 bottom sheet、同一个输入框，所以软键盘不会收起。
+        _focusNode.requestFocus();
+        return;
+      }
+
+      Navigator.of(context).pop(
+        value.isEmpty ? '已清除箱号' : '已归入「$value」箱',
+      );
+    } catch (e) {
+      if (!mounted) return;
+      setState(() => _saving = false);
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('设置失败：$e')),
+      );
+    }
+  }
+
+  String? _recommendedNextCarton(String? value) {
     if (value == null) return null;
     final match = RegExp(r'^(.*?)(\d+)$').firstMatch(value);
     if (match == null) return null;

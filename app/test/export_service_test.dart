@@ -61,6 +61,14 @@ void main() {
 
   DateTime t(int sec) => DateTime(2026, 9, 23, 10, 0, sec);
 
+  // 本文件大量断言解压目录里的包内布局；显式保留中间目录，避免把
+  // 生产环境“只留 ZIP”的空间策略混进格式/命名契约测试。
+  ExportServiceImpl testExport() => ExportServiceImpl(
+        db,
+        retainStagingDirectory: true,
+        enforceDeliveryRetention: false,
+      );
+
   /// 导入货品清单。返回 itemId 列表（顺序与传入一致）。
   ///
   /// 直接插库而不是走 ChecklistImporter —— 这里测的是交付，
@@ -69,7 +77,8 @@ void main() {
   /// ⚠️ `seq` 从 **1** 起（不是 0）—— 它是"清单行序"，
   ///    也是平铺命名里 3 位序号的来源。用 0 会得到 `000_` 前缀，
   ///    看起来"能用"但语义是错的（见 ItemRepository.nextSeq 的初值）。
-  Future<List<String>> importItems(List<(String code, String name)> defs) async {
+  Future<List<String>> importItems(
+      List<(String code, String name)> defs) async {
     final ids = <String>[];
     for (var i = 0; i < defs.length; i++) {
       final id = 'item-$i';
@@ -175,8 +184,8 @@ void main() {
   /// 模拟「整理时把这张/这些照片标为监装」。
   Future<void> markSupervision(List<String> photoIds) =>
       (db.update(db.photos)..where((x) => x.id.isIn(photoIds))).write(
-            PhotosCompanion(category: Value(PhotoCategory.supervision.code)),
-          );
+        PhotosCompanion(category: Value(PhotoCategory.supervision.code)),
+      );
 
   /// 模拟「这张不用」。
   Future<void> markUnused(List<String> photoIds) =>
@@ -393,18 +402,23 @@ void main() {
       await confirmPhoto(photoIds[0], itemIds[0]);
       await corruptItemId(photoIds[0], 'ghost');
 
-      final svc = ExportServiceImpl(db);
+      final svc = testExport();
       // ★ 关键断言：不再抛异常 —— 打包照常完成
       final result = await svc.build(
         projectId: projectId,
         options: const ExportOptions(),
       );
       expect(result, isA<DeliveryResult>());
+      expect(
+        (await projects.watchOne(projectId).first)?.status,
+        ProjectStatus.delivering,
+      );
 
       // manifest 里留痕：summary.orphanCount > 0 且 canDeliver=false
       final manifest = File(p.join(result.folderPath, 'manifest.json'));
       expect(manifest.existsSync(), isTrue);
-      final json = jsonDecode(manifest.readAsStringSync()) as Map<String, dynamic>;
+      final json =
+          jsonDecode(manifest.readAsStringSync()) as Map<String, dynamic>;
       final summary = json['summary'] as Map<String, dynamic>;
       expect((summary['orphanCount'] as num).toInt(), greaterThan(0));
       expect(summary['canDeliver'], false);
@@ -558,7 +572,7 @@ void main() {
       await markSupervision([ids[1]]); // → 监装/
       // ids[2]：没对上编码、没指定箱号 → 预检/_未分箱/ 原始名
 
-      final result = await ExportServiceImpl(db).build(
+      final result = await testExport().build(
         projectId: projectId,
         options: const ExportOptions(),
       );
@@ -569,8 +583,7 @@ void main() {
         isTrue,
       );
       expect(
-        File(p.join(result.folderPath, '预检', '_未分箱', 'c63.jpg'))
-            .existsSync(),
+        File(p.join(result.folderPath, '预检', '_未分箱', 'c63.jpg')).existsSync(),
         isTrue,
       );
       expect(
@@ -580,16 +593,33 @@ void main() {
       expect(result.photoCount, 3);
 
       final manifest = jsonDecode(
-            File(p.join(result.folderPath, 'manifest.json'))
-                .readAsStringSync(),
-          )
-          as Map<String, dynamic>;
+        File(p.join(result.folderPath, 'manifest.json')).readAsStringSync(),
+      ) as Map<String, dynamic>;
       expect(manifest['layout'], 'by-part');
       expect(manifest['precheckLayout'], 'by-carton');
       final items = manifest['items'] as List<dynamic>;
       expect((items.first as Map)['carton'], '箱A');
       expect((manifest['supervision'] as List).length, 1);
       expect((manifest['unmatched'] as List).length, 1);
+    });
+  });
+
+  group('交付包空间生命周期（v1.3.0）', () {
+    test('生产默认只保留 ZIP，不保留解压目录，原图仍完整', () async {
+      final itemIds = await importItems([('A-1', '甲')]);
+      final photoIds = await shoot(1, filePrefix: 'space');
+      await confirmPhoto(photoIds[0], itemIds[0]);
+
+      final result = await ExportServiceImpl(db).build(
+        projectId: projectId,
+        options: const ExportOptions(),
+      );
+
+      expect(File(result.zipPath).existsSync(), isTrue);
+      expect(Directory(result.folderPath).existsSync(), isFalse,
+          reason: 'ZIP 完成且交付记录落库后，解压目录应被删除');
+      expect(File(p.join(tmpRoot.path, 'space1.jpg')).existsSync(), isTrue,
+          reason: '交付清理不得触碰原始照片');
     });
   });
 
@@ -610,7 +640,7 @@ void main() {
       await confirmPhoto(photoIds[2], itemIds[1]);
       // BOX-M13 留作缺口
 
-      final result = await ExportServiceImpl(db).build(
+      final result = await testExport().build(
         projectId: projectId,
         options: const ExportOptions(),
       );
@@ -657,6 +687,37 @@ void main() {
       expect(manifest, contains('BOX-M11'));
     });
 
+    test('源文件部分缺失时保留可读照片继续出包，并在清单中列出缺失项', () async {
+      await shoot(3, filePrefix: 'missing');
+      await File(p.join(tmpRoot.path, 'missing1.jpg')).delete();
+
+      final result = await testExport().build(
+        projectId: projectId,
+        options: const ExportOptions(),
+      );
+      expect(result.photoCount, 2);
+      expect(result.missingPhotoCount, 1);
+
+      final manifest = jsonDecode(
+        File(p.join(result.folderPath, 'manifest.json')).readAsStringSync(),
+      ) as Map<String, dynamic>;
+      final summary = manifest['summary'] as Map<String, dynamic>;
+      expect(summary['photoCount'], 2);
+      expect(summary['missingPhotoCount'], 1);
+      expect(manifest['missingPhotos'], hasLength(1));
+      final collaboration = manifest['collaboration'] as Map<String, dynamic>;
+      expect(collaboration['photos'], hasLength(2));
+
+      final zip = ZipDecoder().decodeBytes(
+        await File(result.zipPath).readAsBytes(),
+      );
+      expect(zip.files.map((f) => f.name), contains('manifest.json'));
+      expect(
+        zip.files.where((f) => f.name.endsWith('.jpg') && f.isFile).length,
+        2,
+      );
+    });
+
     test('生成前后不修改任何原始文件（永不改名）', () async {
       final itemIds = await importItems([('A-1', '甲')]);
       final photoIds = await shoot(1, filePrefix: 'orig');
@@ -669,7 +730,7 @@ void main() {
       final before = await File(srcPath).readAsBytes();
       final beforeStat = await File(srcPath).stat();
 
-      await ExportServiceImpl(db).build(
+      await testExport().build(
         projectId: projectId,
         options: const ExportOptions(),
       );
@@ -690,7 +751,7 @@ void main() {
       await confirmPhoto(photoIds[1], itemIds[0]);
 
       final ratios = <double>[];
-      await ExportServiceImpl(db).build(
+      await testExport().build(
         projectId: projectId,
         options: const ExportOptions(),
         onProgress: (r, _) => ratios.add(r),
@@ -709,7 +770,7 @@ void main() {
       await confirmPhoto(photoIds[0], itemIds[0]);
 
       await expectLater(
-        ExportServiceImpl(db).build(
+        testExport().build(
           projectId: projectId,
           options: const ExportOptions(),
           isCancelled: () => true,
@@ -720,8 +781,7 @@ void main() {
 
     test('estimate 在无照片时返回兜底而非 0 体积', () async {
       await importItems([('A-1', '甲')]);
-      final est = await ExportServiceImpl(db)
-          .estimate(projectId, const ExportOptions());
+      final est = await testExport().estimate(projectId, const ExportOptions());
       expect(est.photoCount, 0);
       expect(est.totalBytes, greaterThan(0), reason: '文本产物仍有体积');
     });
@@ -733,7 +793,7 @@ void main() {
       // ★ 09-27 起「未对应」照样交付；只有显式标记「不用」才排除
       await markUnused([photoIds[1]]);
 
-      final result = await ExportServiceImpl(db).build(
+      final result = await testExport().build(
         projectId: projectId,
         options: const ExportOptions(includeUnused: true),
       );
@@ -749,7 +809,7 @@ void main() {
       await importItems([('A-1', '甲')]);
       await shoot(2, filePrefix: 'un2');
 
-      final result = await ExportServiceImpl(db).build(
+      final result = await testExport().build(
         projectId: projectId,
         options: const ExportOptions(),
       );
@@ -779,8 +839,7 @@ void main() {
       await confirmPhoto(photoIds[0], itemIds[0]);
       await confirmPhoto(photoIds[1], itemIds[1]);
 
-      final pre = await ExportServiceImpl(db)
-          .precheck(projectId, const ExportOptions());
+      final pre = await testExport().precheck(projectId, const ExportOptions());
 
       expect(pre.blocked, isFalse, reason: '缺口不阻断交付');
       expect(pre.warnings, isNotEmpty);
@@ -797,8 +856,7 @@ void main() {
       await confirmPhoto(photoIds[0], itemIds[0]);
       await corruptItemId(photoIds[0], 'ghost');
 
-      final pre = await ExportServiceImpl(db)
-          .precheck(projectId, const ExportOptions());
+      final pre = await testExport().precheck(projectId, const ExportOptions());
       expect(pre.blocked, isTrue);
     });
   });
@@ -877,7 +935,7 @@ void main() {
 
         final rssBefore = ProcessInfo.currentRss;
         final sw = Stopwatch()..start();
-        final result = await ExportServiceImpl(db).build(
+        final result = await testExport().build(
           projectId: projectId,
           // 纯 IO 压力口径：显式关掉压缩 —— 压缩路径有自己的专门用例
           //（见「压缩与分卷」组），这里不掺通道因素。
@@ -941,7 +999,7 @@ void main() {
     /// 压缩通道替身：把「压缩产物」写成 32 字节 0xAB，回 ok/skipped=false。
     void mockCompressOk({bool skipped = false}) {
       TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
-          .setMockMethodCallHandler(channel,         (call) async {
+          .setMockMethodCallHandler(channel, (call) async {
         expect(call.method, 'compressPhotos');
         final jobs = (call.arguments as Map)['jobs'] as List;
         if (!skipped) {
@@ -965,7 +1023,7 @@ void main() {
       await confirmPhoto(photoIds[1], itemIds[0]);
       mockCompressOk();
 
-      final result = await ExportServiceImpl(db).build(
+      final result = await testExport().build(
         projectId: projectId,
         // 2026-10-20：压缩改成显式开关（默认关，交付带原图）——
         // 这个用例测的就是压缩路径，必须显式打开。
@@ -1009,7 +1067,7 @@ void main() {
       await confirmPhoto(photoIds[1], itemIds[0]);
       // 不注册 mock —— 通道在测试环境没有实现，等价于原生缺失/异常
 
-      final result = await ExportServiceImpl(db).build(
+      final result = await testExport().build(
         projectId: projectId,
         // 显式开压缩（默认已关，2026-10-20）—— 本用例测「压缩失败回退」
         options: const ExportOptions(compressPhotos: true),
@@ -1028,7 +1086,7 @@ void main() {
       await confirmPhoto(photoIds[0], itemIds[0]);
       mockCompressOk(skipped: true);
 
-      final result = await ExportServiceImpl(db).build(
+      final result = await testExport().build(
         projectId: projectId,
         // 显式开压缩（默认已关，2026-10-20）—— 本用例测「原生 skipped」
         options: const ExportOptions(compressPhotos: true),
@@ -1050,15 +1108,14 @@ void main() {
       mockCompressOk();
 
       // 上限 1KB：压缩产物 32B + 512B 目录开销 > 1KB 放两张 → 一卷一张
-      final result = await ExportServiceImpl(db).build(
+      final result = await testExport().build(
         projectId: projectId,
         options: const ExportOptions(volumeLimitBytes: 1024),
       );
 
       expect(result.volumes.length, 3, reason: '应按上限切成 3 卷');
       expect(result.isSplit, isTrue);
-      expect(result.bytes,
-          result.volumes.fold<int>(0, (s, v) => s + v.bytes));
+      expect(result.bytes, result.volumes.fold<int>(0, (s, v) => s + v.bytes));
 
       // 卷名带序号与总数，收件端按文件名排序即顺序正确
       expect(p.basename(result.volumes[0].path), contains('第01卷-共03卷'));
@@ -1068,14 +1125,13 @@ void main() {
       final seen = <String>{};
       for (final v in result.volumes) {
         expect(await File(v.path).exists(), isTrue);
-        final decoded = ZipDecoder()
-            .decodeBytes(await File(v.path).readAsBytes());
+        final decoded =
+            ZipDecoder().decodeBytes(await File(v.path).readAsBytes());
         expect(decoded.files.map((f) => f.name), contains('manifest.json'),
             reason: '每卷都要自描述');
         for (final f in decoded.files) {
           if (f.isFile && f.name.endsWith('.jpg')) {
-            expect(seen.add(f.name), isTrue,
-                reason: '同一张照片绝不能出现在两卷里');
+            expect(seen.add(f.name), isTrue, reason: '同一张照片绝不能出现在两卷里');
           }
         }
       }
@@ -1090,7 +1146,7 @@ void main() {
       }
       mockCompressOk();
 
-      final result = await ExportServiceImpl(db).build(
+      final result = await testExport().build(
         projectId: projectId,
         options: const ExportOptions(
           splitVolumes: false,
@@ -1107,7 +1163,7 @@ void main() {
     test('零照片也能出包（空 zip + manifest，不崩）', () async {
       await importItems([('A-1', '甲')]);
 
-      final result = await ExportServiceImpl(db).build(
+      final result = await testExport().build(
         projectId: projectId,
         options: const ExportOptions(volumeLimitBytes: 1024),
       );
@@ -1126,6 +1182,14 @@ void main() {
 class AppConstTestHelper {
   const AppConstTestHelper._();
   static const List<String> unsafeChars = <String>[
-    '/', '\\', ':', '*', '?', '"', '<', '>', '|',
+    '/',
+    '\\',
+    ':',
+    '*',
+    '?',
+    '"',
+    '<',
+    '>',
+    '|',
   ];
 }

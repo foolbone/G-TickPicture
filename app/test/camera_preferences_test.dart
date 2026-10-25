@@ -15,15 +15,15 @@ void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
   group('CameraPreferences', () {
-    test('默认值：4:3 / 闪光关 / 网格关 / 拍后回看开', () async {
+    test('默认值：4:3 / 闪光关 / 网格关 / 拍后回看关', () async {
       SharedPreferences.setMockInitialValues({});
       final p = CameraPreferences();
 
       expect(await p.aspectRatio(), CameraAspectRatio.ratio4_3);
       expect(await p.flashMode(), FlashMode.off);
       expect(await p.gridLines(), isFalse);
-      // 回看默认开：拍糊当场知道是默认动作，关掉留给节奏优先的人
-      expect(await p.reviewAfterShot(), isTrue);
+      // 回看默认关：连续拍摄不被全屏确认框打断；需要时点胶片条回看
+      expect(await p.reviewAfterShot(), isFalse);
     });
 
     test('set/get 往返', () async {

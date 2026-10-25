@@ -52,7 +52,14 @@ class ImageCaptureProxyApi extends PigeonApiImageCapture {
     //      off，可接受）；**成片分辨率必须真机验证 ≥ 传感器 max**
     //      （方案 v3 第一验收项），受限则回退本行即可。
     //   ② JPEG 质量 100（默认 95）：取证照片画质优先，体积 +5% 可接受。
-    builder.setCaptureMode(ImageCapture.CAPTURE_MODE_ZERO_SHUTTER_LAG);
+    // ZSL 与闪光/扩展模式的兼容性因设备而异。请求闪光时优先走
+    // MAXIMIZE_QUALITY，避免出现“界面显示闪光但 ZSL 忽略闪光”的静默降级。
+    final boolean wantsFlash =
+        flashMode != null && flashMode != CameraXFlashMode.OFF;
+    builder.setCaptureMode(
+        wantsFlash
+            ? ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY
+            : ImageCapture.CAPTURE_MODE_ZERO_SHUTTER_LAG);
     builder.setJpegQuality(100);
     // ── GTick fork end ──────────────────────────────────────────
     if (targetRotation != null) {

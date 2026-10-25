@@ -160,6 +160,26 @@ void main() {
     });
   });
 
+  test('按箱号搜索返回该组全部照片，并与编码搜索共用同一结果页', () async {
+    final (ids, gid) = await shoot(2);
+    await organize.setGroupCarton(gid!, 'BOX-0108');
+
+    final cartonHits = await search.search(query: '0108');
+    expect(cartonHits, hasLength(2));
+    expect(
+      cartonHits.every((h) => h.source == PhotoSearchSource.carton),
+      isTrue,
+    );
+    expect(cartonHits.first.matchedCode, 'BOX-0108');
+    expect(cartonHits.map((h) => h.photoId).toSet(), ids.toSet());
+
+    final item = await insertItem('ABC-0108');
+    await assign.confirmGroup(gid, itemId: item, source: AssignSource.manual);
+    final codeHits = await search.search(query: 'ABC0108');
+    expect(codeHits, hasLength(2));
+    expect(codeHits.first.source, PhotoSearchSource.assigned);
+  });
+
   group('来源分级', () {
     test('组建议（未确认）命中 → 标 suggested', () async {
       final item = await insertItem('XYZ-778');

@@ -69,6 +69,24 @@ class ThumbOutcome {
   final int? luma;
 }
 
+/// 对缩略图做的轻量画质抽样；只用于提示，不参与删除或归属。
+class ThumbQuality {
+  const ThumbQuality({
+    required this.edgeMean,
+    required this.luma,
+    required this.clippedHighRatio,
+    required this.clippedLowRatio,
+  });
+
+  final double edgeMean;
+  final int luma;
+  final double clippedHighRatio;
+  final double clippedLowRatio;
+
+  /// 阈值刻意保守：只在几乎没有可辨细节时提示，避免把白墙误报成模糊。
+  bool get likelyLowDetail => edgeMean < 1.5 && luma > 10 && luma < 245;
+}
+
 /// 照片落盘 / 缩略图生成（设计方案 §8.1 性能目标）。
 ///
 /// 三条设计约束：
@@ -136,6 +154,22 @@ class PhotoFileSink {
     final sourceLength = await source.length();
     if (sourceLength <= 0) {
       throw FileSystemException('Camera output is empty', sourcePath);
+    }
+
+    // 内置相机输出的是 App cacheDir 里的临时 JPEG。项目目录与缓存目录
+    // 在正常安装下同一文件系统，rename 是原子元数据操作，不读整图、不
+    // 复制字节；只有跨分区等 rename 不可用时才退回流式复制。
+    try {
+      final moved = await source.rename(path);
+      return WriteResult(
+        filePath: path,
+        thumbPath: await ProjectPaths.thumbPath(projectId, _stem(path)),
+        bytes: await moved.length(),
+        width: null,
+        height: null,
+      );
+    } on FileSystemException {
+      // 跨文件系统 / 目标卷不支持 rename：继续走下面的流式复制。
     }
 
     IOSink? sink;
@@ -356,6 +390,70 @@ class PhotoFileSink {
       Log.w('PhotoFileSink', 'avgLuma failed: $e');
       return null;
     }
+  }
+
+  /// 从已经生成的缩略图估计细节与高光裁切。
+  ///
+  /// 整个过程在 isolate 内读一张 ≤256px 的 JPEG，成本远低于再次解码原图；
+  /// 结果仅作为“拍完后请看一眼”的软提示。
+  static Future<ThumbQuality?> analyzeThumbnail(String thumbPath) async {
+    try {
+      return await Isolate.run(() {
+        final bytes = File(thumbPath).readAsBytesSync();
+        final decoded = img.decodeJpg(bytes);
+        if (decoded == null) return null;
+        return analyzeImage(decoded);
+      });
+    } catch (e) {
+      Log.d('PhotoFileSink', 'quality analyze unavailable: $e');
+      return null;
+    }
+  }
+
+  /// 纯计算入口，便于测试。输入应当是小缩略图。
+  static ThumbQuality analyzeImage(img.Image image) {
+    final w = image.width;
+    final h = image.height;
+    if (w < 3 || h < 3) {
+      return const ThumbQuality(
+        edgeMean: 0,
+        luma: 0,
+        clippedHighRatio: 1,
+        clippedLowRatio: 1,
+      );
+    }
+    final gray = List<int>.filled(w * h, 0);
+    var sum = 0;
+    var high = 0;
+    var low = 0;
+    for (var y = 0; y < h; y++) {
+      for (var x = 0; x < w; x++) {
+        final px = image.getPixel(x, y);
+        final value =
+            (px.r * 299 + px.g * 587 + px.b * 114) ~/ 1000;
+        gray[y * w + x] = value;
+        sum += value;
+        if (value >= 248) high++;
+        if (value <= 7) low++;
+      }
+    }
+    var edgeSum = 0.0;
+    var edgeCount = 0;
+    for (var y = 0; y < h - 1; y++) {
+      for (var x = 0; x < w - 1; x++) {
+        final i = y * w + x;
+        edgeSum += (gray[i] - gray[i + 1]).abs().toDouble();
+        edgeSum += (gray[i] - gray[i + w]).abs().toDouble();
+        edgeCount += 2;
+      }
+    }
+    final total = w * h;
+    return ThumbQuality(
+      edgeMean: edgeCount == 0 ? 0 : edgeSum / edgeCount,
+      luma: sum ~/ total,
+      clippedHighRatio: high / total,
+      clippedLowRatio: low / total,
+    );
   }
 
   /// 缩略图缓存是否还在。

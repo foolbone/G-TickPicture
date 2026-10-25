@@ -15,6 +15,7 @@ import 'package:path_provider/path_provider.dart';
 ///   ├── raw/{sessionId}/20260922_085012_00001.jpg   原始文件，永不改名
 ///   ├── thumb/{photoId}.jpg                          256px 缩略图
 ///   ├── ocr/{photoId}.json                           OCR 原始结果缓存
+///   ├── collaboration/                               协作包生成区（可整体清理）
 ///   ├── delivery/                                    交付包生成区（可整体清理）
 ///   └── project.json                                 项目元数据快照
 /// ```
@@ -59,6 +60,10 @@ class ProjectPaths {
   /// 交付包生成区。整目录可安全删除（§6.4 的"清理"入口）。
   static Future<Directory> deliveryDir(String projectId) =>
       _sub('projects/$projectId/delivery');
+
+  /// 多人协作包生成区。与客户交付包分开，避免两类文件混在一起。
+  static Future<Directory> collaborationDir(String projectId) =>
+      _sub('projects/$projectId/collaboration');
 
   static Future<File> manifestFile(String projectId) async => File(
         p.join((await projectDir(projectId)).path, 'project.json'),
@@ -114,6 +119,7 @@ class ProjectPaths {
     await projectDir(projectId);
     await thumbDir(projectId);
     await ocrDir(projectId);
+    await collaborationDir(projectId);
     await deliveryDir(projectId);
   }
 
