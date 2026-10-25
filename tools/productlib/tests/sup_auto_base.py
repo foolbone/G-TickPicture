@@ -14,6 +14,9 @@
   D 同上，④ conditions 每 tag 的 path 列表相等
   E is_invalid=1 的监装照：不进候选、不进自动 ⑦（不表态 ≠ 带病出图）
   F 老语义不回归：trucks=[] = ⑦ 明确留空；conds[tag]=[] = 该类明确不要
+  G 同源铁律的两种脏数据形态（2026-10-25 打包实测真实库实证）：
+    G1 细分标了 cond 但 usage=预检 且更新 → 不当④自动代表图、不进候选
+    G2 truck 照源文件缺失 → 不进候选也不进自动⑦
 
 跑法：python tools/productlib/tests/sup_auto_base.py
 ⚠️ 不碰真实库：临时目录造库 + 造真 jpg（随机像素，md5 互异，防 hash 去重）。
@@ -81,6 +84,8 @@ def main():
     # ⑦ truck：truck_head 三张，taken_at 各异（不造同秒——后端自动 ⑦ 同秒
     #   未定序， fixture 不掺和）；另造一张 is_invalid=1 的夹在中间。
     # 合法 tag 值从 schema 取，不硬编码（sup_tag 枚举报错的教训）。
+    # 脏数据两种（G 组用）：seal_p 标了 seal 但 usage=预检 且比监装照更新；
+    #   t4 是 truck 照但源文件稍后删掉（候选与自动⑦都该排掉它）。
     seal_tag = [t for t in schema.CONTAINER_CONDITION_TAGS
                 if t == 'container_seal'][0]
     empty_tag = [t for t in schema.CONTAINER_CONDITION_TAGS
@@ -98,6 +103,8 @@ def main():
         ('t2.jpg', '2026-10-01T11:00:00'),
         ('t3.jpg', '2026-10-01T10:00:00'),
         ('tinv.jpg', '2026-10-01T11:30:00'),     # 无效照，夹在 t1/t2 之间
+        ('seal_p.jpg', '2026-10-01T12:30:00'),   # 脏数据：usage=预检（G1）
+        ('t4.jpg', '2026-10-01T11:15:00'),       # 脏数据：源文件将缺失（G2）
     ]
     for n, _ts in plan:
         jpg(os.path.join(d, n), hash('supauto_' + n) % 9973)
@@ -113,8 +120,17 @@ def main():
     store.set_supervision_tag(con, [ids['seal1b.jpg']], seal_tag)
     store.set_supervision_tag(con, [ids['seal2.jpg']], seal_tag)
     store.set_supervision_tag(con, [ids['empty1.jpg']], empty_tag)
-    for n in ('t1.jpg', 't2.jpg', 't3.jpg', 'tinv.jpg'):
+    for n in ('t1.jpg', 't2.jpg', 't3.jpg', 'tinv.jpg', 't4.jpg'):
         store.set_supervision_tag(con, [ids[n]], truck_tag)
+    # G1 脏数据：细分标了 seal 但用途是预检、还比监装照更新。set_supervision_tag
+    #    会拒绝非监装照打细分 —— 用直改 SQL 模拟历史脏数据（真实库
+    #    MIEU2012616 的 empty_container 就是这个形态，2026-10-25 实测抓出）。
+    con.execute('UPDATE photos SET photo_usage=?, supervision_tag=?,'
+                ' sup_tag_confirmed=1 WHERE id=?',
+                ('预检', seal_tag, ids['seal_p.jpg']))
+    # G2 脏数据：源文件删掉（库里的行还在，path 指向不存在的文件）。
+    os.remove(os.path.join(d, 't4.jpg'))
+    con.commit()
 
     # ═══ A：condition_photos 与 cond 候选 items[0] 同一张 ═══
     # ⚠️ 同秒（seal1/seal1b）不指定赢家：tie-break 落到 id DESC，而 photo id
@@ -194,6 +210,30 @@ def main():
         len(mod2['conditions'].get(seal_tag) or []) == 2)
     chk('F2 ④ empty 类不受影响',
         mod2['conditions'].get(empty_tag) == base['conditions'].get(empty_tag))
+
+    # ═══ G：同源铁律的两种脏数据形态 ═══
+    # （2026-10-25 打包实测在真实库实证：MIEU2012616 的 empty_container
+    #  最新一张 tagged 照 usage=预检，报告选它、④候选里却没有它 ——
+    #  UI 标「自动」的与报告出的不是同一张。condition_photos 改用与候选
+    #  同一个池子后修复；⑦ 自动同样补 src 存在性过滤。）
+    truck_items = next(g for g in sup['groups'] if g['tag'] == truck_tag)['items']
+    chk('G1 预检用途的 tagged 照不当④自动代表图（seal1/seal1b 仍是）',
+        cond_auto.get(seal_tag) in (ids['seal1.jpg'], ids['seal1b.jpg'])
+        and cond_auto.get(seal_tag) != ids['seal_p.jpg'],
+        cond_auto.get(seal_tag))
+    chk('G1b 它也不在④候选里（候选本来就过滤 usage）',
+        all(p['photo_id'] != ids['seal_p.jpg'] for p in seal_items))
+    chk('G1c 报告自动④出的就是候选那张（同源）',
+        base['conditions'].get(seal_tag)
+        == explicit['conditions'].get(seal_tag)
+        and len(base['conditions'].get(seal_tag) or []) == 1)
+    chk('G2 源文件缺失的 truck 照不进候选',
+        all(p['photo_id'] != ids['t4.jpg'] for p in truck_items))
+    chk('G2b 源文件缺失的 truck 照不进自动⑦',
+        all(t['photo_id'] != ids['t4.jpg'] for t in base['trucks']))
+    chk('G2c 自动⑦仍是健康三张（缺文件的不掺和）',
+        [t['photo_id'] for t in base['trucks']]
+        == [ids['t3.jpg'], ids['t2.jpg'], ids['t1.jpg']])
 
     con.close()
     print()

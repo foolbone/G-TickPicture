@@ -1365,20 +1365,29 @@ def container_detail(con, cid):
         " WHERE b.container_id=? AND p.is_dup=0 AND p.photo_usage='监装'"
         ' GROUP BY p.supervision_tag', (cid,))}
     # 柜况候选：每个 tag 取该柜下最新一张（报告区块④的代表图默认取它）。
-    # 🔴 与 supervision_photos_of 的候选**同排序同口径**（2026-10-25 老板
-    #    「自动选的基础上手动改」）：taken_at DESC, created_at DESC, id DESC，
-    #    且排掉无效图 —— 否则「最新一张」是无效图时，④候选里根本没有它
-    #    （候选过滤），前端呈现的「自动」与报告实际出的不是同一张。
+    # 🔴 与 supervision_photos_of 的候选**同一个池子**（2026-10-25 老板
+    #    「自动选的基础上手动改」的同源铁律）：photo_usage='监装' + 源文件
+    #    存在 + 排无效图，同样 taken_at DESC, created_at DESC, id DESC。
+    #    老实现只按 tag 取最新：最新一张若 usage=预检（细分标了但用途不是
+    #    监装）或源文件没了，报告会选它，而④选图候选里它根本不在 —— UI
+    #    标「自动」的是另一张，用户不改动反而漂（真实库 MIEU2012616 的
+    #    empty_container 实证：tagged 预检照比监装照同一秒更新，2026-10-25
+    #    打包版实测全库扫描抓出）。
+    cond_rows = con.execute(
+        'SELECT p.id, p.file, p.path, p.taken_at,'
+        " IFNULL(p.supervision_tag,'other') AS tag"
+        ' FROM photos p JOIN batches b ON b.id=p.batch_id'
+        " WHERE b.container_id=? AND p.photo_usage='监装' AND p.is_dup=0"
+        ' AND IFNULL(p.is_invalid,0)=0'
+        ' ORDER BY p.taken_at DESC, p.created_at DESC, p.id DESC',
+        (cid,)).fetchall()
     d['condition_photos'] = {}
     for tag in schema.CONTAINER_CONDITION_TAGS:
-        row = con.execute(
-            'SELECT p.id, p.file, p.path, p.taken_at FROM photos p'
-            ' JOIN batches b ON b.id=p.batch_id'
-            " WHERE b.container_id=? AND p.supervision_tag=? AND p.is_dup=0"
-            ' AND IFNULL(p.is_invalid,0)=0'
-            ' ORDER BY p.taken_at DESC, p.created_at DESC, p.id DESC LIMIT 1',
-            (cid, tag)).fetchone()
-        d['condition_photos'][tag] = dict(row) if row else None
+        row = next((r for r in cond_rows
+                    if r['tag'] == tag and _src_ok(con, r['path'])), None)
+        d['condition_photos'][tag] = (
+            {k: row[k] for k in ('id', 'file', 'path', 'taken_at')}
+            if row else None)
 
     # 作业时长明细（2026-10-20）：柜列表给的是汇总，这里给逐段起止/跨度/
     # 张数/可信度 —— 跨天柜必须能看出「分几次来的」，否则一个 334 小时的
@@ -6206,17 +6215,22 @@ def loading_report_data(con, container_id, reverse_checks=True, picks=None):
                                'path': _report_image_path(con, r['id'], images)})
     else:
         # 自动：TRUCK_PICTURE_TAGS 全部进。🔴 与 supervision_photos_of 的
-        # ④候选同口径排掉无效图（2026-10-25）：否则「不表态」会把候选里
-        # 根本没有的无效照也排进报告，④里「恢复自动」与「不动」结果不一致。
+        # ④候选同口径（2026-10-25）：无效图 + **源文件缺失**都排掉 ——
+        # 候选侧 pl-0.18.17 起按 src 存在性过滤，「不表态」却把候选里
+        # 根本没有的图排进报告，④里「恢复自动」与「不动」结果不一致
+        # （报告侧缺图会写 Not provided，更是图文两处漂）。
         qmarks = ','.join('?' * len(schema.TRUCK_PICTURE_TAGS))
-        for r in con.execute(
+        auto_rows = con.execute(
                 'SELECT id, path, supervision_tag, taken_at FROM photos'
                 ' WHERE batch_id IN (SELECT id FROM batches WHERE container_id=?)'
                 "   AND photo_usage='监装' AND is_dup=0"
                 '   AND IFNULL(is_invalid,0)=0'
                 '   AND IFNULL(supervision_tag,\'other\') IN (%s)'
                 ' ORDER BY taken_at' % qmarks,
-                [container_id] + list(schema.TRUCK_PICTURE_TAGS)):
+                [container_id] + list(schema.TRUCK_PICTURE_TAGS)).fetchall()
+        for r in auto_rows:
+            if not _src_ok(con, r['path']):
+                continue
             images[r['id']] = r['path']
             trucks.append({'photo_id': r['id'], 'tag': r['supervision_tag'] or 'other',
                            'taken_at': r['taken_at'],
