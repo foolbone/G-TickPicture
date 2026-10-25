@@ -1008,6 +1008,28 @@ class _DeliverTabState extends ConsumerState<_DeliverTab> {
   /// 这是微信能不能出现在面板里的决定性因素。
   late final DeliverySharer _sharer;
 
+  /// 分享前预检：文件还在不在。
+  ///
+  /// 为什么必须查：交付 zip 随时可能被「只保留最新一个包」的存储清理
+  /// 删掉（同分钟重打时新旧记录共享同一个 zip 路径，2026-10-25 修）。
+  /// share_plus 对缺失文件只会抛
+  /// `NoSuchFileException: <路径>: The source file doesn't exist.`
+  /// —— 用户看不懂，也不知道该干什么。在这里拦下，换成能操作的提示。
+  ///
+  /// 返回 true = 可以发。
+  bool _ensureShareable(List<String> paths) {
+    final missing = DeliverySharer.missingOf(paths);
+    if (missing.isEmpty) return true;
+    // 文件没了 → 历史列表的「文件已清理」标记也过期了，刷新让 UI 跟上。
+    ref.invalidate(deliveryHistoryProvider(widget.projectId));
+    _showError(
+      '这个交付包的文件已不在手机上。\n'
+      '每打一个新包，旧包文件会自动清理；重新打一次即可发送。',
+      title: '无法发送',
+    );
+    return false;
+  }
+
   /// 逐卷发送完整一次性分享：
   ///   1 个文件  → ACTION_SEND        （微信在面板里）
   ///   ≥2 个文件 → ACTION_SEND_MULTIPLE（微信**不在**，故不可用于常规交付）
@@ -1015,13 +1037,14 @@ class _DeliverTabState extends ConsumerState<_DeliverTab> {
   Future<void> _shareVolume(DeliveryVolume v) async {
     final result = _lastResult;
     if (result == null) return;
+    if (!_ensureShareable([v.path])) return;
     try {
       await _sharer.shareVolume(result, v);
       if (!mounted) return;
       setState(() => _sentVolumes.add(v.path));
     } catch (e) {
       if (!mounted) return;
-      _showError('分享失败：$e');
+      _showError('分享失败：$e', title: '发送失败');
     }
   }
 
@@ -1029,11 +1052,15 @@ class _DeliverTabState extends ConsumerState<_DeliverTab> {
   Future<void> _shareAllVolumes() async {
     final result = _lastResult;
     if (result == null) return;
+    final paths = result.volumes.isEmpty
+        ? <String>[result.zipPath]
+        : <String>[for (final v in result.volumes) v.path];
+    if (!_ensureShareable(paths)) return;
     try {
       await _sharer.shareAll(result);
     } catch (e) {
       if (!mounted) return;
-      _showError('分享失败：$e');
+      _showError('分享失败：$e', title: '发送失败');
     }
   }
 
@@ -1045,9 +1072,13 @@ class _DeliverTabState extends ConsumerState<_DeliverTab> {
   ///  · 多卷 → 弹菜单让用户挑卷（微信只收单文件，现场就是逐卷发）。
   Future<void> _shareHistoryItem(DeliveryHistoryItem item) async {
     if (item.volumePaths.isEmpty) {
-      _showError('这个包的文件已不在手机上（可能被清理了）。重新打一次即可。');
+      _showError('这个包的文件已不在手机上（可能被清理了）。重新打一次即可。',
+          title: '无法发送');
       return;
     }
+    // volumePaths 是**加载时**的快照；页面开着期间文件可能又被清理掉
+    // （又打了新包 / 去了存储空间页）。分享前按真实磁盘再查一遍。
+    if (!_ensureShareable(item.volumePaths)) return;
     final result = DeliveryResult(
       deliveryId: item.id,
       zipPath: item.volumePaths.first,
@@ -1067,7 +1098,7 @@ class _DeliverTabState extends ConsumerState<_DeliverTab> {
         if (!mounted) return;
         setState(() => _sentVolumes.add(item.volumePaths.first));
       } catch (e) {
-        if (mounted) _showError('分享失败：$e');
+        if (mounted) _showError('分享失败：$e', title: '发送失败');
       }
       return;
     }
@@ -1111,12 +1142,14 @@ class _DeliverTabState extends ConsumerState<_DeliverTab> {
       if (picked < 0) {
         await _sharer.shareAll(result);
       } else {
+        // 多卷逐卷发：选中的那一卷也可能刚被清理，发前再查一次。
+        if (!_ensureShareable([result.volumes[picked].path])) return;
         await _sharer.shareVolume(result, result.volumes[picked]);
         if (!mounted) return;
         setState(() => _sentVolumes.add(item.volumePaths[picked]));
       }
     } catch (e) {
-      if (mounted) _showError('分享失败：$e');
+      if (mounted) _showError('分享失败：$e', title: '发送失败');
     }
   }
 
@@ -1148,11 +1181,14 @@ class _DeliverTabState extends ConsumerState<_DeliverTab> {
     );
   }
 
-  void _showError(String msg) {
+  /// 错误弹窗。标题可配：打包失败的叫「打包失败」，分享失败的叫
+  /// 「发送失败」—— 都顶「打包失败」会让用户以为包没打出来
+  /// （2026-10-25 老板实测：点发送报错，标题写着「打包失败」）。
+  void _showError(String msg, {String title = '打包失败'}) {
     showDialog<void>(
       context: context,
       builder: (ctx) => AlertDialog(
-        title: const Text('打包失败'),
+        title: Text(title),
         content: Text(msg, style: const TextStyle(height: 1.6)),
         actions: [
           TextButton(

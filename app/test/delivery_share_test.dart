@@ -1,3 +1,5 @@
+import 'dart:io';
+
 import 'package:flutter_test/flutter_test.dart';
 import 'package:g_tick_picture/domain/export/delivery_share.dart';
 import 'package:g_tick_picture/domain/export/export_service.dart';
@@ -101,5 +103,31 @@ void main() {
     await sharer.shareAll(legacy);
 
     expect(calls.single, ['/out/legacy.zip']);
+  });
+
+  // ── 分享前预检（2026-10-25 老板实测：点发送报 "The source file
+  // doesn't exist."，标题还写着「打包失败」）────────────────────
+  //
+  // missingOf 是 UI 与 share_plus 之间的护栏：文件没了就说人话，
+  // 不让 Kotlin 的 NoSuchFileException 直达用户。
+
+  test('missingOf：只报真正不存在的文件，保持原顺序', () async {
+    final dir = Directory.systemTemp.createTempSync('gt_share_missing_');
+    addTearDown(() {
+      if (dir.existsSync()) dir.deleteSync(recursive: true);
+    });
+    final alive = File('${dir.path}/alive.zip')..writeAsStringSync('x');
+
+    expect(DeliverySharer.missingOf([alive.path]), isEmpty);
+    expect(
+      DeliverySharer.missingOf([
+        '${dir.path}/gone1.zip',
+        alive.path,
+        '${dir.path}/gone2.zip',
+      ]),
+      ['${dir.path}/gone1.zip', '${dir.path}/gone2.zip'],
+    );
+    // 空路径不参与判定（老记录兜底构造出来的占位）
+    expect(DeliverySharer.missingOf(['', alive.path]), isEmpty);
   });
 }

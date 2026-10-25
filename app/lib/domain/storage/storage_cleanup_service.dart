@@ -16,7 +16,8 @@ import 'storage_usage.dart';
 /// 五条边界：
 ///  1. `raw/` 永远不进入删除候选；这里没有手工拼接原图路径的入口。
 ///  2. 交付记录是历史事实，清理只删文件，不删数据库行。
-///  3. 默认保留最新一个实际存在的交付包，避免用户还没分享就被清掉。
+///  3. 默认保留最新一个实际存在的交付包，避免用户还没分享就被清掉；
+///     且任何更新包正在引用的 zip 一律不删（同分钟重打会共享文件名）。
 ///  4. 临时文件只有超过 24 小时才会被选中，正在拍摄/导入的文件不受影响。
 ///  5. 所有删除目标都必须解析在项目自己的 delivery/collaboration 目录内。
 class StorageCleanupService {
@@ -110,12 +111,25 @@ class StorageCleanupService {
     var released = 0;
     var deletedCount = 0;
     final errors = <String>[];
+    // 保护集：**比当前包更新**的包所占用的 zip 路径。
+    //
+    // 为什么需要：交付 zip 名精确到分钟（`_stamp` = yyyyMMdd_HHmm），
+    // 同一分钟内重打一次会得到同名 zip（直接覆盖写），两条交付记录于是
+    // 指向同一个文件。若按「旧记录 = 非保留 → 删它的 zip」执行，删掉的
+    // 正是新包刚打好的成果 —— 现场表现：打包成功，点发送却报
+    // "The source file doesn't exist."。
+    //
+    // packages 按 createdAt 降序，最新的（retained）在最前，边遍历边累积
+    // 即可保证旧包永远删不掉更新包正在用的文件。
+    final newerZips = <String>{};
     for (final item in packages) {
       if (!item.hasFiles) continue;
       final targets = <String>[
         item.folderPath,
-        if (!item.retained) ...item.volumePaths,
+        if (!item.retained)
+          ...item.volumePaths.where((z) => !newerZips.contains(z)),
       ];
+      newerZips.addAll(item.volumePaths);
       final before = item.retained ? item.folderBytes : item.bytes;
       var after = 0;
       for (final target in targets) {

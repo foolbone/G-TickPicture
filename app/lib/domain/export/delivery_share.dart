@@ -1,3 +1,5 @@
+import 'dart:io';
+
 import 'export_service.dart';
 
 /// 分享动作的类型：把一串文件路径交给系统（≈ share_plus 的 shareXFiles）。
@@ -32,6 +34,23 @@ class DeliverySharer {
   final ShareFiles _share;
 
   static const _subject = '预检照片交付包';
+
+  /// 返回 [paths] 中**已经不存在**的文件（保持原顺序，空 = 全部可发）。
+  ///
+  /// 为什么分享前必须过一遍：交付 zip 随时可能被「只保留最新一个包」的
+  /// 存储清理删掉 —— 打包名精确到分钟，同分钟重打时新旧两条记录指向
+  /// 同一个 zip 文件（见 `StorageCleanupService.cleanupOldDeliveries`
+  /// 的保护集）。而 share_plus 对缺失文件只会抛
+  /// `NoSuchFileException: <路径>: The source file doesn't exist.`
+  /// —— 那句话对现场没有任何指导意义。在这里拦下，UI 换成能动手的提示。
+  static List<String> missingOf(List<String> paths) {
+    final missing = <String>[];
+    for (final path in paths) {
+      if (path.isEmpty) continue;
+      if (!File(path).existsSync()) missing.add(path);
+    }
+    return missing;
+  }
 
   /// 逐卷发送 —— **每次只传一个文件**，保证走 ACTION_SEND、微信在面板里。
   Future<void> shareVolume(DeliveryResult result, DeliveryVolume volume) {

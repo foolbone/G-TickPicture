@@ -40,6 +40,7 @@ void main() {
     required int folderBytes,
     required int zipBytes,
     required int createdAt,
+    String? id,
   }) async {
     final root = await ProjectPaths.deliveryDir(projectId);
     final base = p.join(root.path, '集刻交付_空间测试_$stamp');
@@ -51,7 +52,7 @@ void main() {
     await zip.writeAsBytes(List<int>.filled(zipBytes, 2));
     await db.into(db.deliveries).insert(
           DeliveriesCompanion.insert(
-            id: 'delivery-$stamp',
+            id: id ?? 'delivery-$stamp',
             projectId: projectId,
             createdAt: createdAt,
             optionsJson: '{}',
@@ -167,5 +168,70 @@ void main() {
 
     final rows = await db.select(db.deliveries).get();
     expect(rows.length, 2, reason: '清文件不删交付历史记录');
+  });
+
+  // ── 同分钟重打（2026-10-25 老板实测回归）──────────────────────
+  //
+  // 真机现象：16:22 打包成功，16:24 点发送却报
+  // "The source file doesn't exist."。
+  // 根因：zip 名精确到分钟（_stamp = yyyyMMdd_HHmm），同一分钟内重打
+  // 一次会得到**同名 zip**（覆盖写），两条交付记录指向同一个文件；
+  // 旧记录被判「非保留」后按老逻辑删它的 zip —— 删掉的正是新包刚写好
+  // 的那一个。本用例钉住：任何更新包正在用的 zip，旧包清理无权删。
+
+  test('同分钟重打：旧记录的清理不能删掉新包共用的 zip', () async {
+    // 两次打包落在同一分钟 → 同一个 zip 路径（与真机一致）
+    final zip = await createPackage(
+      stamp: 'same_minute',
+      folderBytes: 100,
+      zipBytes: 500,
+      createdAt: 1000,
+      id: 'delivery-same-1',
+    );
+    final second = await createPackage(
+      stamp: 'same_minute',
+      folderBytes: 100,
+      zipBytes: 500,
+      createdAt: 2000,
+      id: 'delivery-same-2',
+    );
+    expect(zip, second, reason: '同一分钟内的两次打包共享同一个 zip 文件');
+
+    final result = await storage.cleanupRecommended(projectId);
+
+    expect(await File(zip).exists(), isTrue,
+        reason: '新包刚打好的 zip 必须还在，否则点发送就报文件不存在');
+    // 共用的解压目录仍按语义清理（可重新生成），释放量不为 0
+    expect(result.releasedBytes, greaterThan(0));
+  });
+
+  test('同分钟三连打：只有最新的 zip 活着，中间的互不牵连', () async {
+    final first = await createPackage(
+      stamp: 'triple',
+      folderBytes: 50,
+      zipBytes: 100,
+      createdAt: 1000,
+      id: 'delivery-triple-1',
+    );
+    final second = await createPackage(
+      stamp: 'triple',
+      folderBytes: 50,
+      zipBytes: 100,
+      createdAt: 2000,
+      id: 'delivery-triple-2',
+    );
+    final third = await createPackage(
+      stamp: 'triple',
+      folderBytes: 50,
+      zipBytes: 100,
+      createdAt: 3000,
+      id: 'delivery-triple-3',
+    );
+
+    await storage.cleanupRecommended(projectId);
+
+    expect(await File(first).exists(), isTrue);
+    expect(first, second);
+    expect(second, third);
   });
 }
