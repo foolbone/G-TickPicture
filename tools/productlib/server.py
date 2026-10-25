@@ -48,7 +48,7 @@ if _BOOTSTRAP_ROOT and _BOOTSTRAP_ROOT not in sys.path:
     sys.path.insert(0, _BOOTSTRAP_ROOT)
 
 from tools.productlib import paths, store, vision  # noqa: E402
-from tools.productlib.deps import STATIC_DIR  # noqa: E402
+from tools.productlib.deps import STATIC_DIR, WEB_DIR  # noqa: E402
 from tools.productlib.routes import api_router  # noqa: E402
 
 ROOT = paths.app_root()
@@ -213,7 +213,15 @@ def main():
         _say('')
         return 2
 
-    url = 'http://%s:%d/' % (a.host, port)
+    # 🔴 默认落到 **Vue 新前端**（/app/）：老板双击启动后第一眼必须是新界面，
+    #    旧版（/）只作回退保留 —— Vue 页左下角有「返回旧版」链接，两条路都在。
+    #    Vue 产物缺失时（老目录只换了 exe 之类的不完整升级）回退旧版入口，
+    #    不把老板落到「新前端尚未构建」的 404 页上。
+    #    ⚠️ 路径口径必须与 routes/app.py 的 APP_DIST 一致：dirname(WEB_DIR)，
+    #    不是 dirname(STATIC_DIR)（那只是 web/ 自己，永远判 False = 永远回退）。
+    url = 'http://%s:%d/app/' % (a.host, port)
+    if not os.path.isfile(os.path.join(os.path.dirname(WEB_DIR), 'web-app-dist', 'index.html')):
+        url = 'http://%s:%d/' % (a.host, port)
     p = paths.describe()
     if moved:
         _say('[WARN] 端口 %d 被占用了（多半不是产品库），已自动改用 %d' % (a.port, port))
@@ -224,6 +232,7 @@ def main():
     _say('[ OK ] db: %s' % store.DEFAULT_DB)
     _say('[ .. ] vision: %s' % ('enabled' if vision.enabled() else 'NOT configured (degraded)'))
     _say('[ .. ] 关掉本窗口 = 关闭产品库')
+    _say('[ .. ] 旧版界面仍在: http://%s:%d/（新页面左下角「返回旧版」可随时回）' % (a.host, port))
     if not a.no_browser:
         threading.Timer(1.0, lambda: webbrowser.open(url)).start()
 
