@@ -139,22 +139,24 @@ def load_rows(con):
        **排除 is_invalid=1 与 photo_ignored=1 的行**（都已退出日常视图，
        也不该再被补拷/回写）。
     """
-    where = ('WHERE IFNULL(is_invalid,0)=0'
-             ' AND IFNULL(photo_ignored,0)=0')
-    sql = ('SELECT id,path,govern_state,file,taken_at,batch_id,md5,bytes '
-           'FROM photos ' + where)
-    try:
-        return [Row(r) for r in con.execute(sql)]
-    except sqlite3.OperationalError:
-        pass
-    try:
-        return [Row(r) for r in con.execute(
-            'SELECT id,path,govern_state,file,taken_at,batch_id,md5 FROM photos '
-            + where)]
-    except sqlite3.OperationalError:
-        return [Row(r) for r in con.execute(
-            'SELECT id,path,govern_state,file,taken_at,batch_id FROM photos '
-            + where)]
+    # 🔴 2026-10-25 回归修复（repair_photos_paths 抓到）：is_invalid /
+    #     photo_ignored 是后来才加的列，无条件写进 where 会让**老库**
+    #     （表里就没这些列）一跑体检就 OperationalError，且三层降级
+    #     全挂在同一处（降级只减 SELECT 列、从不动 where）。先探测列，
+    #     缺哪列就不带哪个条件 —— 老库里这些行本来也没有「无效/忽略」
+    #     状态可言，不过滤即全量，语义正确。
+    cols = {r[1] for r in con.execute('PRAGMA table_info(photos)')}
+    conds = []
+    if 'is_invalid' in cols:
+        conds.append('IFNULL(is_invalid,0)=0')
+    if 'photo_ignored' in cols:
+        conds.append('IFNULL(photo_ignored,0)=0')
+    where = (' WHERE ' + ' AND '.join(conds)) if conds else ''
+    base = 'SELECT id,path,govern_state,file,taken_at,batch_id'
+    extra = [c for c in ('md5', 'bytes') if c in cols]
+    sql = (base + (',' + ','.join(extra) if extra else '')
+           + ' FROM photos' + where)
+    return [Row(r) for r in con.execute(sql)]
 
 
 def classify(rows, root, maps):

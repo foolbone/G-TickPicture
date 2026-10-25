@@ -753,6 +753,12 @@ def build_loading_report(data, out_path, template=None, long_edge=PHOTO_LONG_EDG
     p.paragraph_format.space_after = Pt(4)
     _set_run_font(p.add_run(tpl['title_line2']), size=22, bold=True, color=NAVY)
     _rule_para(p, color='1F3864', sz=12, where='bottom')
+    # 老板 10-25 需求③：供应商信息块与上方标题之间空 5 行（此前紧贴
+    # 标题分隔线，封面头顶显得挤）。空段口径与封面其它空隙一致
+    # （Normal 样式默认行高），不另设行距 —— 换模板/改字号时空距
+    # 会跟着等比走，不会钉死成 5×固定磅值。
+    for _ in range(5):
+        doc.add_paragraph()
     for line in _supplier_lines(meta, tpl):
         p = doc.add_paragraph()
         p.alignment = WD_ALIGN_PARAGRAPH.CENTER

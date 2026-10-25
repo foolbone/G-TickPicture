@@ -41,13 +41,26 @@ con.execute("INSERT INTO products(code,code_norm,name,created_at,updated_at)"
 
 
 def mk(pid, usage=None, suptag=None):
+    # 🔴 path 必须是真文件（2026-10-25 选图缺失过滤后）：
+    #    supervision_photos_of 现在按源文件存在性过滤候选 —— 假路径会让
+    #    「④选图候选不含无效监装照」退化成「什么都不含」，p1 不在候选
+    #    里同样挂。本测试要锁「无效的不在、有效的在」，数据必须有真文件。
+    from PIL import Image
+    import random
+    fp = os.path.join(tmp, 'ph', pid + '.jpg')
+    os.makedirs(os.path.dirname(fp), exist_ok=True)
+    rnd = random.Random(pid)
+    im = Image.new('RGB', (32, 24))
+    im.putdata([(rnd.randrange(256), rnd.randrange(256), rnd.randrange(256))
+                for _ in range(32 * 24)])
+    im.save(fp, 'JPEG', quality=88)
     con.execute(
         'INSERT INTO photos(id,file,path,batch_id,taken_at,time_src,bytes,md5,'
         'width,height,is_dup,group_idx,govern_state,photo_kind,vision_codes,'
         'photo_usage,supervision_tag,created_at) '
-        "VALUES(?,'/x/'||?, '/x/'||?,?,'2026-10-12T10:00:00','exif',100,?,"
+        "VALUES(?,?,?,?,'2026-10-12T10:00:00','exif',100,?,"
         '800,600,0,0,\'done\',\'label\',?,?,?,\'2026-10-12T10:00:00\')',
-        (pid, pid, pid, 'b1', 'm' + pid,
+        (pid, pid + '.jpg', fp, 'b1', 'm' + pid,
          json.dumps(['INV-A1']), usage, suptag))
     return pid
 

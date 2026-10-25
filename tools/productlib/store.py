@@ -235,6 +235,34 @@ def resolve_photo_path(con, pid, path):
     return p
 
 
+def _src_ok(con, path):
+    """源文件是否真的在（选图候选的存在性闸门，单一真源）。
+
+    口径与 repair_photos.classify 的可解析档**逐一致**，不另造一套：
+      ok_abs / ok_rel / resolvable / mappable → True（文件找得到）
+      missing / external / empty            → False（没有源文件）
+
+    老板 10-25 需求②「选图时，没有源文件的图片，不要选」：候选在图库检索
+    最上游过滤一次（report_lookup / supervision_photos_of），下游打分 /
+    recommended / 导出 / 「全部采用」全部同源受益；photo_count /
+    in_container 等派生数字也自然落到「可选」口径，不会出现「柜内 3 张」
+    却一张都选不了的漂移。
+
+    判定极便宜（一两次 exists），一次 lookup 候选几十张，不值得缓存 ——
+    而且「刚补拷完照片立刻能选」比省几毫秒重要（_missing_snapshot 那种
+    60s 缓存是给全库诊断用的，这里不套用）。
+    """
+    p = str(path or '').strip()
+    if not p:
+        return False
+    if os.path.exists(p):
+        return True
+    rel = photo_rel_path(p)
+    if rel:
+        return os.path.exists(os.path.join(_data_root(con), *rel.split('/')))
+    return False
+
+
 def _migrate_photo_paths(con):
     """存量照片路径相对化（幂等，2026-10-18）。
 
@@ -1365,14 +1393,21 @@ def supervision_photos_of(con, cid):
     组内最新在前（taken_at DESC），第一张即「自动」默认 —— 前端不用再猜。
     不筛选 supervision_tag IS NULL：NULL 按归 'other'（报告口径一致，
     见 loading_report_data 的 IFNULL(...,'other')）。
+
+    🔴 源文件缺失的监装照不进候选（2026-10-25 老板需求②）：口径与
+    report_lookup 同一把尺子（_src_ok），「照片在库里」≠「选得了」。
     """
     _container_row(con, cid)      # 柜不存在 → ContainerError（与其他端点一致）
     rows = con.execute(
-        'SELECT p.id, p.taken_at, IFNULL(p.supervision_tag,\'other\') AS tag'
+        'SELECT p.id, p.taken_at, p.path,'
+        ' IFNULL(p.supervision_tag,\'other\') AS tag'
         ' FROM photos p JOIN batches b ON b.id=p.batch_id'
         " WHERE b.container_id=? AND p.photo_usage='监装' AND p.is_dup=0"
         ' AND IFNULL(p.is_invalid,0)=0'
         ' ORDER BY p.taken_at DESC, p.id DESC', (cid,)).fetchall()
+    # 老板 10-25 需求②：源文件缺失的监装照不进候选 —— 选了下报告④⑦
+    # 也只会得到占位图。total 同步落「可选」口径，与 groups 同源。
+    rows = [r for r in rows if _src_ok(con, r['path'])]
     groups = []
     for tag in schema.CONTAINER_CONDITION_TAGS + schema.TRUCK_PICTURE_TAGS:
         groups.append({
@@ -5300,6 +5335,12 @@ def report_lookup(con, codes, batch_ids=None, per_code=24,
     返回 list[dict]，顺序与输入一致 —— 缺口（库内无此编码或无照片）原样
     占位返回，**不静默丢弃**：报告里"哪个货品没图"和"有图"同样重要。
 
+    🔴 源文件缺失的照片**不进候选**（2026-10-25 老板需求②「选图时，没有
+    源文件的图片，不要选」）：在 base 之后按 _src_ok 过滤一层，打分 /
+    recommended / photo_count / in_container 全部按「可选」口径派生。
+    过滤后 avail 空而 base 非空 → found=False，reason 明确说「源文件
+    缺失，无法选图」，区别于「没有关联照片」和「照片在别的批次」。
+
     每张候选带标签与理由（G3）：
       标准图 +0.40 / 最新 +0.15 / 高清(同组 bytes 最大) +0.10 / 近标准图 +0.12。
     「近标准参考图」仅当该产品已做过标准图时启用（2026-09-27 拍板）：
@@ -5353,33 +5394,43 @@ def report_lookup(con, codes, batch_ids=None, per_code=24,
             [r for r in product_photos(con, p['code_norm']) if not r['is_dup']])
         if std_only:
             base = [r for r in base if standard_for_photo(con, r['id'])]
-        scoped = [r for r in base if r['batch_id'] in bset] if bset else base
+        # 老板 10-25 需求②：选图时，没有源文件的图片不要选 —— 候选最上游
+        # 一次过滤（口径见 _src_ok），下游全部同源。avail 非空而 scoped 空
+        # 才是「批次外」假缺口；avail 空而 base 非空是「源文件全缺失」，
+        # 两种必须给不同 reason（混成一个老板会以为数据丢了）。
+        avail = [r for r in base if _src_ok(con, r['path'])]
+        scoped = [r for r in avail if r['batch_id'] in bset] if bset else avail
         if not scoped:
-            if not base:
-                # 真缺口：全库都没有 —— 别把锅甩给批次
-                reason = '编码在库但没有' + ('做过标准图的照片' if std_only else '关联照片')
+            if avail:
+                # 假缺口：照片有源文件，只是不在所选批次里 —— 说清楚在哪、多少张
+                cnt = {}
+                for r in avail:
+                    cnt[r['batch_id']] = cnt.get(r['batch_id'], 0) + 1
+                others = [{'id': b or '', 'name': _batch_name(con, b), 'n': n}
+                          for b, n in sorted(cnt.items(), key=lambda x: -x[1])]
+                reason = '所选批次内无照片（其他 %d 个批次共 %d 张）' % (
+                    len(others), len(avail))
+                # 该柜内有没有这张图（界面据此区分「影响报告⑥」与「只是检索范围」）
+                _in_c = (len([r for r in avail if r['batch_id'] in cbset])
+                         if cbset is not None else None)
+                out.append({'input': c, 'found': False, 'reason': reason,
+                            'code': p['code'], 'code_norm': p['code_norm'],
+                            'name': p['name'], 'spec': p['spec'], 'photos': [],
+                            'other_batches': others, 'other_count': len(avail),
+                            'in_container': _in_c, 'container_n': _in_c})
+            else:
+                # 源文件全缺失（base 非空）或全库真没有 —— 说清楚是哪种
+                if base:
+                    reason = ('有 %d 张关联照片但源文件缺失，无法选图'
+                              '（「照片体检」可看缺失清单并一键补拷）' % len(base))
+                else:
+                    reason = '编码在库但没有' + ('做过标准图的照片' if std_only
+                                                else '关联照片')
                 out.append({'input': c, 'found': False, 'reason': reason,
                             'code': p['code'], 'code_norm': p['code_norm'],
                             'name': p['name'], 'spec': p['spec'], 'photos': [],
                             'in_container': (0 if cbset is not None else None),
                             'container_n': (0 if cbset is not None else None)})
-            else:
-                # 假缺口：照片在，只是不在所选批次里 —— 说清楚在哪、多少张
-                cnt = {}
-                for r in base:
-                    cnt[r['batch_id']] = cnt.get(r['batch_id'], 0) + 1
-                others = [{'id': b or '', 'name': _batch_name(con, b), 'n': n}
-                          for b, n in sorted(cnt.items(), key=lambda x: -x[1])]
-                reason = '所选批次内无照片（其他 %d 个批次共 %d 张）' % (
-                    len(others), len(base))
-                # 该柜内有没有这张图（界面据此区分「影响报告⑥」与「只是检索范围」）
-                _in_c = (len([r for r in base if r['batch_id'] in cbset])
-                         if cbset is not None else None)
-                out.append({'input': c, 'found': False, 'reason': reason,
-                            'code': p['code'], 'code_norm': p['code_norm'],
-                            'name': p['name'], 'spec': p['spec'], 'photos': [],
-                            'other_batches': others, 'other_count': len(base),
-                            'in_container': _in_c, 'container_n': _in_c})
             continue
 
         ref = standard_ref(con, p['code_norm'])

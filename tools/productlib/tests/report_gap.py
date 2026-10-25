@@ -53,12 +53,26 @@ con.execute("INSERT INTO products(code,code_norm,name,created_at,updated_at) "
 
 
 def mk(pid, batch, dup=0):
+    # 🔴 path 必须是**真存在**的文件（2026-10-25 选图缺失过滤后）：
+    #    report_lookup 现在按 _src_ok 过滤「没有源文件」的候选 —— 假路径
+    #    会被判成「源文件缺失」走另一个分支，那是 picks_missing_src.py
+    #    测的场景；本测试要锁的是「照片在、但在别的批次」的假缺口文案，
+    #    数据必须有真文件。（顺带合规：造数据必须真生成 jpg。）
+    from PIL import Image
+    import random
+    fp = os.path.join(tmp, 'ph', pid + '.jpg')
+    os.makedirs(os.path.dirname(fp), exist_ok=True)
+    rnd = random.Random(pid)
+    im = Image.new('RGB', (32, 24))
+    im.putdata([(rnd.randrange(256), rnd.randrange(256), rnd.randrange(256))
+                for _ in range(32 * 24)])
+    im.save(fp, 'JPEG', quality=88)
     con.execute(
         'INSERT INTO photos(id,file,path,batch_id,taken_at,time_src,bytes,md5,'
         'width,height,is_dup,group_idx,govern_state,photo_kind,created_at) '
         "VALUES(?,?,?,?,'2026-10-01T10:00:00','exif',100,?,"
         "800,600,?,0,'done','label','2026-10-01T10:00:00')",
-        (pid, '/x/' + pid, '/x/' + pid, batch, 'm' + pid, dup))
+        (pid, pid + '.jpg', fp, batch, 'm' + pid, dup))
 
 
 mk('p1', 'b1')      # C1 的照片在 b1
