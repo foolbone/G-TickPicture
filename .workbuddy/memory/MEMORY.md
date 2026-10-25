@@ -32,12 +32,15 @@
 ## productlib 铁律（Web 端）
 - store.py 唯一写入口；路径唯一真源 paths.py；打包 build_portable.py --clean。
 - **数字同源**：统计/徽章与列表共用同一 SQL；慢聚合绝不挂列表主查询。
+- **④选图自动值同源铁律**（2026-10-25）：④呈现的自动值必须与后端 `loading_report_data(picks=None)` 逐一致——`condition_photos` 与④候选**同一个池子**（usage=监装 + `_src_ok` + 排无效，同排序），⑦自动组合同样补 src 过滤；缺 usage/缺文件的 tagged 照混进报告 = 真 bug（真实库 MIEU2012616 实证）。回归 `sup_auto_base.py` G 组 + 打包实测 D2 全柜核对锁死。
 - **facet 计数必须排除自身维度**（2026-10-19）：同一份 WHERE 同时 GROUP BY 用途和分类 → 选了 A 后 A 维度只剩 A 一项，树上其他项消失。数用途只带 kind、数分类只带 usage。
 - **async 里 TypeError 是静默的**：rejected promise 不触发 CDP exceptionThrown，表现「列表空、无报错」；结构改字段必须全局搜引用点，取值防御式 `(x || []).length`。
 - 柜号解析：container_id→containers.container_no 权威 + batches.container_no 老库兜底；两路命中取 max 不相加。
 - 路由：字面量端点排在 `{pid}`/`{cid}` 前；新端点登记 checks/routes.py。
 - **部类双口径坑**（v0.22.2）：预检墙查「组」、监装墙查「照片行」——改部类必须组+行同步改（setGroupCategory 事务两写）；改回预检还要摘组（group_id=null）。
 - 测试：不写真实库；造 UI 数据必须真生成 jpg；别断言「各柜之和==总数」；**入库按内容 hash 去重——同色 PIL 图只进 1 张，段数/张数断言会假绿**。
+- **单测 exit 2 = SKIP 不是失败**（2026-10-25 起批量跑法铁律）：`cond_multi`/`loading_report`/`report_paths` 缺真实客户清单（`9.13 5x40HQ\MIEU2012616.xlsx`，不随仓库分发）时设计为 exit 2；全套 41 文件真绿口径 = 38 PASS + 3 SKIP + 0 FAIL，非零一律当红会连报三轮假失败（真实清单还会被外部会话增删）。
+- **docx 媒体按平均色验「报告到底出了哪几张」**：fixture 纯色 jpg（R 通道 seed 区分），解压 `word/media/*` 算 1x1 平均色，TOL=12—— picks 三态/改判的强证据。
 - **testWidgets 三坑**：① FakeAsync 不 flush 真实事件循环——IO/drift await 必须包 `tester.runAsync`；② `overrideWithValue` 在 pumpWidget 时封对象，fake 要同对象改内容；③ mock makeThumbs 必须真写非空目标文件。
 - **readonly database 报错先探可写性**：强杀 8765 后立刻重启，WAL 恢复窗口首条写报一次 readonly，等几秒即恢复；真只读才持续 500。
 - ESM/CDP：静态检查抓不到运行期环 import，必跑 cdp_regress；CDP 打 8765=旧进程假绿，用 PL_PORT 隔离实例。ES module 函数不挂 window，Runtime.evaluate 调用抛 ReferenceError 且被忽略。
