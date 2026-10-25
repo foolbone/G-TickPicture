@@ -190,36 +190,54 @@ class BackupBridge(
 
     // ── 小文件读写（manifest / 索引）─────────────────────────
 
+    /**
+     * 小文件写入（同步，后台线程里跑）。
+     *
+     * ⚠️ 逻辑必须抽成独立函数：`Thread { ... return@Thread false }` 里的
+     * `return@Thread` 被推断成 Unit（Thread 的 lambda 无返回值），
+     * 带值就报 "boolean literal does not conform to Unit"。
+     */
+    private fun writeFileSync(rel: String, bytes: ByteArray): Boolean {
+        return try {
+            val root = usableRoot() ?: return false
+            val dir = ensureDir(root, parentOf(rel)) ?: return false
+            findFile(dir, nameOf(rel))?.delete()
+            val doc = dir.createFile("application/octet-stream", nameOf(rel))
+                ?: return false
+            val out = activity.contentResolver.openOutputStream(doc.uri)
+                ?: return false
+            out.use { it.write(bytes) }
+            true
+        } catch (e: Exception) {
+            Log.e(TAG, "writeFile $rel failed", e)
+            false
+        }
+    }
+
     private fun writeFile(rel: String, bytes: ByteArray, result: MethodChannel.Result) {
         Thread {
-            val ok = try {
-                val root = usableRoot() ?: return@Thread false
-                val dir = ensureDir(root, parentOf(rel)) ?: return@Thread false
-                findFile(dir, nameOf(rel))?.delete()
-                val doc = dir.createFile("application/octet-stream", nameOf(rel))
-                    ?: return@Thread false
-                activity.contentResolver.openOutputStream(doc.uri)?.use { it.write(bytes) }
-                    ?: return@Thread false
-                true
-            } catch (e: Exception) {
-                Log.e(TAG, "writeFile $rel failed", e)
-                false
-            }
-            reply(result) { success(ok) }
+            val ok = writeFileSync(rel, bytes)
+            reply(result) { result.success(ok) }
         }.start()
+    }
+
+    private fun readFileSync(rel: String): ByteArray? {
+        return try {
+            val root = usableRoot() ?: return null
+            val doc = resolve(root, rel) ?: return null
+            val input = activity.contentResolver.openInputStream(doc.uri)
+                ?: return null
+            input.use { it.readBytes() }
+        } catch (e: Exception) {
+            Log.w(TAG, "readFile $rel failed", e)
+            null
+        }
     }
 
     private fun readFile(rel: String, result: MethodChannel.Result) {
         Thread {
-            val bytes: ByteArray? = try {
-                val root = usableRoot() ?: return@Thread null
-                val doc = resolve(root, rel) ?: return@Thread null
-                activity.contentResolver.openInputStream(doc.uri)?.use { it.readBytes() }
-            } catch (e: Exception) {
-                Log.w(TAG, "readFile $rel failed", e)
-                null
-            }
-            reply(result) { success(bytes) }
+            val bytes = readFileSync(rel)
+            reply(result) { result.success(bytes) }
         }.start()
     }
 
@@ -254,24 +272,33 @@ class BackupBridge(
         Thread {
             try {
                 val root = usableRoot() ?: run {
-                    reply(result) { error("NO_DIR", "backup directory not authorized", null) }
+                    reply(result) { result.error("NO_DIR", "backup directory not authorized", null) }
                     return@Thread
                 }
                 val src = File(srcPath)
                 if (!src.exists()) {
-                    reply(result) { error("SRC_MISSING", "source file not found: $srcPath", null) }
+                    reply(result) { result.error("SRC_MISSING", "source file not found: $srcPath", null) }
                     return@Thread
                 }
                 val dir = ensureDir(root, parentOf(rel)) ?: run {
-                    reply(result) { error("MKDIR", "cannot create directory for $rel", null) }
+                    reply(result) { result.error("MKDIR", "cannot create directory for $rel", null) }
                     return@Thread
                 }
-                // createFile 遇同名会退化成 "name (1)"，先删同名再建
-                findFile(dir, nameOf(rel))?.delete()
-                val doc = dir.createFile("application/zip", nameOf(rel) ?: run {
-                    reply(result) { error("BAD_REL", "rel has no name", null) }
+                // createFile 遇同名会退化成 "name (1)"，先删同名再建。
+                // name 先取成局部量：nameOf 返回非空串，但写成内联表达式
+                // 会让 createFile 的实参类型推断成 Any。
+                val name = nameOf(rel)
+                if (name.isEmpty()) {
+                    reply(result) {
+                        result.error("BAD_REL", "rel has no name: $rel", null)
+                    }
                     return@Thread
-                })
+                }
+                findFile(dir, name)?.delete()
+                val doc = dir.createFile("application/zip", name) ?: run {
+                    reply(result) { result.error("CREATE", "cannot create $rel", null) }
+                    return@Thread
+                }
                 val total = src.length()
                 var copied = 0L
                 var lastPush = 0L
@@ -290,15 +317,15 @@ class BackupBridge(
                             }
                         }
                     } ?: run {
-                        reply(result) { error("OPEN_OUT", "cannot open output stream", null) }
+                        reply(result) { result.error("OPEN_OUT", "cannot open output stream", null) }
                         return@Thread
                     }
                 }
                 pushProgress(rel, copied, total)
-                reply(result) { success(copied) }
+                reply(result) { result.success(copied) }
             } catch (e: Exception) {
                 Log.e(TAG, "copyIn $rel failed", e)
-                reply(result) { error("COPY_IN", e.message ?: "copy failed", null) }
+                reply(result) { result.error("COPY_IN", e.message ?: "copy failed", null) }
             }
         }.start()
     }
@@ -308,11 +335,11 @@ class BackupBridge(
         Thread {
             try {
                 val root = usableRoot() ?: run {
-                    reply(result) { error("NO_DIR", "backup directory not authorized", null) }
+                    reply(result) { result.error("NO_DIR", "backup directory not authorized", null) }
                     return@Thread
                 }
                 val doc = resolve(root, rel) ?: run {
-                    reply(result) { error("MISSING", "backup file not found: $rel", null) }
+                    reply(result) { result.error("MISSING", "backup file not found: $rel", null) }
                     return@Thread
                 }
                 val dst = File(dstPath)
@@ -336,14 +363,14 @@ class BackupBridge(
                         }
                     }
                 } ?: run {
-                    reply(result) { error("OPEN_IN", "cannot open input stream", null) }
+                    reply(result) { result.error("OPEN_IN", "cannot open input stream", null) }
                     return@Thread
                 }
                 pushProgress(rel, copied, total)
-                reply(result) { success(copied) }
+                reply(result) { result.success(copied) }
             } catch (e: Exception) {
                 Log.e(TAG, "copyOut $rel failed", e)
-                reply(result) { error("COPY_OUT", e.message ?: "copy failed", null) }
+                reply(result) { result.error("COPY_OUT", e.message ?: "copy failed", null) }
             }
         }.start()
     }
@@ -400,7 +427,10 @@ class BackupBridge(
             return
         }
         prefs.edit().putString(KEY_URI, uri.toString()).apply()
-        result.success(dirInfoMap(usableRoot() ?: uri))
+        // ⚠️ 不能写 `usableRoot() ?: uri`：DocumentFile 与 Uri 的公共类型
+        // 是 Any，dirInfoMap 会报类型不匹配。
+        val root = usableRoot()
+        result.success(if (root != null) dirInfoMap(root) else dirInfoMap(uri))
     }
 
     // ── 内部工具 ────────────────────────────────────────────
@@ -422,15 +452,19 @@ class BackupBridge(
         }
     }
 
-    private fun dirInfoMap(root: DocumentFile): Map<String, Any> {
+    private fun dirInfoMap(root: Any): Map<String, Any> {
         val free = try {
             Environment.getExternalStorageDirectory().usableSpace
         } catch (e: Exception) {
             -1L
         }
+        // 刚授权时 DocumentFile.fromTreeUri 可能还没就绪，此时 root 是
+        // 原始 tree Uri —— 显示名退化成「已选目录」，Dart 侧不依赖它。
+        val name = (root as? DocumentFile)?.name
         return mapOf(
-            "displayPath" to (root.name ?: "已选目录"),
-            "uri" to root.uri.toString(),
+            "displayPath" to (name ?: "已选目录"),
+            "uri" to (if (root is DocumentFile) root.uri.toString()
+                      else root.toString()),
             "freeBytes" to free,
         )
     }
@@ -468,7 +502,14 @@ class BackupBridge(
         progressSink?.success(mapOf("rel" to rel, "copied" to copied, "total" to total))
     }
 
-    /** 后台线程的结果回主线程（FlutterJNI 的 ensureRunningOnMainThread 硬断言）。 */
+    /**
+     * 后台线程的结果回主线程（FlutterJNI 的 ensureRunningOnMainThread 硬断言）。
+     *
+     * ⚠️ block 里必须写全 `result.success(...)` / `result.error(...)`：
+     * 只写 `error(...)` 会被 Kotlin 解析成标准库的 `kotlin.error(message)`
+     * （顶层函数），报 "Too many arguments for error(message: Any)" ——
+     * 编译期才发现，且报错信息完全不提 MethodChannel。
+     */
     private fun reply(result: MethodChannel.Result, block: () -> Unit) {
         activity.runOnUiThread { block() }
     }
