@@ -107,7 +107,9 @@
     <div v-show="tab === 'sup'" class="wpane-sup">
       <div class="wd-h">
         监装照片
-        <span class="faint">柜况④每类可挑多张 · 卡车⑦点选进报告；不动 = 自动取</span>
+        <!-- 2026-10-25 老板：自动选的基础上手动改 —— 不再是「不动=自动取、
+             一动=只剩手选的」二选一。自动值直接呈现成已选，增删都在其上。 -->
+        <span class="faint">已按自动选好（④每类最新一张 · ⑦全部）—— 可再增删</span>
         <span class="spacer"></span>
         <el-button size="small" :disabled="!supTouched()" @click="resetSupAll">恢复自动</el-button>
       </div>
@@ -128,22 +130,22 @@
           </div>
           <div class="wcai-shots">
             <div v-for="(p, i) in g.items" :key="p.photo_id"
-                 class="wcai-shot" :class="{ pick: isSupPick(g.kind, g.tag, p.photo_id) }"
-                 :title="g.kind === 'cond'
-                   ? '加入/移出报告④「' + g.label + '」（可多张）' : '加入/移出报告⑦'"
+                 class="wcai-shot"
+                 :class="{ pick: supPicked(g.kind, g.tag, p.photo_id),
+                           off: supOff(g.kind, g.tag, p.photo_id) }"
+                 :title="supTitle(g.kind, g.tag, p.photo_id, g.label)"
                  @click="toggleSup(g.kind, g.tag, p.photo_id)">
               <img loading="lazy" :src="'/thumb/' + p.photo_id" :alt="g.label" />
               <span class="wcai-zoom" title="看大图"
                     @click.stop="zoom(p.photo_id, g.label, p.taken_at)">⤢</span>
-              <!-- cond 组第一张 = 最新 = 后端不点时的自动值 -->
-              <span v-if="isSupPick(g.kind, g.tag, p.photo_id)" class="rec mine">
+              <!-- 三层态（2026-10-25）：auto=自动选的还在报告里 / mine=手动加的 /
+                   off=自动会选它、用户取消了（半透明 + 「已取消」角标） -->
+              <span v-if="supState(g.kind, g.tag, p.photo_id) === 'auto'" class="rec"
+                    title="自动选的这张在报告里；点一下取消">自动</span>
+              <span v-else-if="supState(g.kind, g.tag, p.photo_id) === 'mine'" class="rec mine">
                 ✓{{ g.kind === 'cond' ? '④' : '⑦' }}</span>
-              <span v-else-if="g.kind === 'cond' && i === 0" class="rec">自动</span>
-              <!-- 2026-10-24 老板：「其他监装没有自动选择」。后端在 trucks 未表态时
-                   其实把 ⑦ 的全部 tag（含其他监装）都放进报告，只是界面没标出来。
-                   这里如实标「自动」，让人一眼看到它在报告里。 -->
-              <span v-else-if="g.kind !== 'cond' && !supTouched()" class="rec"
-                    title="没在这里点选时，这张会自动进报告⑦">自动</span>
+              <span v-else-if="supState(g.kind, g.tag, p.photo_id) === 'off'" class="rec off"
+                    title="自动会选它，你已取消；点一下恢复">已取消</span>
             </div>
           </div>
         </div>
@@ -191,6 +193,11 @@
  * 🔴 三态语义（10-11 定，写错会让「⑦不要卡车照片」变成自动全选）：
  *   trucks: [] 是「明确一张都不要」，**没动过则不带键**（后端自动取）。
  *   这个「动过没有」由 supTouched()（localStorage 有键）判定，不靠数组空不空。
+ * 🔴 监装 = 自动选的基础上手动改（2026-10-25 老板新规则）：进④没动过时
+ *   把后端自动值（④每类最新一张 / ⑦全部候选，与 loading_report_data
+ *   自动口径同源）**呈现成已选**（initSupAuto + applySupAuto，不落盘），
+ *   用户在其上增删；真动了才 saveSup（⑤ 传显式）。UI 三层态 supState：
+ *   auto=自动来的还在 / mine=手动加的 / off=自动被取消（半透明）。
  * 🔴 统计条数字全部来自后端 progress.steps.picks.stats，前端不重算。
  * 🔴 分组口径（哪些 tag 算柜况、哪些进⑦、tag 中文名）由后端下发，不抄第二份。
  * 🔴 预检候选按「当前柜 / 标准图 / 历史柜」分档（2026-10-24）：档位键 grp
@@ -200,7 +207,8 @@ import { ElMessage, ElMessageBox } from 'element-plus'
 import { post, api } from '../../api.js'
 import {
   wiz, pickCount, condCount, supTouched, savePicks, loadPicks,
-  saveSup, loadSup, resetSup, getPickTab, setPickTab,
+  saveSup, loadSup, resetSup, initSupAuto, applySupAuto, supState,
+  getPickTab, setPickTab,
 } from '../../lib/wizardStore.js'
 import PhotoViewer from '../PhotoViewer.vue'
 import PhotoDrawer from '../PhotoDrawer.vue'
@@ -230,7 +238,9 @@ const strategies = computed(() => {
   const l = (rp.value && rp.value.strategies) || wiz.strategies
   return (l && l.length) ? l : [{ key: 'balanced', label: '均衡（标准图 / 最新 / 高清 综合打分）' }]
 })
-const pickN = computed(() => pickCount() + wiz.trucks.length + condCount())
+/* 预检 tab 的「已采用」只算编码采用（pickCount）—— trucks/conds 现在会把
+   监装自动值呈现成已选（2026-10-25），混进来会让「我没采用啊」的困惑。 */
+const pickN = computed(() => pickCount())
 const codeN = computed(() => Object.keys(wiz.picks).length)
 const hitItems = computed(() => ((rp.value && rp.value.items) || []).filter((x) => x.found))
 const missOn = ref(false)
@@ -324,10 +334,24 @@ async function clearPicks() {
   ElMessage.success('已清空采用')
 }
 
-/* ── 监装候选：柜况④多选 / 卡车⑦多选 ── */
-const isSupPick = (kind, tag, pid) => (kind === 'cond'
+/* ── 监装候选：柜况④多选 / 卡车⑦多选 ──
+   2026-10-25 老板：自动选的基础上手动改。isSupPick 系列让位给
+   supState（auto/mine/off/none 三层态），UI 上「自动来的」与「手动的」
+   一眼可分；没真动过时⑤不传键，后端自动取的就是呈现的这一组。 */
+const supPicked = (kind, tag, pid) => (kind === 'cond'
   ? (wiz.conds[tag] || []).map(String).includes(String(pid))
   : wiz.trucks.map(String).includes(String(pid)))
+const supOff = (kind, tag, pid) =>
+  supState(kind, tag, pid) === 'off'
+
+function supTitle(kind, tag, pid, label) {
+  const s = supState(kind, tag, pid)
+  const what = kind === 'cond' ? '报告④「' + label + '」（可多张）' : '报告⑦'
+  if (s === 'auto') return '自动选的这张在报告里；点一下取消'
+  if (s === 'mine') return '手动挑的这张在报告里；点一下取消'
+  if (s === 'off') return '自动会选它，你已取消；点一下恢复'
+  return '加入' + what
+}
 
 function toggleSup(kind, tag, pid) {
   const k = String(pid)
@@ -363,6 +387,14 @@ async function loadSupPhotos() {
   supErr.value = ''
   try {
     supGroups.value = await api('/api/containers/' + props.cid + '/supervision-photos')
+    /* 2026-10-25 老板：自动选的基础上手动改 —— 没动过就把后端自动值
+       （④每类最新一张 / ⑦全部候选）呈现成「已选」，用户在其上增删。
+       ⚠️ 只 initSupAuto + applySupAuto，**不 saveSup**：用户什么都不点，
+       ⑤ 仍不传 trucks/conds 键、走后端自动，界面呈现与报告结果同源。 */
+    if (supGroups.value && !supTouched()) {
+      initSupAuto(supGroups.value)
+      applySupAuto()
+    }
   } catch (e) {
     supGroups.value = null
     supErr.value = '读取监装照片失败：' + e.message
@@ -508,6 +540,9 @@ defineExpose({
   border: 2px solid transparent;
 }
 .wcai-shot.pick img { border-color: var(--el-color-primary); }
+/* off = 自动会选它、用户取消了（2026-10-25）：半透明 + 「已取消」角标，
+   一眼看到「不动时会进报告、我把它撤了」，点一下恢复。 */
+.wcai-shot.off img { opacity: .45; }
 .wcai-zoom {
   position: absolute; top: 2px; right: 4px; color: #fff; font-size: 13px;
   text-shadow: 0 1px 3px rgba(0, 0, 0, .7); cursor: zoom-in;
@@ -517,6 +552,7 @@ defineExpose({
   background: rgba(0, 0, 0, .6); color: #fff; padding: 0 5px; border-radius: 3px;
 }
 .rec.mine { background: var(--el-color-primary); }
+.rec.off { background: rgba(0, 0, 0, .6); color: #ffd29a; }
 </style>
 <style scoped>
 /* 缺口可点：统计条那格 + 工具栏里的小链接 */

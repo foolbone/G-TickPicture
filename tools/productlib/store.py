@@ -1364,14 +1364,20 @@ def container_detail(con, cid):
         ' JOIN batches b ON b.id=p.batch_id'
         " WHERE b.container_id=? AND p.is_dup=0 AND p.photo_usage='监装'"
         ' GROUP BY p.supervision_tag', (cid,))}
-    # 柜况候选：每个 tag 取该柜下最新一张（报告区块④的代表图默认取它）
+    # 柜况候选：每个 tag 取该柜下最新一张（报告区块④的代表图默认取它）。
+    # 🔴 与 supervision_photos_of 的候选**同排序同口径**（2026-10-25 老板
+    #    「自动选的基础上手动改」）：taken_at DESC, created_at DESC, id DESC，
+    #    且排掉无效图 —— 否则「最新一张」是无效图时，④候选里根本没有它
+    #    （候选过滤），前端呈现的「自动」与报告实际出的不是同一张。
     d['condition_photos'] = {}
     for tag in schema.CONTAINER_CONDITION_TAGS:
         row = con.execute(
             'SELECT p.id, p.file, p.path, p.taken_at FROM photos p'
             ' JOIN batches b ON b.id=p.batch_id'
             " WHERE b.container_id=? AND p.supervision_tag=? AND p.is_dup=0"
-            ' ORDER BY p.taken_at DESC, p.created_at DESC LIMIT 1', (cid, tag)).fetchone()
+            ' AND IFNULL(p.is_invalid,0)=0'
+            ' ORDER BY p.taken_at DESC, p.created_at DESC, p.id DESC LIMIT 1',
+            (cid, tag)).fetchone()
         d['condition_photos'][tag] = dict(row) if row else None
 
     # 作业时长明细（2026-10-20）：柜列表给的是汇总，这里给逐段起止/跨度/
@@ -1390,7 +1396,10 @@ def supervision_photos_of(con, cid):
     报告里监装照分两个去处（schema.SUPERVISION_TAGS 的分工）：
       kind='cond'  柜况 4 槽位（报告④）—— 每类**一张**代表图，默认取最新
       kind='truck' 卡车 3 类（报告⑦）—— 全部进报告，人工可增删
-    组内最新在前（taken_at DESC），第一张即「自动」默认 —— 前端不用再猜。
+    组内最新在前（taken_at DESC, created_at DESC, id DESC —— 与
+    container_detail.condition_photos **同一把尺子**），第一张即「自动」默认。
+    前端把自动值呈现成「已选」后（2026-10-25 老板：自动选的基础上手动改），
+    改与不改必须同源，否则「恢复自动」与「不动」会漂。前端不用再猜。
     不筛选 supervision_tag IS NULL：NULL 按归 'other'（报告口径一致，
     见 loading_report_data 的 IFNULL(...,'other')）。
 
@@ -1404,7 +1413,8 @@ def supervision_photos_of(con, cid):
         ' FROM photos p JOIN batches b ON b.id=p.batch_id'
         " WHERE b.container_id=? AND p.photo_usage='监装' AND p.is_dup=0"
         ' AND IFNULL(p.is_invalid,0)=0'
-        ' ORDER BY p.taken_at DESC, p.id DESC', (cid,)).fetchall()
+        ' ORDER BY p.taken_at DESC, p.created_at DESC, p.id DESC',
+        (cid,)).fetchall()
     # 老板 10-25 需求②：源文件缺失的监装照不进候选 —— 选了下报告④⑦
     # 也只会得到占位图。total 同步落「可选」口径，与 groups 同源。
     rows = [r for r in rows if _src_ok(con, r['path'])]
@@ -6195,11 +6205,15 @@ def loading_report_data(con, container_id, reverse_checks=True, picks=None):
                                'taken_at': r['taken_at'],
                                'path': _report_image_path(con, r['id'], images)})
     else:
+        # 自动：TRUCK_PICTURE_TAGS 全部进。🔴 与 supervision_photos_of 的
+        # ④候选同口径排掉无效图（2026-10-25）：否则「不表态」会把候选里
+        # 根本没有的无效照也排进报告，④里「恢复自动」与「不动」结果不一致。
         qmarks = ','.join('?' * len(schema.TRUCK_PICTURE_TAGS))
         for r in con.execute(
                 'SELECT id, path, supervision_tag, taken_at FROM photos'
                 ' WHERE batch_id IN (SELECT id FROM batches WHERE container_id=?)'
                 "   AND photo_usage='监装' AND is_dup=0"
+                '   AND IFNULL(is_invalid,0)=0'
                 '   AND IFNULL(supervision_tag,\'other\') IN (%s)'
                 ' ORDER BY taken_at' % qmarks,
                 [container_id] + list(schema.TRUCK_PICTURE_TAGS)):
@@ -6214,7 +6228,11 @@ def loading_report_data(con, container_id, reverse_checks=True, picks=None):
     # （与 code_picks 同款双态）。逐个校验每张照片真的属于本柜且
     # supervision_tag 就是这个 tag —— 槽位标签会直接印进报告（④ 的图注是
     # 固定文案），挂错图比留空严重。
-    # conditions[tag] = [path, ...]（多选；自动路径只有一张）。
+    # 🔴 三态与 trucks 对齐（2026-10-25 老板「自动选的基础上手动改」）：
+    #    缺 conds 键 = 该类自动；conds[tag]=[] = **这一类明确一张不要**
+    #    （用户把某类④全取消时，报告不能再塞自动图 —— 旧实现 continue 掉，
+    #    取消了却照样出图，与 trucks=[] 的语义不对称）。
+    # conditions[tag] = [path, ...]（多选；自动路径只有一张；[] = 明确留空）。
     conditions = {}
     for tag, row in (d.get('condition_photos') or {}).items():
         if not row:
@@ -6228,6 +6246,7 @@ def loading_report_data(con, container_id, reverse_checks=True, picks=None):
         want = [val] if isinstance(val, str) else list(val or [])
         want = [str(x) for x in want if x]
         if not want:
+            conditions[tag] = []       # 明确留空，不再回落自动值
             continue
         paths = []
         for pid in want:

@@ -53,6 +53,7 @@ export const wiz = reactive({
   picks: {},           // code_norm -> [photo_id,...]（编码采用）
   trucks: [],          // ⑦ 卡车选中的 photo_id（按点选顺序）
   conds: {},           // ④ tag -> [photo_id,...]（每类可多张）
+  supAuto: { trucks: [], conds: {} }, // ④⑦ 的「自动基线」快照（2026-10-25）
   codes: [],           // 本柜清单编码池
   lastRp: null,        // 最近一次检索结果
   strategy: 'balanced',
@@ -88,19 +89,27 @@ export function loadPicks() {
 /* 监装照片的落盘必须能区分「没动过」（= 后端自动取，不传 trucks/conds 键）
    与「选了又全取消」（= ⑦ 明确留空）：key 存在 = 人工动过。
    2026-10-18 老板规则：柜况细类**不限一张**，conds[tag] = [photo_id,...]；
-   旧数据（单 photo_id）load 时归一成 list。 */
+   旧数据（单 photo_id）load 时归一成 list。
+
+   2026-10-25 老板规则（自动选的基础上手动改）：trucks/conds 现在会把
+   **后端自动值**呈现成「已选」，用户在其上增删。supAuto 是那一刻的自动
+   基线快照，UI 靠它区分「自动来的」/「手动加的」/「自动被取消」——
+   落盘仍遵守「key 存在 = 真动过」，用户什么都不点则⑤不传键、走后端
+   自动，与界面呈现天然一致。 */
 export function supTouched() {
   try { return !!localStorage.getItem(SUP_KEY(anchor.cid)) } catch { return false }
 }
 export function saveSup() {
   try {
     localStorage.setItem(SUP_KEY(anchor.cid),
-      JSON.stringify({ trucks: wiz.trucks, conds: wiz.conds }))
+      JSON.stringify({ trucks: wiz.trucks, conds: wiz.conds,
+                       auto: wiz.supAuto }))
   } catch { /* 隐私模式 */ }
 }
 export function loadSup() {
   wiz.trucks = []
   Object.keys(wiz.conds).forEach((k) => delete wiz.conds[k])
+  wiz.supAuto = { trucks: [], conds: {} }
   let raw = null
   try { raw = localStorage.getItem(SUP_KEY(anchor.cid)) } catch { /* 隐私模式 */ }
   if (!raw) return
@@ -113,12 +122,72 @@ export function loadSup() {
         wiz.conds[k] = Array.isArray(v) ? v.map(String) : (v ? [String(v)] : [])
       })
     }
+    /* 老数据没有 auto 键：基线留空，UI 退化成「全部算手选的」——
+       诚实的降级，不把用户手选的显示成自动。 */
+    if (d.auto && typeof d.auto === 'object') {
+      if (Array.isArray(d.auto.trucks)) wiz.supAuto.trucks = d.auto.trucks.map(String)
+      if (d.auto.conds && typeof d.auto.conds === 'object') {
+        Object.keys(d.auto.conds).forEach((k) => {
+          const v = d.auto.conds[k]
+          wiz.supAuto.conds[k] = Array.isArray(v) ? v.map(String) : (v ? [String(v)] : [])
+        })
+      }
+    }
   } catch { /* 坏 JSON 当空 */ }
 }
 export function resetSup() {
   wiz.trucks = []
   Object.keys(wiz.conds).forEach((k) => delete wiz.conds[k])
+  wiz.supAuto = { trucks: [], conds: {} }
   try { localStorage.removeItem(SUP_KEY(anchor.cid)) } catch { /* 隐私模式 */ }
+}
+
+/* ── 自动基线（2026-10-25）：从 supervision-photos 的 groups 算「不动时
+   报告会出的那一组」，与后端 loading_report_data 的自动口径逐一致 ──
+   ④ cond：每类最新一张 = groups 的 items[0]（后端 condition_photos 同排序）；
+   ⑦ truck：全部候选，按 taken_at **升序**（后端自动 ⑦ 的 ORDER BY taken_at；
+   groups 给的是降序，这里重排）。同秒兜底 id DESC（后端同秒未定序，近似）。 */
+export function initSupAuto(groups) {
+  const gs = (groups && groups.groups) || []
+  const auto = { trucks: [], conds: {} }
+  const trucks = []
+  for (const g of gs) {
+    if (!g.items || !g.items.length) continue
+    if (g.kind === 'cond') {
+      auto.conds[g.tag] = [String(g.items[0].photo_id)]
+    } else {
+      g.items.forEach((p) => trucks.push(
+        { id: String(p.photo_id), at: Number(p.taken_at) || 0 }))
+    }
+  }
+  trucks.sort((a, b) => (a.at - b.at) || (a.id < b.id ? 1 : -1))
+  auto.trucks = trucks.map((t) => t.id)
+  wiz.supAuto = auto
+  return auto
+}
+/* 把自动基线写进 trucks/conds（只写内存，**不 saveSup** —— 用户没真动过，
+   ⑤ 仍不传键走后端自动，界面呈现与报告结果天然一致）。 */
+export function applySupAuto() {
+  wiz.trucks = wiz.supAuto.trucks.slice()
+  Object.keys(wiz.conds).forEach((k) => delete wiz.conds[k])
+  Object.keys(wiz.supAuto.conds).forEach((k) => {
+    wiz.conds[k] = wiz.supAuto.conds[k].slice()
+  })
+}
+/* UI 三层态判定（StepPicks 用）：
+   'auto' 选中且来自自动基线（没被手动改过）
+   'mine' 选中且是手动加的
+   'off'  没选中，但自动基线里有它（= 用户取消了自动） */
+export function supState(kind, tag, pid) {
+  const k = String(pid)
+  const inAuto = (kind === 'cond'
+    ? (wiz.supAuto.conds[tag] || []).map(String).includes(k)
+    : wiz.supAuto.trucks.map(String).includes(k))
+  const picked = (kind === 'cond'
+    ? (wiz.conds[tag] || []).map(String).includes(k)
+    : wiz.trucks.map(String).includes(k))
+  if (picked) return inAuto ? 'auto' : 'mine'
+  return inAuto ? 'off' : 'none'
 }
 export function getPickTab() {
   try { return localStorage.getItem(PICK_TAB_KEY(anchor.cid)) || 'pre' } catch { return 'pre' }
@@ -144,8 +213,13 @@ export function stepState(key) {
   }
   if (key === 'picks') {
     if (P.checklist.row_total === 0) return { done: false, summary: '先完成②', blocked: true }
+    /* 🔴 done 只看「真动过」（2026-10-25）：trucks/conds 现在会把后端
+       自动值呈现成已选（老板要「自动选的基础上手动改」），那不是用户
+       动作 —— 拿它当完成，defaultActive 会把老板从④直接跳去⑤，反而
+       没机会手动改。summary 仍显示全量（含自动呈现），信息不失真。 */
+    const touched = supTouched() || pickCount() > 0
     const n = pickCount() + wiz.trucks.length + condCount()
-    return { done: n > 0, summary: n ? ('已选 ' + n + ' 张') : '未选（可跳过）' }
+    return { done: touched, summary: n ? ('已选 ' + n + ' 张') : '未选（可跳过）' }
   }
   if (key === 'report') return { done: P.report.done, summary: P.report.summary }
   return { done: false, summary: '—' }
