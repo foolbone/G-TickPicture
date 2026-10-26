@@ -96,9 +96,16 @@ async function testVision() {
   ElMessage.info('调用中…')
   try {
     const r = await post('/api/vision/test', {})
-    ElMessage.success('调用成功（' + r.seconds + 's）：' + JSON.stringify(r.classify))
-  } catch (e) {
-    ElMessage.error('调用失败：' + e.message)
+    /* 弹模型的原话 —— 只有它真答了话才说明 key/地址都通（2026-10-26：
+       原来弹的是 classify，而 classify 会吞异常返回 null，key 填错也
+       显示「调用成功」）。 */
+    ElMessage.success('调用成功（' + r.seconds + 's）：模型回答「' +
+      (r.reply || '（空）') + '」')
+  } catch {
+    /* 🔴 别再弹第二遍（2026-10-26 现场截图）：api.js 在 !r.ok 时已经
+       ElMessage.error(detail)，后端 detail 本身就是「调用失败：xxx」，
+       这里再拼一次前缀变成「调用失败：调用失败：xxx」两块红条叠在屏幕上。
+       错误提示统一交给 api.js，这里只负责复位按钮状态。 */
   } finally { testing.value = false }
 }
 

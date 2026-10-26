@@ -48,6 +48,7 @@ import base64
 import json
 import os
 import re
+import time
 
 # 🔴 2026-10-06：这里原是「从 __file__ 上溯三级 + 'productlib/data/vision.json'」
 #    的硬编码拼接。打包成 exe 后该路径不存在 → **读不到 api_key** →
@@ -193,6 +194,25 @@ def _call(prompt, image_path=None, max_tokens=400, timeout=60, image=None):
         return data['choices'][0]['message']['content']
     except (KeyError, IndexError):
         raise VisionUnavailable('响应格式异常: %s' % str(data)[:200])
+
+
+def probe(image_path, max_tokens=60, timeout=60):
+    """连通性试调（设置页「拿一张照片试调」专用）—— **失败必须抛出**。
+
+    🔴 2026-10-26：不能拿 classify/describe 当试调。那两个函数为了「治理
+    管道不能因为模型挂了整批中断」，把所有异常都吞成 None；于是设置页
+    不管 key 对不对、地址通不通，都显示「调用成功」（打包实测：api_base
+    指向一个必然连不上的地址，端点照样 200、classify=None）。试调的唯一
+    用途就是**验证 key 能不能用**，所以这里直接走 _call：成功返回模型原文
+    （让用户看见它真答了话），失败把 VisionUnavailable / 网络异常原样抛给
+    调用方。
+
+    返回 (模型原文, 用时秒)。
+    """
+    t0 = time.time()
+    raw = _call('这张图里是什么？用一句话回答。', image_path,
+                max_tokens=max_tokens, timeout=timeout)
+    return raw or '', round(time.time() - t0, 1)
 
 
 def _parse_json(text):

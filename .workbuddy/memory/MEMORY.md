@@ -35,6 +35,7 @@
 - **④选图自动值同源铁律**（2026-10-25）：④呈现的自动值必须与后端 `loading_report_data(picks=None)` 逐一致——`condition_photos` 与④候选**同一个池子**（usage=监装 + `_src_ok` + 排无效，同排序），⑦自动组合同样补 src 过滤；缺 usage/缺文件的 tagged 照混进报告 = 真 bug（真实库 MIEU2012616 实证）。回归 `sup_auto_base.py` G 组 + 打包实测 D2 全柜核对锁死。
 - **facet 计数必须排除自身维度**（2026-10-19）：同一份 WHERE 同时 GROUP BY 用途和分类 → 选了 A 后 A 维度只剩 A 一项，树上其他项消失。数用途只带 kind、数分类只带 usage。
 - **async 里 TypeError 是静默的**：rejected promise 不触发 CDP exceptionThrown，表现「列表空、无报错」；结构改字段必须全局搜引用点，取值防御式 `(x || []).length`。
+- **报错里出现 `No item with that key` 一定是 `sqlite3.Row` 取错列名**（不是网关/第三方文案）：SELECT 列表里没有该列就抛 `IndexError`。现场案例 pl-0.18.19 试调端点 `SELECT path` 却取 `r['id']`，被误判成「key 无效」反复换 key。顺带排查：连接是否在 finally 里提前 close（同函数的第二个坑）。
 - 柜号解析：container_id→containers.container_no 权威 + batches.container_no 老库兜底；两路命中取 max 不相加。
 - 路由：字面量端点排在 `{pid}`/`{cid}` 前；新端点登记 checks/routes.py。
 - **部类双口径坑**（v0.22.2）：预检墙查「组」、监装墙查「照片行」——改部类必须组+行同步改（setGroupCategory 事务两写）；改回预检还要摘组（group_id=null）。

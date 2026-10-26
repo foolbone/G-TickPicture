@@ -49,22 +49,44 @@ def api_vision_test():
     """拿一张照片试调一次 —— 配了 key 之后先跑这个，别直接全量治理。"""
     if not vision.enabled():
         raise HTTPException(400, '未配置 API key')
+    # 🔴 2026-10-26 现场（老板截图「换了 key 之后就这样了」）：配好 key 一点
+    #    「拿一张照片试调」必炸 `调用失败：No item with that key`。两个叠加的
+    #    坑，都只在「有 key」时才走得到（没 key 上面 400 提前返回，所以从
+    #    上线起一直没现形）：
+    #    ① SELECT 只取了 path，下面却取 `r['id']` —— sqlite3.Row 取不存在的
+    #       列名抛的就是 `IndexError: No item with that key`（这句不是网关
+    #       报的，也不是我们的文案，容易误判成「key 无效」去反复换 key）；
+    #    ② 连接在 finally 里已经 close 了，`resolve_photo_path` 还要拿它
+    #       PRAGMA database_list / 惰性回写 —— 只修 ① 会接着报
+    #       「Cannot operate on a closed database」。
+    #    连接的生命周期改成覆盖「取照片 + 解析路径」，网络调用放在关掉之后。
     c = con()
     try:
-        r = c.execute('SELECT path FROM photos WHERE govern_state IN ("done","pending")'
+        r = c.execute('SELECT id, path FROM photos'
+                      ' WHERE govern_state IN ("done","pending")'
                       ' AND is_dup=0 AND path IS NOT NULL LIMIT 1').fetchone()
+        if not r:
+            raise HTTPException(400, '库里没有可测试的照片')
+        _full = store.resolve_photo_path(c, r['id'], r['path'])
+        _name = os.path.basename(r['path'])
     finally:
         c.close()
-    if not r:
-        raise HTTPException(400, '库里没有可测试的照片')
-    t0 = time.time()
+    if not os.path.isfile(_full):
+        # 别让下游抛 FileNotFoundError（现场看不懂）；源文件缺失在本项目是
+        # 常见状态（换机/U盘拔掉），提示要能指向该做的动作。
+        raise HTTPException(
+            400, '可测试的照片源文件不在：%s —— 先去「照片库」跑一次体检/补拷，'
+                 '或换一张有源文件的照片再试调' % _name)
     try:
-        _full = store.resolve_photo_path(c, r['id'], r['path'])
-        cls = vision.classify(_full)
-        dsc = vision.describe(_full)
-        return {'ok': True, 'seconds': round(time.time() - t0, 1),
-                'classify': cls, 'describe': dsc,
-                'file': os.path.basename(r['path'])}
+        # 🔴 必须用 vision.probe，不能用 classify/describe：那两个为保治理
+        #    管道不中断会把异常吞成 None，试调就会「key 填错也报调用成功」
+        #    （2026-10-26 打包实测复现）；
+        #    probe 直接走底层 _call，失败把真实原因抛出来。
+        #    只调一次（不走分类/描述）—— 试调要的是「通不通 + 它答没答话」，
+        #    多打一次接口只是多花钱多等一轮。
+        raw, secs = vision.probe(_full)
+        return {'ok': True, 'seconds': secs, 'reply': (raw or '')[:200],
+                'file': _name}
     except Exception as e:  # noqa: BLE001
         raise HTTPException(500, '调用失败：%s' % e)
 

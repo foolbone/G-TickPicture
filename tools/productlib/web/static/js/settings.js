@@ -28,9 +28,15 @@ $('#vTest').onclick = async ()=>{
   toast('调用中…');
   try{
     const r = await post('/api/vision/test',{});
-    toast('调用成功（'+r.seconds+'s）：'+JSON.stringify(r.classify),'ok');
+    // 弹模型原话：只有它真答了话才证明 key/地址都通（classify 会吞异常）
+    toast('调用成功（'+r.seconds+'s）：模型回答「'+(r.reply||'（空）')+'」','ok');
     console.log(r);
-  }catch(e){ toast('调用失败：'+e.message,'err'); }
+  }catch(e){
+    /* 后端 detail 本身就是「调用失败：xxx」，别再拼一次前缀；
+       但网络层异常（Failed to fetch）没有前缀，仍要补上下文。 */
+    const m = String(e.message||e);
+    toast(m.indexOf('调用失败：')===0 ? m : '调用失败：'+m,'err');
+  }
 };
 
 /* ── 标准库自动落盘 ── */
