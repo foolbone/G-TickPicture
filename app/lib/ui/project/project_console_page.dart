@@ -10,6 +10,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import '../../app/providers.dart';
 import '../../app/router.dart';
 import '../../app/theme.dart';
+import '../../core/naming.dart';
 import '../../domain/capture/camera_preferences.dart';
 import '../../domain/capture/gallery_service.dart';
 import '../../domain/export/delivery_history.dart';
@@ -23,7 +24,6 @@ import '../../domain/model/project_summary.dart';
 import '../capture/camera_mode_actions.dart';
 import '../organize/organize_page.dart';
 import '../widgets/stage_progress.dart';
-import 'about_sheet.dart';
 
 String _formatBytes(int bytes) {
   if (bytes >= 1024 * 1024 * 1024) {
@@ -280,8 +280,6 @@ class _ProjectConsolePageState extends ConsumerState<ProjectConsolePage> {
                     _openGalleryMirror(context, widget.projectId);
                   } else if (v == 'merge') {
                     _mergeIntoOtherProject(summary);
-                  } else if (v == 'about') {
-                    openAboutSheet(context);
                   } else if (v == 'cameraMode') {
                     unawaited(_pickCameraMode());
                   } else if (v == 'collabImport') {
@@ -371,26 +369,16 @@ class _ProjectConsolePageState extends ConsumerState<ProjectConsolePage> {
                       ],
                     ),
                   ),
+                  // 「本项目存储空间」：项目级明细（分类占用 + 逐个交付包）。
+                  // 全局总账在「设置 → 存储空间」里 —— 两个层级，各管各的：
+                  // 这里回答"这个项目占了多少"，设置页回答"手机一共被占多少"。
                   const PopupMenuItem(
                     value: 'storage',
                     child: Row(
                       children: [
                         Icon(Icons.storage_outlined, size: 18),
                         SizedBox(width: 8),
-                        Text('存储空间'),
-                      ],
-                    ),
-                  ),
-                  // 「关于」（2026-10-14 v0.23.0）：APP 介绍 + 版本号。
-                  // 放菜单最末位 —— 低频中的低频，但它必须在（现场反馈
-                  // 「这是第几版、怎么升级」时，唯一该去的地方）。
-                  const PopupMenuItem(
-                    value: 'about',
-                    child: Row(
-                      children: [
-                        Icon(Icons.info_outline, size: 18),
-                        SizedBox(width: 8),
-                        Text('关于集刻-采集'),
+                        Text('本项目存储空间'),
                       ],
                     ),
                   ),
@@ -562,6 +550,9 @@ class _DeliverTabState extends ConsumerState<_DeliverTab> {
         splitVolumes: decoded['splitVolumes'] is bool
             ? decoded['splitVolumes'] as bool
             : defaults.splitVolumes,
+        // 范围（老板 2026-10-26）：老记录里没有这个键 → 回「全部」，
+        // 保持与打这些包时一致的历史行为。
+        scope: DeliveryScope.fromCode(decoded['scope'] as String?),
       );
       if (!mounted) return;
       setState(() => _options = restored);
@@ -638,10 +629,28 @@ class _DeliverTabState extends ConsumerState<_DeliverTab> {
     //    `photoConfirmed - photoUnassigned`。这两个是**互斥的 photos.state**
     //    （见 integrity_checks.readiness 的 SQL），相减没有意义，
     //    一旦 unassigned > confirmed 还会显示负数。改成相加（预检总量）。
-    final supervision = plan?.supervisionPhotos.length ?? 0;
-    final precheckTotal = plan == null
-        ? (r.photoConfirmed + r.photoUnassigned)
-        : plan.photos.length + plan.unmatchedPhotos.length;
+    final supervision = _options.scope.includesSupervision
+        ? (plan?.supervisionPhotos.length ?? 0)
+        : 0;
+    final precheckTotal = !_options.scope.includesPrecheck
+        ? 0
+        : (plan == null
+            ? (r.photoConfirmed + r.photoUnassigned)
+            : plan.photos.length + plan.unmatchedPhotos.length);
+
+    // 包名预览（老板 2026-10-26：微信聊天列表只显示文件名前半段，
+    // 柜号必须在最前 —— 让人在点「生成」之前就看到最终名字）。
+    //
+    // 时间段显示成 HHMM 占位：真实时间戳要到按下「生成」那一刻才定，
+    // 预览里放一个会跳动的真实时间，反而让人以为那就是最终名字。
+    final packNamePreview = plan == null
+        ? null
+        : '${deliveryPackageName(
+              projectName: plan.projectName,
+              cartonLabel:
+                  _options.scope.includesPrecheck ? plan.cartonLabel : '',
+              at: DateTime.now(),
+            ).replaceAll(RegExp(r'_\d{4}$'), '_HHMM')}.zip';
 
     return ListView(
       padding: const EdgeInsets.fromLTRB(12, 12, 12, 28),
@@ -715,6 +724,7 @@ class _DeliverTabState extends ConsumerState<_DeliverTab> {
                     data: (plan) => _PackageLayoutCard(
                       plan: plan,
                       groupByCarton: _options.groupByCarton,
+                      scope: _options.scope,
                     ),
                     orElse: () => const SizedBox.shrink(),
                   ),
@@ -761,6 +771,17 @@ class _DeliverTabState extends ConsumerState<_DeliverTab> {
             padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 8),
             child: Column(
               children: [
+                // ── 装哪一部分（老板 2026-10-26 拍板）──
+                // 预检与监装常常是两拨人收、两拨时间用：分开打，收件人在
+                // 微信里看到的包名也能一眼认出是哪一部分。
+                // 放在所有勾选项**之前** —— 它决定包里有什么，是最上层的选择。
+                _ScopeSelector(
+                  scope: _options.scope,
+                  enabled: packing == null,
+                  onChanged: (v) => _updateOptions(_copyOptions(scope: v)),
+                ),
+                const Divider(height: 18),
+
                 // 勾选项：只留标题 + 极短副标题。
                 // 原先每个选项都带两三行说明（"长边 2560 / 质量 85，标签和
                 // 箱号依然清晰；原图不会被改动…"），六项加起来占掉一整屏。
@@ -843,11 +864,21 @@ class _DeliverTabState extends ConsumerState<_DeliverTab> {
         if (_estimate != null)
           Padding(
             padding: const EdgeInsets.fromLTRB(4, 0, 4, 10),
-            child: Text(
-              '预计 ${_formatBytes(_estimate!.totalBytes)}'
-              '${_options.compressPhotos || _options.includeWatermark ? '（处理后副本）' : '（原图约 ${_formatBytes(_estimate!.rawBytes)}）'}'
-              '${_estimate!.shouldPreferWebdav ? ' · 文件较大，建议压缩或分卷' : ''}',
-              style: const TextStyle(fontSize: 12, color: AppTheme.textMuted),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  '预计 ${_formatBytes(_estimate!.totalBytes)}'
+                  '${_options.compressPhotos || _options.includeWatermark ? '（处理后副本）' : '（原图约 ${_formatBytes(_estimate!.rawBytes)}）'}'
+                  '${_estimate!.shouldPreferWebdav ? ' · 文件较大，建议压缩或分卷' : ''}',
+                  style: const TextStyle(fontSize: 12, color: AppTheme.textMuted),
+                ),
+                if (packNamePreview != null)
+                  Text(
+                    '包名：$packNamePreview',
+                    style: const TextStyle(
+                        fontSize: 12, color: AppTheme.textMuted),
+                  ),              ],
             ),
           ),
 
@@ -916,6 +947,7 @@ class _DeliverTabState extends ConsumerState<_DeliverTab> {
     bool? compressPhotos,
     bool? includeWatermark,
     bool? splitVolumes,
+    DeliveryScope? scope,
   }) =>
       ExportOptions(
         includeRaw: includeRaw ?? _options.includeRaw,
@@ -925,6 +957,7 @@ class _DeliverTabState extends ConsumerState<_DeliverTab> {
         compressPhotos: compressPhotos ?? _options.compressPhotos,
         includeWatermark: includeWatermark ?? _options.includeWatermark,
         splitVolumes: splitVolumes ?? _options.splitVolumes,
+        scope: scope ?? _options.scope,
       );
 
   Future<void> _startPack({bool shareWhenReady = false}) async {
@@ -1295,6 +1328,7 @@ class _PackageLayoutCard extends StatelessWidget {
   const _PackageLayoutCard({
     required this.plan,
     required this.groupByCarton,
+    required this.scope,
   });
 
   final DeliveryPlan plan;
@@ -1302,6 +1336,9 @@ class _PackageLayoutCard extends StatelessWidget {
   /// 交付页当前勾选的「按箱号分文件夹」。实际是否分箱由
   /// [DeliveryPlan.hasCartonData]（清单里有没有箱号）共同决定。
   final bool groupByCarton;
+
+  /// 本次打包范围（全部 / 只打预检 / 只打监装）。
+  final DeliveryScope scope;
 
   @override
   Widget build(BuildContext context) {
@@ -1363,9 +1400,12 @@ class _PackageLayoutCard extends StatelessWidget {
           ),
           const SizedBox(height: 9),
           Text(
-            '监装/          — ${plan.supervisionPhotos.length} 张，'
-            '与清单无关，用原始文件名\n'
-            'manifest.json — 机器可读的交付清单',
+            scope.includesSupervision
+                ? '监装/          — ${plan.supervisionPhotos.length} 张，'
+                    '与清单无关，用原始文件名\n'
+                    'manifest.json — 机器可读的交付清单'
+                : 'manifest.json — 机器可读的交付清单\n'
+                    '（本次只装预检，监装照片不在这个包里）',
             style: const TextStyle(
               fontSize: 11.5,
               color: AppTheme.navy,
@@ -1912,6 +1952,80 @@ class _OptionSwitch extends StatelessWidget {
                   height: 1.5,
                 ),
               ),
+      ),
+    );
+  }
+}
+
+/// 交付范围选择器（老板 2026-10-26 拍板）：全部 / 只打预检 / 只打监装。
+///
+/// 为什么用分段按钮而不是三个开关：这是**互斥三选一**，开关表达不了。
+/// 放在所有勾选项之前 —— 它决定包里装什么，是最上层的那个选择。
+class _ScopeSelector extends StatelessWidget {
+  const _ScopeSelector({
+    required this.scope,
+    required this.enabled,
+    required this.onChanged,
+  });
+
+  final DeliveryScope scope;
+  final bool enabled;
+  final ValueChanged<DeliveryScope> onChanged;
+
+  @override
+  Widget build(BuildContext context) {
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(8, 2, 8, 0),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          const Row(
+            children: [
+              Text(
+                '打包内容',
+                style: TextStyle(
+                  fontSize: 13.5,
+                  fontWeight: FontWeight.w600,
+                  color: AppTheme.textMain,
+                ),
+              ),
+              SizedBox(width: 4),
+              Tooltip(
+                message: '预检 = 与货品清单对应的那一半；监装 = 与清单无关的监装照片。'
+                    '分开打，收件人在微信里一眼能认出是哪一部分。',
+                triggerMode: TooltipTriggerMode.tap,
+                child: Icon(Icons.info_outline,
+                    size: 14, color: AppTheme.textMuted),
+              ),
+            ],
+          ),
+          const SizedBox(height: 6),
+          SizedBox(
+            width: double.infinity,
+            child: SegmentedButton<DeliveryScope>(
+              segments: [
+                for (final s in DeliveryScope.values)
+                  ButtonSegment<DeliveryScope>(
+                    value: s,
+                    label: Text(s.label, style: const TextStyle(fontSize: 12.5)),
+                  ),
+              ],
+              selected: {scope},
+              showSelectedIcon: false,
+              onSelectionChanged:
+                  enabled ? (v) => onChanged(v.first) : null,
+            ),
+          ),
+          const SizedBox(height: 4),
+          Text(
+            scope.hint,
+            style: const TextStyle(
+              fontSize: 11.5,
+              color: AppTheme.textMuted,
+              height: 1.4,
+            ),
+          ),
+        ],
       ),
     );
   }

@@ -124,3 +124,58 @@ const String deliveryPrecheckDir = '预检';
 /// 监装照片与货品清单无关，全部平铺在这里、用原始文件名
 /// （老板 2026-09-27 拍板：「放一个文件夹即可」）。
 const String deliverySupervisionDir = '监装';
+
+// ─────────────────────────────────────────────────────────────
+// 交付包（zip）文件名（M6.1 · 老板 2026-10-26 拍板）
+//
+// 旧名：`集刻交付_<项目名>_<yyyyMMdd_HHmm>` —— 约 36 字符。
+// 问题：微信聊天列表只显示文件名的前半段，这个长度下**柜号根本
+// 看不到**，报告员收到一串 zip 分不出是哪一箱。
+//
+// 新名：`<柜号>_<项目名>_<MMDD_HHmm>` —— 柜号在最前，扫一眼就知道。
+//   箱A_预检6510780_1026_1745
+//
+// 为什么保留时分：它保证**同一天内两次打包不同名**（少了它就会
+// 撞名，历史上撞名导致过"新包被旧记录清掉"的真机事故）。
+// ─────────────────────────────────────────────────────────────
+
+/// 柜号段最长字符数（超了截断）。
+const int deliveryCartonMaxChars = 8;
+
+/// 项目名段最长字符数（超了截断加省略号）。
+const int deliveryProjectMaxChars = 12;
+
+/// 交付包名（zip 基名 / staging 目录名共用同一个字符串）。
+///
+/// [cartonLabel] 空 = 不带柜号段（没有箱号的包）。
+/// [projectName] 会被安全化并截断。
+/// [at] 决定时间戳段。
+String deliveryPackageName({
+  required String projectName,
+  required String cartonLabel,
+  required DateTime at,
+}) {
+  String two(int n) => n.toString().padLeft(2, '0');
+  final time =
+      '${two(at.month)}${two(at.day)}_${two(at.hour)}${two(at.minute)}';
+
+  final carton = shortName(cartonLabel, max: deliveryCartonMaxChars);
+  final project = _shortProject(projectName);
+
+  final parts = <String>[
+    if (carton.isNotEmpty && carton != '_') carton,
+    project,
+    time,
+  ];
+  return parts.join('_');
+}
+
+/// 项目名截断：超长时保留前 [deliveryProjectMaxChars]-1 字 + 省略号。
+///
+/// 不直接用 [shortName] —— 它的截断不带省略号，报告员看不出被截过。
+String _shortProject(String raw) {
+  final t = raw.trim().replaceAll(RegExp(r'\s+'), ' ');
+  final cleaned = safeFileName(t);
+  if (cleaned.length <= deliveryProjectMaxChars) return cleaned;
+  return '${cleaned.substring(0, deliveryProjectMaxChars - 1)}…';
+}

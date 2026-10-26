@@ -10,6 +10,7 @@ import 'package:uuid/uuid.dart';
 
 import '../../core/constants.dart';
 import '../../core/logger.dart';
+import '../../core/naming.dart';
 import '../../core/perf_bridge.dart';
 import '../../data/db/database.dart';
 import '../../data/fs/project_paths.dart';
@@ -95,7 +96,8 @@ class ExportServiceImpl implements ExportService {
     ExportOptions options,
   ) async {
     final plan = await DeliveryPlanBuilder(_db)
-        .build(projectId, groupByCarton: options.groupByCarton);
+        .build(projectId,
+            groupByCarton: options.groupByCarton, scope: options.scope);
     final est = _estimate(plan, options);
 
     // 老板 2026-09-27 拍板：「交付时，去掉原来的检查，直接按分组打包」。
@@ -147,7 +149,8 @@ class ExportServiceImpl implements ExportService {
     ExportOptions options,
   ) async {
     final plan = await DeliveryPlanBuilder(_db)
-        .build(projectId, groupByCarton: options.groupByCarton);
+        .build(projectId,
+            groupByCarton: options.groupByCarton, scope: options.scope);
     return _estimate(plan, options);
   }
 
@@ -206,7 +209,8 @@ class ExportServiceImpl implements ExportService {
     tick(0.0, '正在统计照片');
 
     final plan = await DeliveryPlanBuilder(_db)
-        .build(projectId, groupByCarton: options.groupByCarton);
+        .build(projectId,
+            groupByCarton: options.groupByCarton, scope: options.scope);
 
     // ── 归属完整性（老板 09-26 + 09-27 两次拍板：交付不设任何检查）──
     // orphan > 0 意味着归属数据被绕开 AssignService 改过（正常操作造不出来）。
@@ -219,8 +223,18 @@ class ExportServiceImpl implements ExportService {
     if (cancelled()) throw const ExportCancelled();
 
     // ── 输出目录：复用 ProjectPaths 的 delivery 区（§6.4）──
-    final stamp = _stamp(DateTime.now());
-    final folderName = '集刻交付_${_safe(plan.projectName)}_$stamp';
+    //
+    // 目录名 = zip 基名（zip 与目录同级并列，`.zip` 后缀之外完全同名）。
+    // 这个"同名"是硬约定：存储清理靠剥掉 `.zip` 反推目录名
+    // （StorageCleanupService._folderForZip），改名必须两处一起改。
+    //
+    // 命名规则见 `deliveryPackageName`：柜号在前、项目名次之、时间戳
+    // 最后 —— 微信聊天列表只显示前半段，柜号必须排在最前面。
+    final folderName = deliveryPackageName(
+      projectName: plan.projectName,
+      cartonLabel: plan.cartonLabel,
+      at: DateTime.now(),
+    );
     final base = await ProjectPaths.deliveryDir(projectId);
     final outRoot = Directory(p.join(base.path, folderName));
     if (await outRoot.exists()) {
@@ -468,6 +482,10 @@ class ExportServiceImpl implements ExportService {
       // 2 = 09-27 起包内先分「预检 / 监装」两大部分，预检再按箱号分
       'formatVersion': 3,
       'layout': 'by-part',
+      // 本包含哪一部分（老板 2026-10-26 拍板：支持只打预检 / 只打监装）。
+      // 收件人必须能区分「这个包只装了预检」与「这个项目本来就没监装照片」
+      // —— 只看 parts.supervision=0 是分不出来的。
+      'scope': options.scope.code,
       // 预检内部：指定过箱号 → by-carton；一个箱号都没指定 → flat
       'precheckLayout':
           (options.groupByCarton && plan.hasCartonData) ? 'by-carton' : 'flat',
@@ -739,19 +757,6 @@ class ExportCancelled implements Exception {
   const ExportCancelled();
   @override
   String toString() => '打包已取消';
-}
-
-String _stamp(DateTime d) {
-  String two(int n) => n.toString().padLeft(2, '0');
-  return '${d.year}${two(d.month)}${two(d.day)}_'
-      '${two(d.hour)}${two(d.minute)}';
-}
-
-/// 目录名安全化。中文保留（Android / ZIP 都支持 UTF-8 名）。
-String _safe(String raw) {
-  var s = raw.trim().replaceAll(RegExp(r'[\\/:*?"<>|]'), '_');
-  s = s.replaceAll(RegExp(r'[ .]+$'), '');
-  return s.isEmpty ? '未命名' : s;
 }
 
 /// 复制一个文件 —— **同步**，且**绝不要 await**（2026-09-30 第三轮定位）。

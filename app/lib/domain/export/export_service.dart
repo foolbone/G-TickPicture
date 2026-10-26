@@ -42,6 +42,7 @@ class ExportOptions {
     this.includeWatermark = false,
     this.splitVolumes = true,
     this.volumeLimitBytes = defaultVolumeLimitBytes,
+    this.scope = DeliveryScope.all,
   });
 
   /// 自动分卷的单卷上限（老板 2026-09-30 拍板：500MB，微信单文件 1GB
@@ -89,6 +90,13 @@ class ExportOptions {
   /// 多卷路径，不需要造 500MB 数据。UI 不暴露。
   final int volumeLimitBytes;
 
+  /// 本次要装哪一部分（老板 2026-10-26 拍板）。
+  ///
+  /// 现场常常不是「一次全交」：预检照片（对得上货品清单的那一半）
+  /// 与监装照片（与清单无关）是两拨人收、两拨时间用。分开打，
+  /// 收件人在微信里收到的包名也能一眼认出是哪一部分。
+  final DeliveryScope scope;
+
   Map<String, Object?> toJson() => {
         'includeRaw': includeRaw,
         'includeManifest': includeManifest,
@@ -98,7 +106,48 @@ class ExportOptions {
         'includeWatermark': includeWatermark,
         'splitVolumes': splitVolumes,
         'volumeLimitBytes': volumeLimitBytes,
+        'scope': scope.code,
       };
+}
+
+/// 交付包要装哪一部分（老板 2026-10-26 拍板）。
+///
+/// 语义边界：
+///   · [precheck]  —— 与货品清单对应的那一半（含没对上编码的预检照片）。
+///   · [supervision] —— 与清单无关的监装照片。
+///   · [all] —— 两者都装（历史行为）。
+///
+/// 「本张不用」的照片属于预检那一半：它们原本就是预检照片被标了
+/// 不用，所以 [supervision] 不含它们。
+enum DeliveryScope {
+  all('全部', '预检 + 监装一起打包'),
+  precheck('只打预检', '只装与货品清单对应的那一半'),
+  supervision('只打监装', '只装与清单无关的监装照片');
+
+  const DeliveryScope(this.label, this.hint);
+
+  /// UI 上的按钮文字。
+  final String label;
+
+  /// UI 上的补充说明。
+  final String hint;
+
+  /// 落进 manifest.json 的稳定值（不要用中文，也不要改已有值）。
+  String get code => name;
+
+  /// 是否包含预检部分。
+  bool get includesPrecheck => this != DeliveryScope.supervision;
+
+  /// 是否包含监装部分。
+  bool get includesSupervision => this != DeliveryScope.precheck;
+
+  /// 从持久化的字符串还原（认不出来就回 [all]，绝不崩）。
+  static DeliveryScope fromCode(String? code) {
+    for (final s in DeliveryScope.values) {
+      if (s.code == code) return s;
+    }
+    return DeliveryScope.all;
+  }
 }
 
 /// 预检结果。

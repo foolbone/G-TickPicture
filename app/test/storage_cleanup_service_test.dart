@@ -8,6 +8,7 @@ import 'package:g_tick_picture/data/fs/project_paths.dart';
 import 'package:g_tick_picture/data/repo/delivery_repository.dart';
 import 'package:g_tick_picture/data/repo/project_repository.dart';
 import 'package:g_tick_picture/domain/storage/storage_cleanup_service.dart';
+import 'package:g_tick_picture/domain/storage/storage_usage.dart';
 import 'package:path/path.dart' as p;
 
 void main() {
@@ -233,5 +234,76 @@ void main() {
     expect(await File(first).exists(), isTrue);
     expect(first, second);
     expect(second, third);
+  });
+
+  // ── 全局（跨项目）视图（2026-10-26 老板：存储空间属于全局功能）──
+
+  test('scanAll 汇总所有项目的占用与可释放量', () async {
+    final other = await projects.create(name: '另一个项目');
+    await ProjectPaths.ensureProject(other);
+
+    final zipA = await createPackage(
+      stamp: 'all_a',
+      folderBytes: 100,
+      zipBytes: 200,
+      createdAt: 1000,
+      id: 'delivery-all-a',
+    );
+    final zipB = await createPackage(
+      stamp: 'all_b',
+      folderBytes: 100,
+      zipBytes: 300,
+      createdAt: 2000,
+      id: 'delivery-all-b',
+    );
+
+    final overview = await storage.scanAll([
+      ProjectStorageRef(id: projectId, name: '空间测试'),
+      ProjectStorageRef(id: other, name: '另一个项目'),
+    ]);
+
+    expect(overview.projectCount, 2);
+    expect(overview.totalBytes, greaterThan(0));
+    // freeBytes 在桌面测试环境拿不到（平台没返回）→ null 是合法的
+    expect(overview.freeBytes, anyOf(isNull, greaterThan(0)));
+    // 两个项目都出现在汇总里
+    expect(overview.projects.map((p) => p.projectName), containsAll(['空间测试', '另一个项目']));
+    // 占大的排在前面
+    expect(overview.projects.first.bytes,
+        greaterThanOrEqualTo(overview.projects.last.bytes));
+    expect(overview.reclaimableBytes, greaterThan(0));
+    expect(zipA, isNot(zipB));
+  });
+
+  test('cleanupAll 清掉所有项目的旧交付包，原始照片不动', () async {
+    final other = await projects.create(name: '另一个项目');
+    await ProjectPaths.ensureProject(other);
+
+    final rawDir = await ProjectPaths.rawDir(projectId, 's1');
+    final original = File(p.join(rawDir.path, 'original.jpg'));
+    await original.writeAsBytes(List<int>.filled(700, 1));
+
+    await createPackage(
+      stamp: 'old1',
+      folderBytes: 100,
+      zipBytes: 200,
+      createdAt: 1000,
+      id: 'delivery-old-1',
+    );
+    await createPackage(
+      stamp: 'new1',
+      folderBytes: 100,
+      zipBytes: 200,
+      createdAt: 2000,
+      id: 'delivery-new-1',
+    );
+
+    final result = await storage.cleanupAll([
+      ProjectStorageRef(id: projectId, name: '空间测试'),
+      ProjectStorageRef(id: other, name: '另一个项目'),
+    ]);
+
+    expect(result.releasedBytes, greaterThan(0));
+    expect(await original.exists(), isTrue, reason: '原始照片绝不能删除');
   });
 }

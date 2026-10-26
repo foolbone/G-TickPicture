@@ -627,6 +627,225 @@ void main() {
   // 6. 端到端打包
   // ═════════════════════════════════════════════════════════
 
+  // ═════════════════════════════════════════════════════════
+  // 6. 端到端打包
+  // ═════════════════════════════════════════════════════════
+
+  // ═════════════════════════════════════════════════════════
+  // 5.5 打包范围：只打预检 / 只打监装 / 全部（老板 2026-10-26 拍板）
+  // ═════════════════════════════════════════════════════════
+
+  group('打包范围（DeliveryScope）', () {
+    /// 造一个「1 件货 + 2 张预检 + 2 张监装 + 1 张不用」的项目。
+    Future<void> seedMixed() async {
+      final itemIds = await importItems([('A-1', '甲')]);
+      final pre = await shoot(2, filePrefix: 'pre');
+      await confirmPhoto(pre[0], itemIds[0]);
+      final sup = await shoot(2, filePrefix: 'sup');
+      await markSupervision(sup);
+      final unused = await shoot(1, filePrefix: 'unu');
+      await markUnused(unused);
+    }
+
+    test('全部：预检与监装都进包', () async {
+      await seedMixed();
+      final plan = await builder.build(projectId);
+      expect(plan.photos.length, 1, reason: '已对应上编码的预检照片');
+      expect(plan.unmatchedPhotos.length, 1,
+          reason: '没对上编码的预检照片也算预检这一半');
+      expect(plan.supervisionPhotos.length, 2);
+      expect(plan.unusedPhotos.length, 1);
+      expect(plan.photoCount, 4);
+    });
+
+    test('只打预检：监装照片不进计划', () async {
+      await seedMixed();
+      final plan = await builder.build(projectId, scope: DeliveryScope.precheck);
+      expect(plan.photos.length, 1);
+      expect(plan.unmatchedPhotos.length, 1);
+      expect(plan.supervisionPhotos.length, 0,
+          reason: '只打预检时监装照片根本不该进计划');
+      expect(plan.unusedPhotos.length, 1,
+          reason: '「本张不用」原本就是预检照片，属于预检这一半');
+    });
+
+    test('只打监装：预检照片与未使用照片都不进计划', () async {
+      await seedMixed();
+      final plan =
+          await builder.build(projectId, scope: DeliveryScope.supervision);
+      expect(plan.photos.length, 0);
+      expect(plan.unmatchedPhotos.length, 0);
+      expect(plan.unusedPhotos.length, 0);
+      expect(plan.supervisionPhotos.length, 2);
+      expect(plan.photoCount, 2);
+    });
+
+    test('只打预检：包内只有预检目录，manifest 声明 scope', () async {
+      await seedMixed();
+      final result = await testExport().build(
+        projectId: projectId,
+        options: const ExportOptions(scope: DeliveryScope.precheck),
+      );
+      final out = Directory(result.folderPath);
+      final names = (await out.list().toList()).map((e) => p.basename(e.path)).toSet();
+      expect(names, contains('预检'));
+      expect(names, isNot(contains('监装')));
+
+      final manifest =
+          await File(p.join(out.path, 'manifest.json')).readAsString();
+      expect(manifest, contains('"scope": "precheck"'));
+      expect(manifest, contains('"supervision": 0'));
+    });
+
+    test('只打监装：包内只有监装目录，manifest 声明 scope', () async {
+      await seedMixed();
+      final result = await testExport().build(
+        projectId: projectId,
+        options: const ExportOptions(scope: DeliveryScope.supervision),
+      );
+      final out = Directory(result.folderPath);
+      final names = (await out.list().toList()).map((e) => p.basename(e.path)).toSet();
+      expect(names, contains('监装'));
+      expect(names, isNot(contains('预检')));
+
+      final manifest =
+          await File(p.join(out.path, 'manifest.json')).readAsString();
+      expect(manifest, contains('"scope": "supervision"'));
+      expect(manifest, contains('"precheck": 0'));
+    });
+
+    test('体积估算跟着范围走（只打监装时明显更小）', () async {
+      await seedMixed();
+      final svc = testExport();
+      final all = await svc.estimate(projectId, const ExportOptions());
+      final onlySup = await svc.estimate(
+        projectId,
+        const ExportOptions(scope: DeliveryScope.supervision),
+      );
+      expect(onlySup.totalBytes, lessThan(all.totalBytes));
+      expect(onlySup.photoCount, 2);
+    });
+
+    test('DeliveryScope.fromCode 认不出来时回全部，绝不崩', () {
+      expect(DeliveryScope.fromCode('precheck'), DeliveryScope.precheck);
+      expect(DeliveryScope.fromCode('supervision'), DeliveryScope.supervision);
+      expect(DeliveryScope.fromCode('all'), DeliveryScope.all);
+      expect(DeliveryScope.fromCode(null), DeliveryScope.all);
+      expect(DeliveryScope.fromCode('乱写的'), DeliveryScope.all);
+    });
+  });
+
+  // ═════════════════════════════════════════════════════════
+  // 5.6 交付包文件名（老板 2026-10-26：文件名太长，柜号看不到）
+  // ═════════════════════════════════════════════════════════
+
+  group('交付包文件名', () {
+    test('柜号排在最前，后面项目名与时间戳', () {
+      final name = deliveryPackageName(
+        projectName: '预检6510780',
+        cartonLabel: '箱A',
+        at: DateTime(2026, 10, 26, 17, 45),
+      );
+      expect(name, '箱A_预检6510780_1026_1745');
+      // 柜号必须在最前 —— 微信聊天列表只显示前半段
+      expect(name.split('_').first, '箱A');
+    });
+
+    test('没有箱号时不留空段', () {
+      final name = deliveryPackageName(
+        projectName: '预检6510780',
+        cartonLabel: '',
+        at: DateTime(2026, 10, 26, 17, 45),
+      );
+      expect(name, '预检6510780_1026_1745');
+      expect(name.contains('__'), isFalse);
+    });
+
+    test('多个箱号写成「首个等N箱」，不把箱号全塞进文件名', () {
+      final name = deliveryPackageName(
+        projectName: '预检',
+        cartonLabel: '箱A等3箱',
+        at: DateTime(2026, 10, 26, 17, 45),
+      );
+      expect(name, '箱A等3箱_预检_1026_1745');
+    });
+
+    test('项目名过长会被截断（整名太长就又看不到柜号了）', () {
+      final name = deliveryPackageName(
+        projectName: '某某仓库2026年10月预检监装取证项目',
+        cartonLabel: '箱A',
+        at: DateTime(2026, 10, 26, 17, 45),
+      );
+      expect(name.startsWith('箱A_'), isTrue);
+      expect(name.length, lessThan(40));
+      expect(name, contains('…'));
+    });
+
+    test('文件名里的非法字符被清掉', () {
+      final name = deliveryPackageName(
+        projectName: '预检/6510780:甲',
+        cartonLabel: '箱A/B',
+        at: DateTime(2026, 10, 26, 17, 45),
+      );
+      for (final ch in AppConstTestHelper.unsafeChars) {
+        expect(name.contains(ch), isFalse, reason: '文件名不得含 $ch');
+      }
+    });
+
+    test('时间戳含时分 → 同一天两次打包不同名（不会再撞名）', () {
+      final a = deliveryPackageName(
+        projectName: '预检',
+        cartonLabel: '箱A',
+        at: DateTime(2026, 10, 26, 17, 45),
+      );
+      final b = deliveryPackageName(
+        projectName: '预检',
+        cartonLabel: '箱A',
+        at: DateTime(2026, 10, 26, 17, 46),
+      );
+      expect(a, isNot(b));
+    });
+
+    test('计划里的柜号摘要：人输箱号优先，多箱写「等N箱」', () async {
+      final itemIds = await importItems([('A-1', '甲'), ('A-2', '乙')]);
+      final ids = await shoot(2, filePrefix: 'c');
+      await confirmPhoto(ids[0], itemIds[0]);
+      await confirmPhoto(ids[1], itemIds[1]);
+      await setCarton([ids[0]], '箱A');
+      await setCarton([ids[1]], '箱B');
+
+      final plan = await builder.build(projectId);
+      expect(plan.cartons, ['箱A', '箱B']);
+      expect(plan.cartonLabel, '箱A等2箱');
+    });
+
+    test('没人输箱号时退回清单里的柜号', () async {
+      final itemId =
+          await importItemCarton('A-1', '甲', '柜A01', seq: 1);
+      final ids = await shoot(1, filePrefix: 'd');
+      await confirmPhoto(ids[0], itemId);
+
+      final plan = await builder.build(projectId);
+      expect(plan.cartons, isEmpty, reason: '人没指定箱号时 cartons 为空');
+      expect(plan.cartonLabel, '柜A01');
+    });
+
+    test('zip 基名 = staging 目录名（清理逻辑靠这个反推）', () async {
+      final itemIds = await importItems([('A-1', '甲')]);
+      final ids = await shoot(1, filePrefix: 'e');
+      await confirmPhoto(ids[0], itemIds[0]);
+      await setCarton([ids[0]], '箱A');
+
+      final result = await testExport().build(
+        projectId: projectId,
+        options: const ExportOptions(),
+      );
+      final zipBase = p.basenameWithoutExtension(result.zipPath);
+      expect(zipBase, p.basename(result.folderPath));
+      expect(zipBase.startsWith('箱A_'), isTrue);
+    });
+  });
+
   group('ExportServiceImpl 端到端', () {
     test('产出目录含平铺照片 + manifest + ZIP，不含对照表/缺口/联系表', () async {
       final itemIds = await importItems([

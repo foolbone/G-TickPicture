@@ -99,8 +99,7 @@ class StorageCleanupService {
   /// 只保留最新一个还有文件的交付包，旧包和对应的解压目录一起删除。
   ///
   /// 交付页的历史记录仍保留，文件消失后按现有逻辑显示“文件已清理”。
-  Future<DeliveryCleanupOutcome> cleanupOldDeliveries(String projectId) async {
-    final records = await _deliveries.recentByProject(projectId, limit: 10000);
+  Future<DeliveryCleanupOutcome> cleanupOldDeliveries(String projectId) async {    final records = await _deliveries.recentByProject(projectId, limit: 10000);
     if (records.isEmpty) return const DeliveryCleanupOutcome();
     final deliveryRoot = await ProjectPaths.deliveryDir(projectId);
     final packages = await _scanDeliveryPackages(
@@ -148,6 +147,93 @@ class StorageCleanupService {
     return DeliveryCleanupOutcome(
       releasedBytes: released,
       deletedCount: deletedCount,
+      errors: errors,
+    );
+  }
+
+  // ───────────────────────────────────────────────────────────
+  // 全局（跨项目）视图（2026-10-26 老板：存储空间属于全局功能）
+  // ───────────────────────────────────────────────────────────
+
+  /// 扫描所有项目，汇总成一张总账。
+  ///
+  /// 为什么需要：现场不止一个项目，一个项目一个存储页看不出"这个 App
+  /// 到底占了手机多少"。全局页给出总占用 + 每个项目的明细，点某个
+  /// 项目仍能进它的单项目存储页做精细清理。
+  ///
+  /// 串行扫描：项目数量是十几个量级，每个项目的扫描主体是文件 IO，
+  /// 并发只会让低端机更卡（这台设备上做并发扫描已验证会掉帧）。
+  Future<StorageOverview> scanAll(List<ProjectStorageRef> projects) async {
+    final entries = <ProjectStorageEntry>[];
+    var total = 0;
+    var reclaimable = 0;
+    int? free;
+
+    for (final p in projects) {
+      final StorageSnapshot snap;
+      try {
+        snap = await scan(p.id);
+      } catch (e) {
+        Log.w('Storage', 'scan project ${p.id} failed: $e');
+        continue;
+      }
+      final bytes = snap.breakdown.phoneFootprintBytes;
+      final rec = snap.reclaimableBytes;
+      total += bytes;
+      reclaimable += rec;
+      free ??= snap.freeBytes;
+      entries.add(
+        ProjectStorageEntry(
+          projectId: p.id,
+          projectName: p.name,
+          bytes: bytes,
+          reclaimableBytes: rec,
+          deliveryCount: snap.deliveries.length,
+        ),
+      );
+    }
+
+    entries.sort((a, b) => b.bytes.compareTo(a.bytes));
+    return StorageOverview(
+      projects: entries,
+      totalBytes: total,
+      reclaimableBytes: reclaimable,
+      freeBytes: free,
+    );
+  }
+
+  /// 清理所有项目的旧交付包 / 旧协作包 / 过期临时文件。
+  ///
+  /// 原始照片**永远不会**被删（`raw/` 不在删除候选里）——
+  /// 现场照片是证据，清理只动可再生的产物。
+  Future<StorageCleanupResult> cleanupAll(List<ProjectStorageRef> projects) async {
+    var released = 0;
+    var deliveryCount = 0;
+    var tempCount = 0;
+    var collaborationCount = 0;
+    final errors = <String>[];
+
+    for (final p in projects) {
+      final StorageCleanupResult r;
+      try {
+        r = await cleanupRecommended(p.id);
+      } catch (e) {
+        Log.w('Storage', 'cleanup project ${p.id} failed: $e');
+        errors.add('${p.name} 清理失败');
+        continue;
+      }
+      released += r.releasedBytes;
+      deliveryCount += r.deliveryCount;
+      tempCount += r.tempCount;
+      collaborationCount += r.collaborationCount;
+      errors.addAll(r.errors);
+    }
+
+    return StorageCleanupResult(
+      releasedBytes: released,
+      deliveryCount: deliveryCount,
+      tempCount: tempCount,
+      collaborationCount: collaborationCount,
       errors: errors,
     );
   }

@@ -5,6 +5,7 @@ import '../../core/naming.dart';
 import '../../data/db/database.dart';
 import '../model/delivery_plan.dart';
 import '../model/enums.dart';
+import 'export_service.dart';
 
 /// 交付计划构建器 —— 从数据库算出 [DeliveryPlan]。
 ///
@@ -39,16 +40,20 @@ class DeliveryPlanBuilder {
   /// `预检/{箱号}/`；一张都没指定箱号时自动保持平铺（否则会为"没指定"
   /// 造出一个装着全部照片的 `_未分箱/`，结构反而更乱）。
   ///
+  /// [scope] 决定装哪一部分（老板 2026-10-26 拍板）：全部 / 只打预检 /
+  /// 只打监装。过滤发生在**四堆划分**这一步 —— 计划先行、选项进构建器，
+  /// manifest 是计划的直接投影，所以包内目录、manifest 计数、体积估算
+  /// 三者天然自洽，不会出现"包里有但清单说没有"。
+  ///
   /// 未对应上编码的预检照片**照样进包**，跟着自己的箱号走、用原始文件名
   /// —— 老板 09-27 拍板：「能对应则对应，不能对应不影响后面交付」
   /// 「没有对应的就用原始文件名」。只有被显式标记「本张不用」的照片
   /// 才进 `_未使用/`。
   ///
-  /// 计划先行、选项进构建器的原因：manifest 是计划的直接投影 ——
-  /// 命名在计划里定了，它就不可能再与包内目录不一致。
   Future<DeliveryPlan> build(
     String projectId, {
     bool groupByCarton = true,
+    DeliveryScope scope = DeliveryScope.all,
   }) async {
     final projRow = await (_db.select(_db.projects)
           ..where((t) => t.id.equals(projectId)))
@@ -105,6 +110,11 @@ class DeliveryPlanBuilder {
 
     // 四堆**互斥且穷尽** —— 每张照片恰好落进一堆，不重不漏。
     // 顺序即优先级：先剔「不用」，再剔「监装」，剩预检按确认与否分。
+    //
+    // ⚠️ scope（老板 2026-10-26 拍板）在这里生效：只打某一部分时，
+    // 另一部分的照片**根本不进计划**。这样包内目录、manifest 的 parts
+    // 计数、体积估算全部自动跟着变 —— 不会出现"包里没有但清单说有"。
+    // 「本张不用」的照片原本就是预检照片，所以只打监装时也不含它们。
     final supervision = <Photo>[];
     final unmatched = <Photo>[];
     final unused = <Photo>[];
@@ -112,13 +122,13 @@ class DeliveryPlanBuilder {
 
     for (final ph in allPhotos) {
       if (ph.state == PhotoState.unused.code) {
-        unused.add(ph);
+        if (scope.includesPrecheck) unused.add(ph);
       } else if (isSupervision(ph)) {
-        supervision.add(ph);
+        if (scope.includesSupervision) supervision.add(ph);
       } else if (isConfirmed(ph)) {
-        confirmed.add(ph);
+        if (scope.includesPrecheck) confirmed.add(ph);
       } else {
-        unmatched.add(ph);
+        if (scope.includesPrecheck) unmatched.add(ph);
       }
     }
 

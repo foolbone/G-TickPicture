@@ -11,6 +11,8 @@ import '../ui/project/project_list_page.dart';
 import '../ui/project/storage_page.dart';
 import '../ui/search/photo_search_page.dart';
 import '../ui/settings/backup_page.dart';
+import '../ui/settings/settings_page.dart';
+import '../ui/settings/storage_overview_page.dart';
 
 /// 路由表。
 ///
@@ -45,6 +47,14 @@ class AppRoutes {
   /// 备份与恢复（2026-10-25 v0.29.0）。
   /// 全局页面：App 私有目录卸载即删，备份必须落在用户自选的公共目录。
   static const String backup = '/backup';
+
+  /// 设置（2026-10-26 老板：主页加设置入口，全局功能都收进来）。
+  /// 存储空间 / 备份与恢复 / 关于集刻-采集 三样都属于 App 级，
+  /// 不属于任何一个项目 —— 统一收在这里。
+  static const String settings = '/settings';
+
+  /// 全局存储空间（设置页里的第一个条目）。
+  static const String storageOverview = '/settings/storage';
 }
 
 final GoRouter appRouter = GoRouter(
@@ -69,6 +79,18 @@ final GoRouter appRouter = GoRouter(
       path: AppRoutes.backup,
       name: 'backup',
       builder: (context, state) => const BackupPage(),
+    ),
+    // 设置页与全局存储空间：同样必须排在 `/project/:id` 之前
+    // （否则 `:id` 会把 settings 吃成项目 id）。
+    GoRoute(
+      path: AppRoutes.settings,
+      name: 'settings',
+      builder: (context, state) => const SettingsPage(),
+    ),
+    GoRoute(
+      path: AppRoutes.storageOverview,
+      name: 'storage-overview',
+      builder: (context, state) => const StorageOverviewPage(),
     ),
     GoRoute(
       path: '${AppRoutes.project}/:id',

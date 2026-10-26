@@ -231,13 +231,15 @@ class _ProjectListPageState extends ConsumerState<ProjectListPage> {
               onPressed: () => ref.invalidate(projectListProvider),
               icon: const Icon(Icons.refresh),
             ),
-            // 备份与恢复（2026-10-25）：放首页是因为「卸载后数据还在吗」
-            // 是 App 级的顾虑，跟具体哪个项目无关；而且人找备份入口时
-            // 通常正站在首页。
+            // 设置（2026-10-26 老板：主页加设置入口）。
+            // 存储空间 / 备份与恢复 / 关于 —— 三样都是 App 级功能，
+            // 原来散在主页（备份图标）与项目页 ⋯ 菜单（存储空间、关于）
+            // 两处，现场根本找不到入口。现在统一收进设置页，主页只留
+            // 一个齿轮。
             IconButton(
-              tooltip: '备份与恢复',
-              onPressed: () => context.push(AppRoutes.backup),
-              icon: const Icon(Icons.backup_outlined),
+              tooltip: '设置',
+              onPressed: () => context.push(AppRoutes.settings),
+              icon: const Icon(Icons.settings_outlined),
             ),
           ],
         ],

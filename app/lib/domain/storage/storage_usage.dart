@@ -105,3 +105,71 @@ class StorageCleanupResult {
 
   bool get hasErrors => errors.isNotEmpty;
 }
+
+// ─────────────────────────────────────────────────────────────
+// 全局（跨项目）存储视图（2026-10-26 老板：存储空间属于全局功能）
+//
+// 现场不会只有一个项目：一个项目一个存储页，看不到"手机到底被这
+// 个 App 占了多少"。全局页给出总账 + 每个项目的明细，点某个项目
+// 还能进它的单项目存储页做精细清理。
+// ─────────────────────────────────────────────────────────────
+
+/// 参与全局统计的一个项目（id + 名字，名字只用于展示）。
+class ProjectStorageRef {
+  const ProjectStorageRef({required this.id, required this.name});
+
+  final String id;
+  final String name;
+}
+
+/// 单个项目在全局存储页里的一行。
+class ProjectStorageEntry {
+  const ProjectStorageEntry({
+    required this.projectId,
+    required this.projectName,
+    required this.bytes,
+    required this.reclaimableBytes,
+    required this.deliveryCount,
+  });
+
+  final String projectId;
+  final String projectName;
+
+  /// 项目目录总占用（含原图、缩略图、交付包…）。
+  final int bytes;
+
+  /// 可以安全清掉的量（旧交付包 / 旧协作包 / 过期临时文件）。
+  final int reclaimableBytes;
+
+  /// 该项目里的交付包数量。
+  final int deliveryCount;
+
+  bool get hasReclaimable => reclaimableBytes > 0;
+}
+
+/// 全局存储总账。
+class StorageOverview {
+  const StorageOverview({
+    required this.projects,
+    required this.totalBytes,
+    required this.reclaimableBytes,
+    this.freeBytes,
+  });
+
+  final List<ProjectStorageEntry> projects;
+
+  /// 所有项目占用之和。
+  final int totalBytes;
+
+  /// 所有项目可清量之和。
+  final int reclaimableBytes;
+
+  /// 手机当前可用空间；null = 平台没返回。
+  final int? freeBytes;
+
+  int get projectCount => projects.length;
+
+  /// 有可清内容的项目数（UI 用它决定要不要提示"有 N 个项目可清理"）。
+  int get cleanableProjectCount =>
+      projects.where((p) => p.hasReclaimable).length;
+}
