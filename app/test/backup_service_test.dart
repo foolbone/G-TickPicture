@@ -1,9 +1,8 @@
 import 'dart:convert';
 import 'dart:io';
-import 'dart:typed_data';
 
 import 'package:archive/archive_io.dart';
-import 'package:drift/drift.dart';
+import 'package:drift/drift.dart' hide isNull, isNotNull;
 import 'package:drift/native.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:g_tick_picture/data/db/database.dart';
@@ -12,18 +11,20 @@ import 'package:g_tick_picture/domain/backup/backup_manifest.dart';
 import 'package:g_tick_picture/domain/backup/backup_service.dart';
 import 'package:g_tick_picture/domain/backup/backup_store.dart';
 import 'package:g_tick_picture/domain/backup/backup_zip.dart';
+import 'package:g_tick_picture/domain/backup/photo_archive.dart';
 import 'package:path/path.dart' as p;
 
 /// 备份机制的单测。
 ///
-/// 覆盖三层：
-///   ① 纯函数（manifest 解析 / 增量判定 / zip 打包解包 round-trip）
-///      —— 这套机制最容易错的就是「哪些文件算增量」，错了要么每次
-///      全量、要么丢数据，必须钉死；
-///   ② 内存版 BackupStore 上的编排（全量→增量→恢复→删除）
-///      —— 真机才有的 SAF 被换成内存实现，逻辑与真机一致；
-///   ③ 恢复的硬约束：覆盖前必须 close 连接并清 WAL（否则旧 WAL 会
-///      重放进新库，拿到错乱数据）。
+/// 覆盖四层：
+///   ① 纯函数（manifest 解析 / 相册匹配）—— 判定错了要么恢复错图、
+///      要么把整库数据弄丢，必须钉死；
+///   ② zip 打包解包（round-trip / 目录穿越 / 取消）；
+///   ③ 照片找回（相册三级匹配 → 落盘）；
+///   ④ 内存版 BackupStore 上的编排（备份 → 恢复 → 删除），
+///      以及恢复的硬约束：覆盖前必须 close 连接并清 WAL。
+///
+/// 2026-10-26 起备份**只含数据库快照**，照片恢复靠相册。
 class _MemStore implements BackupStore {
   _MemStore({this.dirInfo})
       : files = <String, Uint8List>{},
@@ -97,6 +98,50 @@ class _MemStore implements BackupStore {
   Future<List<DbFileInfo>> databaseFiles() async => dbFiles;
 }
 
+/// 内存版相册：`id → 本地已有文件`。
+class _FakeGallery implements GallerySource {
+  _FakeGallery(this.files, this.tempDir);
+
+  /// 相册条目（id → 一份可读的真实文件）。
+  final Map<int, String> files;
+  final Directory tempDir;
+  int copyOutCalls = 0;
+
+  @override
+  Future<List<GalleryEntry>> entries() async => [
+        for (final e in files.entries)
+          if (File(e.value).existsSync())
+            GalleryEntry(
+              id: e.key,
+              name: p.basename(e.value),
+              bytes: File(e.value).lengthSync(),
+            ),
+      ];
+
+  @override
+  Future<Map<int, String>> copyOut(List<int> ids) async {
+    copyOutCalls++;
+    final out = <int, String>{};
+    for (final id in ids) {
+      final src = files[id];
+      if (src == null || !File(src).existsSync()) continue;
+      final dst = File(p.join(tempDir.path, 'gallery_$id.jpg'));
+      File(src).copySync(dst.path);
+      out[id] = dst.path;
+    }
+    return out;
+  }
+
+  /// 指纹 = 文件内容（测试里不跑原生 SHA-256，语义等价）。
+  @override
+  Future<List<String?>> hashes(List<String> paths) async => [
+        for (final path in paths)
+          path.isEmpty || !File(path).existsSync()
+              ? null
+              : File(path).readAsStringSync(),
+      ];
+}
+
 void main() {
   group('manifest 纯函数', () {
     test('parse 容忍坏输入', () {
@@ -119,7 +164,7 @@ void main() {
       expect(m.backups.single.isFull, true); // 未知类型按 full 处理
     });
 
-    test('index 解析与 withBackup 合并', () {
+    test('旧版 index 仍能解析（不丢老 manifest 的信息）', () {
       final m = BackupManifest.parse({
         'backups': [
           {'seq': 1, 'file': 'a.zip'},
@@ -132,83 +177,43 @@ void main() {
       });
       expect(m.index.length, 1);
       expect(m.index['projects/p1/raw/s/a.jpg'], [100, 12345]);
+    });
 
+    test('withBackup 追加条目，不改原 manifest', () {
+      final m = BackupManifest.parse({
+        'backups': [
+          {'seq': 1, 'file': 'a.zip'},
+        ],
+      });
       final next = m.withBackup(
         const BackupEntry(
           seq: 2,
-          type: 'inc',
+          type: 'full',
           file: 'b.zip',
           bytes: 1,
           createdAtMs: 2,
           projectCount: 0,
           photoCount: 0,
-          fileCount: 0,
+          fileCount: 1,
           dbBytes: 0,
         ),
-        {
-          'projects/p1/raw/s/b.jpg': const LocalFile(
-            rel: 'projects/p1/raw/s/b.jpg',
-            abs: '/tmp/b.jpg',
-            size: 200,
-            mtimeMs: 999,
-          ),
-        },
       );
       expect(next.backups.length, 2);
-      expect(next.index.length, 2);
-      expect(next.index['projects/p1/raw/s/b.jpg'], [200, 999]);
-      // 原 manifest 不被修改
-      expect(m.index.length, 1);
+      expect(next.latest?.seq, 2);
+      expect(m.backups.length, 1);
     });
 
-    test('restoreOrder 按 seq 升序', () {
+    test('restoreOrder 按 seq 升序（兼容旧版 full + inc 链）', () {
       final m = BackupManifest.parse({
         'backups': [
-          {'seq': 3, 'file': 'c.zip'},
-          {'seq': 1, 'file': 'a.zip'},
-          {'seq': 2, 'file': 'b.zip'},
+          {'seq': 3, 'file': 'c.zip', 'type': 'inc'},
+          {'seq': 1, 'file': 'a.zip', 'type': 'full'},
+          {'seq': 2, 'file': 'b.zip', 'type': 'inc'},
         ],
       });
       expect(m.restoreOrder.map((b) => b.seq).toList(), [1, 2, 3]);
       expect(m.latest?.seq, 3);
       expect(m.nextSeq, 4);
-      expect(m.totalBytes, 0);
-    });
-  });
-
-  group('增量判定', () {
-    LocalFile f(String rel, int size, int mtime) =>
-        LocalFile(rel: rel, abs: '/tmp/$rel', size: size, mtimeMs: mtime);
-
-    test('没见过的全选', () {
-      final out = selectForIncremental(const {}, [f('a', 1, 1), f('b', 2, 2)]);
-      expect(out.length, 2);
-    });
-
-    test('size/mtime 都不变的跳过', () {
-      final index = {'a': [10, 100]};
-      final out = selectForIncremental(index, [f('a', 10, 100)]);
-      expect(out, isEmpty);
-    });
-
-    test('size 变了的要备份', () {
-      final out = selectForIncremental({'a': [10, 100]}, [f('a', 11, 100)]);
-      expect(out.length, 1);
-    });
-
-    test('mtime 变了的要备份', () {
-      final out = selectForIncremental({'a': [10, 100]}, [f('a', 10, 101)]);
-      expect(out.length, 1);
-    });
-
-    test('索引缺键时按没见过处理', () {
-      final out = selectForIncremental({'a': [1]}, [f('a', 1, 1)]);
-      expect(out.length, 1);
-    });
-
-    test('索引里已不存在的文件不影响本次选择', () {
-      final out = selectForIncremental({'gone': [1, 1]}, [f('a', 1, 1)]);
-      expect(out.length, 1);
     });
   });
 
@@ -224,20 +229,15 @@ void main() {
     }
 
     test('round-trip 保内容与相对路径', () {
+      write('db/db_snapshot.sqlite', 'SQLITE');
       write('projects/p1/raw/s1/a.jpg', 'A');
-      write('projects/p1/raw/s1/b.jpg', 'BB');
-      write('projects/p1/thumb/t.json', '{}');
 
       final zipPath = p.join(tmp.path, 'out.zip');
       BackupZip.packSync(
         outPath: zipPath,
         manifestJson: jsonEncode({'seq': 1, 'files': ['a']}),
         inputs: [
-          for (final rel in [
-            'projects/p1/raw/s1/a.jpg',
-            'projects/p1/raw/s1/b.jpg',
-            'projects/p1/thumb/t.json',
-          ])
+          for (final rel in ['db/db_snapshot.sqlite', 'projects/p1/raw/s1/a.jpg'])
             BackupZipInput(rel: rel, abs: p.join(tmp.path, rel)),
         ],
         onProgress: (_, __) {},
@@ -251,11 +251,10 @@ void main() {
         onProgress: (_, __) {},
         isCancelled: () => false,
       );
-      expect(files.length, 3);
-      expect(File(p.join(outDir, 'projects/p1/raw/s1/a.jpg')).readAsStringSync(),
-          'A');
-      expect(File(p.join(outDir, 'projects/p1/raw/s1/b.jpg')).readAsStringSync(),
-          'BB');
+      expect(files.length, 2);
+      expect(
+          File(p.join(outDir, 'db/db_snapshot.sqlite')).readAsStringSync(),
+          'SQLITE');
       // manifest.json 是元信息，不计入恢复文件
       expect(files.any((f) => f.endsWith('manifest.json')), false);
     });
@@ -280,7 +279,6 @@ void main() {
     });
 
     test('目录穿越条目被拒', () {
-      // 手搓一个含 ../ 的 zip
       final zipPath = p.join(tmp.path, 'evil.zip');
       final out = OutputFileStream(zipPath);
       final encoder = ZipEncoder();
@@ -300,12 +298,11 @@ void main() {
       );
       expect(files, isEmpty);
       expect(File(p.join(outDir, '../../evil.txt')).existsSync(), false);
-      // 穿越目标没有被写出来
       expect(File(p.join(tmp.path, 'evil.txt')).existsSync(), false);
     });
 
     test('取消时抛 BackupCancelled', () {
-      write('projects/p1/raw/s1/a.jpg', 'A');
+      write('db/db_snapshot.sqlite', 'S');
       final zipPath = p.join(tmp.path, 'cancel.zip');
       expect(
         () => BackupZip.packSync(
@@ -313,7 +310,8 @@ void main() {
           manifestJson: '{}',
           inputs: [
             BackupZipInput(
-                rel: 'projects/p1/raw/s1/a.jpg', abs: p.join(tmp.path, 'projects/p1/raw/s1/a.jpg')),
+                rel: 'db/db_snapshot.sqlite',
+                abs: p.join(tmp.path, 'db/db_snapshot.sqlite')),
           ],
           onProgress: (_, __) {},
           isCancelled: () => true,
@@ -321,14 +319,167 @@ void main() {
         throwsA(isA<BackupCancelled>()),
       );
       expect(File(zipPath).existsSync(), false);
-      // 半成品 .part 也不能留
       expect(File('$zipPath.part').existsSync(), false);
+    });
+  });
+
+  group('相册匹配（纯函数）', () {
+    ArchivedPhoto ph(String rel, {String? hash, int? bytes}) =>
+        ArchivedPhoto(relPath: rel, contentHash: hash, bytes: bytes);
+
+    test('文件名相同优先命中（App 拍的照片保留原名）', () {
+      final plan = planPhotoMatches(
+        photos: [ph('projects/p1/raw/s1/a.jpg', bytes: 10)],
+        gallery: [
+          const GalleryEntry(id: 1, name: 'a.jpg', bytes: 10),
+          const GalleryEntry(id: 2, name: 'b.jpg', bytes: 10),
+        ],
+      );
+      expect(plan.matches.single.hit?.id, 1);
+    });
+
+    test('文件名对不上时按字节数唯一命中', () {
+      final plan = planPhotoMatches(
+        photos: [ph('projects/p1/raw/s1/20260101_120000_00001.jpg', bytes: 777)],
+        gallery: [
+          const GalleryEntry(id: 9, name: 'mmexport123.jpg', bytes: 777),
+          const GalleryEntry(id: 10, name: 'other.jpg', bytes: 888),
+        ],
+      );
+      expect(plan.matches.single.hit?.id, 9);
+    });
+
+    test('字节数也撞车时留候选，等指纹确认', () {
+      final plan = planPhotoMatches(
+        photos: [ph('projects/p1/raw/s1/x.jpg', bytes: 100)],
+        gallery: [
+          const GalleryEntry(id: 1, name: 'a.jpg', bytes: 100),
+          const GalleryEntry(id: 2, name: 'b.jpg', bytes: 100),
+        ],
+      );
+      expect(plan.matches.single.resolved, false);
+      expect(plan.matches.single.candidates.length, 2);
+    });
+
+    test('相册里连字节数都对不上 → 记缺失', () {
+      final plan = planPhotoMatches(
+        photos: [ph('projects/p1/raw/s1/x.jpg', bytes: 100)],
+        gallery: [const GalleryEntry(id: 1, name: 'a.jpg', bytes: 999)],
+      );
+      expect(plan.missingCount, 1);
+    });
+
+    test('同一个相册条目不会被两张照片重复认领', () {
+      final plan = planPhotoMatches(
+        photos: [
+          ph('projects/p1/raw/s1/x.jpg', bytes: 50),
+          ph('projects/p1/raw/s1/y.jpg', bytes: 50),
+        ],
+        gallery: [const GalleryEntry(id: 1, name: 'a.jpg', bytes: 50)],
+      );
+      expect(plan.resolvedCount, 1);
+      expect(plan.missingCount, 1);
+    });
+  });
+
+  group('照片找回', () {
+    late Directory tmp;
+    late Directory root;
+    late Directory tempDir;
+
+    setUp(() {
+      tmp = Directory.systemTemp.createTempSync('photo_recovery_');
+      root = Directory(p.join(tmp.path, 'files'))..createSync(recursive: true);
+      tempDir = Directory(p.join(tmp.path, 'temp'))..createSync(recursive: true);
+      ProjectPaths.overrideRootForTest(root);
+    });
+
+    tearDown(() {
+      ProjectPaths.overrideRootForTest(null);
+      if (tmp.existsSync()) tmp.deleteSync(recursive: true);
+    });
+
+    String makeFile(String name, String content) {
+      final f = File(p.join(tmp.path, 'src', name))
+        ..createSync(recursive: true);
+      f.writeAsStringSync(content);
+      return f.path;
+    }
+
+    test('按文件名把相册照片放回项目目录', () async {
+      final src = makeFile('img_0.jpg', 'photo-0-content');
+      final gallery = _FakeGallery({1: src}, tempDir);
+      final service = PhotoRecoveryService(gallery);
+
+      final result = await service.recover([
+        const ArchivedPhoto(
+            relPath: 'projects/p1/raw/s1/img_0.jpg', bytes: 15),
+      ]);
+      expect(result!.total, 1);
+      expect(result.restored, 1);
+      expect(result.missing, 0);
+      expect(
+        File(p.join(root.path, 'projects/p1/raw/s1/img_0.jpg'))
+            .readAsStringSync(),
+        'photo-0-content',
+      );
+    });
+
+    test('文件名不同时按指纹认领', () async {
+      final a = makeFile('IMG_0001.jpg', 'same-bytes-A');
+      final b = makeFile('IMG_0002.jpg', 'same-bytes-B');
+      // 两个候选字节数相同 → 走指纹
+      final gallery = _FakeGallery({1: a, 2: b}, tempDir);
+      final service = PhotoRecoveryService(gallery);
+
+      final result = await service.recover([
+        const ArchivedPhoto(
+          relPath: 'projects/p1/raw/s1/x.jpg',
+          contentHash: 'same-bytes-B',
+          bytes: 12,
+        ),
+      ]);
+      expect(result!.restored, 1);
+      expect(
+        File(p.join(root.path, 'projects/p1/raw/s1/x.jpg'))
+            .readAsStringSync(),
+        'same-bytes-B',
+      );
+    });
+
+    test('相册里没有 → 如实报缺失，不抛', () async {
+      final gallery = _FakeGallery(const {}, tempDir);
+      final service = PhotoRecoveryService(gallery);
+      final result = await service.recover([
+        const ArchivedPhoto(
+            relPath: 'projects/p1/raw/s1/gone.jpg', bytes: 10),
+      ]);
+      expect(result!.restored, 0);
+      expect(result.missing, 1);
+      expect(result.missingNames, ['gone.jpg']);
+    });
+
+    test('本机已有的文件不被覆盖', () async {
+      final dst = File(p.join(root.path, 'projects/p1/raw/s1/img_0.jpg'))
+        ..createSync(recursive: true)
+        ..writeAsStringSync('local-version');
+      final src = makeFile('img_0.jpg', 'gallery-version');
+      final service = PhotoRecoveryService(_FakeGallery({1: src}, tempDir));
+
+      await service.recover([
+        const ArchivedPhoto(
+            relPath: 'projects/p1/raw/s1/img_0.jpg', bytes: 15),
+      ]);
+      expect(dst.readAsStringSync(), 'local-version');
     });
   });
 
   group('BackupService 编排', () {
     late Directory root;
+    late File dbFile;
     late _MemStore store;
+    late _FakeGallery gallery;
+    late Directory tempDir;
     late AppDatabase db;
     late BackupService service;
 
@@ -338,26 +489,39 @@ void main() {
       freeBytes: 1024 * 1024 * 500,
     );
 
-    void writeFile(String rel, String content) {
-      final f = File(p.join(root.path, rel))..createSync(recursive: true);
-      f.writeAsStringSync(content);
-      // mtime 稳定：刻意不动它，让增量判定只由内容驱动
-    }
-
     setUp(() {
       root = Directory.systemTemp.createTempSync('backup_svc_');
       ProjectPaths.overrideRootForTest(root);
+      final dbDir = Directory(p.join(root.path, 'databases'))
+        ..createSync(recursive: true);
+      dbFile = File(p.join(dbDir.path, 'g_tick_picture.sqlite'));
+      tempDir = Directory(p.join(root.path, 'gallery_temp'))
+        ..createSync(recursive: true);
+      gallery = _FakeGallery({}, tempDir);
       store = _MemStore(dirInfo: dirInfo);
-      db = AppDatabase.forTesting(NativeDatabase.memory());
-      service = BackupService(store, db);
+      store.dbFiles.add(DbFileInfo(
+        name: 'g_tick_picture.sqlite',
+        path: dbFile.path,
+        size: 0,
+      ));
+      db = AppDatabase.forTesting(NativeDatabase(dbFile));
+      service = BackupService(
+        store,
+        db,
+        photoRecovery: PhotoRecoveryService(gallery),
+      );
     });
 
-    tearDown(() {
+    tearDown(() async {
       ProjectPaths.overrideRootForTest(null);
-      root.deleteSync(recursive: true);
+      try {
+        await db.close();
+      } catch (_) {}
+      if (root.existsSync()) root.deleteSync(recursive: true);
     });
 
-    Future<void> seedPhotos(int count) async {
+    /// 建项目 + N 张照片记录（文件落在 raw/ 下，缩略图落 thumb/ 下）。
+    Future<List<String>> seedPhotos(int count) async {
       const projectId = 'p1';
       await db.into(db.projects).insert(
             ProjectsCompanion.insert(
@@ -366,13 +530,54 @@ void main() {
               createdAt: DateTime(2026, 10, 25).millisecondsSinceEpoch,
             ),
           );
+      await db.into(db.captureSessions).insert(
+            CaptureSessionsCompanion.insert(
+              id: 's1',
+              projectId: projectId,
+              startedAt: DateTime(2026, 10, 25).millisecondsSinceEpoch,
+            ),
+          );
+      final ids = <String>[];
       for (var i = 0; i < count; i++) {
-        final session = 's${i % 2}';
-        writeFile(
-            'projects/$projectId/raw/$session/img_$i.jpg', 'photo-$i');
-        writeFile('projects/$projectId/thumb/t_$i.json', '{"i":$i}');
+        final id = 'ph$i';
+        final raw = File(
+            p.join(root.path, 'projects/$projectId/raw/s1/img_$i.jpg'))
+          ..createSync(recursive: true)
+          ..writeAsStringSync('photo-$i');
+        final thumb = File(p.join(root.path, 'projects/$projectId/thumb/$id.jpg'))
+          ..createSync(recursive: true)
+          ..writeAsStringSync('thumb-$i');
+        await db.into(db.photos).insert(
+              PhotosCompanion.insert(
+                id: id,
+                projectId: projectId,
+                sessionId: 's1',
+                filePath: raw.path,
+                thumbPath: Value(thumb.path),
+                bytes: Value(raw.lengthSync()),
+                contentHash: Value('photo-$i'),
+                takenAt: DateTime(2026, 10, 25).millisecondsSinceEpoch,
+                seq: i + 1,
+                createdAt: DateTime(2026, 10, 25).millisecondsSinceEpoch,
+              ),
+            );
+        ids.add(id);
       }
+      return ids;
     }
+
+    /// 往「相册」里放一份与项目照片同内容、但名字不同的副本。
+    int putInGallery(String content, {String name = 'IMG_9999.jpg'}) {
+      final f = File(p.join(root.path, 'gallery_src', name))
+        ..createSync(recursive: true)
+        ..writeAsStringSync(content);
+      final id = 1000 + gallery.files.length;
+      gallery.files[id] = f.path;
+      return id;
+    }
+
+    Future<AppDatabase> reopenDb() async =>
+        AppDatabase.forTesting(NativeDatabase(dbFile));
 
     test('未授权目录时 status 有 supported 无 dir', () async {
       store.authorized = false;
@@ -384,196 +589,144 @@ void main() {
 
     test('未授权目录时备份报错', () async {
       store.authorized = false;
-      await expectLater(
-        service.createBackup(full: true),
-        throwsA(isA<StateError>()),
-      );
+      await expectLater(service.createBackup(), throwsA(isA<StateError>()));
     });
 
-    test('全量备份写 zip + manifest，且不含生成区', () async {
+    test('备份只打数据库快照，照片不进包', () async {
       store.authorized = true;
       await seedPhotos(3);
-      // delivery / collaboration 是生成区，不该进备份
-      writeFile('projects/p1/delivery/x.zip', 'zip');
-      writeFile('projects/p1/collaboration/y.zip', 'zip');
-      writeFile('projects/p1/project.json', '{}'); // 顶层文件也不收
 
-      final r = await service.createBackup(full: true);
-      expect(r.fileCount, 6); // 3 张原图 + 3 个缩略图
+      final r = await service.createBackup();
+      expect(r.fileCount, 1);
       expect(r.entry.isFull, true);
-      expect(store.copyInCalls, 1);
+      expect(r.entry.photoCount, 3);
       expect(store.files.containsKey('manifest.json'), true);
+
+      // zip 里只有 db 快照 —— 没有 projects/ 下的照片
+      final zipBytes = store.files['backup_001_full.zip']!;
+      final zipTmp = File(p.join(root.path, 'check.zip'))
+        ..writeAsBytesSync(zipBytes);
+      final unpacked = Directory(p.join(root.path, 'check'))
+        ..createSync(recursive: true);
+      final files = BackupZip.unpackSync(
+        zipPath: zipTmp.path,
+        dstDir: unpacked.path,
+        onProgress: (_, __) {},
+        isCancelled: () => false,
+      );
+      expect(files.length, 1);
+      expect(files.single.replaceAll('\\', '/'), 'db/db_snapshot.sqlite');
+
+      // 状态页的数字：数据大小 + 项目/照片计数
+      final s = await service.status();
+      expect(s.hasBackup, true);
+      expect(s.projectCount, 1);
+      expect(s.photoCount, 3);
+      expect(s.dbBytes > 0, true);
+    });
+
+    test('新备份成功后旧 zip 被清掉（只留最新一份）', () async {
+      store.authorized = true;
+      await seedPhotos(1);
+      await service.createBackup();
+      await service.createBackup();
+      expect(store.files.containsKey('backup_001_full.zip'), false);
+      expect(store.files.containsKey('backup_002_full.zip'), true);
 
       final manifest = BackupManifest.parse(
           jsonDecode(utf8.decode(store.files['manifest.json']!)));
-      expect(manifest.backups.length, 1);
-      expect(manifest.index.length, 6);
-      expect(manifest.index.keys.every((k) => k.contains('/delivery/') == false),
-          true);
-
-      final s = await service.status();
-      expect(s.hasBackup, true);
-      expect(s.localFileCount, 6); // 只数 raw/thumb/ocr，生成区不算
+      expect(manifest.backups.map((b) => b.seq).toList(), [2]);
     });
 
-    test('第二次全量后新增的文件进增量', () async {
+    test('恢复：数据库替换 + 照片从相册找回 + 缩略图置空重生成', () async {
       store.authorized = true;
-      await seedPhotos(2);
-      await service.createBackup(full: true);
-      expect(store.files.length, 2); // zip + manifest
+      final ids = await seedPhotos(2);
+      await service.createBackup();
 
-      // 新增两张
-      writeFile('projects/p1/raw/s0/new_1.jpg', 'new-1');
-      writeFile('projects/p1/thumb/t_new.json', '{}');
-      final inc = await service.createBackup(full: false);
-      expect(inc.entry.isFull, false);
-      expect(inc.fileCount, 2);
-    });
-
-    test('没有新增时增量是空包（只有 db）', () async {
-      store.authorized = true;
-      await seedPhotos(2);
-      await service.createBackup(full: true);
-      final inc = await service.createBackup(full: false);
-      expect(inc.fileCount, 0);
-      // 空增量仍然落一份 zip（db 快照永远在包里，schema 变更不能丢）
-      expect(store.copyInCalls, 2);
-    });
-
-    test('恢复按 seq 套用，覆盖本机文件', () async {
-      store.authorized = true;
-      await seedPhotos(2);
-      await service.createBackup(full: true);
-      writeFile('projects/p1/raw/s0/new_1.jpg', 'new-1');
-      await service.createBackup(full: false);
-
-      // 本机改坏 + 删掉一张
-      writeFile('projects/p1/raw/s0/img_0.jpg', 'corrupted');
-      File(p.join(root.path, 'projects/p1/raw/s1/img_1.jpg')).deleteSync();
+      // 模拟"卸载重装"：项目文件全没了，只剩备份目录
+      Directory(p.join(root.path, 'projects')).deleteSync(recursive: true);
+      // 相册里还留着两份副本（名字被系统改过，只能靠指纹认）
+      putInGallery('photo-0', name: 'IMG_0001.jpg');
+      putInGallery('photo-1', name: 'IMG_0002.jpg');
 
       final result = await service.restore();
-      expect(result.appliedBackups, 2);
-      // 4 个照片文件（全量）+ 1 个新增（增量）+ 2 份 db 快照
-      expect(result.restoredFiles, 7);
+      expect(result.dbRestored, true);
+      expect(result.photosTotal, 2);
+      expect(result.photosRestored, 2);
+      expect(result.photosMissing, 0);
+
+      // 原图被放回原路径
       expect(
-        File(p.join(root.path, 'projects/p1/raw/s0/img_0.jpg'))
+        File(p.join(root.path, 'projects/p1/raw/s1/img_0.jpg'))
             .readAsStringSync(),
         'photo-0',
       );
-      expect(
-        File(p.join(root.path, 'projects/p1/raw/s1/img_1.jpg')).existsSync(),
-        true,
-      );
-      expect(
-        File(p.join(root.path, 'projects/p1/raw/s0/new_1.jpg'))
-            .readAsStringSync(),
-        'new-1',
-      );
+      // 缩略图文件不在了 → thumb_path 置 NULL，交给 backfill 重生成
+      final reopened = await reopenDb();
+      final rows = await reopened.select(reopened.photos).get();
+      expect(rows.length, 2);
+      for (final row in rows) {
+        expect(row.thumbPath == null, true);
+        expect(
+          row.filePath,
+          p.join(root.path, 'projects/p1/raw/s1/img_${row.seq - 1}.jpg'),
+          reason: '绝对路径要指到当前数据根',
+        );
+      }
+      expect(rows.map((r) => r.id).toList(), ids);
+      await reopened.close();
     });
 
-    test('恢复会替换数据库文件', () async {
+    test('恢复：相册里也没有的照片如实报数，不挡住数据恢复', () async {
       store.authorized = true;
-      await seedPhotos(1);
-      // 假造一个本机 db 位置
-      final dbDir = Directory(p.join(root.path, 'databases'))
-        ..createSync(recursive: true);
-      final mainDb = File(p.join(dbDir.path, 'g_tick_picture.sqlite'))
-        ..writeAsStringSync('OLD');
-      File(p.join(dbDir.path, 'g_tick_picture.sqlite-wal'))
-          .writeAsStringSync('STALE WAL');
-      store.dbFiles.add(DbFileInfo(
-        name: 'g_tick_picture.sqlite',
-        path: mainDb.path,
-        size: 3,
-      ));
+      await seedPhotos(2);
+      await service.createBackup();
+      Directory(p.join(root.path, 'projects')).deleteSync(recursive: true);
+      putInGallery('photo-0', name: 'IMG_0001.jpg'); // 只留一张
 
-      await service.createBackup(full: true);
       final result = await service.restore();
       expect(result.dbRestored, true);
-      // 主库被替换（内容不再是 OLD —— 现在是二进制 sqlite 快照）
-      final replaced = mainDb.readAsBytesSync();
-      expect(replaced.length > 16, true); // sqlite 头至少 100 字节
-      expect(replaced.sublist(0, 3), isNot(utf8.encode('OLD')));
-      // 陈旧 WAL 必须清掉，否则旧 WAL 会重放进新库
-      expect(
-        File(p.join(dbDir.path, 'g_tick_picture.sqlite-wal')).existsSync(),
-        false,
-      );
+      expect(result.photosRestored, 1);
+      expect(result.photosMissing, 1);
+      expect(result.missingPhotoNames.length, 1);
+
+      final reopened = await reopenDb();
+      expect((await reopened.select(reopened.photos).get()).length, 2);
+      await reopened.close();
+    });
+
+    test('恢复会清掉陈旧 WAL，避免旧 WAL 重放进新库', () async {
+      store.authorized = true;
+      await seedPhotos(1);
+      await service.createBackup();
+
+      File('${dbFile.path}-wal').writeAsStringSync('STALE WAL');
+      await service.restore();
+      expect(File('${dbFile.path}-wal').existsSync(), false);
     });
 
     test('deleteBackup 摘掉序列并删文件', () async {
       store.authorized = true;
-      await seedPhotos(2);
-      await service.createBackup(full: true);
-      writeFile('projects/p1/raw/s0/new_1.jpg', 'new-1');
-      await service.createBackup(full: false);
-      expect(store.files.containsKey('backup_002_inc.zip'), true);
+      await seedPhotos(1);
+      await service.createBackup();
+      expect(store.files.containsKey('backup_001_full.zip'), true);
 
-      expect(await service.deleteBackup(2), true);
-      expect(store.files.containsKey('backup_002_inc.zip'), false);
+      expect(await service.deleteBackup(1), true);
+      expect(store.files.containsKey('backup_001_full.zip'), false);
       final manifest = BackupManifest.parse(
           jsonDecode(utf8.decode(store.files['manifest.json']!)));
-      expect(manifest.backups.map((b) => b.seq).toList(), [1]);
+      expect(manifest.backups, isEmpty);
 
-      // 删不存在的一份 = false
       expect(await service.deleteBackup(99), false);
     });
 
-    test('全量备份后旧链被清掉', () async {
-      store.authorized = true;
-      await seedPhotos(1);
-      await service.createBackup(full: true);
-      writeFile('projects/p1/raw/s0/n1.jpg', '1');
-      await service.createBackup(full: false);
-      writeFile('projects/p1/raw/s0/n2.jpg', '2');
-      await service.createBackup(full: false);
-      expect(store.files.containsKey('backup_001_full.zip'), true);
-      expect(store.files.containsKey('backup_002_inc.zip'), true);
-      expect(store.files.containsKey('backup_003_inc.zip'), true);
-
-      // 再做一次全量：旧的三份 zip 全部删掉，只留新的
-      await service.createBackup(full: true);
-      expect(store.files.containsKey('backup_001_full.zip'), false);
-      expect(store.files.containsKey('backup_002_inc.zip'), false);
-      expect(store.files.containsKey('backup_003_inc.zip'), false);
-      expect(store.files.containsKey('backup_004_full.zip'), true);
-
-      final manifest = BackupManifest.parse(
-          jsonDecode(utf8.decode(store.files['manifest.json']!)));
-      expect(manifest.backups.map((b) => b.seq).toList(), [4]);
-    });
-
-    test('增量链达到上限时自动转全量', () async {
-      store.authorized = true;
-      await seedPhotos(1);
-      await service.createBackup(full: true); // 1 full
-      // 跑到 maxIncChain + 1 次：前 maxIncChain 次都是增量，
-      // 最后一次 incCount 已达上限 → 自动转全量并清空旧链。
-      for (var i = 0; i <= BackupService.maxIncChain; i++) {
-        writeFile('projects/p1/raw/s0/n_$i.jpg', '$i');
-        final r = await service.createBackup(full: false);
-        // 最后一次请求的是增量，但链已到上限 → 实际落全量
-        if (i < BackupService.maxIncChain) {
-          expect(r.entry.isFull, false, reason: '第 $i 次仍应是增量');
-        } else {
-          expect(r.entry.isFull, true, reason: '触顶后应自动转全量');
-        }
-      }
-      // 触顶后旧链被清空
-      final manifest = BackupManifest.parse(
-          jsonDecode(utf8.decode(store.files['manifest.json']!)));
-      expect(manifest.backups.length, 1);
-    });
-
-    test('manifest 损坏时按空处理（重做全量，不崩）', () async {
+    test('manifest 损坏时按空处理（重做备份，不崩）', () async {
       store.authorized = true;
       store.files['manifest.json'] = Uint8List.fromList(utf8.encode('{oops'));
       final s = await service.status();
       expect(s.hasBackup, false);
-      // 于是下一次备份会是全量
       await seedPhotos(1);
-      final r = await service.createBackup(full: false);
-      expect(r.entry.isFull, false); // 调用方要求 inc
+      final r = await service.createBackup();
       expect(r.entry.seq, 1);
     });
   });

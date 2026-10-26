@@ -15,7 +15,6 @@
 /// 而 UI 不得 import `lib/data/`（架构约束规则 2）。
 library;
 
-import '../../core/naming.dart';
 import 'enums.dart';
 
 /// 一件货在交付包里的呈现。
@@ -258,30 +257,6 @@ class DeliveryPlan {
       if (c.isNotEmpty && !out.contains(c)) out.add(c);
     }
     return out;
-  }
-
-  /// 柜号摘要（给交付包文件名用，老板 2026-10-26 拍板）。
-  ///
-  /// 为什么要在文件名里带柜号：微信聊天列表里只显示文件名的前半段，
-  /// 原来的「集刻交付_<项目名>_<yyyyMMdd_HHmm>」太长，关键信息
-  /// （这是哪一箱）根本看不到，报告员收到一串 zip 分不清。
-  ///
-  /// 取值优先级：
-  ///   1. 整理时人输的箱号（交付实际按它分目录，收件人打开就认得）；
-  ///   2. 没有则退回清单里的柜号（`containerSummary` 的主箱）；
-  ///   3. 都没有 → 空串（文件名里就不带这一段）。
-  ///
-  /// 多个箱号时写成「箱A等3箱」—— 不把全部箱号塞进文件名（那又长回去了）。
-  String get cartonLabel {
-    final list = cartons;
-    if (list.isNotEmpty) {
-      return list.length == 1 ? list.first : '${list.first}等${list.length}箱';
-    }
-    for (final item in items) {
-      final c = primaryCartonOf(item.containerSummary);
-      if (c != null && c.isNotEmpty) return c;
-    }
-    return '';
   }
 
   /// 进包照片的**完整清单**（已对应 + 预检未对应 + 监装）。

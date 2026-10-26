@@ -228,11 +228,11 @@ class ExportServiceImpl implements ExportService {
     // 这个"同名"是硬约定：存储清理靠剥掉 `.zip` 反推目录名
     // （StorageCleanupService._folderForZip），改名必须两处一起改。
     //
-    // 命名规则见 `deliveryPackageName`：柜号在前、项目名次之、时间戳
-    // 最后 —— 微信聊天列表只显示前半段，柜号必须排在最前面。
+    // 命名规则见 `deliveryPackageName`：项目名 + 打包类型 + 日期。
+    // 项目名里通常已经带柜号，微信聊天列表只显示前半段也认得出。
     final folderName = deliveryPackageName(
       projectName: plan.projectName,
-      cartonLabel: plan.cartonLabel,
+      scopeLabel: options.scope.shortLabel,
       at: DateTime.now(),
     );
     final base = await ProjectPaths.deliveryDir(projectId);

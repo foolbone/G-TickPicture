@@ -126,48 +126,47 @@ const String deliveryPrecheckDir = '预检';
 const String deliverySupervisionDir = '监装';
 
 // ─────────────────────────────────────────────────────────────
-// 交付包（zip）文件名（M6.1 · 老板 2026-10-26 拍板）
+// 交付包（zip）文件名（M6.2 · 老板 2026-10-26 拍板）
 //
 // 旧名：`集刻交付_<项目名>_<yyyyMMdd_HHmm>` —— 约 36 字符。
-// 问题：微信聊天列表只显示文件名的前半段，这个长度下**柜号根本
-// 看不到**，报告员收到一串 zip 分不出是哪一箱。
+// 上一版：`<柜号>_<项目名>_<MMdd_HHmm>` —— 柜号在前。
+// 本版：`<项目名>_<打包类型>_<MMdd_HHmm>`，例：
+//   `预检6510780_预检_1026_1745`
 //
-// 新名：`<柜号>_<项目名>_<MMDD_HHmm>` —— 柜号在最前，扫一眼就知道。
-//   箱A_预检6510780_1026_1745
+// 老板原话：「包名就用项目名+打包类型+日期即可」。项目名里已经带
+// 柜号（「预检6510780」），所以不再单独加柜号段；打包类型让人在
+// 微信里一眼分清预检 / 监装 / 全部。
 //
-// 为什么保留时分：它保证**同一天内两次打包不同名**（少了它就会
-// 撞名，历史上撞名导致过"新包被旧记录清掉"的真机事故）。
+// 为什么日期段保留时分：只到日的话同一天打两次包会**同名**，
+// 而 `ExportService` 对同名目录是「先删再建」—— 第二个包会把
+// 第一个包连 zip 一起删掉（历史上真机出过这个事故）。
 // ─────────────────────────────────────────────────────────────
-
-/// 柜号段最长字符数（超了截断）。
-const int deliveryCartonMaxChars = 8;
 
 /// 项目名段最长字符数（超了截断加省略号）。
 const int deliveryProjectMaxChars = 12;
 
 /// 交付包名（zip 基名 / staging 目录名共用同一个字符串）。
 ///
-/// [cartonLabel] 空 = 不带柜号段（没有箱号的包）。
 /// [projectName] 会被安全化并截断。
-/// [at] 决定时间戳段。
+/// [scopeLabel] 打包类型短标签（预检 / 监装 / 全部）。
+/// [at] 决定日期段。
 String deliveryPackageName({
   required String projectName,
-  required String cartonLabel,
+  required String scopeLabel,
   required DateTime at,
 }) {
   String two(int n) => n.toString().padLeft(2, '0');
-  final time =
+  final stamp =
       '${two(at.month)}${two(at.day)}_${two(at.hour)}${two(at.minute)}';
 
-  final carton = shortName(cartonLabel, max: deliveryCartonMaxChars);
   final project = _shortProject(projectName);
+  final scope = shortName(scopeLabel, max: 4);
 
-  final parts = <String>[
-    if (carton.isNotEmpty && carton != '_') carton,
+  return [
     project,
-    time,
-  ];
-  return parts.join('_');
+    if (scope.isNotEmpty && scope != '_') scope,
+    stamp,
+  ].join('_');
 }
 
 /// 项目名截断：超长时保留前 [deliveryProjectMaxChars]-1 字 + 省略号。

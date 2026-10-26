@@ -10,6 +10,7 @@ import '../../app/theme.dart';
 import '../../domain/backup/backup_manifest.dart';
 import '../../domain/backup/backup_service.dart';
 import '../../domain/backup/backup_zip.dart' show BackupCancelled;
+import '../capture/import_actions.dart' show requestGalleryPermission;
 
 /// 自动备份开关的偏好键。
 const _kAutoBackup = 'backup_auto_enabled';
@@ -256,12 +257,20 @@ class _BackupPageState extends ConsumerState<BackupPage> {
                   ),
                   const SizedBox(height: 6),
                   Text(
-                    '本机数据 ${_fmtBytes(status.localBytes)}'
-                    '（${status.localFileCount} 个文件）'
+                    '本机数据 ${_fmtBytes(status.dbBytes)}'
+                    '（${status.projectCount} 个项目 / '
+                    '${status.photoCount} 张照片记录）'
                     ' · 已备份 ${_fmtBytes(status.backupBytes)}'
                     '（${manifest.backups.length} 份）',
                     style: theme.textTheme.bodySmall
                         ?.copyWith(color: AppTheme.textMuted),
+                  ),
+                  const SizedBox(height: 4),
+                  Text(
+                    '备份只存数据（项目、清单、分组、归属、备注、识别结果），'
+                    '照片不打进备份包 —— 恢复时从手机相册自动找回。',
+                    style: theme.textTheme.bodySmall
+                        ?.copyWith(color: AppTheme.textMuted, height: 1.5),
                   ),
                   if (dir.freeBytes > 0) ...[
                     const SizedBox(height: 4),
@@ -279,21 +288,15 @@ class _BackupPageState extends ConsumerState<BackupPage> {
 
           // ── 动作 ──
           FilledButton.icon(
-            onPressed: () => _runBackup(full: true),
+            onPressed: () => _runBackup(),
             icon: const Icon(Icons.backup_outlined),
-            label: Text(manifest.backups.isEmpty ? '立即备份（全量）' : '重新全量备份'),
-          ),
-          const SizedBox(height: 8),
-          OutlinedButton.icon(
-            onPressed: manifest.backups.isEmpty ? null : () => _runBackup(full: false),
-            icon: const Icon(Icons.playlist_add),
-            label: const Text('增量备份（只存新增）'),
+            label: Text(manifest.backups.isEmpty ? '立即备份数据' : '重新备份数据'),
           ),
           const SizedBox(height: 8),
           SwitchListTile(
             contentPadding: EdgeInsets.zero,
-            title: const Text('拍完照自动增量备份'),
-            subtitle: const Text('每次拍完照或导完照片后，自动把新增部分存进备份目录'),
+            title: const Text('拍完照自动备份'),
+            subtitle: const Text('每次拍完照或导完照片后，自动把最新数据存进备份目录'),
             value: auto,
             onChanged: (v) =>
                 ref.read(autoBackupEnabledProvider.notifier).set(v),
@@ -325,7 +328,8 @@ class _BackupPageState extends ConsumerState<BackupPage> {
           ),
           const SizedBox(height: 6),
           Text(
-            '恢复会用备份里的数据覆盖本机当前数据，恢复完成后需要重启 App。',
+            '恢复会用备份里的数据覆盖本机当前数据，并从手机相册把照片认回来'
+            '（相册里已经删掉的照片会显示为缺失），恢复完成后需要重启 App。',
             style: theme.textTheme.bodySmall
                 ?.copyWith(color: AppTheme.textMuted, height: 1.6),
           ),
@@ -365,7 +369,7 @@ class _BackupPageState extends ConsumerState<BackupPage> {
     ref.invalidate(backupStatusProvider);
   }
 
-  Future<void> _runBackup({required bool full}) async {
+  Future<void> _runBackup() async {
     final service = ref.read(backupServiceProvider);
     setState(() {
       _busy = true;
@@ -376,7 +380,6 @@ class _BackupPageState extends ConsumerState<BackupPage> {
     });
     try {
       final result = await service.createBackup(
-        full: full,
         onProgress: (ratio, stage) {
           if (!mounted) return;
           setState(() {
@@ -390,7 +393,7 @@ class _BackupPageState extends ConsumerState<BackupPage> {
       ref.invalidate(backupStatusProvider);
       _showToast('备份完成：第 ${result.entry.seq} 份，'
           '${_fmtBytes(result.entry.bytes)}，'
-          '${result.entry.projectCount} 个项目 / ${result.entry.photoCount} 张照片');
+          '${result.entry.projectCount} 个项目 / ${result.entry.photoCount} 张照片记录');
     } catch (e) {
       if (mounted) _showError(_friendlyError(e));
     } finally {
@@ -405,13 +408,19 @@ class _BackupPageState extends ConsumerState<BackupPage> {
     final ok = await _confirm(
       title: '恢复备份',
       message: '将用备份目录里的数据（最新一份：第 ${latest.seq} 份，'
-          '${latest.projectCount} 个项目 / ${latest.photoCount} 张照片）'
+          '${latest.projectCount} 个项目 / ${latest.photoCount} 张照片记录）'
           '覆盖本机当前数据。\n\n'
-          '本机现有的项目和照片会被替换，恢复完成后 App 会退出，请重新打开。',
+          '备份不含照片。恢复时会从手机相册里把照片认回来，'
+          '所以需要相册读取权限 —— 相册里已经删掉的照片找不回来。\n\n'
+          '本机现有的项目和照片记录会被替换，恢复完成后 App 会退出，请重新打开。',
       confirmLabel: '开始恢复',
       danger: true,
     );
     if (!ok) return;
+
+    // 先要相册读权限：没有它就只能恢复数据、照片全部报缺失。
+    // 拒绝也继续 —— 数据比照片重要，用户可以先恢复数据再重新授权。
+    await requestGalleryPermission(ref);
 
     final service = ref.read(backupServiceProvider);
     setState(() {
@@ -442,15 +451,21 @@ class _BackupPageState extends ConsumerState<BackupPage> {
   }
 
   Future<void> _showRestartDialog(RestoreResult result) async {
+    final photos = result.photosTotal == 0
+        ? ''
+        : '\n\n照片：共 ${result.photosTotal} 张，'
+            '从相册找回 ${result.photosRestored} 张'
+            '${result.photosMissing > 0 ? '，${result.photosMissing} 张在相册里没找到' : ''}。'
+            '${result.photosMissing > 0 ? '\n（没找到的照片在项目里会显示为缺失，'
+                '不影响清单与归属数据）' : ''}';
     await showDialog<void>(
       context: context,
       barrierDismissible: false,
       builder: (ctx) => AlertDialog(
         title: const Text('恢复完成'),
         content: Text(
-          '已套用 ${result.appliedBackups} 份备份，'
-          '恢复 ${result.restoredFiles} 个文件'
-          '${result.dbRestored ? '，数据库已替换' : ''}。\n\n'
+          '已套用 ${result.appliedBackups} 份备份'
+          '${result.dbRestored ? '，数据库已替换' : ''}。$photos\n\n'
           'App 现在会退出，重新打开即可看到恢复后的数据。',
         ),
         actions: [
@@ -540,7 +555,6 @@ class _BackupRow extends StatelessWidget {
     final theme = Theme.of(context);
     final when = DateTime.fromMillisecondsSinceEpoch(entry.createdAtMs);
     final time = DateFormat('yyyy-MM-dd HH:mm').format(when);
-    final isFull = entry.isFull;
 
     return Padding(
       padding: const EdgeInsets.symmetric(vertical: 5),
@@ -549,15 +563,13 @@ class _BackupRow extends StatelessWidget {
           Container(
             padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
             decoration: BoxDecoration(
-              color: isFull
-                  ? AppTheme.accent.withValues(alpha: 0.12)
-                  : AppTheme.textMuted.withValues(alpha: 0.12),
+              color: AppTheme.accent.withValues(alpha: 0.12),
               borderRadius: BorderRadius.circular(5),
             ),
             child: Text(
-              isFull ? '全量' : '增量',
+              '数据',
               style: theme.textTheme.labelSmall?.copyWith(
-                color: isFull ? AppTheme.accent : AppTheme.textMuted,
+                color: AppTheme.accent,
                 fontWeight: FontWeight.w700,
               ),
             ),
@@ -572,7 +584,7 @@ class _BackupRow extends StatelessWidget {
                 Text(
                   '${_fmtBytes(entry.bytes)} · '
                   '${entry.projectCount} 个项目 · '
-                  '${entry.photoCount} 张照片',
+                  '${entry.photoCount} 张照片记录',
                   style: theme.textTheme.bodySmall
                       ?.copyWith(color: AppTheme.textMuted),
                 ),

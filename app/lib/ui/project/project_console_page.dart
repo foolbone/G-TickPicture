@@ -638,17 +638,15 @@ class _DeliverTabState extends ConsumerState<_DeliverTab> {
             ? (r.photoConfirmed + r.photoUnassigned)
             : plan.photos.length + plan.unmatchedPhotos.length);
 
-    // 包名预览（老板 2026-10-26：微信聊天列表只显示文件名前半段，
-    // 柜号必须在最前 —— 让人在点「生成」之前就看到最终名字）。
+    // 包名预览（老板 2026-10-26：包名 = 项目名 + 打包类型 + 日期）。
     //
-    // 时间段显示成 HHMM 占位：真实时间戳要到按下「生成」那一刻才定，
-    // 预览里放一个会跳动的真实时间，反而让人以为那就是最终名字。
+    // 时间段的真实值要到按下「生成」那一刻才定，预览里放一个会跳动的
+    // 真实时间反而让人以为那就是最终名字，所以显示成 日期_HHMM 占位。
     final packNamePreview = plan == null
         ? null
         : '${deliveryPackageName(
               projectName: plan.projectName,
-              cartonLabel:
-                  _options.scope.includesPrecheck ? plan.cartonLabel : '',
+              scopeLabel: _options.scope.shortLabel,
               at: DateTime.now(),
             ).replaceAll(RegExp(r'_\d{4}$'), '_HHMM')}.zip';
 

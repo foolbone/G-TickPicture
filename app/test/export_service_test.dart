@@ -736,55 +736,45 @@ void main() {
   });
 
   // ═════════════════════════════════════════════════════════
-  // 5.6 交付包文件名（老板 2026-10-26：文件名太长，柜号看不到）
+  // 5.6 交付包文件名（老板 2026-10-26：项目名 + 打包类型 + 日期）
   // ═════════════════════════════════════════════════════════
 
   group('交付包文件名', () {
-    test('柜号排在最前，后面项目名与时间戳', () {
+    test('项目名 + 打包类型 + 日期', () {
       final name = deliveryPackageName(
         projectName: '预检6510780',
-        cartonLabel: '箱A',
+        scopeLabel: DeliveryScope.precheck.shortLabel,
         at: DateTime(2026, 10, 26, 17, 45),
       );
-      expect(name, '箱A_预检6510780_1026_1745');
-      // 柜号必须在最前 —— 微信聊天列表只显示前半段
-      expect(name.split('_').first, '箱A');
+      expect(name, '预检6510780_预检_1026_1745');
     });
 
-    test('没有箱号时不留空段', () {
-      final name = deliveryPackageName(
-        projectName: '预检6510780',
-        cartonLabel: '',
-        at: DateTime(2026, 10, 26, 17, 45),
-      );
-      expect(name, '预检6510780_1026_1745');
-      expect(name.contains('__'), isFalse);
+    test('三种打包类型各自成段，同一次打包一眼分清', () {
+      String at(DeliveryScope s) => deliveryPackageName(
+            projectName: '预检6510780',
+            scopeLabel: s.shortLabel,
+            at: DateTime(2026, 10, 26, 17, 45),
+          );
+      expect(at(DeliveryScope.all), '预检6510780_全部_1026_1745');
+      expect(at(DeliveryScope.precheck), '预检6510780_预检_1026_1745');
+      expect(at(DeliveryScope.supervision), '预检6510780_监装_1026_1745');
     });
 
-    test('多个箱号写成「首个等N箱」，不把箱号全塞进文件名', () {
-      final name = deliveryPackageName(
-        projectName: '预检',
-        cartonLabel: '箱A等3箱',
-        at: DateTime(2026, 10, 26, 17, 45),
-      );
-      expect(name, '箱A等3箱_预检_1026_1745');
-    });
-
-    test('项目名过长会被截断（整名太长就又看不到柜号了）', () {
+    test('项目名过长会被截断（整名太长在微信里又看不全了）', () {
       final name = deliveryPackageName(
         projectName: '某某仓库2026年10月预检监装取证项目',
-        cartonLabel: '箱A',
+        scopeLabel: DeliveryScope.all.shortLabel,
         at: DateTime(2026, 10, 26, 17, 45),
       );
-      expect(name.startsWith('箱A_'), isTrue);
-      expect(name.length, lessThan(40));
+      expect(name.length, lessThan(30));
       expect(name, contains('…'));
+      expect(name.endsWith('_全部_1026_1745'), isTrue);
     });
 
     test('文件名里的非法字符被清掉', () {
       final name = deliveryPackageName(
         projectName: '预检/6510780:甲',
-        cartonLabel: '箱A/B',
+        scopeLabel: DeliveryScope.all.shortLabel,
         at: DateTime(2026, 10, 26, 17, 45),
       );
       for (final ch in AppConstTestHelper.unsafeChars) {
@@ -792,42 +782,18 @@ void main() {
       }
     });
 
-    test('时间戳含时分 → 同一天两次打包不同名（不会再撞名）', () {
+    test('日期含时分 → 同一天两次打包不同名（不会再撞名）', () {
       final a = deliveryPackageName(
         projectName: '预检',
-        cartonLabel: '箱A',
+        scopeLabel: DeliveryScope.all.shortLabel,
         at: DateTime(2026, 10, 26, 17, 45),
       );
       final b = deliveryPackageName(
         projectName: '预检',
-        cartonLabel: '箱A',
+        scopeLabel: DeliveryScope.all.shortLabel,
         at: DateTime(2026, 10, 26, 17, 46),
       );
       expect(a, isNot(b));
-    });
-
-    test('计划里的柜号摘要：人输箱号优先，多箱写「等N箱」', () async {
-      final itemIds = await importItems([('A-1', '甲'), ('A-2', '乙')]);
-      final ids = await shoot(2, filePrefix: 'c');
-      await confirmPhoto(ids[0], itemIds[0]);
-      await confirmPhoto(ids[1], itemIds[1]);
-      await setCarton([ids[0]], '箱A');
-      await setCarton([ids[1]], '箱B');
-
-      final plan = await builder.build(projectId);
-      expect(plan.cartons, ['箱A', '箱B']);
-      expect(plan.cartonLabel, '箱A等2箱');
-    });
-
-    test('没人输箱号时退回清单里的柜号', () async {
-      final itemId =
-          await importItemCarton('A-1', '甲', '柜A01', seq: 1);
-      final ids = await shoot(1, filePrefix: 'd');
-      await confirmPhoto(ids[0], itemId);
-
-      final plan = await builder.build(projectId);
-      expect(plan.cartons, isEmpty, reason: '人没指定箱号时 cartons 为空');
-      expect(plan.cartonLabel, '柜A01');
     });
 
     test('zip 基名 = staging 目录名（清理逻辑靠这个反推）', () async {
@@ -842,7 +808,7 @@ void main() {
       );
       final zipBase = p.basenameWithoutExtension(result.zipPath);
       expect(zipBase, p.basename(result.folderPath));
-      expect(zipBase.startsWith('箱A_'), isTrue);
+      expect(zipBase.startsWith('交付测试_全部_'), isTrue);
     });
   });
 

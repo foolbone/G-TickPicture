@@ -5,7 +5,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import 'backup_service.dart';
 
-/// 拍完照后的自动增量备份（2026-10-25）。
+/// 拍完照后的自动备份（2026-10-25）。
 ///
 /// 为什么自动：这个功能的意义就是「卸载后数据还在」。要人记得
 /// 手动点备份，等于没有 —— 现场没人会在拍完 300 张后想起来
@@ -16,7 +16,8 @@ import 'backup_service.dart';
 ///   ② 已授权备份目录（没选目录 = 用户没这需求，不弹窗打扰）；
 ///   ③ 距上次备份 ≥10 分钟（连拍一场会调十几次，不能每批都打一次包）。
 ///
-/// 首次自动备份是全量 —— 那是整个机制的地基，没有它后面恢复不了。
+/// 每次都是完整数据快照（只有数据库，几 MB）—— 2026-10-26 起不再
+/// 备份照片，所以「全量/增量」的区分失去意义，统一按全量跑。
 class BackupAuto {
   const BackupAuto._();
 
@@ -42,7 +43,7 @@ class BackupAuto {
           now - latest.createdAtMs < minInterval.inMilliseconds) {
         return;
       }
-      await service.createBackup(full: latest == null);
+      await service.createBackup();
     } catch (_) {
       // 静默：备份是兜底，不是主链路
     }

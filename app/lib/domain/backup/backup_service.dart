@@ -2,15 +2,19 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
+import 'package:drift/drift.dart' show driftRuntimeOptions;
+import 'package:drift/native.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:path/path.dart' as p;
 
 import '../../app/providers.dart';
+import '../../core/logger.dart';
 import '../../data/db/database.dart';
 import '../../data/fs/project_paths.dart';
 import 'backup_manifest.dart';
 import 'backup_store.dart';
 import 'backup_zip.dart';
+import 'photo_archive.dart';
 
 /// 备份运行结果。
 class BackupRunResult {
@@ -31,6 +35,10 @@ class RestoreResult {
     required this.appliedBackups,
     required this.restoredFiles,
     required this.dbRestored,
+    this.photosTotal = 0,
+    this.photosRestored = 0,
+    this.photosMissing = 0,
+    this.missingPhotoNames = const [],
   });
 
   final int appliedBackups;
@@ -38,6 +46,17 @@ class RestoreResult {
 
   /// 数据库是否已替换（true 时必须重启 App 才生效）。
   final bool dbRestored;
+
+  /// 备份里记着的照片总数。
+  final int photosTotal;
+
+  /// 已从手机相册找回并落盘的照片数。
+  final int photosRestored;
+
+  /// 相册里也找不到的照片数（用户删过相册 / 权限被拒）。
+  final int photosMissing;
+
+  final List<String> missingPhotoNames;
 }
 
 /// 备份页要展示的全部状态。
@@ -46,15 +65,19 @@ class BackupStatus {
     required this.supported,
     required this.dir,
     required this.manifest,
-    required this.localBytes,
-    required this.localFileCount,
+    required this.dbBytes,
+    required this.projectCount,
+    required this.photoCount,
   });
 
   final bool supported;
   final BackupDirInfo? dir;
   final BackupManifest manifest;
-  final int localBytes;
-  final int localFileCount;
+
+  /// 本机数据库大小（数据备份的体积基准 —— 照片不进备份）。
+  final int dbBytes;
+  final int projectCount;
+  final int photoCount;
 
   bool get hasBackup => manifest.backups.isNotEmpty;
   int get backupBytes => manifest.totalBytes;
@@ -64,29 +87,29 @@ class BackupStatus {
 ///
 /// ── 设计约束 ─────────────────────────────────────────────
 /// ① 运行时数据仍全部在 App 私有目录（性能、稳定性零改动）；
-/// ② 备份 = 「db 快照 + 照片文件」打成 zip，经 SAF 拷进用户选定的
-///    公共目录。App 私有目录卸载即删，公共目录不删 —— 这就是全部
-///    意义所在；
-/// ③ 增量判定只看 `manifest.json` 里的 `[size, mtimeMs]` 指纹表
-///    （纯函数 `selectForIncremental`，可单测）；
-/// ④ 恢复 = 按 seq 升序套用 full + inc，最后替换 sqlite 主库。
+/// ② 备份 = **只打数据库快照**（2026-10-26 老板拍板「不备份图片」）。
+///    项目、清单、分组、归属、备注、识别结果全在里面，一份几 MB；
+///    卸载 App 后照片本来就还在手机相册里，没必要再抄一遍；
+/// ③ 恢复 = 套用 db 快照 → 从手机相册按「文件名 / 字节数 / 指纹」
+///    把照片认回来（见 photo_archive.dart）→ 替换 sqlite 主库。
 ///    替换前必须 close 连接并清掉 -wal/-shm，否则旧 WAL 会重放到
 ///    新库上，拿到一份错乱的数据。
 class BackupService {
-  BackupService(this._store, this._db);
+  BackupService(
+    this._store,
+    this._db, {
+    PhotoRecoveryService? photoRecovery,
+  }) : _photoRecovery = photoRecovery;
 
   final BackupStore _store;
   final AppDatabase _db;
 
+  /// null = 不找回照片（测试 / 非 Android）。生产环境由 provider 注入。
+  final PhotoRecoveryService? _photoRecovery;
+
   static const manifestRel = 'manifest.json';
   static const _tmpDirName = 'backup_tmp';
-
-  /// 增量链上限。超过就自动转全量。
-  ///
-  /// 为什么必须有上限：恢复要按 seq 逐个解包，链越长恢复越慢、
-  /// 中间任何一份丢了整条链就废了。8 份是一个「恢复时间可接受」
-  /// 与「重复备份的浪费」之间的折中。
-  static const maxIncChain = 8;
+  static const _snapshotName = 'db_snapshot.sqlite';
 
   // ── 状态 ────────────────────────────────────────────────
 
@@ -94,14 +117,14 @@ class BackupService {
     final dir = _store.isSupported ? await _store.savedDir() : null;
     _rememberDir(dir);
     final manifest = await _readManifest();
-    final locals = await _scanLocal();
-    final bytes = locals.fold<int>(0, (s, f) => s + f.size);
+    final counts = await _counts();
     return BackupStatus(
       supported: _store.isSupported,
       dir: dir,
       manifest: manifest,
-      localBytes: bytes,
-      localFileCount: locals.length,
+      dbBytes: await _dbBytes(),
+      projectCount: counts.projectCount,
+      photoCount: counts.photoCount,
     );
   }
 
@@ -132,40 +155,22 @@ class BackupService {
   /// 让 [status] / [pickDir] 记住授权态，供 [hasAuthorizedDir] 读。
   void _rememberDir(BackupDirInfo? dir) => _authorizedDir = dir;
 
-  // ── 本地扫描 ────────────────────────────────────────────
-
-  /// 收集可备份文件。
+  /// 本机数据库大小（page_count × page_size）。
   ///
-  /// 只收 `raw`（原图，永不改名）/ `thumb`（缩略图）/ `ocr`（识别缓存）。
-  /// **不收** `delivery` / `collaboration` —— 那是生成区，交付分享后
-  /// 就可整体清理，备份它只会白占一倍空间。
-  Future<List<LocalFile>> _scanLocal() async {
-    final root = await ProjectPaths.filesRoot();
-    final projectsDir = Directory(p.join(root.path, 'projects'));
-    if (!projectsDir.existsSync()) return const [];
-
-    final files = <LocalFile>[];
-    await for (final entity
-        in projectsDir.list(recursive: true, followLinks: false)) {
-      if (entity is! File) continue;
-      final rel =
-          p.relative(entity.path, from: root.path).replaceAll(r'\', '/');
-      final segs = rel.split('/');
-      // projects/<pid>/{raw|thumb|ocr}/...
-      if (segs.length < 4) continue;
-      if (segs[0] != 'projects') continue;
-      if (segs[2] != 'raw' && segs[2] != 'thumb' && segs[2] != 'ocr') continue;
-      final st = entity.statSync();
-      if (st.size <= 0) continue;
-      files.add(LocalFile(
-        rel: rel,
-        abs: entity.path,
-        size: st.size,
-        mtimeMs: st.modified.millisecondsSinceEpoch,
-      ));
+  /// 不用文件长度：库跑在 WAL 模式，最近的写入还在 -wal 里，主库文件
+  /// 长度会偏小。page_count 是当前连接实际看到的页数。
+  Future<int> _dbBytes() async {
+    try {
+      final pages =
+          (await _db.customSelect('PRAGMA page_count').getSingle())
+              .read<int>('page_count');
+      final size =
+          (await _db.customSelect('PRAGMA page_size').getSingle())
+              .read<int>('page_size');
+      return pages * size;
+    } catch (_) {
+      return 0;
     }
-    files.sort((a, b) => a.rel.compareTo(b.rel));
-    return files;
   }
 
   // ── 目录授权 ──────────────────────────────────────────
@@ -183,10 +188,8 @@ class BackupService {
 
   /// 删除指定的一份备份。
   ///
-  /// ⚠️ inc 依赖它之前的备份：删掉一份 inc 只是少一次增量，
-  /// 删掉一份 full 会让它后面的 inc 全部失去基准。这里只删文件并
-  /// 从序列里摘掉，**不重排** —— 恢复按 seq 套用，缺的那一份
-  /// 会让 restoreOrder 出现空洞，UI 上必须让人看见。
+  /// 恢复只认最新的一份，但仍然保留逐份删除 —— 用户可能想清掉旧的
+  /// 占空间，或者确认某一份是坏的后把它删掉。
   Future<bool> deleteBackup(int seq) async {
     final manifest = await _readManifest();
     final target = manifest.backups.where((b) => b.seq == seq).toList();
@@ -209,8 +212,12 @@ class BackupService {
 
   // ── 备份 ────────────────────────────────────────────────
 
+  /// 生成一份完整的数据备份。
+  ///
+  /// 只打包数据库快照 —— 照片在系统相册里有原件，恢复时认回来即可
+  /// （老板 2026-10-26 拍板）。好处是包从 GB 级降到 MB 级，
+  /// 自动备份也不再是个重活。
   Future<BackupRunResult> createBackup({
-    required bool full,
     void Function(double ratio, String stage)? onProgress,
     bool Function()? isCancelled,
   }) async {
@@ -220,66 +227,56 @@ class BackupService {
 
     onProgress?.call(0.0, '正在读取备份记录');
     final manifest = await _readManifest();
-    final locals = await _scanLocal();
-
-    // 链太长了自动转全量：恢复要按 seq 逐个解包，链越长越慢、
-    // 中间任何一份丢了整条链就废了。
-    final incCount = manifest.backups.where((b) => !b.isFull).length;
-    final asFull = full || incCount >= maxIncChain;
-
-    final selected =
-        asFull ? locals : selectForIncremental(manifest.index, locals);
 
     onProgress?.call(0.05, '正在生成数据库快照');
     final dbSnapshot = await _snapshotDatabase();
 
     final tmpDir = await _tmpDir();
     final seq = manifest.nextSeq;
-    final type = asFull ? 'full' : 'inc';
-    final fileName = 'backup_${seq.toString().padLeft(3, '0')}_$type.zip';
+    final fileName = 'backup_${seq.toString().padLeft(3, '0')}_full.zip';
     final zipPath = p.join(tmpDir.path, fileName);
 
     final counts = await _counts();
+    final dbBytes = dbSnapshot.lengthSync();
     final entry = BackupEntry(
       seq: seq,
-      type: type,
+      type: 'full',
       file: fileName,
       bytes: 0,
       createdAtMs: DateTime.now().millisecondsSinceEpoch,
       projectCount: counts.projectCount,
       photoCount: counts.photoCount,
-      fileCount: selected.length,
-      dbBytes: dbSnapshot.lengthSync(),
+      fileCount: 1,
+      dbBytes: dbBytes,
     );
 
     final zipManifest = jsonEncode({
       'seq': seq,
-      'type': type,
+      'type': 'full',
       'createdAtMs': entry.createdAtMs,
       'projectCount': entry.projectCount,
       'photoCount': entry.photoCount,
       'fileCount': entry.fileCount,
-      'dbName': p.basename(dbSnapshot.path),
-      'files': [for (final f in selected) f.rel],
+      'dbName': _snapshotName,
+      'photosIncluded': false,
     });
 
-    onProgress?.call(0.10, '正在打包 $type · ${selected.length} 个文件');
+    onProgress?.call(0.15, '正在打包数据库');
     final zipBytes = await BackupZip.packIsolate(
       outPath: zipPath,
       manifestJson: zipManifest,
       inputs: [
-        BackupZipInput(rel: 'db/${p.basename(dbSnapshot.path)}', abs: dbSnapshot.path),
-        for (final f in selected) BackupZipInput(rel: f.rel, abs: f.abs),
+        BackupZipInput(rel: 'db/$_snapshotName', abs: dbSnapshot.path),
       ],
       isCancelled: cancelled,
       onProgress: (done, total) {
         final ratio = total == 0 ? 1.0 : done / total;
-        onProgress?.call(0.10 + 0.70 * ratio, '正在打包 $done / $total');
+        onProgress?.call(0.15 + 0.65 * ratio, '正在写入备份包');
       },
     );
     if (cancelled()) throw const BackupCancelled();
 
-    onProgress?.call(0.82, '正在写入备份目录');
+    onProgress?.call(0.85, '正在写入备份目录');
     final copied = await _store.copyIn(fileName, zipPath);
     if (cancelled()) throw const BackupCancelled();
 
@@ -298,26 +295,17 @@ class BackupService {
     // manifest 后写：它崩了顶多少一份索引，绝不能先写后拷（那样会
     // 记录一个并不存在的备份，恢复时找不到文件）。
     //
-    // 全量备份 = 新起点：写完 manifest 就把旧 zip 删掉。留着它们只会
-    // 白占一倍空间，而且恢复时还要逐个解包已经没意义的旧链。
-    var updated = manifest.withBackup(
-      finalEntry,
-      {for (final f in selected) f.rel: f},
-    );
-    if (finalEntry.isFull) {
-      for (final old in manifest.backups) {
-        if (old.seq == finalEntry.seq) continue;
-        try {
-          await _store.deleteFile(old.file);
-        } catch (_) {
-          // 旧 zip 删不掉不影响本次备份的正确性
-        }
+    // 每次备份都是完整数据快照 → 旧 zip 直接删掉。留着它们只会白占
+    // 空间，恢复时还要逐个下载已经没意义的老库。
+    var updated = manifest.withBackup(finalEntry);
+    for (final old in manifest.backups) {
+      try {
+        await _store.deleteFile(old.file);
+      } catch (_) {
+        // 旧 zip 删不掉不影响本次备份的正确性
       }
-      updated = BackupManifest(
-        backups: [finalEntry],
-        index: updated.index,
-      );
     }
+    updated = BackupManifest(backups: [finalEntry], index: updated.index);
     await _store.writeFile(
       manifestRel,
       Uint8List.fromList(utf8.encode(updated.encode())),
@@ -329,7 +317,7 @@ class BackupService {
     return BackupRunResult(
       entry: finalEntry,
       zipBytes: zipBytes,
-      fileCount: selected.length,
+      fileCount: 1,
     );
   }
 
@@ -352,7 +340,7 @@ class BackupService {
   /// 且目标必须不存在 —— 所以每次先删。
   Future<File> _snapshotDatabase() async {
     final tmpDir = await _tmpDir();
-    final snap = File(p.join(tmpDir.path, 'db_snapshot.sqlite'));
+    final snap = File(p.join(tmpDir.path, _snapshotName));
     if (snap.existsSync()) snap.deleteSync();
     await _db.customStatement("VACUUM INTO '${snap.path}'");
     if (!snap.existsSync() || snap.lengthSync() <= 0) {
@@ -363,7 +351,7 @@ class BackupService {
 
   // ── 恢复 ────────────────────────────────────────────────
 
-  /// 按 seq 升序套用 full + inc，然后替换 sqlite 主库。
+  /// 套用备份 → 从相册找回照片 → 替换 sqlite 主库。
   ///
   /// ⚠️ 调用后 App 必须重启：主库文件已被替换，而当前进程里的
   /// sqlite 连接还开着。所以本方法**内部会 close 数据库**，
@@ -385,19 +373,20 @@ class BackupService {
     if (stageDir.existsSync()) stageDir.deleteSync(recursive: true);
     stageDir.createSync(recursive: true);
 
+    // ① 下载 + 解包（老备份里带的照片文件也会一起解出来）
     var applied = 0;
     var restoredFiles = 0;
     for (var i = 0; i < order.length; i++) {
       if (cancelled()) throw const BackupCancelled();
       final entry = order[i];
-      final base = 0.05 + 0.75 * i / order.length;
+      final base = 0.05 + 0.60 * i / order.length;
       onProgress?.call(base, '正在下载备份 ${entry.seq} / ${order.length}');
       final localZip = p.join(stageDir.path, entry.file);
       final size = await _store.copyOut(entry.file, localZip);
       if (size <= 0) {
         throw StateError('备份 ${entry.file} 读取失败（文件不存在？）');
       }
-      onProgress?.call(base + 0.05, '正在解包备份 ${entry.seq}');
+      onProgress?.call(base + 0.03, '正在解包备份 ${entry.seq}');
       final files = await BackupZip.unpackIsolate(
         zipPath: localZip,
         dstDir: root.path,
@@ -405,7 +394,7 @@ class BackupService {
         onProgress: (done, total) {
           if (total == 0) return;
           final r = done / total;
-          onProgress?.call(base + 0.05 + 0.05 * r, '正在解包 $done / $total');
+          onProgress?.call(base + 0.03 + 0.04 * r, '正在解包 $done / $total');
         },
       );
       restoredFiles += files.length;
@@ -413,8 +402,84 @@ class BackupService {
     }
     if (cancelled()) throw const BackupCancelled();
 
-      onProgress?.call(0.85, '正在恢复数据库');
-      final dbRestored = await _restoreDatabase(root);
+    // ② 从快照读照片清单 → 相册找回 → 修正库里的路径
+    onProgress?.call(0.68, '正在读取照片清单');
+    final snap = File(p.join(root.path, 'db', _snapshotName));
+    var photosTotal = 0;
+    var photosRestored = 0;
+    var photosMissing = 0;
+    var missingNames = const <String>[];
+    AppDatabase? snapshotDb;
+    // 同一进程里同时开着主库与快照库是**故意**的（不同文件、不同连接）。
+    // drift 的「多实例」警告只按类名判断，这里会误报，先关掉。
+    final warnFlag = driftRuntimeOptions.dontWarnAboutMultipleDatabases;
+    driftRuntimeOptions.dontWarnAboutMultipleDatabases = true;
+    try {
+      if (snap.existsSync() && snap.lengthSync() > 0) {
+        snapshotDb = AppDatabase.forTesting(NativeDatabase(snap));
+        final rows = await snapshotDb.select(snapshotDb.photos).get();
+        photosTotal = rows.length;
+
+        // 项目目录骨架先建好：重装后 projects/ 整棵树都没了，
+        // 照片落盘、缩略图重生成都依赖这些目录存在。
+        for (final projectId in {for (final row in rows) row.projectId}) {
+          await ProjectPaths.ensureProject(projectId);
+        }
+
+        final archived = <ArchivedPhoto>[];
+        for (final row in rows) {
+          final rel = _toRelative(row.filePath);
+          if (rel == null) continue;
+          archived.add(ArchivedPhoto(
+            relPath: rel,
+            contentHash: row.contentHash,
+            bytes: row.bytes,
+          ));
+        }
+
+        // 只补「本机确实缺文件」的那些 —— 本机已有的不动。
+        final missing = [
+          for (final ph in archived)
+            if (!File(p.join(root.path, ph.relPath)).existsSync()) ph,
+        ];
+
+        if (_photoRecovery != null && missing.isNotEmpty) {
+          final rec = await _photoRecovery.recover(
+            missing,
+            onProgress: (ratio, stage) {
+              onProgress?.call(0.70 + 0.15 * ratio, stage);
+            },
+            isCancelled: cancelled,
+          );
+          if (rec == null) throw const BackupCancelled();
+          photosRestored = rec.restored;
+          photosMissing = rec.missing;
+          missingNames = rec.missingNames;
+        } else {
+          photosMissing = missing.length;
+          missingNames = [for (final ph in missing.take(5)) ph.fileName];
+        }
+
+        // 修正库里的绝对路径 + 清掉已不存在的缩略图路径。
+        //
+        // 为什么要改路径：photos.file_path 存的是**绝对路径**，
+        // 重装后 App 数据根的上一级可能变了（尤其换机/换 ROM）。
+        // 不改的话恢复出来的每张照片都是碎图。
+        await _relocateDbPaths(snapshotDb, root.path, photosTotal);
+      }
+    } catch (e) {
+      // 照片找回失败不能挡住数据恢复 —— 数据才是不可再生的。
+      Log.w('Backup', '恢复照片失败，跳过 :: $e');
+    } finally {
+      driftRuntimeOptions.dontWarnAboutMultipleDatabases = warnFlag;
+      try {
+        await snapshotDb?.close();
+      } catch (_) {}
+    }
+
+    // ③ 替换主库
+    onProgress?.call(0.88, '正在恢复数据库');
+    final dbRestored = await _restoreDatabase(root);
 
     await _cleanTmp();
     onProgress?.call(1.0, dbRestored ? '恢复完成，请重启 App' : '恢复完成');
@@ -423,7 +488,64 @@ class BackupService {
       appliedBackups: applied,
       restoredFiles: restoredFiles,
       dbRestored: dbRestored,
+      photosTotal: photosTotal,
+      photosRestored: photosRestored,
+      photosMissing: photosMissing,
+      missingPhotoNames: missingNames,
     );
+  }
+
+  /// 把快照里 photos 的 `file_path` / `thumb_path` 指到当前数据根。
+  ///
+  /// - 路径里找不到 `/projects/`（异常数据）→ 原样保留；
+  /// - 缩略图文件不存在 → 置 NULL，交给 `backfillThumbnails` 重生成
+  ///   （写一个不存在的路径 = 永久碎图，那条路 2026-09-29 走过了）。
+  Future<void> _relocateDbPaths(
+    AppDatabase db,
+    String rootPath,
+    int total,
+  ) async {
+    if (total == 0) return;
+    final rows = await db.select(db.photos).get();
+    final updates = <String, (String, String?)>{};
+    for (final row in rows) {
+      final rel = _toRelative(row.filePath);
+      if (rel == null) continue;
+      final newPath = p.join(rootPath, rel);
+      String? newThumb;
+      final thumbRaw = row.thumbPath;
+      if (thumbRaw != null && thumbRaw.isNotEmpty) {
+        final thumbRel = _toRelative(thumbRaw);
+        if (thumbRel != null) {
+          final thumbAbs = p.join(rootPath, thumbRel);
+          if (File(thumbAbs).existsSync()) newThumb = thumbAbs;
+        }
+      }
+      if (newPath != row.filePath || newThumb != row.thumbPath) {
+        updates[row.id] = (newPath, newThumb);
+      }
+    }
+    if (updates.isEmpty) return;
+
+    await db.batch((b) {
+      updates.forEach((id, v) {
+        b.customStatement(
+          'UPDATE photos SET file_path = ?, thumb_path = ? WHERE id = ?',
+          [v.$1, v.$2, id],
+        );
+      });
+    });
+  }
+
+  /// 绝对路径 → `projects/...` 相对路径（重装后根目录可能变）。
+  ///
+  /// 找不到 `/projects/` 时返回 null —— 这种数据本来就不对，
+  /// 不动它比瞎猜一个路径安全。
+  static String? _toRelative(String absPath) {
+    final norm = absPath.replaceAll('\\', '/');
+    final idx = norm.indexOf('/projects/');
+    if (idx < 0) return null;
+    return norm.substring(idx + 1); // projects/...
   }
 
   /// 把备份里的 db 快照盖到本机主库上。
@@ -439,7 +561,7 @@ class BackupService {
     if (main.path.isEmpty) return false;
 
     // 解包出来的快照
-    final snap = File(p.join(root.path, 'db', 'db_snapshot.sqlite'));
+    final snap = File(p.join(root.path, 'db', _snapshotName));
     if (!snap.existsSync() || snap.lengthSync() <= 0) return false;
 
     // ⚠️ 顺序至关重要：先关连接，再清 WAL，最后覆盖主库。
@@ -460,19 +582,13 @@ class BackupService {
       }
     }
     snap.copySync(main.path);
+
+    // 解包出来的快照副本留着没有意义（下一次恢复会重新解），删掉。
+    try {
+      Directory(p.join(root.path, 'db')).deleteSync(recursive: true);
+    } catch (_) {}
     return true;
   }
-
-  // ── 清理旧备份 ──────────────────────────────────────────
-
-  // 链的收敛策略（2026-10-25 定稿）：
-  //   · 全量备份成功后**删掉全部旧 zip** —— 全量就是新起点，
-  //     留着旧链只会白占一倍空间、拖慢恢复；
-  //   · 增量链超过 [maxIncChain] 自动升级为全量，于是链长天然有界；
-  //   · 手动删单份走 [deleteBackup]（UI 上有明确警告）。
-  //
-  // 早先的 pruneOldBackups(keep: N) 已删除：它删不掉序列头部的
-  // full（删了后面 inc 全失去基准），结果旧链永远清不掉。
 
   // ── 工具 ────────────────────────────────────────────────
 
@@ -503,6 +619,14 @@ class _Counts {
 /// 备份存储的实现来源。测试 override 成内存版即可覆盖全部编排逻辑。
 final backupStoreProvider = Provider<BackupStore>((ref) => createBackupStore());
 
+/// 从相册找回照片的来源（测试 override 成内存版）。
+final gallerySourceProvider =
+    Provider<GallerySource>((ref) => const NativeGallerySource());
+
+final photoRecoveryProvider = Provider<PhotoRecoveryService>((ref) {
+  return PhotoRecoveryService(ref.watch(gallerySourceProvider));
+});
+
 /// Riverpod provider。
 ///
 /// store 走 [backupStoreProvider] 以便测试注入内存实现；
@@ -511,5 +635,6 @@ final backupServiceProvider = Provider<BackupService>((ref) {
   return BackupService(
     ref.watch(backupStoreProvider),
     ref.watch(appDatabaseProvider),
+    photoRecovery: ref.watch(photoRecoveryProvider),
   );
 });

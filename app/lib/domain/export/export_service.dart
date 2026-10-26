@@ -135,6 +135,15 @@ enum DeliveryScope {
   /// 落进 manifest.json 的稳定值（不要用中文，也不要改已有值）。
   String get code => name;
 
+  /// 交付包文件名里的类型段（老板 2026-10-26：包名 = 项目名 + 打包类型 + 日期）。
+  ///
+  /// 不能直接用 [label]（「只打预检」4 个字太占地方，微信里又要看不全了）。
+  String get shortLabel => switch (this) {
+        DeliveryScope.all => '全部',
+        DeliveryScope.precheck => '预检',
+        DeliveryScope.supervision => '监装',
+      };
+
   /// 是否包含预检部分。
   bool get includesPrecheck => this != DeliveryScope.supervision;
 

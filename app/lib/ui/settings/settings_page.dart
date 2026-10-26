@@ -39,7 +39,7 @@ class SettingsPage extends ConsumerWidget {
           _Entry(
             icon: Icons.backup_outlined,
             title: '备份与恢复',
-            subtitle: '把数据备份到手机公共目录，卸载重装后还能找回来',
+            subtitle: '只备份数据；卸载重装后照片从手机相册找回',
             onTap: () => context.push(AppRoutes.backup),
           ),
           const SizedBox(height: 18),
