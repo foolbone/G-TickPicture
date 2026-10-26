@@ -62,21 +62,35 @@ def api_vision_test():
     #    连接的生命周期改成覆盖「取照片 + 解析路径」，网络调用放在关掉之后。
     c = con()
     try:
-        r = c.execute('SELECT id, path FROM photos'
-                      ' WHERE govern_state IN ("done","pending")'
-                      ' AND is_dup=0 AND path IS NOT NULL LIMIT 1').fetchone()
-        if not r:
-            raise HTTPException(400, '库里没有可测试的照片')
-        _full = store.resolve_photo_path(c, r['id'], r['path'])
+        # 挑一张**源文件真的在**的照片来试。原来只取第一行：
+        #   · 源文件不在（换机/U盘拔掉后很常见）→ 明明库里有几百张能用的，
+        #     却拿一张坏的一直报错（2026-10-26 现场：第一张 0.jpg 就缺失，
+        #     老板点试调看到的仍是报错，还是测不了 key）；
+        #   · 只认已治理/待治理 → 刚导入还没跑治理时没有可试的照片。
+        # 现在：优先已治理/待治理，其次任意一张；都在库里按时间倒序扫，
+        # 命中第一张有源文件的。库里照片多也只是一次 exists，很便宜。
+        rows = c.execute(
+            'SELECT id, path FROM photos'
+            ' WHERE is_dup=0 AND path IS NOT NULL'
+            " ORDER BY CASE WHEN IFNULL(govern_state,'') IN ('done','pending')"
+            '               THEN 0 ELSE 1 END,'
+            '          IFNULL(taken_at, created_at) DESC LIMIT 300').fetchall()
+        picked = None
+        for r in rows:
+            full = store.resolve_photo_path(c, r['id'], r['path'])
+            if full and os.path.isfile(full):
+                picked = (r, full)
+                break
+        if not picked:
+            if not rows:
+                raise HTTPException(400, '库里没有可测试的照片')
+            raise HTTPException(
+                400, '库里 %d 张照片的源文件都不在 —— 先去「照片库」跑一次'
+                     '体检/补拷，再回来试调' % len(rows))
+        r, _full = picked
         _name = os.path.basename(r['path'])
     finally:
         c.close()
-    if not os.path.isfile(_full):
-        # 别让下游抛 FileNotFoundError（现场看不懂）；源文件缺失在本项目是
-        # 常见状态（换机/U盘拔掉），提示要能指向该做的动作。
-        raise HTTPException(
-            400, '可测试的照片源文件不在：%s —— 先去「照片库」跑一次体检/补拷，'
-                 '或换一张有源文件的照片再试调' % _name)
     try:
         # 🔴 必须用 vision.probe，不能用 classify/describe：那两个为保治理
         #    管道不中断会把异常吞成 None，试调就会「key 填错也报调用成功」

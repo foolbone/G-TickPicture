@@ -176,16 +176,44 @@ def main():
             ok('D 传进去的是**绝对路径**（连接没提前关）',
                len(calls) == 1 and os.path.isabs(calls[0]), calls)
 
-        print('── E 源文件缺失：给能照做的提示，别抛 FileNotFoundError')
-        os.remove(os.path.join(origin, 'BOX1', 'A.jpg'))
+        print('── E 第一张照片源文件缺失：自动挑下一张能用的（现场 0.jpg 场景）')
+        # 插一张更新的、源文件不存在的照片 —— 只取第一行的老实现会挑到它，
+        # 于是「库里 300 张好照片，试调永远报错」。
+        c2 = store.connect(db)
+        c2.execute(
+            'INSERT INTO photos(id,path,file,taken_at,govern_state,created_at) '
+            'VALUES(?,?,?,?,?,?)',
+            ('pv2', 'origin/BOX1/MISSING.jpg', 'MISSING.jpg',
+             '2026-10-02 10:00:00', 'pending', '2026-10-02 10:00:00'))
+        c2.commit()
+        c2.close()
         r = cli.post('/api/vision/test', json={})
-        ok('E 缺源文件 -> 400', r.status_code == 400, r.text[:200])
-        ok('E 文案指向体检/补拷',
-           '源文件不在' in (r.json().get('detail') or ''), r.text[:200])
-        ok('E 缺源文件时**一次都没调模型**（不白花钱）', len(calls) == 1, calls)
+        ok('E 跳过缺源文件那张 -> 200', r.status_code == 200, r.text[:200])
+        ok('E 实际用的是有源文件的 A.jpg',
+           (r.json() or {}).get('file') == 'A.jpg', (r.json() or {}).get('file'))
 
-        print('── F 调不通必须报失败（关键语义：不能「key 填错也报调用成功」）')
+        print('── F 全都没源文件：如实说「都不在」并指向补拷')
+        os.remove(os.path.join(origin, 'BOX1', 'A.jpg'))
+        n_calls = len(calls)
+        r = cli.post('/api/vision/test', json={})
+        detail = (r.json() or {}).get('detail') or ''
+        ok('F 全缺源文件 -> 400', r.status_code == 400, r.text[:200])
+        ok('F 文案说清「都不在」并指向补拷',
+           '源文件' in detail and '都不在' in detail and '补拷' in detail, detail[:200])
+        ok('F 一张都没调模型（不白花钱）', len(calls) == n_calls, calls)
+
+        print('── F2 还没治理过的照片也能试调（刚导入就该测得了 key）')
         jpg(os.path.join(origin, 'BOX1', 'A.jpg'), 1)
+        c3 = store.connect(db)
+        c3.execute("UPDATE photos SET govern_state='raw' WHERE id='pv1'")
+        c3.execute("DELETE FROM photos WHERE id='pv2'")
+        c3.commit()
+        c3.close()
+        r = cli.post('/api/vision/test', json={})
+        ok('F2 非 done/pending 的照片也能试调 -> 200',
+           r.status_code == 200, r.text[:200])
+
+        print('── G 调不通必须报失败（关键语义：不能「key 填错也报调用成功」）')
 
         def boom(path, max_tokens=60, timeout=60):
             raise vision.VisionUnavailable('HTTP 401: {"error":"invalid api key"}')
@@ -193,39 +221,41 @@ def main():
         vision.probe = boom
         r = cli.post('/api/vision/test', json={})
         detail = (r.json() or {}).get('detail') or ''
-        ok('F 上游 401 -> 500（绝不是 200）', r.status_code == 500,
+        ok('G 上游 401 -> 500（绝不是 200）', r.status_code == 500,
            '%s %s' % (r.status_code, detail[:120]))
-        ok('F 文案带上游原因', 'HTTP 401' in detail, detail)
-        ok('F 只有一层「调用失败：」前缀',
+        ok('G 文案带上游原因', 'HTTP 401' in detail, detail)
+        ok('G 只有一层「调用失败：」前缀',
            detail.startswith('调用失败：HTTP 401')
            and '调用失败：调用失败：' not in detail, detail)
     finally:
         vision.probe = real_probe
 
-    print('── G 真链路：不换假实现，本地假网关必须真答话（防「假实现全绿」）')
+    print('── H 真链路：不换假实现，本地假网关必须真答话（防「假实现全绿」）')
     fport = start_fake_api()
-    ok('G0 假网关起来了', fport is not None, fport)
+    ok('H0 假网关起来了', fport is not None, fport)
     if fport:
         r = cli.post('/api/vision/config', json={
             'api_base': 'http://127.0.0.1:%d/v1' % fport,
             'api_key': 'sk-test-123', 'model': 'fake-model'})
-        ok('G 配到假网关', r.status_code == 200, r.text[:120])
+        ok('H 配到假网关', r.status_code == 200, r.text[:120])
         r = cli.post('/api/vision/test', json={})
-        ok('G 真 probe 跑通 -> 200', r.status_code == 200, r.text[:300])
+        ok('H 真 probe 跑通 -> 200', r.status_code == 200, r.text[:300])
         if r.status_code == 200:
-            ok('G 回的是网关给的原文', (r.json() or {}).get('reply') == '一只缠着膜的纸箱',
+            ok('H 回的是网关给的原文', (r.json() or {}).get('reply') == '一只缠着膜的纸箱',
                (r.json() or {}).get('reply'))
 
-        print('── H 真 probe 连不上 -> 500 真实网络错误')
+        print('── I 真 probe 连不上 -> 500 真实网络错误')
         cli.post('/api/vision/config', json={
             'api_base': 'http://127.0.0.1:9/v1', 'api_key': 'sk-test-123',
             'model': 'fake-model'})
         r = cli.post('/api/vision/test', json={})
         detail = (r.json() or {}).get('detail') or ''
-        ok('H 连不上 -> 500', r.status_code == 500, '%s %s' % (r.status_code, detail[:120]))
-        ok('H 是真实网络错误（不是脚本/依赖错）',
-           any(k in detail.lower() for k in ('connect', 'refused', 'errno',
-                                             'timeout', 'timed out')),
+        ok('I 连不上 -> 500', r.status_code == 500, '%s %s' % (r.status_code, detail[:120]))
+        ok('I 是真实网络错误（不是脚本/依赖错）',
+           any(k in detail.lower() for k in (
+               'connect', 'refused', 'errno', 'timeout', 'timed out',
+               'winerror', '10054', '远程主机', 'aborted', 'reset'))
+           and 'is not defined' not in detail,
            detail[:160])
 
     print('\nPASS %d / FAIL %d' % (PASS, FAIL))
