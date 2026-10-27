@@ -218,7 +218,7 @@ def api_upload(files: list[UploadFile] = File(...), name: str = Form(''),
                              force_copy=True, src_label=label)
         r['saved'] = saved
         if r.get('added'):
-            shutil.rmtree(dst_dir, ignore_errors=True)   # 已复制进库，临时目录不留
+            _rmtree_quiet(dst_dir)   # 已复制进库，临时目录不留
         return r
     except store.ContainerError as e:
         raise HTTPException(400, str(e))
@@ -1304,6 +1304,25 @@ def api_browse(path: str = ''):
 # 判别用 store.scan_standard_folder —— 格式规则只有一个真源，不另写一套。
 # ═══════════════════════════════════════════════════════════════════
 
+def _rmtree_quiet(path):
+    """删临时目录，**永不抛异常**，返回是否真的删掉了。
+
+    🔴 2026-10-28 事故：老板导一个 218 张的压缩包，导入本身成功了（照片全部
+    复制进 origin/、212 条记录都在），收尾这句 `shutil.rmtree(..., ignore_errors=True)`
+    却把**整个服务进程**弄崩了 —— 请求没响应、页面失联。
+    原因：`ignore_errors=True` 只压 OSError，压不住别的。运行环境给
+    shutil.rmtree 套了「一次删太多文件要二次确认」的安全垫，超阈值直接
+    `raise SystemExit(1)`；SystemExit 不是 Exception，一路穿到 uvicorn 把
+    进程带走。
+    结论：清理只是收尾动作，绝不能比正事更致命 —— 这里显式接 BaseException。
+    """
+    try:
+        shutil.rmtree(path, ignore_errors=True)
+        return not os.path.exists(path)
+    except BaseException:  # noqa: BLE001  （含 SystemExit / KeyboardInterrupt）
+        return False
+
+
 def _zip_name(info):
     """zip 里的文件名统一成中文可读。
 
@@ -1415,7 +1434,7 @@ def api_import_zip(file: UploadFile = File(...), container_id: str = Form(''),
                                  '请检查磁盘空间/权限后重新导入'
                                  % r['copy_failed'])
                 else:
-                    shutil.rmtree(dest, ignore_errors=True)   # 已复制进库，不留第二份
+                    _rmtree_quiet(dest)   # 已复制进库，不留第二份
             else:
                 # 普通包：批次名用压缩包文件名，别用解压目录的 uuid。
                 # 同样要 force_copy 进 origin/ —— 解压目录导完就删，
@@ -1425,12 +1444,12 @@ def api_import_zip(file: UploadFile = File(...), container_id: str = Form(''),
                     container_id=cid, force_copy=True, src_label=stem)
                 r['mode'] = 'plain'
                 if r.get('added'):
-                    shutil.rmtree(dest, ignore_errors=True)
+                    _rmtree_quiet(dest)
                 elif not r.get('skipped'):
                     # 包里一个图片都没有（.txt/.pdf/空目录…）：add_photos 会回
                     # all_duplicate=True，前端就会说「包内 0 张照片均已存在」——
                     # 明明是「没找到照片」，却说得像「都导过了」，必须纠回来。
-                    shutil.rmtree(dest, ignore_errors=True)
+                    _rmtree_quiet(dest)
                     raise HTTPException(
                         400, '压缩包里没找到图片（支持 jpg/jpeg/png/webp/bmp）；'
                              '如果照片在压缩包里又套了一层 .zip，请先解出来再导')
