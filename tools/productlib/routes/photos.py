@@ -5,6 +5,7 @@
 """
 import json
 import os
+import re
 import shutil
 import threading
 import zipfile
@@ -180,8 +181,13 @@ def retry_write(fn):
 @retry_write
 def api_upload(files: list[UploadFile] = File(...), name: str = Form(''),
                container_id: str = Form('')):
-    """网页批量上传。文件先落盘到 uploads/，再走与目录导入同一条扫描逻辑 ——
-    MD5 去重、EXIF 时间、分组全部复用，不存在两套口径。"""
+    """网页批量上传。文件先落盘到 uploads/<id>/（**临时目录**），再走与目录
+    导入同一条扫描逻辑 —— MD5 去重、EXIF 时间、分组全部复用，不存在两套口径。
+
+    🔴 2026-10-27：上传目录导完即删，照片必须先复制进 origin/。原来是把
+    path 直接指向上传目录（导完还留着），于是「uploads 可以删」这句说明
+    （使用说明.txt 里就写着）一旦照做，网页上传的照片全变打不开。
+    """
     if not (container_id or '').strip():
         raise HTTPException(400, '请先选择柜（先到「柜」页新建或选一个柜）')
     bid = uuid.uuid4().hex[:8]
@@ -205,9 +211,14 @@ def api_upload(files: list[UploadFile] = File(...), name: str = Form(''),
         raise HTTPException(400, '没有收到任何文件')
     c = con()
     try:
+        # origin/ 下那层目录用「网页上传_时间」，别用 uuid（老板要看得懂）
+        label = '网页上传_' + datetime.now().strftime('%Y%m%d_%H%M')
         r = store.add_photos(c, dst_dir, batch_name=name or '网页上传 %s' % bid,
-                             container_id=container_id.strip())
+                             container_id=container_id.strip(),
+                             force_copy=True, src_label=label)
         r['saved'] = saved
+        if r.get('added'):
+            shutil.rmtree(dst_dir, ignore_errors=True)   # 已复制进库，临时目录不留
         return r
     except store.ContainerError as e:
         raise HTTPException(400, str(e))
@@ -1308,16 +1319,34 @@ def _zip_name(info):
         return info.filename
 
 
+def _safe_stem(name):
+    """压缩包名 → 可用作目录名的「来源目录」名。
+
+    去掉 Windows 非法字符与控制字符，压掉多余空白，长度收到 40 ——
+    这个名字会出现在批次名与 origin/ 目录里，太长或带怪符号都会难看/出事。
+    """
+    s = re.sub(r'[\\/:*?"<>|\r\n\t]+', '_', str(name or '')).strip(' ._')
+    s = re.sub(r'\s+', ' ', s)
+    return s[:40]
+
+
 @router.post('/api/photos/import-zip')
 @retry_write
 def api_import_zip(file: UploadFile = File(...), container_id: str = Form(''),
                    name: str = Form('')):
     """导入一个 zip 压缩包（App 标准包或普通图片包）。
 
-    解压到 data/uploads/zips/<id>/ 再走既有导入链路（探测到标准结构走
-    import_standard_folder，否则 add_photos）。**普通包不解进库**：照片按
-    原地引用挂在 data 里，删了解压目录引用就断；标准包因为会把照片复制
-    进 origin/，解压目录用完即删，不留第二份。
+    解压到 data/uploads/zips/<压缩包名>/ 再走既有导入链路（探测到标准结构走
+    import_standard_folder，否则 add_photos）。
+
+    🔴 2026-10-27 老板实测「用压缩包导进来的图片都打不开」——根因是解压目录
+    在库内（data/uploads/zips/…），import_standard_folder 的「源在库外才复制」
+    判断因此不复制，path 记成了这个**临时目录**；而这里又把它 rmtree 了
+    （以为已经复制进库）。现在：标准包一律 force_copy=True，复制失败时
+    绝不删解压目录（宁可留一份，也不能留一堆打不开的照片记录）。
+
+    普通包仍然原地引用解压目录（里面就是照片本身，复制一遍纯属浪费空间），
+    所以那个目录**要一直留着** —— 删库/删批次时由存储清理统一收拾。
     """
     cid = (container_id or '').strip()
     if not cid:
@@ -1332,7 +1361,12 @@ def api_import_zip(file: UploadFile = File(...), container_id: str = Form(''),
     with open(zip_path, 'wb') as o:
         shutil.copyfileobj(file.file, o)
 
-    dest = os.path.join(zroot, bid)
+    # 解压目录名 = 压缩包名（去扩展名、去非法字符）+ 短 id。
+    # 为什么要带原名：解压目录名会变成「来源目录」，进而成为批次名
+    # （标准采集-<来源目录>）和 origin/ 下的文件夹名 —— 用 uuid 的话
+    # 批次名就是「标准采集-aff5bae3」，老板根本认不出这是什么。
+    stem = _safe_stem(os.path.splitext(fn)[0]) or 'zip'
+    dest = os.path.join(zroot, '%s_%s' % (stem, bid))
     os.makedirs(dest, exist_ok=True)
     base = os.path.realpath(dest)
     extracted = 0
@@ -1362,15 +1396,36 @@ def api_import_zip(file: UploadFile = File(...), container_id: str = Form(''),
                 # ⚠️ import_standard_folder 没有 batch_name 参数（批次名固定
                 #    「标准采集-<顶层目录>」），多传会 TypeError → 500（实测踩过）。
                 r = store.import_standard_folder(
-                    c, dest, container_id=cid, copy_into_library=True)
+                    c, dest, container_id=cid, copy_into_library=True,
+                    force_copy=True)
                 r['mode'] = 'standard'
-                shutil.rmtree(dest, ignore_errors=True)   # 已复制进库，不留第二份
+                if r.get('copy_failed'):
+                    # 有照片没复制进 origin/（磁盘满/权限/杀软占用）→ **不能删**
+                    # 解压目录：那些记录的 path 还指着它，删了就是打不开的图。
+                    r['kept_temp'] = True
+                    r['warn'] = ('有 %d 张照片没能复制进库，已保留解压目录以免照片失效；'
+                                 '请检查磁盘空间/权限后重新导入'
+                                 % r['copy_failed'])
+                else:
+                    shutil.rmtree(dest, ignore_errors=True)   # 已复制进库，不留第二份
             else:
-                # 普通包：批次名用压缩包文件名，别用解压目录的 uuid
-                stem = os.path.splitext(fn)[0]
-                r = store.add_photos(c, dest, batch_name=name or (stem + '（压缩包）'),
-                                     container_id=cid)
+                # 普通包：批次名用压缩包文件名，别用解压目录的 uuid。
+                # 同样要 force_copy 进 origin/ —— 解压目录导完就删，
+                # 不复制的话记录里全是「打过就消失」的路径（2026-10-27 事故）。
+                r = store.add_photos(
+                    c, dest, batch_name=name or (stem + '（压缩包）'),
+                    container_id=cid, force_copy=True, src_label=stem)
                 r['mode'] = 'plain'
+                if r.get('added'):
+                    shutil.rmtree(dest, ignore_errors=True)
+                elif not r.get('skipped'):
+                    # 包里一个图片都没有（.txt/.pdf/空目录…）：add_photos 会回
+                    # all_duplicate=True，前端就会说「包内 0 张照片均已存在」——
+                    # 明明是「没找到照片」，却说得像「都导过了」，必须纠回来。
+                    shutil.rmtree(dest, ignore_errors=True)
+                    raise HTTPException(
+                        400, '压缩包里没找到图片（支持 jpg/jpeg/png/webp/bmp）；'
+                             '如果照片在压缩包里又套了一层 .zip，请先解出来再导')
             r['zip_files'] = extracted
             return r
         except store.ContainerError as e:

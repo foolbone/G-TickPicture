@@ -1961,7 +1961,7 @@ def _dup_key_map(photos, root):
 
 
 def add_photos(con, folder, batch_name=None, storage_dir=None, container_id=None,
-               carton_map=None, root=''):
+               carton_map=None, root='', src_label=None, force_copy=False):
     """把一个目录下的照片批量导入图片库。
 
     [storage_dir]：若指定，照片**复制**到该目录（产品库自持文件）；
@@ -1972,6 +1972,13 @@ def add_photos(con, folder, batch_name=None, storage_dir=None, container_id=None
 
     ⚠️ 2026-10-05 v3：container_id **必填**（无柜不导）。
     [carton_map] 人工映射优先于路径自动提取（人工是最高优先级）。
+    [src_label] 复制进库时 origin/ 下那层目录叫什么（默认取源目录名）。
+                网页上传/压缩包导入的源是临时目录（名字是 uuid），必须由
+                调用方给个人话名字，否则 origin 里全是乱码目录。
+    [force_copy] 源目录**在库内也复制**（2026-10-27 压缩包/网页上传）。
+                临时目录不能靠「在不在库内」判断生命周期：解压在
+                data/uploads/ 下、导完就要删，若不复制，记录里的 path 就
+                指向一个马上要消失的目录 —— 表现是导进来的图全打不开。
     """
     if not container_id:
         raise ContainerError('请先选择柜（container_id 必填）')
@@ -2012,7 +2019,7 @@ def add_photos(con, folder, batch_name=None, storage_dir=None, container_id=None
                 import shutil
                 shutil.copy2(ph['path'], dst)
             path = dst
-        elif not os.path.abspath(folder).lower().startswith(
+        elif force_copy or not os.path.abspath(folder).lower().startswith(
                 os.path.abspath(_data_root(con)).lower() + os.sep):
             # 便携化（2026-10-18 老板问题 1）：源目录在 data 根**之外**时，
             # 把照片拷进 data/origin/{源目录名}/ 并存相对路径 —— 包拷到
@@ -2020,7 +2027,8 @@ def add_photos(con, folder, batch_name=None, storage_dir=None, container_id=None
             # 源目录已在 data 内（现场习惯：先放 data/origin/柜号/ 再导入）
             # 则不拷贝，直接存相对路径。
             import shutil as _sh
-            _sub = os.path.basename(folder.rstrip('\\/')) or 'imported'
+            _sub = (src_label or os.path.basename(folder.rstrip('\\/'))
+                    or 'imported')
             _dst_dir = os.path.join(paths.data_dir(), 'origin', _sub)
             _dst = os.path.join(_dst_dir, *rel.split('/'))
             os.makedirs(os.path.dirname(_dst), exist_ok=True)
@@ -2181,13 +2189,20 @@ def _require_container(con, container_no, root=''):
 
 
 def import_standard_folder(con, root, storage_dir=None, container_id=None,
-                           copy_into_library=True):
+                           copy_into_library=True, force_copy=False):
     """按标准采集格式导入照片：{任意目录}/预检/{箱号}/照片.jpg + {任意目录}/监装/
 
     🔴 **柜号一律取 [container_id]（界面上选的柜）**，目录名只当"来源目录"
     用来命名批次。老板口径（2026-10-06）：一切柜号以 web 端输入的柜号为准。
     照片记录箱号与用途（预检/监装 —— 中文枚举，与 PHOTO_USAGES / 报告查询
     同一口径）。返回导入结果汇总。
+
+    [force_copy] 源目录**在库内也要复制**一份到 origin/（2026-10-27 压缩包导入）。
+    为什么需要：复制与否原来是按「源是否在库外」判断的，而压缩包是解到
+    `data/uploads/zips/<id>/` 里的 —— 它当然"在库内"，于是不复制，只把
+    path 记成这个临时目录；调用方随后 rmtree 掉解压目录（因为以为已经复制
+    进库了），照片全部变成打不开的空壳（老板实测：压缩包导进来的图全打不开）。
+    这类**临时目录**必须显式要求复制，不能靠"在不在库内"去猜生命周期。
     """
     import os
     import shutil
@@ -2209,6 +2224,7 @@ def import_standard_folder(con, root, storage_dir=None, container_id=None,
 
     total_added = 0
     total_skipped = 0
+    copy_failed = 0        # 复制进 origin/ 失败的张数：上层据此决定能不能删源目录
     container_results = []
     src_dir_names = sorted(by_src.keys())
     dir_note = ('（照片目录：%s）' % '、'.join(src_dir_names[:3])
@@ -2330,7 +2346,7 @@ def import_standard_folder(con, root, storage_dir=None, container_id=None,
                 _droot = _data_root(con)
                 _inside = os.path.abspath(full_path).lower().startswith(
                     os.path.abspath(_droot).lower() + os.sep)
-                if copy_into_library and not _inside:
+                if copy_into_library and (force_copy or not _inside):
                     _rel_under = os.path.relpath(full_path, root).replace('\\', '/')
                     _parts = _rel_under.split('/')
                     # 结构里必须带上「来源目录」这一层（App 交付包/柜号/日期），
@@ -2348,6 +2364,7 @@ def import_standard_folder(con, root, storage_dir=None, container_id=None,
                         print('[WARN] 照片复制进库失败（继续用原路径）：%s (%s)'
                               % (full_path, e))
                         stored_path = full_path
+                        copy_failed += 1
                 # 归一成**相对库根**的路径（便携化）。
                 # ⚠️ 不能用 photo_rel_path：它靠路径里的 `/data/` 段来截取，
                 #    而 data 目录未必叫 data（PL_HOME 指到自定义目录时就没有
@@ -2428,7 +2445,8 @@ def import_standard_folder(con, root, storage_dir=None, container_id=None,
             'container_id': container_id, 'container_no': real_cno,
             'src_dirs': src_dir_names,
             'dir_note': dir_note,
-            'dir_mismatch': mismatch}
+            'dir_mismatch': mismatch,
+            'copy_failed': copy_failed}
 
 
 def set_govern(con, photo_id, state, kind=None, kind_conf=None,

@@ -56,6 +56,8 @@
 - **报告 ④/⑦ 槽位唯一真源** `schema.CONDITION_SLOTS` / `TRUCK_SLOTS`（顺序+cap+来源标签+英文图注）：④四槽各 cap1、柜侧槽=带柜号/其他侧面/未分侧三档并集；⑦固定叙事 车头1→带柜号1→**其他侧面2**→空柜3→装柜过程(不限,时间升序)→其他(不限)→锁门1，缺档不留位（0.18.21 起其他侧面 1→2，老板口径「有柜号1张＋两个其他侧面」）。**老照片只标了「柜侧」也不用重标**（④当选、⑦归其他侧面）——真实库 MRSU6143915 实证 带柜号0/其他侧面4。cap 只有这一处：两个前端都从接口读，别再写第二份常量。打包级回归 `checks/pkg_verify_slots.py`（22 项，解 docx 用 media 平均色认图验顺序，版本号自动取 server.py），真实库只读查 `checks/probe_realdata_slots.py`。
 - **agent 环境跑打包版 exe 三坑**：① 程序**目录**含中文 → PyInstaller 报 `Could not load embedded PKG archive`（路径被按 ANSI 写成 ????），复制到纯 ASCII 目录即可（exe 文件名带中文无妨）；② 本机 `http_proxy=127.0.0.1:9752` 会把 localhost 也代理掉 → 全套请求 502「积极拒绝」，脚本 pop proxy + `ProxyHandler({})`、curl 加 `--noproxy '*'`；③ 沙箱留不住常驻进程，拉活+查询必须同一个进程跑完。
 - **升级验证测试版时 data 在程序目录内**（exe 同级 `data/`，2026-10-27 实测 998M）：整目录改名前要先把 data 挪回新目录，否则新程序起来是个空库。
+- **照片落地唯一去处 = `data/origin/`**（2026-10-27 压缩包导入事故）：`uploads/zips`、`uploads/<id>` 都是**临时目录，导完即删**，所以导入必须 `force_copy=True` 把照片复制进 origin 再删源；**绝不能用「源在不在 data 内」判断生命周期**（临时目录也在库里 → 不复制 → path 指向马上被删的目录 → 图全打不开）。`import_standard_folder` 返回 `copy_failed` 时禁止删临时目录。回归：`tests/zip_import.py`（14 项）、`checks/pkg_verify_zip.py`（8 项，打包版）。
+- **原生 `<input type="file">` 必须自己造「清除」**：框架变量清空不影响 DOM 显示值，且同文件重选不触发 change —— 现场症状「选过就锁死、关掉重开还挂着」。清的时候 `input.value=''` 一起清。
 - **编码形态**：真实库 399/400 是数字+字母混合（2030BG0000098），`_LOOKS_CODE_RE`=`^[1-9][0-9A-Z]{7,17}$`（store/vision 同步）；OCR 读出的前缀（PN:）统一走 `store.strip_code_prefix` 剥。
 - **photo_ignored 列 ≠ is_invalid**：忽略只退本次关联队列，后续柜 relink 仍捞回；改队列口径时 _UNLINKED_SQL/_cand_filter_sql/discovered A/B 四处带 `IFNULL(photo_ignored,0)=0`，_cand_stamp/_np_stamp 缓存戳必须含忽略维度；set_photo_ignored 幂等要先查后改。
 - 照片库选项卡：全部/已关联/待关联/已忽略/无效图片。
