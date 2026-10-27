@@ -1365,8 +1365,16 @@ def api_import_zip(file: UploadFile = File(...), container_id: str = Form(''),
     # 为什么要带原名：解压目录名会变成「来源目录」，进而成为批次名
     # （标准采集-<来源目录>）和 origin/ 下的文件夹名 —— 用 uuid 的话
     # 批次名就是「标准采集-aff5bae3」，老板根本认不出这是什么。
+    # 解压目录名 = 压缩包名（**不带 uuid**）。这个目录名会一路变成
+    # 来源目录 → 批次名「标准采集-<来源目录>」→ origin/ 下的文件夹名，
+    # 带个 uuid 尾巴老板根本认不出这是什么包（实测截图里全是
+    # 「标准采集-aff5bae3」）。同名包连导两次才加序号。
     stem = _safe_stem(os.path.splitext(fn)[0]) or 'zip'
-    dest = os.path.join(zroot, '%s_%s' % (stem, bid))
+    dest = os.path.join(zroot, stem)
+    _k = 2
+    while os.path.isdir(dest):
+        dest = os.path.join(zroot, '%s_%d' % (stem, _k))
+        _k += 1
     os.makedirs(dest, exist_ok=True)
     base = os.path.realpath(dest)
     extracted = 0
