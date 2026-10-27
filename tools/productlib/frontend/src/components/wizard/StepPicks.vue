@@ -109,7 +109,7 @@
         监装照片
         <!-- 2026-10-25 老板：自动选的基础上手动改 —— 不再是「不动=自动取、
              一动=只剩手选的」二选一。自动值直接呈现成已选，增删都在其上。 -->
-        <span class="faint">已按自动选好（④每类最新一张 · ⑦全部）—— 可再增删</span>
+        <span class="faint">已按自动选好（④每类一张 · ⑦按固定顺序）—— 可再增删</span>
         <span class="spacer"></span>
         <el-button size="small" :disabled="!supTouched()" @click="resetSupAll">恢复自动</el-button>
       </div>
@@ -120,32 +120,65 @@
       </div>
       <div v-else-if="!supGroups" class="faint">读取监装照片…</div>
       <div v-else class="wcai-list">
-        <div v-for="g in supGroups.groups.filter((x) => x.items.length)" :key="g.tag"
-             class="wcai-item">
+        <div class="supsec">
+          ④ 柜况 —— 每类只选一张（点已选的那张 = 这一类不要）
+        </div>
+        <div v-for="s in condSlots" :key="'c-' + s.key" class="wcai-item">
           <div class="wcai-head">
-            <b class="code">{{ g.label }}</b>
+            <b class="code">{{ s.label }}</b>
             <span class="faint">
-              {{ g.kind === 'cond' ? '报告④（每类可多张）' : '报告⑦' }} · {{ g.items.length }} 张
+              报告④ · 已选 {{ (wiz.conds[s.key] || []).length }}/1 ·
+              候选 {{ s.items.length }} 张
             </span>
           </div>
           <div class="wcai-shots">
-            <div v-for="(p, i) in g.items" :key="p.photo_id"
+            <div v-for="p in s.items" :key="p.photo_id"
                  class="wcai-shot"
-                 :class="{ pick: supPicked(g.kind, g.tag, p.photo_id),
-                           off: supOff(g.kind, g.tag, p.photo_id) }"
-                 :title="supTitle(g.kind, g.tag, p.photo_id, g.label)"
-                 @click="toggleSup(g.kind, g.tag, p.photo_id)">
-              <img loading="lazy" :src="'/thumb/' + p.photo_id" :alt="g.label" />
+                 :class="{ pick: supPicked(s, p.photo_id),
+                           off: supOff(s, p.photo_id) }"
+                 :title="supTitle(s, p.photo_id)"
+                 @click="toggleSlot(s, p.photo_id)">
+              <img loading="lazy" :src="'/thumb/' + p.photo_id" :alt="s.label" />
               <span class="wcai-zoom" title="看大图"
-                    @click.stop="zoom(p.photo_id, g.label, p.taken_at)">⤢</span>
-              <!-- 三层态（2026-10-25）：auto=自动选的还在报告里 / mine=手动加的 /
-                   off=自动会选它、用户取消了（半透明 + 「已取消」角标） -->
-              <span v-if="supState(g.kind, g.tag, p.photo_id) === 'auto'" class="rec"
+                    @click.stop="zoom(p.photo_id, s.label, p.taken_at)">⤢</span>
+              <span v-if="supState(s.section, s.key, p.photo_id) === 'auto'" class="rec"
                     title="自动选的这张在报告里；点一下取消">自动</span>
-              <span v-else-if="supState(g.kind, g.tag, p.photo_id) === 'mine'" class="rec mine">
-                ✓{{ g.kind === 'cond' ? '④' : '⑦' }}</span>
-              <span v-else-if="supState(g.kind, g.tag, p.photo_id) === 'off'" class="rec off"
-                    title="自动会选它，你已取消；点一下恢复">已取消</span>
+              <span v-else-if="supState(s.section, s.key, p.photo_id) === 'mine'"
+                    class="rec mine">✓④</span>
+              <span v-else-if="supState(s.section, s.key, p.photo_id) === 'off'"
+                    class="rec off" title="自动会选它，你已取消；点一下恢复">已取消</span>
+            </div>
+          </div>
+        </div>
+
+        <div class="supsec">
+          ⑦ 卡车照片 —— 按下面的顺序印进报告（缺的档自动跳过）
+        </div>
+        <div v-for="s in truckSlots" :key="'t-' + s.key" class="wcai-item">
+          <div class="wcai-head">
+            <b class="code">{{ s.label }}</b>
+            <span class="faint">
+              报告⑦ 第 {{ slotNo(s) }} 档 ·
+              已选 {{ (supSel[s.key] || []).length }}/{{ s.cap == null ? '不限' : s.cap }}
+              · 候选 {{ s.items.length }} 张
+            </span>
+          </div>
+          <div class="wcai-shots">
+            <div v-for="p in s.items" :key="p.photo_id"
+                 class="wcai-shot"
+                 :class="{ pick: supPicked(s, p.photo_id),
+                           off: supOff(s, p.photo_id) }"
+                 :title="supTitle(s, p.photo_id)"
+                 @click="toggleSlot(s, p.photo_id)">
+              <img loading="lazy" :src="'/thumb/' + p.photo_id" :alt="s.label" />
+              <span class="wcai-zoom" title="看大图"
+                    @click.stop="zoom(p.photo_id, s.label, p.taken_at)">⤢</span>
+              <span v-if="supState(s.section, s.key, p.photo_id) === 'auto'" class="rec"
+                    title="自动选的这张在报告里；点一下取消">自动</span>
+              <span v-else-if="supState(s.section, s.key, p.photo_id) === 'mine'"
+                    class="rec mine">✓⑦</span>
+              <span v-else-if="supState(s.section, s.key, p.photo_id) === 'off'"
+                    class="rec off" title="自动会选它，你已取消；点一下恢复">已取消</span>
             </div>
           </div>
         </div>
@@ -187,17 +220,20 @@
 <script setup>
 /* StepPicks.vue —— ④选图：给报告挑用图
  *
- * 两块：预检照片（编码核对照）与监装照片（柜况④每类多选 / 卡车⑦多选）。
+ * 两块：预检照片（编码核对照）与监装照片（④ 每槽一张 / ⑦ 按槽位分档）。
  *
  * 🔴 编码池全自动：进④自动载清单编码并检索（老板 10-11 去掉了手动按钮）。
  * 🔴 三态语义（10-11 定，写错会让「⑦不要卡车照片」变成自动全选）：
  *   trucks: [] 是「明确一张都不要」，**没动过则不带键**（后端自动取）。
  *   这个「动过没有」由 supTouched()（localStorage 有键）判定，不靠数组空不空。
- * 🔴 监装 = 自动选的基础上手动改（2026-10-25 老板新规则）：进④没动过时
- *   把后端自动值（④每类最新一张 / ⑦全部候选，与 loading_report_data
- *   自动口径同源）**呈现成已选**（initSupAuto + applySupAuto，不落盘），
- *   用户在其上增删；真动了才 saveSup（⑤ 传显式）。UI 三层态 supState：
+ * 🔴 监装 = 自动选的基础上手动改（2026-10-25 老板）：进④没动过时把后端
+ *   自动值**呈现成已选**（initSupAuto + applySupAuto，不落盘），用户在其上
+ *   增删；真动了才 saveSup（⑤ 传显式）。UI 三层态 supState：
  *   auto=自动来的还在 / mine=手动加的 / off=自动被取消（半透明）。
+ * 🔴 2026-10-27 老板改口径：④ 四槽**每槽只选一张**（原「不限一张」作废）；
+ *   ⑦ 固定叙事顺序（车头1 / 带柜号侧面1 / 另一侧1 / 空柜≤3 / 装柜过程
+ *   不限 / 其他 / 锁门1）。槽位定义由后端下发（schema.CONDITION_SLOTS /
+ *   TRUCK_SLOTS 唯一真源），前端按 slots 渲染、按 cap 限张数，不抄第二份。
  * 🔴 统计条数字全部来自后端 progress.steps.picks.stats，前端不重算。
  * 🔴 分组口径（哪些 tag 算柜况、哪些进⑦、tag 中文名）由后端下发，不抄第二份。
  * 🔴 预检候选按「当前柜 / 标准图 / 历史柜」分档（2026-10-24）：档位键 grp
@@ -208,7 +244,7 @@ import { post, api } from '../../api.js'
 import {
   wiz, pickCount, condCount, supTouched, savePicks, loadPicks,
   saveSup, loadSup, resetSup, initSupAuto, applySupAuto, supState,
-  getPickTab, setPickTab,
+  buildSupSel, flattenSupSel, getPickTab, setPickTab,
 } from '../../lib/wizardStore.js'
 import PhotoViewer from '../PhotoViewer.vue'
 import PhotoDrawer from '../PhotoDrawer.vue'
@@ -226,6 +262,9 @@ const moreOn = ref(false)
 const strategy = ref(wiz.strategy || 'balanced')
 const codes = ref([])
 const supGroups = ref(null)
+/* ⑦ 的槽位选中集合 {槽位键: [photo_id,...]}：UI 渲染与 cap 都靠它；
+   wiz.trucks 由它按「槽位顺序 + 槽内时间升序」拍平（保存/传后端的就是那份） */
+const supSel = ref({})
 const supErr = ref('')
 const viewerSrc = ref('')
 const viewerCap = ref('')
@@ -334,46 +373,65 @@ async function clearPicks() {
   ElMessage.success('已清空采用')
 }
 
-/* ── 监装候选：柜况④多选 / 卡车⑦多选 ──
-   2026-10-25 老板：自动选的基础上手动改。isSupPick 系列让位给
-   supState（auto/mine/off/none 三层态），UI 上「自动来的」与「手动的」
-   一眼可分；没真动过时⑤不传键，后端自动取的就是呈现的这一组。 */
-const supPicked = (kind, tag, pid) => (kind === 'cond'
-  ? (wiz.conds[tag] || []).map(String).includes(String(pid))
-  : wiz.trucks.map(String).includes(String(pid)))
-const supOff = (kind, tag, pid) =>
-  supState(kind, tag, pid) === 'off'
+/* ── 监装候选：④ 每槽单选 / ⑦ 按槽位分档（2026-10-27 老板口径）
+   槽位定义（顺序、张数、来源标签）全部由后端 /supervision-photos 的
+   slots 下发 —— 前端不抄第二份，改口径只改 schema.**
+   ④：每槽只选一张，点已选那张 = 这一类不要（conds[key] = []）。
+   ⑦：每槽有 cap（车头/两侧面/锁门 1 张、空柜最多 3 张、装柜过程不限）；
+      满员再点新的会**挤掉最早加的那张**（勾新的自动替换旧的）。
+      wiz.trucks 按「槽位顺序 + 槽内拍摄时间升序」拍平，报告照这个顺序印。 */
+const condSlots = computed(() => (supGroups.value?.slots || [])
+  .filter((s) => s.section === 'cond'))
+/* ⑦ 只渲染有候选的档：报告里缺档本来就不出现（老板口径），界面上摆一排
+   「候选 0 张」只会让人以为漏标了。档号仍按完整槽位顺序算（第 N 档不变）。 */
+const truckSlotsAll = computed(() => (supGroups.value?.slots || [])
+  .filter((s) => s.section === 'truck'))
+const truckSlots = computed(() => truckSlotsAll.value
+  .filter((s) => (s.items || []).length))
+const slotNo = (s) => {
+  const i = truckSlotsAll.value.findIndex((x) => x.key === s.key)
+  return i < 0 ? '' : i + 1
+}
+const supPicked = (s, pid) => (s.section === 'cond'
+  ? (wiz.conds[s.key] || []).map(String).includes(String(pid))
+  : (supSel.value[s.key] || []).map(String).includes(String(pid)))
+const supOff = (s, pid) => supState(s.section, s.key, pid) === 'off'
 
-function supTitle(kind, tag, pid, label) {
-  const s = supState(kind, tag, pid)
-  const what = kind === 'cond' ? '报告④「' + label + '」（可多张）' : '报告⑦'
-  if (s === 'auto') return '自动选的这张在报告里；点一下取消'
-  if (s === 'mine') return '手动挑的这张在报告里；点一下取消'
-  if (s === 'off') return '自动会选它，你已取消；点一下恢复'
-  return '加入' + what
+function supTitle(s, pid) {
+  const st = supState(s.section, s.key, pid)
+  if (st === 'auto') return '自动选的这张在报告里；点一下取消'
+  if (st === 'mine') return '手动挑的这张在报告里；点一下取消'
+  if (st === 'off') return '自动会选它，你已取消；点一下恢复'
+  if (s.section === 'cond') return '选这张当报告④「' + s.label + '」'
+  const cap = s.cap == null ? '' : '（该档最多 ' + s.cap + ' 张）'
+  return '加进报告⑦「' + s.label + '」' + cap
 }
 
-function toggleSup(kind, tag, pid) {
+function toggleSlot(s, pid) {
   const k = String(pid)
-  if (kind === 'cond') {
-    const arr = wiz.conds[tag] || []
-    const i = arr.map(String).indexOf(k)
-    if (i >= 0) arr.splice(i, 1)
-    else arr.push(k)
-    wiz.conds[tag] = arr                 /* 空数组也留着：= 这一类明确一张不要 */
+  if (s.section === 'cond') {
+    const cur = (wiz.conds[s.key] || []).map(String)
+    /* 单选：点已选的 = 这一类留空（明确不要），点别的 = 直接替换 */
+    wiz.conds[s.key] = cur.includes(k) ? [] : [k]
   } else {
-    const i = wiz.trucks.map(String).indexOf(k)
-    if (i >= 0) wiz.trucks.splice(i, 1)
-    else wiz.trucks.push(k)
+    const cur = (supSel.value[s.key] || []).map(String)
+    const i = cur.indexOf(k)
+    if (i >= 0) cur.splice(i, 1)
+    else {
+      if (s.cap != null && cur.length >= s.cap) cur.shift()   // 挤掉最早加的
+      cur.push(k)
+    }
+    supSel.value = { ...supSel.value, [s.key]: cur }
+    wiz.trucks = flattenSupSel(truckSlots.value, supSel.value)
   }
-  saveSup()                              /* 写键 = 「动过」，⑤ 靠它决定传不传 trucks/conds */
+  saveSup()          /* 写键 = 「动过」，⑤ 靠它决定传不传 trucks/conds */
   emit('picked')
 }
 
 async function resetSupAll() {
   try {
     await ElMessageBox.confirm(
-      '清掉监装照片的人工指定？\n\n报告④回到每类最新一张（多选清空），⑦回到全部监装照。',
+      '清掉监装照片的人工指定？\n\n报告④回到每类一张、⑦回到固定顺序的自动选图。',
       '恢复自动', { type: 'warning' })
   } catch { return }
   resetSup()
@@ -388,13 +446,16 @@ async function loadSupPhotos() {
   try {
     supGroups.value = await api('/api/containers/' + props.cid + '/supervision-photos')
     /* 2026-10-25 老板：自动选的基础上手动改 —— 没动过就把后端自动值
-       （④每类最新一张 / ⑦全部候选）呈现成「已选」，用户在其上增删。
+       （④每槽一张 / ⑦按槽位顺序）呈现成「已选」，用户在其上增删。
        ⚠️ 只 initSupAuto + applySupAuto，**不 saveSup**：用户什么都不点，
        ⑤ 仍不传 trucks/conds 键、走后端自动，界面呈现与报告结果同源。 */
     if (supGroups.value && !supTouched()) {
       initSupAuto(supGroups.value)
       applySupAuto()
     }
+    /* ⑦ 的分槽选中集合从 wiz.trucks 反推（落盘的、自动的都走这条）
+       —— 渲染与 cap 都按槽位，wiz.trucks 始终是拍平后的最终顺序 */
+    supSel.value = buildSupSel(supGroups.value?.slots || [], wiz.trucks)
   } catch (e) {
     supGroups.value = null
     supErr.value = '读取监装照片失败：' + e.message
@@ -521,6 +582,11 @@ defineExpose({
 .wclbar .spacer { flex: 1; }
 .wcai-list { margin-top: 6px; }
 .wcai-item { padding: 8px 0; border-bottom: 1px solid var(--el-border-color-lighter); }
+/* ④/⑦ 分段小标题：两章口径不同（每槽一张 vs 有张数上限的固定顺序），
+   不加分隔线时连着十几档看下去会分不清哪档属于哪一章。 */
+.supsec { margin: 14px 0 6px; font-size: 12px; font-weight: 600;
+  color: var(--el-text-color-regular); }
+.supsec:first-child { margin-top: 4px; }
 .wcai-head { display: flex; align-items: center; gap: 8px; margin-bottom: 6px; }
 .wcai-head .code { font-family: ui-monospace, Menlo, Consolas, monospace; }
 .wcai-shots { display: flex; gap: 8px; flex-wrap: wrap; }

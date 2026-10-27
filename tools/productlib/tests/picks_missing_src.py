@@ -154,20 +154,22 @@ def main():
         '没有关联照片' not in (res[0].get('reason') or ''))
     chk('3 photos 为空', res[0]['photos'] == [])
 
-    print('── 监装候选：s1 删了（它是 container_seal 组内最新 = 默认图）')
+    print('── 监装候选：s1 删了（它是 container_seal 槽内最新 = 默认图）')
     os.remove(paths[sup['s1.jpg']])
     g = store.supervision_photos_of(con, cid1)
-    by_tag = {grp['tag']: grp for grp in g['groups']}
-    seal_ids = [it['photo_id'] for it in by_tag['container_seal']['items']]
+    by_slot = {s['key']: s for s in g['slots']}
+    seal_ids = [it['photo_id'] for it in by_slot['container_seal']['items']]
     chk('4 s1（源文件已删）不在监装候选', sup['s1.jpg'] not in seal_ids, seal_ids)
     chk('4 s2 仍在且降级为第一张 = 新默认图',
         seal_ids and seal_ids[0] == sup['s2.jpg'], seal_ids)
-    chk('4 s3（truck_head 组）不受影响',
-        by_tag['truck_head']['items']
-        and by_tag['truck_head']['items'][0]['photo_id'] == sup['s3.jpg'])
-    chk('4 total 与各组之和一致（可选口径）',
-        g['total'] == sum(len(grp['items']) for grp in g['groups']),
-        (g['total'], [len(grp['items']) for grp in g['groups']]))
+    chk('4 s3（truck_head 档）不受影响',
+        by_slot['truck_head']['items']
+        and by_slot['truck_head']['items'][0]['photo_id'] == sup['s3.jpg'])
+    # 同一张照片可以同时进④槽和⑦档（2026-10-27 老板：两章共用照片），
+    # 所以「各槽之和」必然 ≥ total —— 要锁的是**去重后**等于 total。
+    uniq = {i['photo_id'] for s in g['slots'] for i in s['items']}
+    chk('4 total 与去重后的候选一致（可选口径）',
+        g['total'] == len(uniq), (g['total'], len(uniq)))
 
     # ════════════════════════════════════════════════════════════
     print('── 导出 picks 兜底：picks 引用已缺失的 s1/a2')

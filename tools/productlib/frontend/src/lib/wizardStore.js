@@ -119,7 +119,11 @@ export function loadSup() {
     if (d.conds && typeof d.conds === 'object') {
       Object.keys(d.conds).forEach((k) => {
         const v = d.conds[k]
-        wiz.conds[k] = Array.isArray(v) ? v.map(String) : (v ? [String(v)] : [])
+        // 2026-10-27 老板改口径：④ 每槽只出一张。旧 localStorage 里可能
+        // 存着多张（老规则允许），读的时候截到 1 张 —— 界面立刻与新规则一致，
+        // 不至于「勾了 3 张却只印 1 张」让人以为丢图。
+        wiz.conds[k] = (Array.isArray(v) ? v.map(String)
+          : (v ? [String(v)] : [])).slice(0, 1)
       })
     }
     /* 老数据没有 auto 键：基线留空，UI 退化成「全部算手选的」——
@@ -142,29 +146,65 @@ export function resetSup() {
   try { localStorage.removeItem(SUP_KEY(anchor.cid)) } catch { /* 隐私模式 */ }
 }
 
-/* ── 自动基线（2026-10-25）：从 supervision-photos 的 groups 算「不动时
-   报告会出的那一组」，与后端 loading_report_data 的自动口径逐一致 ──
-   ④ cond：每类最新一张 = groups 的 items[0]（后端 condition_photos 同排序）；
-   ⑦ truck：全部候选，按 taken_at **升序**（后端自动 ⑦ 的 ORDER BY taken_at；
-   groups 给的是降序，这里重排）。同秒兜底 id DESC（后端同秒未定序，近似）。 */
-export function initSupAuto(groups) {
-  const gs = (groups && groups.groups) || []
+/* ── 自动基线（2026-10-27 老板口径：④每槽一张 + ⑦固定叙事顺序）──
+   从 supervision-photos 的**槽位**算「不动时报告会出的那一组」，与后端
+   loading_report_data 的自动组装逐一致：
+     ④ cond：每槽 items[0]（候选已按 taken_at DESC 排好，最新在前）；
+     ⑦ truck：每槽内按 taken_at **升序**取前 cap 张（cap=null 不限）。
+   ⑦ 不再「全部候选都进」—— 车头只 1 张、空柜最多 3 张，这是老板定的。 */
+export function initSupAuto(sup) {
   const auto = { trucks: [], conds: {} }
-  const trucks = []
-  for (const g of gs) {
-    if (!g.items || !g.items.length) continue
-    if (g.kind === 'cond') {
-      auto.conds[g.tag] = [String(g.items[0].photo_id)]
+  const slots = (sup && sup.slots) || []
+  for (const s of slots) {
+    if (!s.items || !s.items.length) continue
+    if (s.section === 'cond') {
+      auto.conds[s.key] = [String(s.items[0].photo_id)]
     } else {
-      g.items.forEach((p) => trucks.push(
-        { id: String(p.photo_id), at: Number(p.taken_at) || 0 }))
+      const picked = s.items.slice().sort((a, b) => {
+        const ta = String(a.taken_at || '')
+        const tb = String(b.taken_at || '')
+        if (ta !== tb) return ta < tb ? -1 : 1
+        return String(a.photo_id) < String(b.photo_id) ? -1 : 1
+      })
+      const cap = (s.cap == null) ? picked.length : s.cap
+      picked.slice(0, cap).forEach((p) => auto.trucks.push(String(p.photo_id)))
     }
   }
-  trucks.sort((a, b) => (a.at - b.at) || (a.id < b.id ? 1 : -1))
-  auto.trucks = trucks.map((t) => t.id)
   wiz.supAuto = auto
   return auto
 }
+
+/* ⑦ 的选中集合按**槽位**维护（UI 渲染与 cap 都靠它）：
+   从落盘的 trucks 反推每个槽位里有哪些 id。 */
+export function buildSupSel(slots, trucks) {
+  const sel = {}
+  const set = new Set((trucks || []).map(String))
+  for (const s of slots || []) {
+    if (s.section !== 'truck') continue
+    sel[s.key] = (s.items || []).map((p) => String(p.photo_id))
+      .filter((id) => set.has(id))
+  }
+  return sel
+}
+
+/* 按「槽位顺序 + 槽内拍摄时间升序」拍平 —— 报告里的 ⑦ 就是按这个顺序印的。
+   人工点选的先后不影响顺序（老板：装柜过程按照片时间顺序）。 */
+export function flattenSupSel(slots, sel) {
+  const out = []
+  for (const s of slots || []) {
+    if (s.section !== 'truck') continue
+    const at = {}
+    ;(s.items || []).forEach((p) => { at[String(p.photo_id)] = String(p.taken_at || '') })
+    const ids = (sel[s.key] || []).slice()
+    ids.sort((a, b) => {
+      if (at[a] !== at[b]) return at[a] < at[b] ? -1 : 1
+      return a < b ? -1 : 1
+    })
+    ids.forEach((id) => out.push(id))
+  }
+  return out
+}
+
 /* 把自动基线写进 trucks/conds（只写内存，**不 saveSup** —— 用户没真动过，
    ⑤ 仍不传键走后端自动，界面呈现与报告结果天然一致）。 */
 export function applySupAuto() {
@@ -174,17 +214,17 @@ export function applySupAuto() {
     wiz.conds[k] = wiz.supAuto.conds[k].slice()
   })
 }
-/* UI 三层态判定（StepPicks 用）：
+/* UI 三层态判定（StepPicks 用）：section = 'cond' | 'truck'，key = 槽位键
    'auto' 选中且来自自动基线（没被手动改过）
    'mine' 选中且是手动加的
    'off'  没选中，但自动基线里有它（= 用户取消了自动） */
-export function supState(kind, tag, pid) {
+export function supState(section, key, pid) {
   const k = String(pid)
-  const inAuto = (kind === 'cond'
-    ? (wiz.supAuto.conds[tag] || []).map(String).includes(k)
+  const inAuto = (section === 'cond'
+    ? (wiz.supAuto.conds[key] || []).map(String).includes(k)
     : wiz.supAuto.trucks.map(String).includes(k))
-  const picked = (kind === 'cond'
-    ? (wiz.conds[tag] || []).map(String).includes(k)
+  const picked = (section === 'cond'
+    ? (wiz.conds[key] || []).map(String).includes(k)
     : wiz.trucks.map(String).includes(k))
   if (picked) return inAuto ? 'auto' : 'mine'
   return inAuto ? 'off' : 'none'

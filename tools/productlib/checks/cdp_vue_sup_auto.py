@@ -1,21 +1,28 @@
 # -*- coding: utf-8 -*-
-"""CDP 实跑：④选图监装「自动选的基础上手动改」（2026-10-25 老板新需求）。
+"""CDP 实跑：④ 每槽一张 + ⑦ 固定叙事顺序（2026-10-27 老板口径）。
 
-老板原话：「选图里的监装照片，可以在自动选的基础上，手动修改，而不是
-自动和手动二选一」。
+老板原话：「选图中的监装图片，分为两部分，报告里的第④章，固定为
+空柜/柜侧/封条/锁门四个，每个只选一张。报告最后第⑦张，则为车头1张/
+有柜号的侧面1张/两个侧面/空柜照片三张/装柜过程（张数不一定）/锁门一张，
+并按这个顺序进行生成，其中装柜过程按照片时间顺序排列。」
 
 覆盖点：
-  · 进④监装 tab：自动值**呈现成已选**（④每类最新一张 / ⑦全部），
-    不是「不动=看不见、一动=只剩手选的」二选一
-  · 三层态角标：自动（自动来的还在）/ ✓④⑦（手动加的）/ 已取消（自动被撤）
-  · 在自动值上增删：点自动的⑦ → 「已取消」；点没选的④ → ✓④
-  · 落盘与刷新恢复：localStorage 键存在（真动过），刷新后状态还原
-  · 「恢复自动」：清掉人工指定，回到全自动态，键消失
-  · 全程无 JS 异常
+  · ④ 只渲染 4 个柜况槽，每槽自动选一张（最新那张），点别的=替换、
+    点已选=这一类留空（报告④该格空着，不回落自动）
+  · ⑦ 按槽位顺序渲染 7 档（车头/带柜号/另一侧/空柜/装柜过程/其他/锁门），
+    每档张数上限由后端下发：车头 1、两侧面各 1、空柜 3、装柜过程不限、锁门 1
+  · 满员再点新的 = 挤掉同档最早加的那张（勾新的自动替换旧的）
+  · 落盘：conds 每槽 ≤1；trucks 顺序 = 槽位顺序 + 槽内拍摄时间升序
+  · 刷新恢复、恢复自动、全程无 JS 异常
 
-fixture（柜 VSUP，清单 1 行只为准入）：
-  cond  container_seal   seal_a 12:00（最新=自动）/ seal_b 11:00
-  truck truck_head       t1 12:00 / t2 11:00 / t3 10:00（全部=自动）
+fixture（柜 VSUP，清单 1 行只为准入），17 张监装照，时间刻意错开：
+  ④/⑦ 共用：seal_a 12:00 seal_b 11:00（封条）
+            emp1 08:30 emp2 08:40 emp3 08:50 emp4 09:00（空柜，④取最新=emp4）
+            sno1 09:10 sno2 09:20（柜侧·带柜号）sot1 09:30（柜侧·另一侧）
+            lk1 18:00（锁门）
+  ⑦ 专有：t1 12:00 t2 11:00 t3 10:00（车头，取最早=t3）
+          ld1 14:00 ld3 14:10 ld2 14:20（装柜过程，按时间序）
+          ot1 16:00（其他）
 
 ⚠️ 隔离实例 8814 / CDP 9374（与 picks_groups 的 8812/9372 错开）。
    evaluate 顶层 const 跨调用残留，表达式包 IIFE。
@@ -99,23 +106,13 @@ def post_file(path, fields, files, timeout=600):
         return e.code, {'raw': e.read().decode('utf8', 'replace')[:300]}
 
 
-def pair(s):
-    """按 index 定位两个组：组序 = schema.CONTAINER_CONDITION_TAGS +
-    TRUCK_PICTURE_TAGS（store.supervision_photos_of 的 groups 构建顺序），
-    且空组被前端 filter —— fixture 只造一个 cond tag + 一个 truck tag，
-    DOM 第一个 .wcai-item 必为 ④cond 组、第二个必为 ⑦truck 组。
-    ⚠️ 不能按 label 文本匹配：DOM label 是 schema.SUPERVISION_TAGS 的中文
-    显示名（封条（铅封及装在柜门上）/ 卡车头/车牌号），不是 tag key。
-    组缺失或 shot 数不够时返回 None —— 调用方 `have and ...` 短路判 False，
-    不 IndexError 崩掉后面的用例。⚠️ 不能用补位空 shot 兜底：会污染
-    len()/all() 长度断言（2026-10-25 踩过：补位条让 3a/3c/4a/6/7a 全假红，
-    真实 DOM 状态其实全对）。"""
-    def safe(g, n):
-        if not g or len(g.get('shots') or []) < n:
-            return None
-        return g
-    return (safe(s[0] if len(s) > 0 else None, 2),
-            safe(s[1] if len(s) > 1 else None, 3))
+def split_blocks(blocks):
+    """把 sup 面板的 .wcai-item 快照拆成 (④ 四槽, ⑦ 若干档)。
+    判据是头部那句 hint（'报告④ · …' / '报告⑦ 第 N 档 …'）——
+    DOM 里没有别的稳定标记，按文字分最省事且不依赖顺序。"""
+    cond = [b for b in blocks if '报告④' in (b.get('hint') or '')]
+    truck = [b for b in blocks if '报告⑦' in (b.get('hint') or '')]
+    return cond, truck
 
 
 shutil.rmtree(HOME, ignore_errors=True)
@@ -154,10 +151,39 @@ wb.save(xlsx)
 
 
 def jpg(name, seed):
+    """随机像素真 jpg —— 纯色图 quality 88 会把相近的种子压成同一串字节，
+    入库按内容 hash 去重后只留 1 张（2026-10-27 本脚本踩过：17 张只进 3 张，
+    候选全空、断言连环假红）。"""
+    import random
     p = os.path.join(tmpd, name)
-    Image.new('RGB', (1200, 900), (seed, 120, 190)).save(p, 'JPEG', quality=88)
+    rnd = random.Random(seed)
+    im = Image.new('RGB', (240, 180))
+    im.putdata([(rnd.randrange(256), rnd.randrange(256), rnd.randrange(256))
+                for _ in range(240 * 180)])
+    im.save(p, 'JPEG', quality=88)
     return p
 
+
+# ── fixture：17 张监装照（时间刻意错开，⑦ 的档内顺序/上限才测得出）──
+PLAN = [
+    ('seal_a.jpg', '2026-10-01T12:00:00', 'container_seal'),
+    ('seal_b.jpg', '2026-10-01T11:00:00', 'container_seal'),
+    ('t1.jpg', '2026-10-01T12:00:00', 'truck_head'),
+    ('t2.jpg', '2026-10-01T11:00:00', 'truck_head'),
+    ('t3.jpg', '2026-10-01T10:00:00', 'truck_head'),
+    ('sno1.jpg', '2026-10-01T09:10:00', 'container_side_no'),
+    ('sno2.jpg', '2026-10-01T09:20:00', 'container_side_no'),
+    ('sot1.jpg', '2026-10-01T09:30:00', 'container_side_other'),
+    ('emp1.jpg', '2026-10-01T08:30:00', 'empty_container'),
+    ('emp2.jpg', '2026-10-01T08:40:00', 'empty_container'),
+    ('emp3.jpg', '2026-10-01T08:50:00', 'empty_container'),
+    ('emp4.jpg', '2026-10-01T09:00:00', 'empty_container'),
+    ('ld1.jpg', '2026-10-01T14:00:00', 'loading_process'),
+    ('ld3.jpg', '2026-10-01T14:10:00', 'loading_process'),
+    ('ld2.jpg', '2026-10-01T14:20:00', 'loading_process'),
+    ('ot1.jpg', '2026-10-01T16:00:00', 'other'),
+    ('lk1.jpg', '2026-10-01T18:00:00', 'container_lock'),
+]
 
 code, c = _req('POST', '/api/containers',
                {'container_no': 'VSUP', 'seal_no': 'S', 'inspector': 'cdp'})
@@ -168,47 +194,48 @@ code, r = post_file('/api/products/import', {'container_id': cid},
 chk('0b 导入清单 1 行', code == 200 and (r or {}).get('parsed') == 1,
     '%s %s' % (code, json.dumps(r, ensure_ascii=False)[:120]))
 
-# 6 张监装照：cond container_seal 2 张 + truck truck_head 3 张
-files = [('files', jpg('seal_a.jpg', 30), 'seal_a.jpg'),
-         ('files', jpg('seal_b.jpg', 60), 'seal_b.jpg'),
-         ('files', jpg('t1.jpg', 90), 't1.jpg'),
-         ('files', jpg('t2.jpg', 120), 't2.jpg'),
-         ('files', jpg('t3.jpg', 150), 't3.jpg')]
+# ⚠️ 缩略图纯色 + 不同 seed：md5 互异，不会被内容 hash 去重（老坑）
+files = [('files', jpg(n, hash(n) % 9973), n) for n, _ts, _k in PLAN]
 code, r = post_file('/api/photos/upload', {'container_id': cid}, files)
-chk('0c 上传 5 张监装照', code == 200 and (r or {}).get('added') == 5,
+chk('0c 上传 %d 张监装照' % len(PLAN),
+    code == 200 and (r or {}).get('added') == len(PLAN),
     '%s %s' % (code, json.dumps(r, ensure_ascii=False)[:120]))
 
 con = sqlite3.connect(os.path.join(DBHOME, 'productlib.db'))
 rows = con.execute('SELECT id, file FROM photos').fetchall()
 by_name = {os.path.basename(f): i for i, f in rows}
-assert len(rows) == 5, rows
-for nm, ts in (('seal_a.jpg', '2026-10-01T12:00:00'),
-               ('seal_b.jpg', '2026-10-01T11:00:00'),
-               ('t1.jpg', '2026-10-01T12:00:00'),
-               ('t2.jpg', '2026-10-01T11:00:00'),
-               ('t3.jpg', '2026-10-01T10:00:00')):
+if len(rows) != len(PLAN):
+    print('[FAIL] 照片数不符：%d != %d' % (len(rows), len(PLAN)))
+    sys.exit(1)
+for nm, ts, _k in PLAN:
     con.execute('UPDATE photos SET photo_usage=?, taken_at=? WHERE id=?',
                 ('监装', ts, by_name[nm]))
-con.execute("UPDATE photos SET supervision_tag=?, sup_tag_confirmed=1 WHERE id=?",
-            ('container_seal', by_name['seal_a.jpg']))
-con.execute("UPDATE photos SET supervision_tag=?, sup_tag_confirmed=1 WHERE id=?",
-            ('container_seal', by_name['seal_b.jpg']))
-for nm in ('t1.jpg', 't2.jpg', 't3.jpg'):
-    con.execute("UPDATE photos SET supervision_tag=?, sup_tag_confirmed=1 WHERE id=?",
-                ('truck_head', by_name[nm]))
+for nm, _ts, k in PLAN:
+    con.execute('UPDATE photos SET supervision_tag=?, sup_tag_confirmed=1'
+                ' WHERE id=?', (k, by_name[nm]))
 con.commit()
 con.close()
 
-# ── 后端口径预演（UI 断言的对照真值）：cond 每类最新一张 / truck 全量 ──
+# ── 后端口径预演（UI 断言的对照真值）──
 sp = _req('GET', '/api/containers/%s/supervision-photos' % cid)[1] or {}
-gs = {g['tag']: g for g in (sp.get('groups') or [])}
-chk('1 后端候选：seal 组 2 张（seal_a 最新在前）、truck_head 组 3 张',
-    len((gs.get('container_seal') or {}).get('items') or []) == 2
-    and len((gs.get('truck_head') or {}).get('items') or []) == 3
-    and (gs.get('container_seal') or {}).get('items', [{}])[0].get('photo_id')
-    == by_name['seal_a.jpg'],
-    {k: [p['photo_id'] for p in v.get('items', [])]
-     for k, v in gs.items() if v.get('items')})
+sl = {s['key']: s for s in (sp.get('slots') or [])}
+cond_keys = [s['key'] for s in (sp.get('slots') or []) if s['section'] == 'cond']
+truck_keys = [s['key'] for s in (sp.get('slots') or []) if s['section'] == 'truck']
+chk('1 后端槽位：④ 四槽 + ⑦ 七档，顺序固定',
+    cond_keys == ['empty_container', 'container_side', 'container_seal',
+                  'container_lock']
+    and truck_keys == ['truck_head', 'side_no', 'side_other',
+                       'empty_container', 'loading_process', 'other',
+                       'container_lock'],
+    (cond_keys, truck_keys))
+chk('1b 候选数与上限：空柜4张/车头3张/带柜号2张；车头 cap1、空柜 cap3、'
+    '装柜过程不限',
+    len(sl['empty_container']['items']) == 4
+    and len(sl['truck_head']['items']) == 3
+    and len(sl['side_no']['items']) == 2
+    and sl['truck_head']['cap'] == 1 and sl['empty_container']['cap'] == 3
+    and sl['loading_process']['cap'] is None,
+    {k: len(v['items']) for k, v in sl.items()})
 
 edge = subprocess.Popen(
     [EDGE, '--headless=new', '--disable-gpu', '--no-sandbox',
@@ -274,11 +301,12 @@ async def main():
                 await drain()
             return v
 
-        # sup tab 快照：每组 [ {角标文本或'', pick, off} per shot ]
+        # sup tab 快照：每块 {label, hint, shots:[{rec,pick,off}]}
         SNAP = """(()=>{const out=[];
           document.querySelectorAll('.wpane-sup .wcai-item').forEach(it=>{
+            const hint=(it.querySelector('.wcai-head .faint')||{}).innerText||'';
             const g={label:(it.querySelector('.code')||{}).innerText||'',
-                     shots:[]};
+                     hint:hint.trim(), shots:[]};
             it.querySelectorAll('.wcai-shot').forEach(s=>{
               const r=s.querySelector('.rec');
               g.shots.push({rec:r?(r.innerText||'').trim():'',
@@ -291,91 +319,140 @@ async def main():
             s = await js(SNAP)
             return json.loads(s) if str(s).startswith('[') else []
 
+        def blk(arr, i):
+            """取第 i 块；缺失时给空壳 —— 缺块本身由别的断言报，别在这里
+            IndexError 崩掉后面所有用例（2026-10-27 踩过：一次崩掉 6 条）。"""
+            return arr[i] if i < len(arr) else {'label': '?', 'hint': '',
+                                                'shots': []}
+
+        def click_shot(block_i, shot_i):
+            return ("document.querySelectorAll('.wpane-sup .wcai-item')[%d]"
+                    ".querySelectorAll('.wcai-shot')[%d].click()"
+                    % (block_i, shot_i))
+
         await cmd('Runtime.enable')
         await cmd('Page.enable')
         await cmd('Emulation.setDeviceMetricsOverride',
-                  {'width': 1500, 'height': 1100, 'deviceScaleFactor': 1, 'mobile': False})
+                  {'width': 1500, 'height': 1100, 'deviceScaleFactor': 1,
+                   'mobile': False})
 
         # 切到监装 tab（radio 第二个）
         await wait("document.querySelectorAll('.ptab-seg .el-radio-button').length >= 2", 15)
         await js("document.querySelectorAll('.ptab-seg .el-radio-button')[1].click()")
-        n = await wait("document.querySelectorAll('.wpane-sup .wcai-item').length >= 2", 20)
-        chk('2 监装 tab 渲染出两个组', bool(n), n)
+        n = await wait("document.querySelectorAll('.wpane-sup .wcai-item').length >= 10", 25)
+        chk('2 监装 tab 渲染出 11 块（④4 + ⑦7）', bool(n), n)
 
-        # ── 3 自动值呈现成已选（不再是二选一）──
         s1 = await snap()
-        cond, truck = pair(s1)
-        have = bool(cond and truck)
-        chk('3a ④seal 组 2 张、⑦truck_head 组 3 张',
-            have and len(cond['shots']) == 2
-            and len(truck['shots']) == 3, s1)
-        chk('3b ④每类最新一张 = 自动（seal_a 带「自动」角标、seal_b 无）',
-            have and cond['shots'][0]['rec'] == '自动'
-            and cond['shots'][1]['rec'] == '', s1)
-        chk('3c ⑦全部 = 自动（三张全带「自动」角标且全 pick）',
-            have and all(
-                x['rec'] == '自动' and x['pick'] for x in truck['shots']),
-            s1)
+        cond, truck = split_blocks(s1)
+        chk('2b ④ 四块 / ⑦ 七块，顺序 = 空柜/柜侧/封条/锁门 → 车头…锁门',
+            len(cond) == 4 and len(truck) == 7
+            and [b['label'] for b in cond] == ['空柜', '柜侧', '封条', '锁门']
+            and truck[0]['label'] == '卡车头'
+            and truck[6]['label'] == '锁门',
+            [b['label'] for b in s1])
 
-        # ── 4 在自动值上手动改：取消一张⑦（t1）+ 加一张④（seal_b）──
-        await js("document.querySelectorAll('.wpane-sup .wcai-item')[1]"
-                 ".querySelectorAll('.wcai-shot')[0].click()")
-        await sleep(1.0)
-        await js("document.querySelectorAll('.wpane-sup .wcai-item')[0]"
-                 ".querySelectorAll('.wcai-shot')[1].click()")
-        await sleep(1.0)
+        # ── 3 自动值：④ 每槽一张（最新）、⑦ 按档位上限与顺序 ──
+        chk('3a ④ 每槽恰好一张已选，且标「自动」',
+            all(sum(1 for x in b['shots'] if x['pick']) == 1
+                and any(x['rec'] == '自动' for x in b['shots']) for b in cond),
+            [(b['label'], sum(1 for x in b['shots'] if x['pick'])) for b in cond])
+        chk('3b ④ 空柜选的是最新那张 emp4（第一张）',
+            blk(cond, 0)['shots'] and blk(cond, 0)['shots'][0]['pick']
+            and blk(cond, 0)['shots'][0]['rec'] == '自动',
+            cond[0]['shots'])
+        chk('3c ④ 柜侧池子三档合并（3 张候选），取最新 sot1',
+            blk(cond, 1)['shots'] and blk(cond, 1)['shots'][0]['pick']
+            and len(blk(cond, 1)['shots']) == 3,
+            cond[1]['shots'])
+        picks_per = [sum(1 for x in b['shots'] if x['pick']) for b in truck]
+        chk('3d ⑦ 各档已选张数 = 1/1/1/3/3/1/1', picks_per == [1, 1, 1, 3, 3, 1, 1],
+            picks_per)
+        chk('3e ⑦ 全部已选的都标「自动」',
+            all(x['rec'] == '自动' for b in truck for x in b['shots'] if x['pick']),
+            [(b['label'], [x['rec'] for x in b['shots']]) for b in truck])
+
+        # ── 4 ④ 单选：点第 2 张 → 替换；再点它 → 留空 ──
+        # 封条槽是第 3 块（索引 2），两张候选 seal_a(最新)/seal_b
+        await js(click_shot(2, 1))
+        await sleep(0.8)
         s2 = await snap()
-        cond, truck = pair(s2)
-        have = bool(cond and truck)
-        chk('4a 取消一张⑦ → 「已取消」半透明（其余⑦仍自动）',
-            have and truck['shots'][0]['rec'] == '已取消'
-            and truck['shots'][0]['off']
-            and not truck['shots'][0]['pick']
-            and all(x['rec'] == '自动' for x in truck['shots'][1:]), s2)
-        chk('4b 加一张④ → ✓④ mine（seal_a 仍自动）',
-            have and cond['shots'][1]['rec'] == '✓④'
-            and cond['shots'][1]['pick']
-            and cond['shots'][0]['rec'] == '自动', s2)
+        cond2, _ = split_blocks(s2)
+        seal = blk(cond2, 2)['shots']
+        chk('4a ④ 点第 2 张 → 只选它（✓④），第 1 张变「已取消」',
+            sum(1 for x in seal if x['pick']) == 1
+            and seal[1]['pick'] and seal[1]['rec'] == '✓④'
+            and seal[0]['rec'] == '已取消' and seal[0]['off'], seal)
+        await js(click_shot(2, 1))
+        await sleep(0.8)
+        s3 = await snap()
+        cond3, _ = split_blocks(s3)
+        seal3 = blk(cond3, 2)['shots']
+        chk('4b ④ 再点已选那张 → 这一类留空（0 张已选，报告④该格空着）',
+            sum(1 for x in seal3 if x['pick']) == 0, seal3)
 
-        # ── 5 落盘：localStorage 键存在（真动过），内容 = 改后的显式列表 ──
-        # ⚠️ 值里还有 auto 基线快照（三态恢复的凭据），t1 的 id 会合法出现
-        # 在 auto.trucks 里 —— 查「t1 不在显式 trucks」不能对整个 JSON 串
-        # 做 not in，必须解析后查数组（2026-10-25 踩过）。
+        # ── 5 ⑦ 满员再点 = 挤掉一张（空柜 cap 3，4 张候选）──
+        # .wcai-item 总索引：④ 占 0..3，⑦ 从 4 起（车头4/带柜号5/另一侧6/
+        # 空柜7/装柜过程8/其他9/锁门10）。
+        # 空柜块 DOM 最新在前：shot0=emp4(09:00,未选)/shot1=emp3/shot2=emp2/
+        # shot3=emp1。自动选的是最早三张 —— 点 **shot0（没选的第 4 张）**
+        # 才是「满员再点新的」；点已选的那张等于再取消一次（2026-10-27 踩过）。
+        await js(click_shot(7, 0))
+        await sleep(0.8)
+        s4 = await snap()
+        _, truck4 = split_blocks(s4)
+        emp = blk(truck4, 3)['shots']
+        chk('5 ⑦ 空柜已满 3 张再点第 4 张 → 仍是 3 张（挤掉一张）',
+            sum(1 for x in emp if x['pick']) == 3, emp)
+        chk('5b 新点的 emp4 进去了（✓⑦）、被挤掉的那张标「已取消」',
+            emp[0]['pick'] and emp[0]['rec'] == '✓⑦'
+            and emp[1]['rec'] == '已取消' and emp[1]['off'], emp)
+
+        # ── 6 ⑦ 车头 cap 1：点第 2 张 → 只剩它 ──
+        await js(click_shot(4, 1))
+        await sleep(0.8)
+        s5 = await snap()
+        _, truck5 = split_blocks(s5)
+        head = blk(truck5, 0)['shots']
+        chk('6 ⑦ 车头点第 2 张 → 只选它（cap=1 自动替换）',
+            sum(1 for x in head if x['pick']) == 1
+            and head[1]['pick'] and head[1]['rec'] == '✓⑦', head)
+
+        # ── 7 落盘：conds 每槽 ≤1；trucks 顺序 = 槽位顺序 + 档内时间升序 ──
         ls = await js("""(()=>{const k=Object.keys(localStorage)
             .find(x=>x.indexOf('wizPicksSup:')===0);
             return k?k+'='+localStorage.getItem(k):'';})()""")
-        chk('5 真动过 → localStorage 键落盘', 'wizPicksSup:' in str(ls), ls)
+        chk('7 真动过 → localStorage 键落盘', 'wizPicksSup:' in str(ls),
+            str(ls)[:120])
         try:
             payload = json.loads(str(ls).split('=', 1)[1])
-            x_trucks = payload.get('trucks') or []
-            x_conds = (payload.get('conds') or {}).get('container_seal') or []
-            x_auto = payload.get('auto') or {}
         except Exception:  # noqa: BLE001
-            x_trucks, x_conds, x_auto = [], [], {}
-        chk('5b 落盘显式列表：trucks 已去掉 t1、conds[seal] 有 seal_b',
-            by_name['t1.jpg'] not in x_trucks
-            and by_name['seal_b.jpg'] in x_conds, str(ls)[:200])
-        chk('5c 落盘 auto 基线：⑦全量 3 张、④只 seal_a（不表态时的自动值）',
-            sorted(x_auto.get('trucks') or [])
-            == sorted(by_name[n] for n in ('t1.jpg', 't2.jpg', 't3.jpg'))
-            and (x_auto.get('conds') or {}).get('container_seal')
-            == [by_name['seal_a.jpg']], str(ls)[:200])
+            payload = {}
+        x_tr = payload.get('trucks') or []
+        x_cond = payload.get('conds') or {}
+        chk('7b 落盘 conds 每槽 ≤1 张',
+            all(len(v or []) <= 1 for v in x_cond.values()), x_cond)
+        chk('7c 落盘 trucks 顺序 = 槽位顺序（车头→带柜号→…→锁门）',
+            x_tr[:2] == [by_name['t2.jpg'], by_name['sno1.jpg']]
+            and x_tr[-1] == by_name['lk1.jpg'], x_tr)
+        chk('7d 装柜过程按时间升序（ld1 14:00 → ld3 14:10 → ld2 14:20）',
+            [i for i in x_tr if i in (by_name['ld1.jpg'], by_name['ld2.jpg'],
+                                      by_name['ld3.jpg'])]
+            == [by_name['ld1.jpg'], by_name['ld3.jpg'], by_name['ld2.jpg']], x_tr)
 
-        # ── 6 刷新恢复 ──
+        # ── 8 刷新恢复 ──
         await cmd('Page.reload')
         await wait("document.querySelectorAll('.ptab-seg .el-radio-button').length >= 2", 25)
         await js("document.querySelectorAll('.ptab-seg .el-radio-button')[1].click()")
-        await wait("document.querySelectorAll('.wpane-sup .wcai-item').length >= 2", 20)
-        s3 = await snap()
-        cond, truck = pair(s3)
-        have = bool(cond and truck)
-        chk('6 刷新后人工改动还原（t1 已取消 / seal_b ✓④ / 其余自动）',
-            have and truck['shots'][0]['rec'] == '已取消'
-            and all(x['rec'] == '自动' for x in truck['shots'][1:])
-            and cond['shots'][1]['rec'] == '✓④'
-            and cond['shots'][0]['rec'] == '自动', s3)
+        await wait("document.querySelectorAll('.wpane-sup .wcai-item').length >= 10", 25)
+        s6 = await snap()
+        cond6, truck6 = split_blocks(s6)
+        chk('8 刷新后人工改动还原（封条槽 0 张已选 / 车头第 2 张 ✓⑦）',
+            sum(1 for x in blk(cond6, 2)['shots'] if x['pick']) == 0
+            and len(blk(truck6, 0)['shots']) > 1
+            and blk(truck6, 0)['shots'][1]['pick'],
+            (blk(cond6, 2)['shots'], blk(truck6, 0)['shots']))
 
-        # ── 7 恢复自动：确认弹窗 → 全自动态、键消失 ──
+        # ── 9 恢复自动 ──
         await js("""(()=>{const b=[...document.querySelectorAll(
             '.wpane-sup .wd-h .el-button')].find(x=>/恢复自动/.test(x.innerText));
             if(b){b.click();return 1}return 0})()""")
@@ -386,20 +463,20 @@ async def main():
                 '.el-message-box__btns .el-button')].pop();
                 if(b){b.click();return 1}return 0})()""")
             await sleep(1.2)
-        s4 = await snap()
-        cond, truck = pair(s4)
-        have = bool(cond and truck)
-        chk('7a 恢复自动 → 回到全自动态（t1 回「自动」、seal_b 无角标）',
-            have and cond['shots'][0]['rec'] == '自动'
-            and cond['shots'][1]['rec'] == ''
-            and all(x['rec'] == '自动' and x['pick']
-                    for x in truck['shots']), s4)
+        s7 = await snap()
+        cond7, truck7 = split_blocks(s7)
+        chk('9a 恢复自动 → ④ 四槽各回一张自动、⑦ 各档张数回基线',
+            all(sum(1 for x in b['shots'] if x['pick']) == 1 for b in cond7)
+            and [sum(1 for x in b['shots'] if x['pick']) for b in truck7]
+            == [1, 1, 1, 3, 3, 1, 1],
+            ([sum(1 for x in b['shots'] if x['pick']) for b in cond7],
+             [sum(1 for x in b['shots'] if x['pick']) for b in truck7]))
         ls2 = await js("""(()=>{const k=Object.keys(localStorage)
             .find(x=>x.indexOf('wizPicksSup:')===0);
             return k?k:'';})()""")
-        chk('7b 恢复自动 → localStorage 键消失', ls2 == '', ls2)
+        chk('9b 恢复自动 → localStorage 键消失', ls2 == '', ls2)
 
-        chk('8 全程无 JS 运行时异常', not excs, excs[:3])
+        chk('10 全程无 JS 运行时异常', not excs, excs[:3])
     return True
 
 

@@ -231,9 +231,10 @@ chk('0g picks.stats 与命中同源（with_photo=2）', st0.get('with_photo') ==
     json.dumps(st0, ensure_ascii=False)[:160])
 
 sup = http_json('/api/containers/%s/supervision-photos' % cid) or {}
-grp = {g['tag']: len(g['items']) for g in (sup.get('groups') or [])}
-chk('0f 监装候选分组（柜况/卡车都有）', grp.get('container_side') == 1 and grp.get('truck_head') == 1,
-    grp)
+# 2026-10-27 起按槽位下发（slots，key=槽位键；柜侧槽是三档并集）
+sl34 = {s['key']: len(s['items']) for s in (sup.get('slots') or [])}
+chk('0f 监装候选分组（柜况/卡车都有）',
+    sl34.get('container_side') == 1 and sl34.get('truck_head') == 1, sl34)
 
 # 柜作业深链：/app/containers/<cid>/<step>（路由收敛后每柜每步唯一地址，
 # 深链自带 cid，不再需要 localStorage 锚点 + ?step= 的老式入口）
@@ -309,6 +310,16 @@ async def main():
                 if v == val:
                     return v
             return await js(fn)
+
+        import re as _re
+
+        async def step_count():
+            """步骤条④的「已选 N 张」——数字随采用/取消变，断言用差值不用绝对值
+            （④/⑦ 的自动值会呈现成已选，绝对值随 fixture 漂）。"""
+            t = str(await js(
+                "(document.querySelectorAll('.wstep')[3]||{}).innerText||''"))
+            m = _re.search(r'已选 (\d+) 张', t)
+            return int(m.group(1)) if m else -1
 
         async def click_text(sel, label, exact=False):
             await js("""(()=>{const b=[...document.querySelectorAll(%s)]
@@ -573,13 +584,14 @@ async def main():
             await js("document.querySelectorAll('.wpane-pre .wcai-shot').length>0") is True)
 
         # 采用一张
+        n0 = await step_count()
         await js("document.querySelector('.wpane-pre .wcai-shot').click()")
         await asyncio.sleep(1.5)
+        n1 = await step_count()
         chk('19 点图 → 采用（出现 pick 态）',
             await js("!!document.querySelector('.wpane-pre .wcai-shot.pick')") is True)
-        chk('19b 步骤条摘要变「已选 1 张」',
-            '已选 1 张' in str(await js("document.querySelectorAll('.wstep')[3].innerText")),
-            await js("document.querySelectorAll('.wstep')[3].innerText"))
+        chk('19b 步骤条摘要「已选 N 张」随采用 +1',
+            n1 == n0 + 1, (n0, n1))
         picks_key = await js("JSON.stringify(Object.keys(JSON.parse("
                              "localStorage.getItem('wizPicks:'+'"
                              + cid + "')||'{}')))")
@@ -587,22 +599,43 @@ async def main():
             picks_key + ' | 全键=' + str(await js(
                 "JSON.stringify(Object.keys(localStorage))")))
 
-        # 切监装候选：柜况/卡车多选
+        # 切监装候选：④ 每槽一张 / ⑦ 按槽位分档（2026-10-27）
         await js("""(()=>{const b=[...document.querySelectorAll('.w-picks .ptab-seg .el-radio-button')]
             .find(x=>x.innerText.includes('监装'));
             if(b) b.querySelector('.el-radio-button__inner').click();})()""")
         await asyncio.sleep(3.0)
         await drain()
-        n_sup_item = await wait("document.querySelectorAll('.wpane-sup .wcai-item').length", 2, tries=30)
-        chk('20 监装候选 2 组（柜况 + 卡车）', n_sup_item == 2, n_sup_item)
+        await wait("document.querySelectorAll('.wpane-sup .wcai-item').length", 0, tries=2)
+        # 期望块数按**当下**的接口数据现算 —— 上面的 sup 是浏览器流程开始前
+        # 取的快照，③流程里细分确认会改标签（2026-10-27 实测：走到④时
+        # 标签已变成 lock×2+head×1），拿旧快照算必然对不上。
+        sup_now = http_json('/api/containers/%s/supervision-photos' % cid) or {}
+        exp_sup = 4 + sum(1 for s in (sup_now.get('slots') or [])
+                          if s['section'] == 'truck' and s['items'])
+        n_sup_item = await wait(
+            "document.querySelectorAll('.wpane-sup .wcai-item').length", exp_sup,
+            tries=30)
+        dom_labels = await js("""JSON.stringify([...document.querySelectorAll(
+            '.wpane-sup .wcai-item .code')].map(x=>x.innerText))""")
+        # 浏览器进程里再取一次同一接口：排除「Python 侧取数早于浏览器、
+        # 中间数据被改」的时间差（2026-10-27 wizard34 块数对不上的排查口）
+        browser_slots = await js("""fetch('/api/containers/%s/supervision-photos')
+            .then(r=>r.json())
+            .then(d=>JSON.stringify(d.slots.map(s=>[s.key, s.items.length])))
+            .catch(e=>'EXC:'+e)""" % cid)
+        chk('20 监装候选块数 = ④4 + ⑦有候选的档（按后端 slots 现算）',
+            n_sup_item == exp_sup, (n_sup_item, exp_sup, dom_labels,
+                                    browser_slots))
+        n_sup0 = await step_count()
         await js("document.querySelector('.wpane-sup .wcai-shot').click()")
         await asyncio.sleep(1.5)
-        chk('20b 柜况点选 → pick 态 + 步骤条计数变 2',
-            await js("!!document.querySelector('.wpane-sup .wcai-shot.pick')") is True
-            and '已选 2 张' in str(await js("document.querySelectorAll('.wstep')[3].innerText")),
-            await js("document.querySelectorAll('.wstep')[3].innerText")
-            + ' | sup=' + str(await js(
-                "localStorage.getItem('wizPicksSup:" + cid + "')")))
+        n_sup1 = await step_count()
+        # 这个 fixture 里每张候选都被自动值选中（未动过 → 自动值呈现成已选），
+        # 所以第一下点上去是「取消」而不是「加选」—— 断言走取消方向：
+        # off 态出现 + 步骤条计数 -1（加选方向由 cdp_vue_sup_auto 覆盖）。
+        chk('20b ④ 点已选那张 → 取消（off 态 + 步骤条计数 -1）',
+            await js("!!document.querySelector('.wpane-sup .wcai-shot.off')") is True
+            and n_sup1 == n_sup0 - 1, (n_sup0, n_sup1))
         supkey = await js("localStorage.getItem('wizPicksSup:" + cid + "')")
         chk('20c 监装选图按柜落盘（键存在=动过）', bool(supkey), (supkey or '')[:120])
 

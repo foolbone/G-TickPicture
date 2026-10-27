@@ -1,22 +1,28 @@
 # -*- coding: utf-8 -*-
-"""监装选图「自动选的基础上手动改」的同源铁律（2026-10-25 老板新需求）。
+"""监装选图：④ 每槽一张 + ⑦ 固定叙事顺序（2026-10-27 老板口径）。
 
-前端（wizardStore.initSupAuto / StepPicks）现在把**后端自动值**呈现成
-「已选」，用户在其上增删。这份测试锁死「前端呈现的自动值」与「后端
-不表态时报告实际出的」是同一组：
+老板把报告这两章定死了：
+  ④ 四槽（空柜 / 柜侧 / 封条 / 锁门），**每槽只出一张**；
+  ⑦ 固定顺序：车头1 → 带柜号侧面1 → 另一侧侧面1 → 空柜≤3 →
+     装柜过程(不限，按拍摄时间升序) → 其他(不限) → 锁门1；
+     缺档直接不出现，锁门永远是最后一档。
 
-  A container_detail.condition_photos[tag] == supervision_photos_of
-    cond 组 items[0]（④ 自动代表图同排序同口径，含同秒 tie-break）
-  B initSupAuto 的 Python 镜像（前端逻辑在这里有个逐句对应的描述）
-    conds == condition_photos 的 id
-  C loading_report_data(picks=init) 的 ⑦ trucks == 不表态时的 trucks
-    （**逐项含顺序**：taken_at 升序，同秒不掺和 fixture 不造同秒）
-  D 同上，④ conditions 每 tag 的 path 列表相等
-  E is_invalid=1 的监装照：不进候选、不进自动 ⑦（不表态 ≠ 带病出图）
-  F 老语义不回归：trucks=[] = ⑦ 明确留空；conds[tag]=[] = 该类明确不要
-  G 同源铁律的两种脏数据形态（2026-10-25 打包实测真实库实证）：
-    G1 细分标了 cond 但 usage=预检 且更新 → 不当④自动代表图、不进候选
-    G2 truck 照源文件缺失 → 不进候选也不进自动⑦
+这份测试锁三件事：
+  A 前端呈现的自动值 == 后端不表态时报告实际出的（2026-10-25 同源铁律）
+  B ④ 每槽**只有一张**（哪怕人工传多张、哪怕候选有 4 张）
+  C ⑦ 的**顺序与张数**严格按 schema.TRUCK_SLOTS（顺序错=报告叙事乱）
+
+分组：
+  A condition_photos[槽] == supervision_photos_of 的 cond 槽 items[0]
+  B initSupAuto 的 Python 镜像（前端逻辑在这里有逐句对应描述）
+  C 显式传 init == 不表态（⑦ 逐项含顺序）
+  D ④ conditions 每槽相等
+  E 三态不回归：trucks=[] 明确留空；conds[槽]=[] 该类明确不要
+  F 手动改的三类动作：⑦ 取消一张 / ④ 换一张 / ④ 传多张只认第一张
+  G 脏数据：细分标了 cond 但 usage=预检（不进④自动）；源文件缺失（不进候选/⑦）
+  H ⑦ 各档张数上限：车头 3 张只出 1、空柜 4 张只出 3、装柜过程 3 张全出
+  I ⑦ 装柜过程按拍摄时间升序（不是点击顺序）
+  J ④ 每槽输出恒 ≤ 1 张
 
 跑法：python tools/productlib/tests/sup_auto_base.py
 ⚠️ 不碰真实库：临时目录造库 + 造真 jpg（随机像素，md5 互异，防 hash 去重）。
@@ -56,20 +62,25 @@ def jpg(path, seed):
     im.save(path, 'JPEG', quality=88)
 
 
-def front_init(groups):
-    """initSupAuto 的 Python 镜像 —— 前端 JS 逻辑在这里有一份逐句对应的
-    描述，两边漂了这套测试就红。④每类最新一张（items[0]）；⑦全部候选按
-    taken_at 升序（后端自动 ⑦ 的 ORDER BY taken_at；groups 给的是降序）。"""
+def front_init(sup):
+    """initSupAuto 的 Python 镜像 —— 前端 JS 逐句对应的描述，两边漂了就红。
+
+    ④：每槽取 items[0]（分组已是最新在前）。
+    ⑦：每槽内按 taken_at **升序**（叙事），取前 cap 张（cap=None 不限）。
+    """
     trucks, conds = [], {}
-    for g in groups['groups']:
-        if not g['items']:
+    for s in sup['slots']:
+        if not s['items']:
             continue
-        if g['kind'] == 'cond':
-            conds[g['tag']] = [g['items'][0]['photo_id']]
+        if s['section'] == 'cond':
+            conds[s['key']] = [s['items'][0]['photo_id']]
         else:
-            trucks.extend((p['photo_id'], p['taken_at']) for p in g['items'])
-    trucks.sort(key=lambda t: t[1])
-    return {'trucks': [t[0] for t in trucks], 'conds': conds}
+            picked = sorted(s['items'],
+                            key=lambda p: (p['taken_at'] or '', str(p['photo_id'])))
+            if s['cap'] is not None:
+                picked = picked[:s['cap']]
+            trucks.extend(p['photo_id'] for p in picked)
+    return {'trucks': trucks, 'conds': conds}
 
 
 def main():
@@ -78,169 +89,215 @@ def main():
     con = store.connect(db)
     cid = store.create_container(con, 'CTN1')['id']
 
-    # ── 监装照片 fixture ──
-    # ④ cond（柜况）：container_seal 三张（seal1 最新；seal1/seal1b **同秒**，
-    #   专测 tie-break：先插入的 id 小，应排前）；empty_container 一张。
-    # ⑦ truck：truck_head 三张，taken_at 各异（不造同秒——后端自动 ⑦ 同秒
-    #   未定序， fixture 不掺和）；另造一张 is_invalid=1 的夹在中间。
-    # 合法 tag 值从 schema 取，不硬编码（sup_tag 枚举报错的教训）。
-    # 脏数据两种（G 组用）：seal_p 标了 seal 但 usage=预检 且比监装照更新；
-    #   t4 是 truck 照但源文件稍后删掉（候选与自动⑦都该排掉它）。
-    seal_tag = [t for t in schema.CONTAINER_CONDITION_TAGS
-                if t == 'container_seal'][0]
-    empty_tag = [t for t in schema.CONTAINER_CONDITION_TAGS
-                 if t == 'empty_container'][0]
-    truck_tag = [t for t in schema.TRUCK_PICTURE_TAGS
-                 if t == 'truck_head'][0]
+    # ── fixture ──
+    # 时间刻意错开：⑦ 每档按时间升序取前 N 张，顺序错了断言会红。
+    # 脏数据两种：seal_p 标了 seal 但 usage=预检且最新；t4 是 truck 照但
+    #   源文件稍后删掉（候选与自动⑦都该排掉它）；tinv 是无效照。
+    tag = {
+        'seal': 'container_seal', 'empty': 'empty_container',
+        'lock': 'container_lock', 'side_no': 'container_side_no',
+        'side_ot': 'container_side_other', 'side': 'container_side',
+        'head': 'truck_head', 'load': 'loading_process', 'other': 'other',
+    }
+    for k, v in tag.items():
+        assert v in schema.SUPERVISION_TAGS, (k, v)   # 枚举漂了立刻红
 
     d = os.path.join(tmp, 'ph')
+    # (文件, 拍摄时间, 细分标签)
     plan = [
-        ('seal1.jpg', '2026-10-01T12:00:00'),
-        ('seal1b.jpg', '2026-10-01T12:00:00'),   # 与 seal1 同秒
-        ('seal2.jpg', '2026-10-01T11:00:00'),
-        ('empty1.jpg', '2026-10-01T13:00:00'),
-        ('t1.jpg', '2026-10-01T12:00:00'),
-        ('t2.jpg', '2026-10-01T11:00:00'),
-        ('t3.jpg', '2026-10-01T10:00:00'),
-        ('tinv.jpg', '2026-10-01T11:30:00'),     # 无效照，夹在 t1/t2 之间
-        ('seal_p.jpg', '2026-10-01T12:30:00'),   # 脏数据：usage=预检（G1）
-        ('t4.jpg', '2026-10-01T11:15:00'),       # 脏数据：源文件将缺失（G2）
+        ('seal1.jpg', '2026-10-01T12:00:00', 'seal'),
+        ('seal1b.jpg', '2026-10-01T12:00:00', 'seal'),    # 与 seal1 同秒
+        ('seal2.jpg', '2026-10-01T11:00:00', 'seal'),
+        ('seal_p.jpg', '2026-10-01T12:30:00', 'seal'),    # 脏：usage=预检
+        ('empty1.jpg', '2026-10-01T13:00:00', 'empty'),   # ④ 空柜取它（最新）
+        ('empty2.jpg', '2026-10-01T08:50:00', 'empty'),
+        ('empty3.jpg', '2026-10-01T08:40:00', 'empty'),
+        ('empty4.jpg', '2026-10-01T08:30:00', 'empty'),   # ⑦ 空柜 3 张从它起
+        ('sno1.jpg', '2026-10-01T09:10:00', 'side_no'),   # ⑦ 带柜号取它（最早）
+        ('sno2.jpg', '2026-10-01T09:20:00', 'side_no'),
+        ('sot1.jpg', '2026-10-01T09:30:00', 'side_ot'),   # ④ 柜侧取它（最新）
+        ('t1.jpg', '2026-10-01T12:00:00', 'head'),
+        ('t2.jpg', '2026-10-01T11:00:00', 'head'),
+        ('t3.jpg', '2026-10-01T10:00:00', 'head'),        # ⑦ 车头取它（最早）
+        ('tinv.jpg', '2026-10-01T11:30:00', 'head'),      # 无效照
+        ('t4.jpg', '2026-10-01T11:15:00', 'head'),        # 缺源文件
+        ('load1.jpg', '2026-10-01T14:00:00', 'load'),
+        ('load3.jpg', '2026-10-01T14:15:00', 'load'),     # 名的顺序≠时间顺序
+        ('load2.jpg', '2026-10-01T14:30:00', 'load'),
+        ('oth1.jpg', '2026-10-01T16:00:00', 'other'),
+        ('lock1.jpg', '2026-10-01T18:00:00', 'lock'),     # ⑦ 永远最后一档
     ]
-    for n, _ts in plan:
+    for n, _ts, _k in plan:
         jpg(os.path.join(d, n), hash('supauto_' + n) % 9973)
     store.add_photos(con, d, container_id=cid)
     ids = {os.path.basename(r['path']): r['id']
            for r in con.execute('SELECT id, path FROM photos')}
-    for n, ts in plan:
+    for n, ts, _k in plan:
         con.execute('UPDATE photos SET photo_usage=?, taken_at=? WHERE id=?',
                     ('监装', ts, ids[n]))
     con.execute('UPDATE photos SET is_invalid=1 WHERE id=?', (ids['tinv.jpg'],))
     con.commit()
-    store.set_supervision_tag(con, [ids['seal1.jpg']], seal_tag)
-    store.set_supervision_tag(con, [ids['seal1b.jpg']], seal_tag)
-    store.set_supervision_tag(con, [ids['seal2.jpg']], seal_tag)
-    store.set_supervision_tag(con, [ids['empty1.jpg']], empty_tag)
-    for n in ('t1.jpg', 't2.jpg', 't3.jpg', 'tinv.jpg', 't4.jpg'):
-        store.set_supervision_tag(con, [ids[n]], truck_tag)
-    # G1 脏数据：细分标了 seal 但用途是预检、还比监装照更新。set_supervision_tag
-    #    会拒绝非监装照打细分 —— 用直改 SQL 模拟历史脏数据（真实库
-    #    MIEU2012616 的 empty_container 就是这个形态，2026-10-25 实测抓出）。
+    for n, _ts, k in plan:
+        store.set_supervision_tag(con, [ids[n]], tag[k])
+    # G1 脏数据：细分标了 seal 但用途是预检、还比监装照更新。
+    # set_supervision_tag 会拒绝非监装照打细分 —— 直改 SQL 模拟历史脏数据
+    # （真实库 MIEU2012616 的 empty_container 就是这个形态，2026-10-25 抓出）。
     con.execute('UPDATE photos SET photo_usage=?, supervision_tag=?,'
                 ' sup_tag_confirmed=1 WHERE id=?',
-                ('预检', seal_tag, ids['seal_p.jpg']))
-    # G2 脏数据：源文件删掉（库里的行还在，path 指向不存在的文件）。
+                ('预检', tag['seal'], ids['seal_p.jpg']))
+    # G2 脏数据：源文件删掉（行还在，path 指向不存在的文件）。
     os.remove(os.path.join(d, 't4.jpg'))
     con.commit()
 
-    # ═══ A：condition_photos 与 cond 候选 items[0] 同一张 ═══
-    # ⚠️ 同秒（seal1/seal1b）不指定赢家：tie-break 落到 id DESC，而 photo id
-    #    每次运行都不同（内容/随机 hash）——赌谁赢 = flaky 测试。要锁的是
-    #    「两处同一把尺子、赢家相同」，赢家是谁无所谓（同秒连拍取哪张都对）。
     det = store.container_detail(con, cid)
-    cond_auto = {tag: (row['id'] if row else None)
-                 for tag, row in (det.get('condition_photos') or {}).items()}
+    cond_auto = {k: (row['id'] if row else None)
+                 for k, row in (det.get('condition_photos') or {}).items()}
     sup = store.supervision_photos_of(con, cid)
-    cond_items0 = {g['tag']: (g['items'][0]['photo_id'] if g['items'] else None)
-                   for g in sup['groups'] if g['kind'] == 'cond'}
-    chk('A ④自动代表图 == 候选组第一张（seal，同秒两处同赢家）',
-        cond_auto.get(seal_tag) == cond_items0.get(seal_tag)
-        and cond_auto.get(seal_tag) in (ids['seal1.jpg'], ids['seal1b.jpg']),
-        (cond_auto.get(seal_tag), cond_items0.get(seal_tag)))
-    chk('A ④自动代表图 == 候选组第一张（empty）',
-        cond_auto.get(empty_tag) == cond_items0.get(empty_tag) == ids['empty1.jpg'])
-    seal_items = next(g for g in sup['groups'] if g['tag'] == seal_tag)['items']
-    chk('A 同秒 tie-break：候选前两张就是 seal1/seal1b 这一对',
-        {p['photo_id'] for p in seal_items[:2]}
-        == {ids['seal1.jpg'], ids['seal1b.jpg']},
-        [p['photo_id'] for p in seal_items[:2]])
+    slots = {s['key']: s for s in sup['slots']}
 
-    # ═══ B：initSupAuto 镜像的 conds == condition_photos ═══
+    # ═══ A ④自动 == 候选槽第一张（同秒 tie-break 同一赢家）═══
+    chk('A ④槽位齐全（4 个 cond）',
+        [s['key'] for s in sup['slots'] if s['section'] == 'cond']
+        == list(schema.CONTAINER_CONDITION_TAGS), [s['key'] for s in sup['slots']])
+    for k in ('empty_container', 'container_side', 'container_seal',
+              'container_lock'):
+        chk('A ④[%s] 自动代表图 == 候选槽第一张' % k,
+            cond_auto.get(k) == (slots[k]['items'][0]['photo_id']
+                                 if slots[k]['items'] else None),
+            (cond_auto.get(k), [p['photo_id'] for p in slots[k]['items'][:2]]))
+    chk('A ④空柜取的是最新那张（empty1 13:00）',
+        cond_auto.get('empty_container') == ids['empty1.jpg'],
+        cond_auto.get('empty_container'))
+    chk('A ④柜侧池子含三档，取最新那张（sot1 09:30）',
+        cond_auto.get('container_side') == ids['sot1.jpg']
+        and {p['tag'] for p in slots['container_side']['items']}
+        == {'container_side_no', 'container_side_other'},
+        cond_auto.get('container_side'))
+    chk('A ④封条同秒两处同赢家（seal1/seal1b 之一）',
+        cond_auto.get('container_seal') in (ids['seal1.jpg'], ids['seal1b.jpg']),
+        cond_auto.get('container_seal'))
+
+    # ═══ B 前端镜像的 conds == 后端自动 ═══
     init = front_init(sup)
-    chk('B init 的 conds 与④自动一致',
-        init['conds'] == {seal_tag: [cond_auto[seal_tag]],
-                          empty_tag: [cond_auto[empty_tag]]}, init['conds'])
-    chk('B init 的⑦候选不含无效照',
-        ids['tinv.jpg'] not in init['trucks'], init['trucks'])
-    chk('B init 的⑦ = 三张健康 truck 照', len(init['trucks']) == 3)
+    expect_conds = {k: [cond_auto[k]] for k in schema.CONTAINER_CONDITION_TAGS
+                    if cond_auto.get(k)}
+    chk('B init 的 conds == ④自动（逐槽）', init['conds'] == expect_conds,
+        (init['conds'], expect_conds))
 
-    # ═══ C：显式传 init == 不表态（⑦ 逐项含顺序）═══
+    # ═══ C 显式传 init == 不表态（⑦ 逐项含顺序）═══
     base = store.loading_report_data(con, cid)
     explicit = store.loading_report_data(
         con, cid, picks={'trucks': init['trucks'], 'conds': init['conds']})
-    chk('C ⑦ 显式 init == 不表态自动（逐项含顺序）',
-        [t['photo_id'] for t in explicit['trucks']]
-        == [t['photo_id'] for t in base['trucks']],
-        ([t['photo_id'] for t in explicit['trucks']],
-         [t['photo_id'] for t in base['trucks']]))
-    chk('C ⑦ 顺序 = taken_at 升序',
-        [t['photo_id'] for t in base['trucks']]
-        == [ids['t3.jpg'], ids['t2.jpg'], ids['t1.jpg']])
-    chk('C ⑦ 无效照不在自动结果里',
+    c_trucks = [t['photo_id'] for t in base['trucks']]
+    chk('C 显式 init == 不表态（⑦ 逐项含顺序）',
+        [t['photo_id'] for t in explicit['trucks']] == c_trucks,
+        ([t['photo_id'] for t in explicit['trucks']], c_trucks))
+
+    # ═══ H/I ⑦ 的顺序与张数 ═══
+    want = [
+        ids['t3.jpg'],                                  # 车头 1（最早那张）
+        ids['sno1.jpg'],                                # 带柜号 1（最早）
+        ids['sot1.jpg'],                                # 另一侧 1
+        ids['empty4.jpg'], ids['empty3.jpg'], ids['empty2.jpg'],  # 空柜 3（升序）
+        ids['load1.jpg'], ids['load3.jpg'], ids['load2.jpg'],     # 装柜过程（升序）
+        ids['oth1.jpg'],                                # 其他
+        ids['lock1.jpg'],                               # 锁门（永远最后）
+    ]
+    chk('H ⑦ 顺序与张数严格按槽位定义', c_trucks == want, c_trucks)
+    chk('H ⑦ 车头 3 张候选只出 1 张',
+        sum(1 for t in c_trucks if t in (ids['t1.jpg'], ids['t2.jpg'],
+                                         ids['t3.jpg'])) == 1)
+    chk('H ⑦ 空柜 4 张候选只出 3 张',
+        sum(1 for t in c_trucks if t in (ids['empty1.jpg'], ids['empty2.jpg'],
+                                         ids['empty3.jpg'], ids['empty4.jpg']))
+        == 3)
+    chk('I ⑦ 装柜过程按时间升序（load1→load3→load2，不是文件名序）',
+        [t for t in c_trucks if t in (ids['load1.jpg'], ids['load2.jpg'],
+                                      ids['load3.jpg'])]
+        == [ids['load1.jpg'], ids['load3.jpg'], ids['load2.jpg']])
+    chk('I ⑦ 锁门是最后一档', c_trucks[-1] == ids['lock1.jpg'], c_trucks[-1:])
+    chk('C ⑦ 无效照不在结果里',
         all(t['photo_id'] != ids['tinv.jpg'] for t in base['trucks']))
+    chk('C ⑦ 槽位字段齐全（报告图注按槽位给）',
+        all(t.get('slot') for t in base['trucks']),
+        [t.get('slot') for t in base['trucks']])
 
-    # ═══ D：④ conditions 每 tag 相等 ═══
-    for tag in (seal_tag, empty_tag):
-        chk('D ④[%s] 显式 init == 不表态' % tag,
-            explicit['conditions'].get(tag) == base['conditions'].get(tag),
-            (explicit['conditions'].get(tag), base['conditions'].get(tag)))
+    # ═══ D ④ conditions 每槽相等 ═══
+    for k in schema.CONTAINER_CONDITION_TAGS:
+        chk('D ④[%s] 显式 init == 不表态' % k,
+            explicit['conditions'].get(k) == base['conditions'].get(k),
+            (explicit['conditions'].get(k), base['conditions'].get(k)))
 
-    # ═══ E：老语义不回归（三态：缺键=自动 / []=明确不要）═══
+    # ═══ J ④ 每槽恒 ≤ 1 张 ═══
+    chk('J ④ 四槽每槽输出的 path 数 ≤ 1',
+        all(len(base['conditions'].get(k) or []) <= 1
+            for k in schema.CONTAINER_CONDITION_TAGS),
+        {k: len(base['conditions'].get(k) or [])
+         for k in schema.CONTAINER_CONDITION_TAGS})
+
+    # ═══ E 三态不回归 ═══
     chk('E trucks=[] → ⑦ 明确一张不要',
         store.loading_report_data(con, cid, picks={'trucks': []})['trucks'] == [])
-    chk('E conds[tag]=[] → 该类明确不要（回落空，不悄悄用自动值）',
+    chk('E conds[槽]=[] → 该槽明确不要（不回头用自动值）',
         store.loading_report_data(
-            con, cid, picks={'conds': {seal_tag: []}})['conditions'].get(seal_tag)
-        == [])
-    chk('E 不传 picks → 自动 ⑦ 三张',
-        len(store.loading_report_data(con, cid, picks=None)['trucks']) == 3)
+            con, cid,
+            picks={'conds': {'container_seal': []}})['conditions'].get(
+                'container_seal') == [])
+    chk('E 不传 picks → 自动 ⑦ 与 init 一致',
+        [t['photo_id'] for t in store.loading_report_data(
+            con, cid, picks=None)['trucks']] == init['trucks'])
 
-    # ═══ F：在 init 基础上「手动改」的两种典型动作 ═══
-    # F1 ⑦ 取消一张（前端 toggleSup 把 t2 移出 trucks）
+    # ═══ F 手动改 ═══
+    # F1 ⑦ 取消一张（前端 toggleSup 把它移出 trucks）
     mod = store.loading_report_data(con, cid, picks={
-        'trucks': [t for t in init['trucks'] if t != ids['t2.jpg']],
+        'trucks': [t for t in init['trucks'] if t != ids['load1.jpg']],
         'conds': init['conds']})
-    chk('F1 ⑦ 取消 t2 → 报告少一张、其余不动',
-        [t['photo_id'] for t in mod['trucks']] == [ids['t3.jpg'], ids['t1.jpg']])
-    # F2 ④ 加一张（conds[seal] = [seal1, seal2]）
+    chk('F1 ⑦ 取消 load1 → 只少这一张、顺序不变',
+        [t['photo_id'] for t in mod['trucks']]
+        == [t for t in init['trucks'] if t != ids['load1.jpg']],
+        [t['photo_id'] for t in mod['trucks']])
+    # F2 ④ 换一张（柜侧槽改成 sno2）
     mod2 = store.loading_report_data(con, cid, picks={
         'trucks': init['trucks'],
-        'conds': dict(init['conds'], **{seal_tag: [ids['seal1.jpg'],
-                                                   ids['seal2.jpg']]})})
-    chk('F2 ④ seal 类加一张 → 报告出两张',
-        len(mod2['conditions'].get(seal_tag) or []) == 2)
-    chk('F2 ④ empty 类不受影响',
-        mod2['conditions'].get(empty_tag) == base['conditions'].get(empty_tag))
+        'conds': dict(init['conds'], container_side=[ids['sno2.jpg']])})
+    f2 = mod2['conditions'].get('container_side') or []
+    b2 = base['conditions'].get('container_side') or []
+    chk('F2 ④ 柜侧换成人选的 sno2（覆盖自动的 sot1）',
+        len(f2) == 1 and len(b2) == 1 and f2[0] != b2[0], (f2, b2))
+    # F3 ④ 传多张（旧客户端/旧 localStorage）→ 只认**第一张**
+    m_a = store.loading_report_data(con, cid, picks={
+        'trucks': init['trucks'],
+        'conds': {'container_seal': [ids['seal1.jpg'], ids['seal2.jpg']]}})
+    m_b = store.loading_report_data(con, cid, picks={
+        'trucks': init['trucks'],
+        'conds': {'container_seal': [ids['seal2.jpg'], ids['seal1.jpg']]}})
+    p_a = m_a['conditions'].get('container_seal') or []
+    p_b = m_b['conditions'].get('container_seal') or []
+    chk('F3 ④ 传两张只认第一张（每槽只出一张，且顺序敏感）',
+        len(p_a) == 1 and len(p_b) == 1 and p_a[0] != p_b[0], (p_a, p_b))
 
-    # ═══ G：同源铁律的两种脏数据形态 ═══
-    # （2026-10-25 打包实测在真实库实证：MIEU2012616 的 empty_container
-    #  最新一张 tagged 照 usage=预检，报告选它、④候选里却没有它 ——
-    #  UI 标「自动」的与报告出的不是同一张。condition_photos 改用与候选
-    #  同一个池子后修复；⑦ 自动同样补 src 存在性过滤。）
-    truck_items = next(g for g in sup['groups'] if g['tag'] == truck_tag)['items']
-    chk('G1 预检用途的 tagged 照不当④自动代表图（seal1/seal1b 仍是）',
-        cond_auto.get(seal_tag) in (ids['seal1.jpg'], ids['seal1b.jpg'])
-        and cond_auto.get(seal_tag) != ids['seal_p.jpg'],
-        cond_auto.get(seal_tag))
-    chk('G1b 它也不在④候选里（候选本来就过滤 usage）',
-        all(p['photo_id'] != ids['seal_p.jpg'] for p in seal_items))
-    chk('G1c 报告自动④出的就是候选那张（同源）',
-        base['conditions'].get(seal_tag)
-        == explicit['conditions'].get(seal_tag)
-        and len(base['conditions'].get(seal_tag) or []) == 1)
+    # ═══ G 脏数据 ═══
+    chk('G1 预检用途的 tagged 照不当④封条代表图',
+        cond_auto.get('container_seal') in (ids['seal1.jpg'], ids['seal1b.jpg'])
+        and cond_auto.get('container_seal') != ids['seal_p.jpg'],
+        cond_auto.get('container_seal'))
+    chk('G1b 它也不在④候选里（候选过滤 usage）',
+        all(p['photo_id'] != ids['seal_p.jpg']
+            for p in slots['container_seal']['items']))
     chk('G2 源文件缺失的 truck 照不进候选',
-        all(p['photo_id'] != ids['t4.jpg'] for p in truck_items))
+        all(p['photo_id'] != ids['t4.jpg'] for p in slots['truck_head']['items']))
     chk('G2b 源文件缺失的 truck 照不进自动⑦',
         all(t['photo_id'] != ids['t4.jpg'] for t in base['trucks']))
-    chk('G2c 自动⑦仍是健康三张（缺文件的不掺和）',
-        [t['photo_id'] for t in base['trucks']]
-        == [ids['t3.jpg'], ids['t2.jpg'], ids['t1.jpg']])
+    chk('G2c 车头档跳过缺文件的、取最早的健康那张（t3）',
+        [t['photo_id'] for t in base['trucks']][0] == ids['t3.jpg'])
 
     con.close()
     print()
-    print('PASS %d / FAIL %d' % (CNT[0] - len(FAILS), len(FAILS)))
     if FAILS:
-        print('失败项：%s' % '；'.join(FAILS))
-    return 1 if FAILS else 0
+        print('[FAIL] %d 项未过：%s' % (len(FAILS), FAILS))
+        return 1
+    print('[ ALL OK ] %d 项' % CNT[0])
+    return 0
 
 
 if __name__ == '__main__':

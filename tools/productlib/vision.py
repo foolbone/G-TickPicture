@@ -259,7 +259,9 @@ CLASSIFY_PROMPT = """判断这张仓库/货物照片属于哪一类，并判断�
 
 监装细分（usage=监装时，kind 固定为 scene，由 sup_tag 细分）：
 - sup_tag=empty_container：空柜 —— 集装箱内部空着，能看到内壁/地板
-- sup_tag=container_side：柜侧 —— 集装箱外部两侧壁面
+- sup_tag=container_side_no：柜侧·带柜号 —— 集装箱外部侧面，且**箱体上的柜号/箱号字母数字清晰可读**（如 MSCU1234567）
+- sup_tag=container_side_other：柜侧·另一侧 —— 集装箱外部侧面，但看不到柜号，或看到的是没有编号的那一面
+- sup_tag=container_side：柜侧（分不清哪一侧时用这个兜底）
 - sup_tag=container_seal：封条 —— 集装箱铅封/封条及安装在门上的照片
 - sup_tag=container_lock：锁门 —— 集装箱门关闭上锁的照片
 - sup_tag=truck_head：卡车头/车牌号 —— 货车头部带车牌

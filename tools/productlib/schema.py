@@ -142,7 +142,13 @@ PHOTO_USAGES = {
 #   改键等于全量数据迁移，报告区块④⑦查询跟着炸。
 SUPERVISION_TAGS = {
     'empty_container': '空柜（柜内侧壁）',
-    'container_side': '柜侧（柜体外部两侧）',
+    # 2026-10-27 老板：柜侧要分「带柜号的那张」和「另一侧」，报告⑦要按
+    # 「车头 → 带柜号侧面 → 另一侧侧面 → …」的叙事顺序排。
+    # container_side 保留为「未分哪一侧」（老数据 / 现场懒得分的兜底），
+    # ④ 的柜侧槽位把三档并成一个池子，不会因为没细分就出不了报告。
+    'container_side_no': '柜侧·带柜号（柜号拍清楚的那一侧）',
+    'container_side_other': '柜侧·另一侧（不带柜号 / 另一面）',
+    'container_side': '柜侧（未分哪一侧）',
     'container_seal': '封条（铅封及装在柜门上）',
     'container_lock': '锁门（柜门关闭上锁）',
     'truck_head': '卡车头/车牌号',
@@ -150,12 +156,65 @@ SUPERVISION_TAGS = {
     'other': '其他监装照片',
 }
 
-# 报告区块④的 4 个柜况槽位（顺序即报告里的呈现顺序）
-CONTAINER_CONDITION_TAGS = ('empty_container', 'container_side',
-                            'container_seal', 'container_lock')
+# ── 报告区块④：4 个柜况槽位，每类**只出一张**（2026-10-27 老板）
+# 槽位键 → (中文, 该槽位的细分标签池)。柜侧槽把三档并成一个池子：
+# 老照片标 container_side、新照片按「带柜号 / 另一侧」标，④ 只要一张
+# 「柜侧」代表图 —— 三档里挑一张即可，不必等现场把老照片全部重标。
+CONDITION_SLOTS = (
+    ('empty_container', '空柜', ('empty_container',)),
+    ('container_side', '柜侧', ('container_side_no', 'container_side_other',
+                                'container_side')),
+    ('container_seal', '封条', ('container_seal',)),
+    ('container_lock', '锁门', ('container_lock',)),
+)
 
-# 报告区块⑦ Truck picture 收哪些
-TRUCK_PICTURE_TAGS = ('truck_head', 'loading_process', 'other')
+# ── 报告区块⑦ Truck picture：固定叙事顺序（2026-10-27 老板）
+# (槽位键, 中文, 取几张 or None=不限, 来源标签, 报告英文图注)
+# 顺序即报告里的呈现顺序；每档内部按拍摄时间**升序**取前 cap 张
+# （叙事：先到车、再柜况、再装柜过程、最后锁门）。缺档直接不出现。
+TRUCK_SLOTS = (
+    ('truck_head', '卡车头', 1, ('truck_head',),
+     'Truck head / Truck no'),
+    ('side_no', '柜侧·带柜号', 1, ('container_side_no',),
+     'Container side picture (container no.)'),
+    ('side_other', '柜侧·另一侧（未分侧的也归这）', 1,
+     ('container_side_other', 'container_side'),
+     'Container side picture (another side)'),
+    ('empty_container', '空柜', 3, ('empty_container',),
+     'Empty picture'),
+    ('loading_process', '装柜过程', None, ('loading_process',),
+     'Loading container view'),
+    # 未细分/其他监装照：老数据里大量 NULL 会落到这里。放在装柜过程之后、
+    # 锁门之前 —— 锁门永远是最后一个镜头（老板口径），但不能把没细分的
+    # 照片直接丢出报告（真实库 206 张监装照里有 150+ 张尚未细分）。
+    ('other', '其他监装照片', None, ('other',),
+     'Container view'),
+    ('container_lock', '锁门', 1, ('container_lock',),
+     'Lock door picture'),
+)
+
+# 兼容旧调用方（报告分页/前端旧逻辑按「哪些 tag 归④、哪些归⑦」判断）
+# ④ 的槽位键；⑦ 的来源标签（去重后按出现顺序）。
+CONTAINER_CONDITION_TAGS = tuple(s[0] for s in CONDITION_SLOTS)
+TRUCK_PICTURE_TAGS = tuple(dict.fromkeys(
+    t for s in TRUCK_SLOTS for t in s[3]))
+
+
+def cond_slot_tags(slot_key):
+    """④某槽位允许的细分标签（校验人工选图时用；未知槽位返回空）。"""
+    for k, _label, tags in CONDITION_SLOTS:
+        if k == slot_key:
+            return tags
+    return ()
+
+
+def truck_slot_of_tag(tag):
+    """⑦：细分标签属于哪个槽位（可能多个槽位共用同一 tag，返回第一个）。"""
+    for s in TRUCK_SLOTS:
+        if tag in s[3]:
+            return s
+    return None
+
 
 # 未分柜兜底柜的柜号（迁移用，UI 显示为「未分柜」）
 UNCATEGORIZED_NO = '_UNCATEGORIZED'

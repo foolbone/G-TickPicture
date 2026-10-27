@@ -54,6 +54,7 @@ from docx.shared import Inches, Pt, RGBColor
 # 用同一个解析口径 —— 各写一份必然漂（铁律 23：数字同源）。
 from tools.productlib.schema import fmt_int as _fmt_int  # noqa: E402
 from tools.productlib.schema import to_number as to_num  # noqa: E402
+from tools.productlib import schema as _schema  # noqa: E402
 # 照片路径归一（便携化读侧的纯函数，不连库）。store 不反向 import 本模块，
 # 无循环依赖；且 server 启动时 store 早已加载，无额外成本。
 from tools.productlib.store import photo_rel_path as _photo_rel_path  # noqa: E402
@@ -151,12 +152,10 @@ DEFAULT_TEMPLATE = {
     'qty_suffix': 'PCS',
 }
 
-# ⑦ Truck picture 的固定英文图注（与样例一致）
-TRUCK_CAPTIONS = {
-    'truck_head': 'Truck head / Truck no',
-    'loading_process': 'Loading container view',
-    'other': 'Container view',
-}
+# ⑦ Truck picture 的固定英文图注：按**槽位**给（2026-10-27 老板把⑦定成
+# 固定叙事顺序，同一标签在不同槽位图注不同，按 tag 取会串图注）。
+# 真源在 schema.TRUCK_SLOTS，这里不抄第二份。
+TRUCK_CAPTIONS = {s[0]: s[4] for s in _schema.TRUCK_SLOTS}
 # ④ 柜况 4 图的固定英文图注（样例的 2×2 四格）
 CONDITION_CAPTIONS = {
     'empty_container': 'Empty picture',
@@ -829,8 +828,7 @@ def build_loading_report(data, out_path, template=None, long_edge=PHOTO_LONG_EDG
     _set_cell_margins(t4b, top=60, bottom=80, left=90, right=90)
     n_cond_missing = 0
     row_need = {0: 0.0, 1: 0.0}     # 每行「内容实际需要的高度」—— 行高不能小于它
-    for i, tag in enumerate(('empty_container', 'container_side',
-                             'container_seal', 'container_lock')):
+    for i, (tag, _label, _pool) in enumerate(_schema.CONDITION_SLOTS):
         cell = t4b.rows[i // 2].cells[i % 2]
         cap = [{'text': CONDITION_CAPTIONS.get(tag, tag), 'size': 8, 'bold': True}]
         if tag == 'container_seal' and meta.get('seal_no'):
@@ -943,7 +941,8 @@ def build_loading_report(data, out_path, template=None, long_edge=PHOTO_LONG_EDG
         _section_title(doc, 'Truck picture')
         _grid_photos(doc, trucks,
                      lambda it: it.get('caption')
-                     or [{'text': TRUCK_CAPTIONS.get(it.get('tag'), ''), 'size': 8,
+                     or [{'text': TRUCK_CAPTIONS.get(
+                         it.get('slot') or it.get('tag'), ''), 'size': 8,
                           'bold': True}],
                      tpl['not_provided'])
         doc.add_paragraph()

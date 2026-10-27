@@ -105,7 +105,7 @@ chk('10 角标 map 同步排除', p2 not in flags, sorted(flags))
 
 # ── 4 监装选图/待办排除无效 ──
 sup = store.supervision_photos_of(con, 'c1')
-sup_ids = [i['photo_id'] for g in sup['groups'] for i in g['items']]
+sup_ids = list({i['photo_id'] for s in sup['slots'] for i in s['items']})
 chk('11 ④选图候选不含无效监装照', p3 not in sup_ids and p1 in sup_ids, sup_ids)
 pend = store.supervision_pending_of(con, 'c1')
 pend_ids = [i['photo_id'] for i in pend['items']]

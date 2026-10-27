@@ -967,6 +967,10 @@ td.code{font-family:ui-monospace,Consolas,monospace;font-size:12px}
 .wgen-cai textarea{width:100%;box-sizing:border-box;
   font-family:ui-monospace,Menlo,Consolas,monospace}
 .wgen-result{margin-top:10px;max-height:420px;overflow:auto}
+/* ④/⑦ 分段小标题（2026-10-27）：两章口径不同（每槽一张 / 有张数上限的
+   固定顺序），不加标题时十几档连着排会分不清哪档属于哪一章。 */
+.supsec{margin:14px 0 6px;font-size:12px;font-weight:600;color:var(--text)}
+.supsec:first-child{margin-top:4px}
 .wcai-item{margin-bottom:10px;font-size:13px}
 .wcai-item .code{font-family:ui-monospace,Consolas,monospace;font-size:12px;color:var(--text)}
 .wcai-shots{display:flex;flex-wrap:wrap;gap:8px;margin-top:6px}

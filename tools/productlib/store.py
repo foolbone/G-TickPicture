@@ -1382,10 +1382,14 @@ def container_detail(con, cid):
         ' ORDER BY p.taken_at DESC, p.created_at DESC, p.id DESC',
         (cid,)).fetchall()
     d['condition_photos'] = {}
-    for tag in schema.CONTAINER_CONDITION_TAGS:
+    # 2026-10-27 老板：④ 四槽**每槽只出一张**。槽位键仍是
+    # empty_container / container_side / container_seal / container_lock，
+    # 但柜侧槽的池子是「带柜号 + 另一侧 + 未分侧」三档并集 —— 老照片只标了
+    # container_side 的也照样能当④的柜侧代表图，不必先重标才能出报告。
+    for slot_key, _label, pool in schema.CONDITION_SLOTS:
         row = next((r for r in cond_rows
-                    if r['tag'] == tag and _src_ok(con, r['path'])), None)
-        d['condition_photos'][tag] = (
+                    if r['tag'] in pool and _src_ok(con, r['path'])), None)
+        d['condition_photos'][slot_key] = (
             {k: row[k] for k in ('id', 'file', 'path', 'taken_at')}
             if row else None)
 
@@ -1400,16 +1404,25 @@ def container_detail(con, cid):
 
 
 def supervision_photos_of(con, cid):
-    """④选图的「监装照片」候选：本柜 photo_usage='监装' 的全部照片按 tag 分组。
+    """④/⑦选图的「监装照片」候选：**按报告槽位**下发（2026-10-27 老板口径）。
 
-    报告里监装照分两个去处（schema.SUPERVISION_TAGS 的分工）：
-      kind='cond'  柜况 4 槽位（报告④）—— 每类**一张**代表图，默认取最新
-      kind='truck' 卡车 3 类（报告⑦）—— 全部进报告，人工可增删
-    组内最新在前（taken_at DESC, created_at DESC, id DESC —— 与
-    container_detail.condition_photos **同一把尺子**），第一张即「自动」默认。
-    前端把自动值呈现成「已选」后（2026-10-25 老板：自动选的基础上手动改），
-    改与不改必须同源，否则「恢复自动」与「不动」会漂。前端不用再猜。
-    不筛选 supervision_tag IS NULL：NULL 按归 'other'（报告口径一致，
+    老板把这两章的张数与顺序定死了：
+      ④ 四槽（空柜 / 柜侧 / 封条 / 锁门），**每槽只出一张**；
+      ⑦ 固定叙事顺序（车头1 → 带柜号侧面1 → 另一侧侧面1 → 空柜最多3
+         → 装柜过程不限 → 其他不限 → 锁门1）。
+    槽位定义在 schema.CONDITION_SLOTS / schema.TRUCK_SLOTS（唯一真源），
+    这里只负责把本柜照片按「细分标签 ∈ 槽位标签池」装进各个槽。
+
+    ⚠️ 同一张照片可以同时出现在 ④ 的柜侧槽和 ⑦ 的侧面档（老板 2026-10-27
+       明确：④是柜况速览、⑦是装柜叙事，两处都要证据，重复出现是正常的）。
+
+    组内**最新在前**（taken_at DESC, created_at DESC, id DESC —— 与
+    container_detail.condition_photos 同一把尺子）：④自动值就是 items[0]，
+    前端呈现与后端报告同源（2026-10-25 老板：自动选的基础上手动改）。
+    ⑦ 的自动值不同 —— 它按时间**升序**取前 cap 张（叙事顺序），前端
+    initSupAuto 按同一规则算，别弄反。
+
+    不筛选 supervision_tag IS NULL：NULL 按 'other' 归（报告口径一致，
     见 loading_report_data 的 IFNULL(...,'other')）。
 
     🔴 源文件缺失的监装照不进候选（2026-10-25 老板需求②）：口径与
@@ -1424,19 +1437,22 @@ def supervision_photos_of(con, cid):
         ' AND IFNULL(p.is_invalid,0)=0'
         ' ORDER BY p.taken_at DESC, p.created_at DESC, p.id DESC',
         (cid,)).fetchall()
-    # 老板 10-25 需求②：源文件缺失的监装照不进候选 —— 选了下报告④⑦
-    # 也只会得到占位图。total 同步落「可选」口径，与 groups 同源。
     rows = [r for r in rows if _src_ok(con, r['path'])]
-    groups = []
-    for tag in schema.CONTAINER_CONDITION_TAGS + schema.TRUCK_PICTURE_TAGS:
-        groups.append({
-            'tag': tag,
-            'label': schema.SUPERVISION_TAGS.get(tag, tag),
-            'kind': 'cond' if tag in schema.CONTAINER_CONDITION_TAGS else 'truck',
-            'items': [{'photo_id': r['id'], 'taken_at': r['taken_at']}
-                      for r in rows if r['tag'] == tag],
-        })
-    return {'groups': groups, 'total': len(rows)}
+
+    def _items(tags):
+        return [{'photo_id': r['id'], 'taken_at': r['taken_at'],
+                 'tag': r['tag']}
+                for r in rows if r['tag'] in tags]
+
+    slots = []
+    for key, label, tags in schema.CONDITION_SLOTS:
+        slots.append({'key': key, 'section': 'cond', 'label': label,
+                      'cap': 1, 'tags': list(tags), 'items': _items(tags)})
+    for key, label, cap, tags, caption in schema.TRUCK_SLOTS:
+        slots.append({'key': key, 'section': 'truck', 'label': label,
+                      'cap': cap, 'tags': list(tags), 'caption': caption,
+                      'items': _items(tags)})
+    return {'slots': slots, 'total': len(rows)}
 
 
 def supervision_pending_of(con, cid):
@@ -6209,44 +6225,53 @@ def loading_report_data(con, container_id, reverse_checks=True, picks=None):
                 if not chk:
                     continue
                 images[r['id']] = r['path']
+                _tag = r['supervision_tag'] or 'other'
+                _slot = schema.truck_slot_of_tag(_tag)
                 trucks.append({'photo_id': r['id'],
-                               'tag': r['supervision_tag'] or 'other',
+                               'tag': _tag,
+                               # 人工选的也带上槽位：报告按槽位给固定图注
+                               'slot': _slot[0] if _slot else 'other',
                                'taken_at': r['taken_at'],
                                'path': _report_image_path(con, r['id'], images)})
     else:
-        # 自动：TRUCK_PICTURE_TAGS 全部进。🔴 与 supervision_photos_of 的
-        # ④候选同口径（2026-10-25）：无效图 + **源文件缺失**都排掉 ——
-        # 候选侧 pl-0.18.17 起按 src 存在性过滤，「不表态」却把候选里
-        # 根本没有的图排进报告，④里「恢复自动」与「不动」结果不一致
-        # （报告侧缺图会写 Not provided，更是图文两处漂）。
-        qmarks = ','.join('?' * len(schema.TRUCK_PICTURE_TAGS))
+        # 自动：按 ⑦ 槽位顺序组装（2026-10-27 老板口径）。
+        # ⑦ 是一段固定叙事：车头 → 带柜号侧面 → 另一侧侧面 → 空柜(≤3)
+        # → 装柜过程(全部，按拍摄时间升序) → 其他 → 锁门，最后一段永远是锁门。
+        # 每档内部按 taken_at 升序取前 cap 张（故事从到车讲到锁门）；
+        # cap=None 不限张数。某档没照片就跳过，不留空位（老板：缺档不出现）。
+        # 🔴 与 supervision_photos_of 同口径：无效图 + 源文件缺失都排掉。
         auto_rows = con.execute(
-                'SELECT id, path, supervision_tag, taken_at FROM photos'
-                ' WHERE batch_id IN (SELECT id FROM batches WHERE container_id=?)'
-                "   AND photo_usage='监装' AND is_dup=0"
-                '   AND IFNULL(is_invalid,0)=0'
-                '   AND IFNULL(supervision_tag,\'other\') IN (%s)'
-                ' ORDER BY taken_at' % qmarks,
-                [container_id] + list(schema.TRUCK_PICTURE_TAGS)).fetchall()
-        for r in auto_rows:
-            if not _src_ok(con, r['path']):
-                continue
-            images[r['id']] = r['path']
-            trucks.append({'photo_id': r['id'], 'tag': r['supervision_tag'] or 'other',
-                           'taken_at': r['taken_at'],
-                           'path': _report_image_path(con, r['id'], images)})
+            'SELECT id, path, supervision_tag, taken_at FROM photos'
+            ' WHERE batch_id IN (SELECT id FROM batches WHERE container_id=?)'
+            "   AND photo_usage='监装' AND is_dup=0"
+            '   AND IFNULL(is_invalid,0)=0'
+            ' ORDER BY taken_at ASC, id ASC',
+            (container_id,)).fetchall()
+        auto_rows = [r for r in auto_rows if _src_ok(con, r['path'])]
+        for slot_key, _label, cap, tags, _caption in schema.TRUCK_SLOTS:
+            picked = [r for r in auto_rows
+                      if (r['supervision_tag'] or 'other') in tags]
+            if cap is not None:
+                picked = picked[:cap]
+            for r in picked:
+                images[r['id']] = r['path']
+                trucks.append({'photo_id': r['id'],
+                               'tag': r['supervision_tag'] or 'other',
+                               'slot': slot_key,
+                               'taken_at': r['taken_at'],
+                               'path': _report_image_path(con, r['id'], images)})
 
     # ── 区块④：柜况代表图 ─────────────────────────────────────
-    # 人工指定（picks.conds = {tag: photo_id|[photo_id,...]}）覆盖「tag 最新
-    # 一张」的自动值；2026-10-18 老板规则：监装细类**不限一张，可多选**
-    # （与 code_picks 同款双态）。逐个校验每张照片真的属于本柜且
-    # supervision_tag 就是这个 tag —— 槽位标签会直接印进报告（④ 的图注是
-    # 固定文案），挂错图比留空严重。
+    # 人工指定（picks.conds = {槽位键: photo_id}）覆盖自动值。
+    # 🔴 2026-10-27 老板改口径：④ 四个槽位**每槽只出一张**（原 2026-10-18 的
+    #    「细类不限一张、可多选」作废）。逐个校验照片真的属于本柜、且细分
+    #    标签在该槽位的池子里 —— 槽位图注是固定英文文案，挂错图比留空严重。
+    #    柜侧槽的池子是「带柜号 + 另一侧 + 未分侧」三档并集，老数据（只标了
+    #    container_side）照样能当柜侧代表图。
     # 🔴 三态与 trucks 对齐（2026-10-25 老板「自动选的基础上手动改」）：
     #    缺 conds 键 = 该类自动；conds[tag]=[] = **这一类明确一张不要**
-    #    （用户把某类④全取消时，报告不能再塞自动图 —— 旧实现 continue 掉，
-    #    取消了却照样出图，与 trucks=[] 的语义不对称）。
-    # conditions[tag] = [path, ...]（多选；自动路径只有一张；[] = 明确留空）。
+    #    （用户把某类④取消后，报告不能再塞自动图）。
+    # conditions[tag] = [path]（每槽至多一张；[] = 明确留空）。
     conditions = {}
     for tag, row in (d.get('condition_photos') or {}).items():
         if not row:
@@ -6255,26 +6280,28 @@ def loading_report_data(con, container_id, reverse_checks=True, picks=None):
         images[row['id']] = resolve_photo_path(con, row['id'], row['path'])
         conditions[tag] = [_report_image_path(con, row['id'], images)]
     for tag, val in (cond_picks or {}).items():
-        if tag not in schema.CONTAINER_CONDITION_TAGS:
+        pool = schema.cond_slot_tags(tag)      # 槽位键 → 允许的细分标签池
+        if not pool:
             continue
         want = [val] if isinstance(val, str) else list(val or [])
         want = [str(x) for x in want if x]
         if not want:
             conditions[tag] = []       # 明确留空，不再回落自动值
             continue
-        paths = []
+        # 🔴 2026-10-27 老板：④ 每槽**只出一张**。旧 localStorage / 老客户端
+        #    若传进来多张，只认第一张有效图 —— 不让一份报告某格塞两张。
         for pid in want:
             row = con.execute(
                 'SELECT p.id, p.path FROM photos p'
                 ' JOIN batches b ON b.id=p.batch_id'
                 ' WHERE p.id=? AND b.container_id=? AND p.is_dup=0'
-                "   AND IFNULL(p.supervision_tag,'other')=?",
-                (pid, container_id, tag)).fetchone()
+                "   AND IFNULL(p.supervision_tag,'other') IN (%s)"
+                % ','.join('?' * len(pool)),
+                (pid, container_id) + tuple(pool)).fetchone()
             if row:
                 images[row['id']] = resolve_photo_path(con, row['id'], row['path'])
-                paths.append(_report_image_path(con, row['id'], images))
-        if paths:
-            conditions[tag] = paths
+                conditions[tag] = [_report_image_path(con, row['id'], images)]
+                break
 
     # ── 汇总 ─────────────────────────────────────────────────
     def _tot(key):

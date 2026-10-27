@@ -142,7 +142,9 @@ function loadSup(){
     if(d.conds && typeof d.conds === 'object'){
       for(const k of Object.keys(d.conds)){
         const v = d.conds[k];
-        _wConds[k] = Array.isArray(v) ? v.map(String) : (v ? [String(v)] : []);
+        // 2026-10-27 老板改口径：④ 每槽只出一张。旧数据可能有多张，截到 1。
+        _wConds[k] = (Array.isArray(v) ? v.map(String)
+          : (v ? [String(v)] : [])).slice(0, 1);
       }
     }
   }catch(e){} }
@@ -1299,19 +1301,60 @@ async function loadSupPhotos(cid){
   }
   renderSup();
 }
-function _supShot(p, kind, tag, label){
-  const picked = kind === 'cond'
-    ? (_wConds[tag] || []).includes(String(p.photo_id))
-    : _wTrucks.includes(String(p.photo_id));
-  // cond 组第一张 = taken_at 最新的 = 后端不点时的自动值 → 标「自动」
-  const mark = picked ? '<span class="rec mine">✓' + (kind === 'cond' ? '④' : '⑦') + '</span>'
-                      : (p.auto ? '<span class="rec">自动</span>' : '');
+/* 2026-10-27 老板口径：④ 四槽每槽只选一张；⑦ 固定叙事顺序
+   （车头1/带柜号1/另一侧1/空柜≤3/装柜过程不限/其他/锁门1）。
+   槽位定义由后端 /supervision-photos 的 slots 下发，本文件不抄第二份。 */
+function _supAutoSet(){
+  const a = { trucks: [], conds: {} };
+  ((_supGroups && _supGroups.slots) || []).forEach(s => {
+    if(!s.items || !s.items.length) return;
+    if(s.section === 'cond'){
+      a.conds[s.key] = [String(s.items[0].photo_id)];      // 候选最新在前
+    }else{
+      const arr = s.items.slice().sort((x, y) => {
+        const tx = String(x.taken_at || ''), ty = String(y.taken_at || '');
+        if(tx !== ty) return tx < ty ? -1 : 1;
+        return String(x.photo_id) < String(y.photo_id) ? -1 : 1;
+      });
+      const cap = (s.cap == null) ? arr.length : s.cap;
+      arr.slice(0, cap).forEach(p => a.trucks.push(String(p.photo_id)));
+    }
+  });
+  return a;
+}
+/* ⑦ 按「槽位顺序 + 槽内拍摄时间升序」拍平 —— 报告就是按这个顺序印 */
+function _flattenSupTrucks(){
+  const out = [];
+  ((_supGroups && _supGroups.slots) || []).forEach(s => {
+    if(s.section !== 'truck') return;
+    const at = {};
+    (s.items || []).forEach(p => { at[String(p.photo_id)] = String(p.taken_at || ''); });
+    const ids = _wTrucks.filter(id => at[id] !== undefined);
+    ids.sort((a, b) => (at[a] === at[b] ? (a < b ? -1 : 1) : (at[a] < at[b] ? -1 : 1)));
+    ids.forEach(id => out.push(id));
+  });
+  _wTrucks = out;
+}
+function _supShot(p, slot, idx){
+  const auto = _supAutoSet();
+  const inAuto = slot.section === 'cond'
+    ? (auto.conds[slot.key] || []).includes(String(p.photo_id))
+    : auto.trucks.includes(String(p.photo_id));
+  const picked = slot.section === 'cond'
+    ? (_wConds[slot.key] || []).map(String).includes(String(p.photo_id))
+    : _wTrucks.map(String).includes(String(p.photo_id));
+  const mark = picked
+    ? '<span class="rec mine">✓' + (slot.section === 'cond' ? '④' : '⑦') + '</span>'
+    : (inAuto ? '<span class="rec">自动</span>' : '');
+  const tip = slot.section === 'cond'
+    ? '加入/移出报告④「' + slot.label + '」（每类只选一张）'
+    : '加入/移出报告⑦「' + slot.label + '」' + (slot.cap == null ? '' : '（最多 ' + slot.cap + ' 张）');
   return '<div class="wcai-shot' + (picked ? ' pick' : '') + '" data-sup="' + p.photo_id +
-    '" data-kind="' + kind + '" data-tag="' + esc(tag) +
-    '" title="' + (kind === 'cond' ? '加入/移出报告④「' + label + '」（可多张）' : '加入/移出报告⑦') + '">' +
+    '" data-sec="' + slot.section + '" data-slot="' + esc(slot.key) +
+    '" title="' + tip + '">' +
     '<img loading="lazy" src="/thumb/' + p.photo_id + '">' +
     '<span class="wcai-zoom" data-supzoom="' + p.photo_id +
-    '" data-cap="' + esc(label) + '" data-taken="' + esc(p.taken_at || '') +
+    '" data-cap="' + esc(slot.label) + '" data-taken="' + esc(p.taken_at || '') +
     '" title="看大图（点图片本身 = 选定）">⤢</span>' +
     mark + '</div>';
 }
@@ -1328,24 +1371,52 @@ function renderSup(errText){
       '确认完这里就能按柜况④/卡车⑦挑图。</div>';
     return;
   }
-  box.innerHTML = _supGroups.groups.filter(g => g.items.length).map(g =>
-    '<div class="wcai-item"><b class="code">' + esc(g.label) + '</b> · ' +
-    (g.kind === 'cond' ? '报告④（每类可多张）' : '报告⑦') +
-    ' · ' + g.items.length + ' 张' +
-    '<div class="wcai-shots">' + g.items.map((p, i) =>
-      _supShot({ photo_id: p.photo_id, taken_at: p.taken_at,
-                 auto: g.kind === 'cond' && i === 0 }, g.kind, g.tag, g.label)
-    ).join('') + '</div></div>').join('');
+  const slots = (_supGroups.slots || []);
+  const html = [];
+  html.push('<div class="supsec">④ 柜况 —— 每类只选一张（点已选那张 = 这一类不要）</div>');
+  slots.filter(s => s.section === 'cond').forEach(s => html.push(_supBlock(s, null)));
+  html.push('<div class="supsec">⑦ 卡车照片 —— 按下面的顺序印进报告（缺的档自动跳过）</div>');
+  let n = 0;
+  slots.filter(s => s.section === 'truck').forEach(s => { n += 1; html.push(_supBlock(s, n)); });
+  box.innerHTML = html.join('');
+
+  function _supBlock(s, no){
+    const pickedN = s.section === 'cond'
+      ? (_wConds[s.key] || []).length
+      : _wTrucks.filter(id => (s.items || []).some(p => String(p.photo_id) === id)).length;
+    const head = s.section === 'cond'
+      ? '报告④ · 已选 ' + pickedN + '/1'
+      : '报告⑦ 第 ' + no + ' 档 · 已选 ' + pickedN + '/' + (s.cap == null ? '不限' : s.cap);
+    return '<div class="wcai-item"><b class="code">' + esc(s.label) + '</b> · ' +
+      head + ' · 候选 ' + (s.items || []).length + ' 张' +
+      '<div class="wcai-shots">' +
+      (s.items || []).map((p, i) => _supShot(p, s, i)).join('') + '</div></div>';
+  }
+
   box.querySelectorAll('[data-sup]').forEach(el=>el.onclick = ()=>{
-    const pid = String(el.dataset.sup), kind = el.dataset.kind, tag = el.dataset.tag;
-    if(kind === 'cond'){
-      const arr = _wConds[tag] || [];
-      const i = arr.indexOf(pid);
-      if(i >= 0) arr.splice(i, 1); else arr.push(pid);   // 多选 toggle
-      _wConds[tag] = arr;
+    const pid = String(el.dataset.sup);
+    const sec = el.dataset.sec, key = el.dataset.slot;
+    const slot = slots.find(s => s.key === key) || { key, section: sec };
+    if(sec === 'cond'){
+      // 单选：点已选的 = 这一类留空；点别的 = 直接替换
+      const cur = (_wConds[key] || []).map(String);
+      _wConds[key] = cur.includes(pid) ? [] : [pid];
     }else{
-      const i = _wTrucks.indexOf(pid);
-      if(i >= 0) _wTrucks.splice(i, 1); else _wTrucks.push(pid);
+      const i = _wTrucks.map(String).indexOf(pid);
+      if(i >= 0){ _wTrucks.splice(i, 1); }
+      else{
+        // 满员先挤掉同档里最早加的那张（勾新的自动替换旧的）
+        if(slot.cap != null){
+          const inSlot = (slot.items || []).map(p => String(p.photo_id));
+          const mine = _wTrucks.map(String).filter(id => inSlot.includes(id));
+          if(mine.length >= slot.cap){
+            const out = mine[0];
+            _wTrucks.splice(_wTrucks.map(String).indexOf(out), 1);
+          }
+        }
+        _wTrucks.push(pid);
+      }
+      _flattenSupTrucks();
     }
     saveSup(); renderSup(); renderBar();   // 步骤条「已选 N 张」跟着变
   });

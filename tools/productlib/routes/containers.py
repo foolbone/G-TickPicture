@@ -47,7 +47,16 @@ def api_containers(q: str = '', date_from: str = '', date_to: str = ''):
         return {'items': items,
                 'tags': schema.SUPERVISION_TAGS,
                 'condition_tags': list(schema.CONTAINER_CONDITION_TAGS),
-                'truck_tags': list(schema.TRUCK_PICTURE_TAGS)}
+                'truck_tags': list(schema.TRUCK_PICTURE_TAGS),
+                # 报告 ④/⑦ 的槽位定义（顺序 / 张数 / 来源标签 / 英文图注），
+                # 前端只渲染不另算一套（2026-10-27 老板定死⑦的顺序）。
+                'cond_slots': [
+                    {'key': k, 'label': lb, 'tags': list(tp)}
+                    for k, lb, tp in schema.CONDITION_SLOTS],
+                'truck_slots': [
+                    {'key': s[0], 'label': s[1], 'cap': s[2],
+                     'tags': list(s[3]), 'caption': s[4]}
+                    for s in schema.TRUCK_SLOTS]}
     finally:
         c.close()
 
