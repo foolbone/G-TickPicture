@@ -1302,7 +1302,7 @@ async function loadSupPhotos(cid){
   renderSup();
 }
 /* 2026-10-27 老板口径：④ 四槽每槽只选一张；⑦ 固定叙事顺序
-   （车头1/带柜号1/另一侧1/空柜≤3/装柜过程不限/其他/锁门1）。
+   （车头1/带柜号1/其他侧面2/空柜≤3/装柜过程不限/其他/锁门1）。
    槽位定义由后端 /supervision-photos 的 slots 下发，本文件不抄第二份。 */
 function _supAutoSet(){
   const a = { trucks: [], conds: {} };

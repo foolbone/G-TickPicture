@@ -9,16 +9,19 @@
 覆盖点：
   · ④ 只渲染 4 个柜况槽，每槽自动选一张（最新那张），点别的=替换、
     点已选=这一类留空（报告④该格空着，不回落自动）
-  · ⑦ 按槽位顺序渲染 7 档（车头/带柜号/另一侧/空柜/装柜过程/其他/锁门），
-    每档张数上限由后端下发：车头 1、两侧面各 1、空柜 3、装柜过程不限、锁门 1
+  · ⑦ 按槽位顺序渲染 7 档（车头/带柜号/其他侧面/空柜/装柜过程/其他/锁门），
+    每档张数上限由后端下发：车头 1、带柜号 1、其他侧面 2、空柜 3、
+    装柜过程不限、锁门 1
   · 满员再点新的 = 挤掉同档最早加的那张（勾新的自动替换旧的）
   · 落盘：conds 每槽 ≤1；trucks 顺序 = 槽位顺序 + 槽内拍摄时间升序
   · 刷新恢复、恢复自动、全程无 JS 异常
 
-fixture（柜 VSUP，清单 1 行只为准入），17 张监装照，时间刻意错开：
+fixture（柜 VSUP，清单 1 行只为准入），19 张监装照，时间刻意错开：
   ④/⑦ 共用：seal_a 12:00 seal_b 11:00（封条）
             emp1 08:30 emp2 08:40 emp3 08:50 emp4 09:00（空柜，④取最新=emp4）
-            sno1 09:10 sno2 09:20（柜侧·带柜号）sot1 09:30（柜侧·另一侧）
+            sno1 09:10 sno2 09:20（柜侧·带柜号）
+            sot0 09:05 sot1 09:30 sot2 09:40（柜侧·其他侧面，④取最新=sot2，
+              ⑦ 只取最早两张 sot0/sot1 —— 老板口径「带柜号 1 张 + 其他侧面 2 张」）
             lk1 18:00（锁门）
   ⑦ 专有：t1 12:00 t2 11:00 t3 10:00（车头，取最早=t3）
           ld1 14:00 ld3 14:10 ld2 14:20（装柜过程，按时间序）
@@ -152,7 +155,7 @@ wb.save(xlsx)
 
 def jpg(name, seed):
     """随机像素真 jpg —— 纯色图 quality 88 会把相近的种子压成同一串字节，
-    入库按内容 hash 去重后只留 1 张（2026-10-27 本脚本踩过：17 张只进 3 张，
+    入库按内容 hash 去重后只留 1 张（2026-10-27 本脚本踩过：19 张只进 3 张，
     候选全空、断言连环假红）。"""
     import random
     p = os.path.join(tmpd, name)
@@ -164,7 +167,7 @@ def jpg(name, seed):
     return p
 
 
-# ── fixture：17 张监装照（时间刻意错开，⑦ 的档内顺序/上限才测得出）──
+# ── fixture：19 张监装照（时间刻意错开，⑦ 的档内顺序/上限才测得出）──
 PLAN = [
     ('seal_a.jpg', '2026-10-01T12:00:00', 'container_seal'),
     ('seal_b.jpg', '2026-10-01T11:00:00', 'container_seal'),
@@ -173,7 +176,9 @@ PLAN = [
     ('t3.jpg', '2026-10-01T10:00:00', 'truck_head'),
     ('sno1.jpg', '2026-10-01T09:10:00', 'container_side_no'),
     ('sno2.jpg', '2026-10-01T09:20:00', 'container_side_no'),
+    ('sot0.jpg', '2026-10-01T09:05:00', 'container_side_other'),
     ('sot1.jpg', '2026-10-01T09:30:00', 'container_side_other'),
+    ('sot2.jpg', '2026-10-01T09:40:00', 'container_side_other'),
     ('emp1.jpg', '2026-10-01T08:30:00', 'empty_container'),
     ('emp2.jpg', '2026-10-01T08:40:00', 'empty_container'),
     ('emp3.jpg', '2026-10-01T08:50:00', 'empty_container'),
@@ -228,12 +233,14 @@ chk('1 后端槽位：④ 四槽 + ⑦ 七档，顺序固定',
                        'empty_container', 'loading_process', 'other',
                        'container_lock'],
     (cond_keys, truck_keys))
-chk('1b 候选数与上限：空柜4张/车头3张/带柜号2张；车头 cap1、空柜 cap3、'
-    '装柜过程不限',
+chk('1b 候选数与上限：空柜4/车头3/带柜号2/其他侧面3；车头 cap1、'
+    '其他侧面 cap2、空柜 cap3、装柜过程不限',
     len(sl['empty_container']['items']) == 4
     and len(sl['truck_head']['items']) == 3
     and len(sl['side_no']['items']) == 2
-    and sl['truck_head']['cap'] == 1 and sl['empty_container']['cap'] == 3
+    and len(sl['side_other']['items']) == 3
+    and sl['truck_head']['cap'] == 1 and sl['side_other']['cap'] == 2
+    and sl['empty_container']['cap'] == 3
     and sl['loading_process']['cap'] is None,
     {k: len(v['items']) for k, v in sl.items()})
 
@@ -360,12 +367,12 @@ async def main():
             blk(cond, 0)['shots'] and blk(cond, 0)['shots'][0]['pick']
             and blk(cond, 0)['shots'][0]['rec'] == '自动',
             cond[0]['shots'])
-        chk('3c ④ 柜侧池子三档合并（3 张候选），取最新 sot1',
+        chk('3c ④ 柜侧池子三档合并（5 张候选），取最新 sot2',
             blk(cond, 1)['shots'] and blk(cond, 1)['shots'][0]['pick']
-            and len(blk(cond, 1)['shots']) == 3,
+            and len(blk(cond, 1)['shots']) == 5,
             cond[1]['shots'])
         picks_per = [sum(1 for x in b['shots'] if x['pick']) for b in truck]
-        chk('3d ⑦ 各档已选张数 = 1/1/1/3/3/1/1', picks_per == [1, 1, 1, 3, 3, 1, 1],
+        chk('3d ⑦ 各档已选张数 = 1/1/2/3/3/1/1', picks_per == [1, 1, 2, 3, 3, 1, 1],
             picks_per)
         chk('3e ⑦ 全部已选的都标「自动」',
             all(x['rec'] == '自动' for b in truck for x in b['shots'] if x['pick']),
@@ -468,7 +475,7 @@ async def main():
         chk('9a 恢复自动 → ④ 四槽各回一张自动、⑦ 各档张数回基线',
             all(sum(1 for x in b['shots'] if x['pick']) == 1 for b in cond7)
             and [sum(1 for x in b['shots'] if x['pick']) for b in truck7]
-            == [1, 1, 1, 3, 3, 1, 1],
+            == [1, 1, 2, 3, 3, 1, 1],
             ([sum(1 for x in b['shots'] if x['pick']) for b in cond7],
              [sum(1 for x in b['shots'] if x['pick']) for b in truck7]))
         ls2 = await js("""(()=>{const k=Object.keys(localStorage)

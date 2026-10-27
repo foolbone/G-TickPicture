@@ -1,18 +1,18 @@
 # -*- coding: utf-8 -*-
-"""pl-0.18.20 打包版实测：报告 ④「每槽一张」+ ⑦「固定叙事顺序」。
+"""打包版实测：报告 ④「每槽一张」+ ⑦「固定叙事顺序」。
 
-为什么单开一支：源码全绿 ≠ 打包版里是新代码。0.18.20 同时改了
+为什么单开一支：源码全绿 ≠ 打包版里是新代码。0.18.20 那版同时改了
 schema / store / report_gen 和一个新前端 bundle，任何一处没进包，
 界面照样打开、报告照样生成，只是口径悄悄回到旧的。
 
 黑盒验证（隔离 PL_HOME + 独立端口起 exe）：
-  1. /api/ping version=0.18.20 + mode=frozen
+  1. /api/ping version == server.py 的 APP_VERSION + mode=frozen
   2. /api/containers 带 cond_slots / truck_slots —— 老包没有这两个键
   3. /api/containers/{cid}/supervision-photos 按槽位下发（老包是按 tag 分组）
   4. 出报告后解 docx：
      ④ 恰好 4 张（四槽各一，空柜格取**最新**那张）
-     ⑦ 恰好 9 张，且**图片在文档里的先后 = 槽位顺序**
-        （车头 → 带柜号侧面 → 另一侧 → 空柜取**最早**3张 → 装柜过程 → 锁门）
+     ⑦ 恰好 10 张，且**图片在文档里的先后 = 槽位顺序**
+        （车头 → 带柜号侧面1 → 其他侧面2 → 空柜取**最早**3张 → 装柜过程 → 锁门）
 
 fixture 每个槽位一种高区分度纯色，靠 word/media 的平均色认图 ——
 「报告到底出了哪几张、按什么顺序」这句话只有这样才是硬证据。
@@ -51,7 +51,20 @@ PORT = int(os.environ.get('PL_PKG_PORT') or 8796)
 DBHOME = os.environ.get('PL_PKG_DB') or os.path.join(
     tempfile.gettempdir(), 'pl_pkg_slots_db')
 BASE = 'http://127.0.0.1:%d' % PORT
-WANT_VER = '0.18.20'
+
+def _src_version():
+    """期望版本直接读 server.py 的 APP_VERSION —— 每发一版不必回来改常量，
+    也不会出现「脚本写着一版、服务器是另一版」的假绿。"""
+    try:
+        with open(os.path.join(REPO, 'tools', 'productlib', 'server.py'),
+                  encoding='utf8') as f:
+            m = re.search(r"APP_VERSION\s*=\s*'([^']+)'", f.read())
+        return m.group(1) if m else ''
+    except Exception:
+        return ''
+
+
+WANT_VER = os.environ.get('PL_WANT_VER') or _src_version()
 
 # 🔴 两个环境坑（2026-10-27 实测，与本产品无关但每次都会撞）：
 #  ① `dist/.../集刻产品库/` 这种**中文目录**下直接跑 exe，PyInstaller 引导器报
@@ -178,15 +191,17 @@ def post_file(path, fields, files, timeout=900):
 FIXTURES = [
     ('20261027_090001_00001', (250, 10, 10), 'truck_head', '红 = 车头'),
     ('20261027_090002_00002', (10, 250, 10), 'container_side_no', '绿 = 带柜号侧面'),
-    ('20261027_090003_00003', (10, 10, 250), 'container_side_other', '蓝 = 另一侧'),
-    ('20261027_090004_00004', (250, 250, 10), 'empty_container', '黄 = 空柜1（最早）'),
-    ('20261027_090005_00005', (10, 250, 250), 'empty_container', '青 = 空柜2'),
-    ('20261027_090006_00006', (250, 10, 250), 'empty_container', '洋红 = 空柜3'),
-    ('20261027_090007_00007', (120, 120, 10), 'empty_container', '橄榄 = 空柜4（最新）'),
-    ('20261027_090008_00008', (120, 10, 120), 'loading_process', '紫 = 装柜1'),
-    ('20261027_090009_00009', (10, 120, 120), 'loading_process', '青绿 = 装柜2'),
-    ('20261027_090010_00010', (250, 130, 10), 'container_seal', '橙 = 封条'),
-    ('20261027_090011_00011', (60, 60, 60), 'container_lock', '深灰 = 锁门'),
+    ('20261027_090003_00003', (10, 10, 250), 'container_side_other', '蓝 = 其他侧面1'),
+    ('20261027_090004_00004', (10, 180, 250), 'container_side_other', '天蓝 = 其他侧面2'),
+    ('20261027_090005_00005', (240, 200, 20), 'container_side_other', '金 = 其他侧面3（被cap截掉）'),
+    ('20261027_090006_00006', (250, 250, 10), 'empty_container', '黄 = 空柜1（最早）'),
+    ('20261027_090007_00007', (10, 250, 250), 'empty_container', '青 = 空柜2'),
+    ('20261027_090008_00008', (250, 10, 250), 'empty_container', '洋红 = 空柜3'),
+    ('20261027_090009_00009', (120, 120, 10), 'empty_container', '橄榄 = 空柜4（最新）'),
+    ('20261027_090010_00010', (120, 10, 120), 'loading_process', '紫 = 装柜1'),
+    ('20261027_090011_00011', (10, 120, 120), 'loading_process', '青绿 = 装柜2'),
+    ('20261027_090012_00012', (250, 130, 10), 'container_seal', '橙 = 封条'),
+    ('20261027_090013_00013', (60, 60, 60), 'container_lock', '深灰 = 锁门'),
 ]
 COLOR_OF = {name: rgb for name, rgb, _t, _d in FIXTURES}
 
@@ -233,8 +248,8 @@ try:
         == ['truck_head', 'side_no', 'side_other', 'empty_container',
             'loading_process', 'other', 'container_lock'],
         [s.get('key') for s in truck_slots])
-    chk('7 ⑦ 张数上限 = 1/1/1/3/不限/不限/1',
-        [s.get('cap') for s in truck_slots] == [1, 1, 1, 3, None, None, 1],
+    chk('7 ⑦ 张数上限 = 1/1/2/3/不限/不限/1（带柜号1 + 其他侧面2）',
+        [s.get('cap') for s in truck_slots] == [1, 1, 2, 3, None, None, 1],
         [s.get('cap') for s in truck_slots])
 
     # 3) fixture 入库 + 打监装细分
@@ -248,12 +263,12 @@ try:
         Image.new('RGB', (900, 675), rgb).save(p, quality=92)
         files.append(('files', p, os.path.basename(p)))
     code, up = post_file('/api/photos/upload', {'container_id': cid}, files)
-    chk('8 上传 11 张 fixture', code == 200 and (up or {}).get('added') == 11,
+    chk('8 上传 13 张 fixture', code == 200 and (up or {}).get('added') == 13,
         '%s %s' % (code, json.dumps(up, ensure_ascii=False)[:200]))
 
     ph = http_json('/api/photos?container_id=%s&limit=50' % cid) or {}
     items = ph.get('items') or []
-    chk('9 库里读到 11 张', len(items) == 11, len(items))
+    chk('9 库里读到 13 张', len(items) == 13, len(items))
     by_file = {os.path.basename(it['file']): it for it in items}
     for stem, _rgb, tag, _d in FIXTURES:
         it = by_file.get(stem + '.jpg')
@@ -279,8 +294,8 @@ try:
         and all(s.get('cap') == 1 for s in cond),
         [(s.get('key'), s.get('cap')) for s in cond])
     side = next((s for s in cond if s.get('key') == 'container_side'), {})
-    chk('12 ④ 柜侧槽 = 带柜号 + 另一侧 两档并集',
-        len(side.get('items') or []) == 2,
+    chk('12 ④ 柜侧槽 = 带柜号 + 其他侧面 两档并集（4 张）',
+        len(side.get('items') or []) == 4,
         [i.get('tag') for i in (side.get('items') or [])])
     emp = next((s for s in truck if s.get('key') == 'empty_container'), {})
     chk('13 ⑦ 空柜档候选 4 张、cap=3',
@@ -356,9 +371,10 @@ try:
             [color_name(s[2]) for s in sec4])
 
         got = [color_name(s[2]) for s in sec7]
-        want = ['红', '绿', '蓝', '黄', '青', '洋红', '紫', '青绿', '深灰']
-        chk('17 ⑦ 恰好 9 张（空柜被 cap=3 截掉最早…最晚那张橄榄）',
-            len(sec7) == 9, '%d 张 %s' % (len(sec7), got))
+        want = ['红', '绿', '蓝', '天蓝', '黄', '青', '洋红',
+                '紫', '青绿', '深灰']
+        chk('17 ⑦ 恰好 10 张（其他侧面 cap=2 截掉金、空柜 cap=3 截掉橄榄）',
+            len(sec7) == 10, '%d 张 %s' % (len(sec7), got))
         chk('18 🔴 ⑦ 媒体顺序 = 固定叙事顺序（车头→带柜号→另一侧→空柜3→'
             '装柜→锁门）', got == want, '\n     got = %s\n     want= %s'
             % (got, want))

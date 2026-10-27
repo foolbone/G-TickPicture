@@ -115,7 +115,10 @@ def main():
         ('empty4.jpg', '2026-10-01T08:30:00', 'empty'),   # ⑦ 空柜 3 张从它起
         ('sno1.jpg', '2026-10-01T09:10:00', 'side_no'),   # ⑦ 带柜号取它（最早）
         ('sno2.jpg', '2026-10-01T09:20:00', 'side_no'),
-        ('sot1.jpg', '2026-10-01T09:30:00', 'side_ot'),   # ④ 柜侧取它（最新）
+        # 其他侧面 3 张候选、cap 2（老板 2026-10-27：带柜号 1 张 + 其他侧面 2 张）
+        ('sot0.jpg', '2026-10-01T09:00:00', 'side_ot'),   # ⑦ 其他侧面取它（最早）
+        ('sot1.jpg', '2026-10-01T09:30:00', 'side_ot'),   # ⑦ 其他侧面第 2 张
+        ('sot2.jpg', '2026-10-01T09:40:00', 'side_ot'),   # ④ 柜侧取它（最新）；⑦ 被 cap 截掉
         ('t1.jpg', '2026-10-01T12:00:00', 'head'),
         ('t2.jpg', '2026-10-01T11:00:00', 'head'),
         ('t3.jpg', '2026-10-01T10:00:00', 'head'),        # ⑦ 车头取它（最早）
@@ -168,8 +171,8 @@ def main():
     chk('A ④空柜取的是最新那张（empty1 13:00）',
         cond_auto.get('empty_container') == ids['empty1.jpg'],
         cond_auto.get('empty_container'))
-    chk('A ④柜侧池子含三档，取最新那张（sot1 09:30）',
-        cond_auto.get('container_side') == ids['sot1.jpg']
+    chk('A ④柜侧池子含三档，取最新那张（sot2 09:40）',
+        cond_auto.get('container_side') == ids['sot2.jpg']
         and {p['tag'] for p in slots['container_side']['items']}
         == {'container_side_no', 'container_side_other'},
         cond_auto.get('container_side'))
@@ -197,7 +200,7 @@ def main():
     want = [
         ids['t3.jpg'],                                  # 车头 1（最早那张）
         ids['sno1.jpg'],                                # 带柜号 1（最早）
-        ids['sot1.jpg'],                                # 另一侧 1
+        ids['sot0.jpg'], ids['sot1.jpg'],               # 其他侧面 2（升序）
         ids['empty4.jpg'], ids['empty3.jpg'], ids['empty2.jpg'],  # 空柜 3（升序）
         ids['load1.jpg'], ids['load3.jpg'], ids['load2.jpg'],     # 装柜过程（升序）
         ids['oth1.jpg'],                                # 其他
@@ -207,6 +210,10 @@ def main():
     chk('H ⑦ 车头 3 张候选只出 1 张',
         sum(1 for t in c_trucks if t in (ids['t1.jpg'], ids['t2.jpg'],
                                          ids['t3.jpg'])) == 1)
+    chk('H ⑦ 其他侧面 3 张候选只出 2 张（带柜号 1 + 其他侧面 2）',
+        sum(1 for t in c_trucks if t in (ids['sot0.jpg'], ids['sot1.jpg'],
+                                         ids['sot2.jpg'])) == 2
+        and ids['sot2.jpg'] not in c_trucks)
     chk('H ⑦ 空柜 4 张候选只出 3 张',
         sum(1 for t in c_trucks if t in (ids['empty1.jpg'], ids['empty2.jpg'],
                                          ids['empty3.jpg'], ids['empty4.jpg']))

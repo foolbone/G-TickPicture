@@ -147,7 +147,7 @@ SUPERVISION_TAGS = {
     # container_side 保留为「未分哪一侧」（老数据 / 现场懒得分的兜底），
     # ④ 的柜侧槽位把三档并成一个池子，不会因为没细分就出不了报告。
     'container_side_no': '柜侧·带柜号（柜号拍清楚的那一侧）',
-    'container_side_other': '柜侧·另一侧（不带柜号 / 另一面）',
+    'container_side_other': '柜侧·其他侧面（不带柜号 / 另一面）',
     'container_side': '柜侧（未分哪一侧）',
     'container_seal': '封条（铅封及装在柜门上）',
     'container_lock': '锁门（柜门关闭上锁）',
@@ -172,12 +172,15 @@ CONDITION_SLOTS = (
 # (槽位键, 中文, 取几张 or None=不限, 来源标签, 报告英文图注)
 # 顺序即报告里的呈现顺序；每档内部按拍摄时间**升序**取前 cap 张
 # （叙事：先到车、再柜况、再装柜过程、最后锁门）。缺档直接不出现。
+# 🔴 侧面照两档（2026-10-27 老板第二次明确口径）：**带柜号的侧面 1 张**
+#    ＋**其他侧面 2 张**（柜子两个可拍的外侧各一张）。原先把「另一侧」也
+#    限成 1 张，等于只给一个侧面留位置，现场两面的照片必有一张进不来。
 TRUCK_SLOTS = (
     ('truck_head', '卡车头', 1, ('truck_head',),
      'Truck head / Truck no'),
     ('side_no', '柜侧·带柜号', 1, ('container_side_no',),
      'Container side picture (container no.)'),
-    ('side_other', '柜侧·另一侧（未分侧的也归这）', 1,
+    ('side_other', '柜侧·其他侧面（未分侧的也归这）', 2,
      ('container_side_other', 'container_side'),
      'Container side picture (another side)'),
     ('empty_container', '空柜', 3, ('empty_container',),
