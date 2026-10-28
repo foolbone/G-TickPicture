@@ -39,6 +39,7 @@
 - 报告：每页 6 张（2×3）；**纸型显式设 A4**。④/⑦ 槽位唯一真源 `schema.CONDITION_SLOTS`/`TRUCK_SLOTS`：④ 四槽各 cap1、柜侧槽=带柜号/其他/未分侧并集；⑦ 车头1→带柜号1→**其他侧面2**→空柜3→装柜过程(不限,时间升序)→其他(不限)→锁门1，缺档不留位；老照片只标「柜侧」不用重标。回归 `checks/pkg_verify_slots.py`、`probe_realdata_slots.py`；docx 验图靠解压 `word/media/*` 算平均色。
 - **侧面照兜底是双向的**（`schema.TRUCK_MANUAL_EXTRA` + `truck_slot_tags(key, ui)`）：界面可挑池子比报告自动池宽 → 「带柜号」档列未分侧老照片、「其他侧面」档列**标成带柜号的**照片（实测 MRSU2065286 四张全标 no，该档 0 候选、整档不出现）。`items[].auto=false` = 兜底；点它 = 人工确认，写**后端下发的 `confirm_tag`**（本档原生第一个细分，别前端硬编码）。`initSupAuto` 跳过 auto=false；`buildSupSel` 按**原生档优先**归属，否则同张在两档候选里勾会串档（实测「已选 3/1」）。
 - **新增细分键必须三处同步**：`schema.SUPERVISION_TAGS`（枚举/报告）→ `frontend/src/lib/core.js` `SUPTAGS`（详情页下拉，漏了只显示原文键名、下拉选不到）→ `web/static/js/drawer.js`（旧页）。前端下拉项 = `SUPTAG_KEYS`，不看后端。
+- **监装候选排序 = 报告⑦同尺子：`taken_at ASC`**（2026-10-28 老板「每类按时间顺序，报告也一样」）。但 ④ 代表图仍取**最新**，所以不能再取 `items[0]`（升序后最新在末尾）：后端下发 `auto_pick`，前端 `initSupAuto` 用它；`_items` 的 rows 是同一把尺子的升序，`items[-1]` 才等于旧 DESC 的 `items[0]`。
 - 选图 picks `{codes, trucks, conds}`：trucks 缺键=自动、`[]`=明确留空。**柜作业时长**按 `(batch_id, group_idx)` 段算，绝不取全柜 MIN/MAX；净时长=区间并集；零散只看宽段（>12h），文案口径 `core.js`。
 - 编码检索：现场记后几位/中间几位 → 精确>后缀>前缀>包含，匹配在 Dart 侧（`domain/search/code_norm.dart`）；`_LOOKS_CODE_RE=^[1-9][0-9A-Z]{7,17}$`，OCR 前缀走 `store.strip_code_prefix`。
 - 待关联：只有产品图（0201/0202）进队列，真源 `schema.LINKABLE_KINDS` + usage<>'监装'；UI 写「待关联」。`photo_ignored` ≠ `is_invalid`（忽略只退本次队列，relink 仍捞回），四处 SQL 带 `IFNULL(photo_ignored,0)=0`，缓存戳含忽略维度。
