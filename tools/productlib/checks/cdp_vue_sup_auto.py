@@ -406,12 +406,12 @@ async def main():
             all(sum(1 for x in b['shots'] if x['pick']) == 1
                 and any(x['rec'] == '自动' for x in b['shots']) for b in cond),
             [(b['label'], sum(1 for x in b['shots'] if x['pick'])) for b in cond])
-        chk('3b ④ 空柜选的是最新那张 emp4（第一张）',
-            blk(cond, 0)['shots'] and blk(cond, 0)['shots'][0]['pick']
-            and blk(cond, 0)['shots'][0]['rec'] == '自动',
+        chk('3b ④ 空柜选的是最新那张 emp4（候选升序 → 最后一张）',
+            blk(cond, 0)['shots'] and blk(cond, 0)['shots'][-1]['pick']
+            and blk(cond, 0)['shots'][-1]['rec'] == '自动',
             cond[0]['shots'])
-        chk('3c ④ 柜侧池子三档合并（5 张候选），取最新 sot2',
-            blk(cond, 1)['shots'] and blk(cond, 1)['shots'][0]['pick']
+        chk('3c ④ 柜侧池子三档合并（5 张候选），取最新 sot2（最后一张）',
+            blk(cond, 1)['shots'] and blk(cond, 1)['shots'][-1]['pick']
             and len(blk(cond, 1)['shots']) == 5,
             cond[1]['shots'])
         picks_per = [sum(1 for x in b['shots'] if x['pick']) for b in truck]
@@ -422,17 +422,19 @@ async def main():
             [(b['label'], [x['rec'] for x in b['shots']]) for b in truck])
 
         # ── 4 ④ 单选：点第 2 张 → 替换；再点它 → 留空 ──
-        # 封条槽是第 3 块（索引 2），两张候选 seal_a(最新)/seal_b
-        await js(click_shot(2, 1))
+        # 封条槽是第 3 块（索引 2），两张候选按**时间升序**：
+        # shot0=seal_b(11:00)、shot1=seal_a(12:00，自动选的最新那张)。
+        # 点没被自动选的那张（shot0）才是「替换」；点 shot1 等于取消。
+        await js(click_shot(2, 0))
         await sleep(0.8)
         s2 = await snap()
         cond2, _ = split_blocks(s2)
         seal = blk(cond2, 2)['shots']
-        chk('4a ④ 点第 2 张 → 只选它（✓④），第 1 张变「已取消」',
+        chk('4a ④ 点另一张 → 只选它（✓④），原来的自动那张变「已取消」',
             sum(1 for x in seal if x['pick']) == 1
-            and seal[1]['pick'] and seal[1]['rec'] == '✓④'
-            and seal[0]['rec'] == '已取消' and seal[0]['off'], seal)
-        await js(click_shot(2, 1))
+            and seal[0]['pick'] and seal[0]['rec'] == '✓④'
+            and seal[1]['rec'] == '已取消' and seal[1]['off'], seal)
+        await js(click_shot(2, 0))
         await sleep(0.8)
         s3 = await snap()
         cond3, _ = split_blocks(s3)
@@ -443,10 +445,10 @@ async def main():
         # ── 5 ⑦ 满员再点 = 挤掉一张（空柜 cap 3，4 张候选）──
         # .wcai-item 总索引：④ 占 0..3，⑦ 从 4 起（车头4/带柜号5/另一侧6/
         # 空柜7/装柜过程8/其他9/锁门10）。
-        # 空柜块 DOM 最新在前：shot0=emp4(09:00,未选)/shot1=emp3/shot2=emp2/
-        # shot3=emp1。自动选的是最早三张 —— 点 **shot0（没选的第 4 张）**
+        # 空柜块 DOM 按**时间升序**：shot0=emp1(08:30)/shot1=emp2/shot2=emp3/
+        # shot3=emp4(09:00)。自动选的是最早三张 —— 点 **shot3（没选的第 4 张）**
         # 才是「满员再点新的」；点已选的那张等于再取消一次（2026-10-27 踩过）。
-        await js(click_shot(7, 0))
+        await js(click_shot(7, 3))
         await sleep(0.8)
         s4 = await snap()
         _, truck4 = split_blocks(s4)
@@ -454,8 +456,8 @@ async def main():
         chk('5 ⑦ 空柜已满 3 张再点第 4 张 → 仍是 3 张（挤掉一张）',
             sum(1 for x in emp if x['pick']) == 3, emp)
         chk('5b 新点的 emp4 进去了（✓⑦）、被挤掉的那张标「已取消」',
-            emp[0]['pick'] and emp[0]['rec'] == '✓⑦'
-            and emp[1]['rec'] == '已取消' and emp[1]['off'], emp)
+            emp[3]['pick'] and emp[3]['rec'] == '✓⑦'
+            and emp[0]['rec'] == '已取消' and emp[0]['off'], emp)
 
         # ── 6 ⑦ 车头 cap 1：点第 2 张 → 只剩它 ──
         await js(click_shot(4, 1))

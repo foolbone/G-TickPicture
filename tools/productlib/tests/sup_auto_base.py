@@ -65,7 +65,8 @@ def jpg(path, seed):
 def front_init(sup):
     """initSupAuto 的 Python 镜像 —— 前端 JS 逐句对应的描述，两边漂了就红。
 
-    ④：每槽取 items[0]（分组已是最新在前）。
+    ④：每槽取后端下发的 auto_pick（= 池内最新一张；候选自 2026-10-28 起
+        按拍摄时间升序，所以它在列表**最后**，不再是 items[0]）。
     ⑦：每槽内按 taken_at **升序**（叙事），取前 cap 张（cap=None 不限）；
         跳过 items[].auto === False 的兜底候选（老照片没细分哪一侧，
         系统不猜它是不是拍到柜号那一面）。
@@ -75,7 +76,7 @@ def front_init(sup):
         if not s['items']:
             continue
         if s['section'] == 'cond':
-            conds[s['key']] = [s['items'][0]['photo_id']]
+            conds[s['key']] = [s.get('auto_pick') or s['items'][-1]['photo_id']]
         else:
             picked = sorted([p for p in s['items'] if p.get('auto') is not False],
                             key=lambda p: (p['taken_at'] or '', str(p['photo_id'])))
@@ -172,10 +173,17 @@ def main():
         == list(schema.CONTAINER_CONDITION_TAGS), [s['key'] for s in sup['slots']])
     for k in ('empty_container', 'container_side', 'container_seal',
               'container_lock'):
-        chk('A ④[%s] 自动代表图 == 候选槽第一张' % k,
-            cond_auto.get(k) == (slots[k]['items'][0]['photo_id']
+        chk('A ④[%s] 自动代表图 == 候选槽最后一张（列表升序，最新在末尾）' % k,
+            cond_auto.get(k) == (slots[k]['items'][-1]['photo_id']
                                  if slots[k]['items'] else None),
-            (cond_auto.get(k), [p['photo_id'] for p in slots[k]['items'][:2]]))
+            (cond_auto.get(k), [p['photo_id'] for p in slots[k]['items'][-2:]]))
+    chk('A 全部槽位候选都按拍摄时间升序（2026-10-28 老板：每类按时间排列）',
+        all([str(p['taken_at'] or '') for p in s['items']]
+            == sorted(str(p['taken_at'] or '') for p in s['items'])
+            for s in sup['slots']),
+        {s['key']: [p['taken_at'] for p in s['items']] for s in sup['slots']
+         if [str(p['taken_at'] or '') for p in s['items']]
+         != sorted(str(p['taken_at'] or '') for p in s['items'])})
     chk('A ④空柜取的是最新那张（empty1 13:00）',
         cond_auto.get('empty_container') == ids['empty1.jpg'],
         cond_auto.get('empty_container'))
@@ -373,7 +381,8 @@ def main():
     p_a = m_a['conditions'].get('container_seal') or []
     p_b = m_b['conditions'].get('container_seal') or []
     chk('F3 ④ 传两张只认第一张（每槽只出一张，且顺序敏感）',
-        len(p_a) == 1 and len(p_b) == 1 and p_a[0] != p_b[0], (p_a, p_b))
+        len(p_a) == 1 and len(p_b) == 1 and p_a[0] != p_b[0],
+        (p_a, p_b, ids['seal1.jpg'], ids['seal2.jpg']))
 
     # ═══ G 脏数据 ═══
     chk('G1 预检用途的 tagged 照不当④封条代表图',

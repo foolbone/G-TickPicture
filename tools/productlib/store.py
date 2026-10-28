@@ -1416,11 +1416,16 @@ def supervision_photos_of(con, cid):
     ⚠️ 同一张照片可以同时出现在 ④ 的柜侧槽和 ⑦ 的侧面档（老板 2026-10-27
        明确：④是柜况速览、⑦是装柜叙事，两处都要证据，重复出现是正常的）。
 
-    组内**最新在前**（taken_at DESC, created_at DESC, id DESC —— 与
-    container_detail.condition_photos 同一把尺子）：④自动值就是 items[0]，
-    前端呈现与后端报告同源（2026-10-25 老板：自动选的基础上手动改）。
-    ⑦ 的自动值不同 —— 它按时间**升序**取前 cap 张（叙事顺序），前端
-    initSupAuto 按同一规则算，别弄反。
+    组内**按拍摄时间升序**（taken_at ASC, created_at ASC, id ASC —— 2026-10-28
+    老板：「监装照片，每类按照片的时间顺序排列，包括报告生成也一样」）。
+    与报告⑦同一把尺子：档内从早到晚，UI 看到的第一张就是报告里印的第一张，
+    不再像以前那样 UI 最新在前、报告最早在前，两边对不上。
+
+    ⚠️ ④ 的自动代表图与 ⑦ 相反 —— **取该池最新一张**（老板 2026-10-25：
+    柜况代表图要最新的状态），所以不能再用 items[0]；这里下发 `auto_pick`
+    （= 池内最后一张 = taken_at 最大），与 container_detail.condition_photos
+    的 DESC 第一张完全等价（排序键相同、方向相反）。前端直接用它，别自己数。
+    ⑦ 的自动值仍是**最早 cap 张**（叙事顺序），前端 initSupAuto 按同一规则算。
 
     不筛选 supervision_tag IS NULL：NULL 按 'other' 归（报告口径一致，
     见 loading_report_data 的 IFNULL(...,'other')）。
@@ -1441,7 +1446,7 @@ def supervision_photos_of(con, cid):
         ' FROM photos p JOIN batches b ON b.id=p.batch_id'
         " WHERE b.container_id=? AND p.photo_usage='监装' AND p.is_dup=0"
         ' AND IFNULL(p.is_invalid,0)=0'
-        ' ORDER BY p.taken_at DESC, p.created_at DESC, p.id DESC',
+        ' ORDER BY p.taken_at ASC, p.created_at ASC, p.id ASC',
         (cid,)).fetchall()
     rows = [r for r in rows if _src_ok(con, r['path'])]
 
@@ -1452,8 +1457,12 @@ def supervision_photos_of(con, cid):
 
     slots = []
     for key, label, tags in schema.CONDITION_SLOTS:
+        items = _items(tags)
         slots.append({'key': key, 'section': 'cond', 'label': label,
-                      'cap': 1, 'tags': list(tags), 'items': _items(tags)})
+                      'cap': 1, 'tags': list(tags), 'items': items,
+                      # ④ 自动代表图 = 池内**最新**一张（列表是升序，所以是
+                      # 最后一张）；与 container_detail.condition_photos 同源。
+                      'auto_pick': items[-1]['photo_id'] if items else None})
     for key, label, cap, tags, caption in schema.TRUCK_SLOTS:
         # 界面可挑的池子比报告自动取值的池子宽：侧面照两档互为兜底 ——
         # 老照片只标了 container_side 时「带柜号」档能指认，一张面拍了多张

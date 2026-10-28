@@ -149,7 +149,8 @@ export function resetSup() {
 /* ── 自动基线（2026-10-27 老板口径：④每槽一张 + ⑦固定叙事顺序）──
    从 supervision-photos 的**槽位**算「不动时报告会出的那一组」，与后端
    loading_report_data 的自动组装逐一致：
-     ④ cond：每槽 items[0]（候选已按 taken_at DESC 排好，最新在前）；
+     ④ cond：每槽取后端下发的 auto_pick（= 池内**最新**一张；候选自
+        2026-10-28 起按 taken_at **升序**，所以它在列表末尾，不是 items[0]）；
      ⑦ truck：每槽内按 taken_at **升序**取前 cap 张（cap=null 不限）。
    ⑦ 不再「全部候选都进」—— 车头只 1 张、空柜最多 3 张，这是老板定的。 */
 export function initSupAuto(sup) {
@@ -158,7 +159,12 @@ export function initSupAuto(sup) {
   for (const s of slots) {
     if (!s.items || !s.items.length) continue
     if (s.section === 'cond') {
-      auto.conds[s.key] = [String(s.items[0].photo_id)]
+      /* 🔴 2026-10-28 起候选**按拍摄时间升序**下发（与报告⑦同一把尺子），
+         所以 ④ 的「最新那张」不再是 items[0]，而是后端下发的 auto_pick
+         （= 列表最后一张）。别自己数下标，两处口径会漂。 */
+      const pick = s.auto_pick
+        || String((s.items[s.items.length - 1] || {}).photo_id || '')
+      if (pick) auto.conds[s.key] = [String(pick)]
     } else {
       /* 🔴 items[].auto === false = 人工兜底候选（老照片只标了「未分侧」，
          系统不知道它拍的是不是带柜号那一面）。自动值**必须跳过**：猜错了
