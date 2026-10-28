@@ -1455,14 +1455,17 @@ def supervision_photos_of(con, cid):
         slots.append({'key': key, 'section': 'cond', 'label': label,
                       'cap': 1, 'tags': list(tags), 'items': _items(tags)})
     for key, label, cap, tags, caption in schema.TRUCK_SLOTS:
-        # 界面可挑的池子比报告自动取值的池子宽一档：老照片只标了
-        # container_side（未分哪一侧）时，「带柜号」档也给位置让老板指认
-        # （2026-10-28 老板：M 柜 3 张侧面照要 1 张带柜号 + 2 张其他侧面）。
+        # 界面可挑的池子比报告自动取值的池子宽：侧面照两档互为兜底 ——
+        # 老照片只标了 container_side 时「带柜号」档能指认，一张面拍了多张
+        # 全标 container_side_no 时「其他侧面」档也能指认（2026-10-28 老板）。
         # items[].auto = 这张的细分**原生**属于本档？False 表示它只是人工兜底
-        # 候选 —— 自动值不认它（系统不猜哪张拍到了柜号），老板点了才会写细分。
+        # 候选 —— 自动值不认它（系统不猜哪张是哪一面），老板点了才会改写细分。
         ui_tags = schema.truck_slot_tags(key, ui=True)
         slots.append({'key': key, 'section': 'truck', 'label': label,
                       'cap': cap, 'tags': list(ui_tags), 'caption': caption,
+                      # 老板点兜底候选时前端要写哪个细分：本档原生第一个
+                      # （side_no→container_side_no / side_other→container_side_other）
+                      'confirm_tag': tags[0] if tags else None,
                       'items': [dict(it, auto=(it['tag'] in tags))
                                 for it in _items(ui_tags)]})
     return {'slots': slots, 'total': len(rows)}

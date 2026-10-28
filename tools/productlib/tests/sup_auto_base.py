@@ -264,8 +264,11 @@ def main():
     chk('J5 人工确认后：它进「带柜号」档自动池（auto=True，不再是兜底）',
         any(p['photo_id'] == ids['side1.jpg'] and p.get('auto') is not False
             for p in sn2['items'])
-        and not any(p['photo_id'] == ids['side1.jpg'] for p in so2['items']),
-        [(p['photo_id'], p.get('auto')) for p in sn2['items']])
+        # 「其他侧面」档里它只剩兜底身份（2026-10-28 起 side_other 允许
+        # 把标成 container_side_no 的照片指认成另一面），不再是原生候选
+        and not any(p['photo_id'] == ids['side1.jpg']
+                    and p.get('auto') is not False for p in so2['items']),
+        [(p['photo_id'], p.get('auto')) for p in so2['items']])
     chk('J6 人工确认后：其他侧面自动仍是 2 张且不含它',
         sum(1 for t in c2 if t in (ids['sot0.jpg'], ids['sot1.jpg'],
                                    ids['side2.jpg'])) == 2
@@ -282,6 +285,41 @@ def main():
         set(schema.truck_slot_tags('side_no', ui=True))
         - set(schema.truck_slot_tags('side_no'))
         == set(schema.TRUCK_MANUAL_EXTRA['side_no']))
+
+    # ═══ K 反方向兜底（2026-10-28 老板第二次现场：MRSU2065286 4 张侧面照
+    #     全标成「带柜号」，「其他侧面」档没候选 → 选不了）═══
+    so_auto2 = {p['photo_id'] for p in so['items'] if p.get('auto') is not False}
+    so_back2 = {p['photo_id'] for p in so['items'] if p.get('auto') is False}
+    chk('K1 其他侧面档：自动池仍只认原生（other + 未分侧）',
+        so_auto2 == {ids['sot0.jpg'], ids['sot1.jpg'], ids['sot2.jpg'],
+                     ids['side1.jpg'], ids['side2.jpg']}, so_auto2)
+    chk('K2 其他侧面档：标成「带柜号」的照片是可指认的兜底候选',
+        so_back2 == {ids['sno1.jpg'], ids['sno2.jpg']}, so_back2)
+    chk('K3 其他侧面档的确认标签是 container_side_other（点了才不会写错档）',
+        so['confirm_tag'] == 'container_side_other'
+        and sn['confirm_tag'] == 'container_side_no',
+        (sn['confirm_tag'], so['confirm_tag']))
+    chk('K4 自动值不认兜底（sno2 不在 ⑦ 自动值里）',
+        ids['sno2.jpg'] not in c_trucks)
+    # 老板把「多标了带柜号」的那张指认成另一面 → 写 other → 它挪到其他侧面档
+    store.set_supervision_tag(con, [ids['sno2.jpg']], 'container_side_other')
+    sup3 = store.supervision_photos_of(con, cid)
+    base3 = store.loading_report_data(con, cid)
+    sn3 = next(s for s in sup3['slots'] if s['key'] == 'side_no')
+    so3 = next(s for s in sup3['slots'] if s['key'] == 'side_other')
+    chk('K5 指认后：它进其他侧面档的自动池（不再是兜底）',
+        any(p['photo_id'] == ids['sno2.jpg'] and p.get('auto') is not False
+            for p in so3['items']))
+    chk('K6 指认后：带柜号档自动池少一张（不会一张图占两档）',
+        {p['photo_id'] for p in sn3['items'] if p.get('auto') is not False}
+        == {ids['sno1.jpg']},
+        [p['photo_id'] for p in sn3['items']])
+    chk('K7 指认后：报告里这张的槽位是 side_other（图注写「另一侧」）',
+        [t['slot'] for t in base3['trucks']
+         if t['photo_id'] == ids['sno2.jpg']] == ['side_other'],
+        [t['slot'] for t in base3['trucks']
+         if t['photo_id'] == ids['sno2.jpg']])
+    store.set_supervision_tag(con, [ids['sno2.jpg']], 'container_side_no')  # 还原
 
     # ═══ D ④ conditions 每槽相等 ═══
     for k in schema.CONTAINER_CONDITION_TAGS:

@@ -233,12 +233,15 @@ chk('1 后端槽位：④ 四槽 + ⑦ 七档，顺序固定',
                        'empty_container', 'loading_process', 'other',
                        'container_lock'],
     (cond_keys, truck_keys))
-chk('1b 候选数与上限：空柜4/车头3/带柜号2/其他侧面3；车头 cap1、'
-    '其他侧面 cap2、空柜 cap3、装柜过程不限',
+chk('1b 候选数与上限：空柜4/车头3/带柜号2/其他侧面5（3 原生 + 2 张'
+    '「标成带柜号」的兜底指认候选）；车头 cap1、其他侧面 cap2、空柜 cap3、'
+    '装柜过程不限',
     len(sl['empty_container']['items']) == 4
     and len(sl['truck_head']['items']) == 3
     and len(sl['side_no']['items']) == 2
-    and len(sl['side_other']['items']) == 3
+    and len(sl['side_other']['items']) == 5
+    and sum(1 for p in sl['side_other']['items']
+            if p.get('auto') is False) == 2
     and sl['truck_head']['cap'] == 1 and sl['side_other']['cap'] == 2
     and sl['empty_container']['cap'] == 3
     and sl['loading_process']['cap'] is None,
@@ -541,8 +544,8 @@ async def main():
         chk('11b 其他侧面档照旧：3 张候选、自动选 2 张',
             b_ot is not None and len(b_ot['shots']) == 3
             and sum(1 for x in b_ot['shots'] if x['pick']) == 2, b_ot)
-        chk('11c 档头写明「点一张 = 确认就是拍到柜号的那一面」',
-            b_no is not None and '没细分' in (b_no['hint'] or ''),
+        chk('11c 档头写明「点一张 = 确认它属于本档」',
+            b_no is not None and '确认它属于本档' in (b_no['hint'] or ''),
             (b_no or {}).get('hint'))
 
         i_no = next((i for i, b in enumerate(s8) if '带柜号' in b['label']), -1)
@@ -564,17 +567,95 @@ async def main():
             and any(x['rec'] == '自动' for x in b_no9['shots'])
             and sum(1 for x in b_no9['shots'] if x['rec'] == '未分侧') == 2,
             b_no9)
-        chk('11f 其他侧面档自动补满 2 张、不含它 → 侧面照合计 1+2 = 3 张',
-            b_ot9 is not None and len(b_ot9['shots']) == 2
-            and sum(1 for x in b_ot9['shots'] if x['pick']) == 2, b_ot9)
+        chk('11f 其他侧面档自动补满 2 张、不含它（它只剩下兜底身份）→ '
+            '侧面照合计 1+2 = 3 张',
+            b_ot9 is not None and len(b_ot9['shots']) == 3
+            and sum(1 for x in b_ot9['shots'] if x['pick']) == 2
+            and sum(1 for x in b_ot9['shots'] if x['rec'] == '待指认') == 1,
+            b_ot9)
         sp3 = _req('GET', '/api/containers/%s/supervision-photos' % cid2)[1] or {}
         sl3 = {s['key']: s for s in (sp3.get('slots') or [])}
-        chk('11g 后端复核：带柜号档自动池就它一张、其他侧面池剩 2 张',
+        chk('11g 后端复核：带柜号档自动池就它一张、其他侧面池 2 原生 + 1 兜底',
             [p['photo_id'] for p in sl3['side_no']['items']
              if p.get('auto') is not False] == [sn_first]
-            and len(sl3['side_other']['items']) == 2,
+            and len(sl3['side_other']['items']) == 3
+            and [p['photo_id'] for p in sl3['side_other']['items']
+                 if p.get('auto') is False] == [sn_first],
             ([p['photo_id'] for p in sl3['side_no']['items']
-              if p.get('auto') is not False], len(sl3['side_other']['items'])))
+              if p.get('auto') is not False],
+             [(p['photo_id'], p.get('auto'))
+              for p in sl3['side_other']['items']]))
+
+        # ── 12 反方向：「其他侧面」档也能把标成带柜号的照片指认成另一面
+        #     （2026-10-28 老板：MRSU2065286 4 张全标带柜号，其他侧面选不了）──
+        hit = await js("""(()=>{const it=[...document.querySelectorAll(
+            '.wpane-sup .wcai-item')].find(x=>/其他侧面/.test(
+              ((x.querySelector('.code')||{}).innerText)||''));
+            if(!it) return 'no-block';
+            const sh=[...it.querySelectorAll('.wcai-shot')]
+              .find(s=>s.querySelector('.rec.undecided'));
+            if(!sh) return 'no-shot';
+            const m=/\\/thumb\\/([^?"']+)/.exec(
+              (sh.querySelector('img')||{}).src||'');
+            sh.click();
+            return m ? m[1] : 'no-id';})()""")
+        await sleep(2.2)
+        chk('12a 其他侧面档里出现「待指认」候选（以前整档没有可选照片）',
+            hit not in ('no-block', 'no-shot', 'no-id'), hit)
+        con = sqlite3.connect(os.path.join(DBHOME, 'productlib.db'))
+        t_ot = con.execute('SELECT supervision_tag FROM photos WHERE id=?',
+                           (hit,)).fetchone()
+        con.close()
+        chk('12b 点它 = 人工确认它是「另一面」（写 container_side_other）',
+            bool(t_ot) and t_ot[0] == 'container_side_other', t_ot)
+        sp4 = _req('GET', '/api/containers/%s/supervision-photos' % cid2)[1] or {}
+        sl4 = {s['key']: s for s in (sp4.get('slots') or [])}
+        chk('12c 后端：它挪出带柜号档（一张图不会同时占两档），'
+            '其他侧面自动池里是它',
+            all(p['photo_id'] != hit for p in sl4['side_no']['items']
+                if p.get('auto') is not False)
+            and any(p['photo_id'] == hit and p.get('auto') is not False
+                    for p in sl4['side_other']['items']),
+            ([(p['photo_id'], p.get('auto')) for p in sl4['side_no']['items']],
+             [(p['photo_id'], p.get('auto')) for p in sl4['side_other']['items']]))
+
+        # ── 13 图片详情：「监装细分」下拉必须能选到两个新细分
+        #     （2026-10-28 老板：详情里显示成原文 container_side_no、下拉里没有）
+        await cmd('Page.navigate', {'url': BASE + '/app/photos'})
+        await wait("document.querySelectorAll('.shot').length >= 1", 30)
+        await js("document.querySelector('.shot').click()")
+        await wait("!!document.querySelector('.dw-right')", True)
+        opened = await js("""(()=>{const rows=[...document.querySelectorAll(
+            '.dw-right .kv')];
+            const row=rows.find(r=>((r.querySelector('.k')||{}).innerText||'')
+              .trim()==='监装细分');
+            if(!row) return 'no-row';
+            const inp=row.querySelector('input');
+            if(!inp) return 'no-input';
+            inp.click(); return 'opened';})()""")
+        await sleep(1.0)
+        opts = await js("""[...document.querySelectorAll('.el-select-dropdown__item')]
+            .filter(x=>x.offsetParent!==null).map(x=>x.textContent.trim())""")
+        chk('13a 详情「监装细分」下拉打开', opened == 'opened', opened)
+        chk('13b 下拉含「柜侧·带柜号 / 柜侧·其他侧面」（以前只有老的 7 项，'
+            '这两个选了也存不上）',
+            isinstance(opts, list) and '柜侧·带柜号' in opts
+            and '柜侧·其他侧面' in opts, opts)
+        picked = await js("""(()=>{const o=[...document.querySelectorAll(
+            '.el-select-dropdown__item')].filter(x=>x.offsetParent!==null)
+            .find(x=>x.textContent.trim()==='柜侧·其他侧面');
+            if(!o) return 'missing'; o.click(); return 'clicked';})()""")
+        await sleep(2.5)
+        shown = await js("""(()=>{const rows=[...document.querySelectorAll(
+            '.dw-right .kv')];
+            const row=rows.find(r=>((r.querySelector('.k')||{}).innerText||'')
+              .trim()==='监装细分');
+            if(!row) return 'no-row';
+            const txt=(row.innerText||'').replace(/\\s+/g,'');
+            if(txt.indexOf('柜侧·其他侧面')>=0) return '柜侧·其他侧面';
+            return txt.slice(0, 40);})()""")
+        chk('13c 选了就回显「柜侧·其他侧面」（不再显示原文键名）',
+            picked == 'clicked' and shown == '柜侧·其他侧面', (picked, shown))
 
         chk('10 全程无 JS 运行时异常', not excs, excs[:3])
     return True

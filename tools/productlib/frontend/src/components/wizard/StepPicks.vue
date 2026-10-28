@@ -163,8 +163,8 @@
               · 候选 {{ s.items.length }} 张
             </span>
             <span v-if="undecidedN(s)" class="faint hint">
-              · 其中 {{ undecidedN(s) }} 张还没细分是哪一侧：点一张 = 确认它就是
-              「拍到柜号的那一面」
+              · 其中 {{ undecidedN(s) }} 张标的是别的档：点一张 = 确认它属于本档
+              （改标成「{{ tagName(s.confirm_tag) }}」）
             </span>
           </div>
           <div class="wcai-shots">
@@ -179,7 +179,9 @@
               <span class="wcai-zoom" title="看大图"
                     @click.stop="zoom(p.photo_id, s.label, p.taken_at)">⤢</span>
               <span v-if="p.auto === false" class="rec undecided"
-                    title="还没细分是哪一侧；点它 = 确认这张拍到了柜号">未分侧</span>
+                    :title="'现在标的是「' + tagName(p.tag) + '」；点它 = 改标成「'
+                            + tagName(s.confirm_tag) + '」并放进报告'">
+                {{ undecidedBadge(p) }}</span>
               <span v-else-if="supState(s.section, s.key, p.photo_id) === 'auto'" class="rec"
                     title="自动选的这张在报告里；点一下取消">自动</span>
               <span v-else-if="supState(s.section, s.key, p.photo_id) === 'mine'"
@@ -248,6 +250,7 @@
 import { ref, computed, watch, onMounted } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { post, api } from '../../api.js'
+import { SUPTAGS } from '../../lib/core.js'
 import {
   wiz, pickCount, condCount, supTouched, savePicks, loadPicks,
   saveSup, loadSup, resetSup, initSupAuto, applySupAuto, supState,
@@ -404,9 +407,12 @@ const supPicked = (s, pid) => (s.section === 'cond'
   ? (wiz.conds[s.key] || []).map(String).includes(String(pid))
   : (supSel.value[s.key] || []).map(String).includes(String(pid)))
 const supOff = (s, pid) => supState(s.section, s.key, pid) === 'off'
-/* 兜底候选：老照片只标了「柜侧」、没细分哪一侧（后端 items[].auto === false）。
-   系统不猜它拍的是不是带柜号那一面，要让老板点一下确认。 */
+/* 兜底候选：细分不属于本档（后端 items[].auto === false）—— 未分侧的老照片、
+   或者一张面拍了多张全标成「带柜号」时另一档的候选。系统不猜它属于哪一档，
+   要让老板点一下确认。 */
 const undecidedN = (s) => (s.items || []).filter((p) => p.auto === false).length
+const tagName = (k) => SUPTAGS[k] || k || '未标注'
+const undecidedBadge = (p) => (p.tag === 'container_side' ? '未分侧' : '待指认')
 
 function supTitle(s, p) {
   const pid = p.photo_id
@@ -416,29 +422,35 @@ function supTitle(s, p) {
   if (st === 'off') return '自动会选它，你已取消；点一下恢复'
   if (s.section === 'cond') return '选这张当报告④「' + s.label + '」'
   if (p.auto === false) {
-    return '这张还没细分是哪一侧。点它 = 确认它是「拍到柜号的那一面」'
-      + '（会把照片细分改成「柜侧·带柜号」，并放进报告⑦「' + s.label + '」）'
+    return '这张现在标的是「' + tagName(p.tag) + '」。点它 = 确认它属于本档'
+      + '（会把照片细分改成「' + tagName(s.confirm_tag) + '」，并放进报告⑦「'
+      + s.label + '」）'
   }
   const cap = s.cap == null ? '' : '（该档最多 ' + s.cap + ' 张）'
   return '加进报告⑦「' + s.label + '」' + cap
 }
 
-/* ⑦「柜侧·带柜号」档里的未分侧老照片：点它 = 人工确认细分。
-   🔴 2026-10-28 老板：M 柜 3 张侧面照要「1 张带柜号 + 2 张其他侧面」，
-   但这 3 张全是老标签（未分哪一侧）。系统不猜哪张拍到了柜号 —— 老板在
-   这里点一下就是人工确认：写 supervision_tag=container_side_no，
-   于是它自动进「带柜号」档、图注也正确，其余 2 张继续待在「其他侧面」。 */
-async function designateSideNo(s, p) {
+/* 侧面照两档互为兜底：点别档的照片 = 人工确认它其实属于本档。
+   🔴 2026-10-28 老板两次现场：
+   · M 柜 3 张侧面照全标 container_side（未分侧）→「带柜号」档没候选，
+     点一张确认它是拍到柜号那面，其余 2 张继续待「其他侧面」；
+   · MRSU2065286 4 张全标 container_side_no →「其他侧面」档没候选，
+     反着点 2 张确认它们是另一面。
+   系统绝不猜，只把「老板点了」翻译成 supervision_tag 写入。 */
+async function designateSlot(s, p) {
   const pid = String(p.photo_id)
+  const target = s.confirm_tag
+  if (!target) { toggleSlot(s, pid); return }
   if (supPicked(s, pid)) { toggleSlot(s, pid); return }   // 已选 → 只是取消，不动细分
   try {
     await post('/api/photos/supervision-tag',
-      { photo_ids: [pid], tag: 'container_side_no' })
+      { photo_ids: [pid], tag: target })
   } catch (e) {
-    ElMessage.error('标注「柜侧·带柜号」失败：' + e.message)
+    ElMessage.error('改标注为「' + tagName(target) + '」失败：' + e.message)
     return
   }
-  await loadSupPhotos()          // 细分变了 → 它从「其他侧面」挪到「带柜号」
+  ElMessage.success('已标为「' + tagName(target) + '」并放进报告⑦')
+  await loadSupPhotos()          // 细分变了 → 它从别档挪到本档
   const cur = (supSel.value[s.key] || []).map(String)
   if (!cur.includes(pid)) {
     if (s.cap != null && cur.length >= s.cap) cur.shift()
@@ -448,11 +460,10 @@ async function designateSideNo(s, p) {
     saveSup()
   }
   emit('picked')
-  ElMessage.success('已标为「柜侧·带柜号」并放进报告⑦')
 }
 
 function onSupClick(s, p) {
-  if (s.section === 'truck' && p.auto === false) { designateSideNo(s, p); return }
+  if (s.section === 'truck' && p.auto === false) { designateSlot(s, p); return }
   toggleSlot(s, p.photo_id)
 }
 

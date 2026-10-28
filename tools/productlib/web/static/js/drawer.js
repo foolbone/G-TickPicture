@@ -181,7 +181,9 @@ async function openDrawer(pid){
   // 监装细分（v3）：只服务报告区块④⑦ —— 键序 = 编号序 0101→0107。
   // 仅在用途=监装时可见（预检照没有这些角色）；空 = 未标注。
   const SUPTAGS = {
-    empty_container:'空柜', container_side:'柜侧', container_seal:'封条',
+    empty_container:'空柜', container_side_no:'柜侧·带柜号',
+    container_side_other:'柜侧·其他侧面', container_side:'柜侧（未分侧）',
+    container_seal:'封条',
     container_lock:'锁门', truck_head:'卡车头/车牌号',
     loading_process:'装柜过程', other:'其他监装照片',
   };

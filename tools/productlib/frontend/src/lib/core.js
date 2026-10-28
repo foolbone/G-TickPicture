@@ -150,10 +150,16 @@ export const groupFilterValue = (g) => {
   return ks.length ? ks.join(',') : g
 }
 
-/** 监装细分（键序 = 编号序 0101→0107），文案不带编号。 */
+/** 监装细分（键序 = 编号序 0101→0107），文案不带编号。
+ *  ⚠️ 键必须与 schema.SUPERVISION_TAGS 完全一致：这里少一个键，图片详情的
+ *  「监装细分」下拉就选不到它（2026-10-28 老板：container_side_no 显示成
+ *  原文、下拉里没有 —— 就是这份字典漏了新加的两档柜侧细分）。
+ *  柜侧三档同属 0102，顺序固定「带柜号 → 其他侧面 → 未分侧」。 */
 export const SUPTAGS = {
   empty_container: '空柜',
-  container_side: '柜侧',
+  container_side_no: '柜侧·带柜号',
+  container_side_other: '柜侧·其他侧面',
+  container_side: '柜侧（未分哪一侧）',
   container_seal: '封条',
   container_lock: '锁门',
   truck_head: '卡车头/车牌号',
