@@ -244,6 +244,44 @@ chk('1b 候选数与上限：空柜4/车头3/带柜号2/其他侧面3；车头 c
     and sl['loading_process']['cap'] is None,
     {k: len(v['items']) for k, v in sl.items()})
 
+# ── 第 2 柜：3 张「未分侧」的柜侧老照片（2026-10-28 老板现场 M 柜同款）──
+# 老板：这 3 张要「有柜号的侧面 1 张 + 其他侧面 2 张」，可它们只标了
+# container_side（未分哪一侧）。系统不猜 —— 「带柜号」档给位置让老板点，
+# 点了 = 人工确认细分。这一柜专门验这条链路。
+code, c2 = _req('POST', '/api/containers', {'container_no': 'VSUP2'})
+cid2 = (c2 or {}).get('id')
+chk('0d 建柜 VSUP2（未分侧侧面照场景）', bool(cid2), cid2)
+PLAN2 = [('sd1.jpg', '2026-10-02T09:00:00'),
+         ('sd2.jpg', '2026-10-02T09:10:00'),
+         ('sd3.jpg', '2026-10-02T09:20:00')]
+code, r = post_file('/api/photos/upload', {'container_id': cid2},
+                    [('files', jpg(n, hash('v2' + n) % 9973), n)
+                     for n, _ts in PLAN2])
+chk('0e 上传 3 张未分侧侧面照', code == 200 and (r or {}).get('added') == 3,
+    '%s %s' % (code, json.dumps(r, ensure_ascii=False)[:120]))
+con = sqlite3.connect(os.path.join(DBHOME, 'productlib.db'))
+by2 = {os.path.basename(f): i for i, f in con.execute(
+    'SELECT p.id, p.file FROM photos p JOIN batches b ON b.id=p.batch_id'
+    ' WHERE b.container_id=?', (cid2,))}
+for nm, ts in PLAN2:
+    con.execute('UPDATE photos SET photo_usage=?, taken_at=?, supervision_tag=?,'
+                ' sup_tag_confirmed=1 WHERE id=?',
+                ('监装', ts, 'container_side', by2[nm]))
+con.commit()
+con.close()
+sp2 = _req('GET', '/api/containers/%s/supervision-photos' % cid2)[1] or {}
+sl2 = {s['key']: s for s in (sp2.get('slots') or [])}
+chk('0f 后端：3 张未分侧照片都成「带柜号」档的兜底候选（auto=False）',
+    {p['photo_id'] for p in sl2['side_no']['items']} == set(by2.values())
+    and all(p.get('auto') is False for p in sl2['side_no']['items']),
+    [(p['photo_id'], p.get('auto')) for p in sl2['side_no']['items']])
+chk('0g 后端：同一批在「其他侧面」档是原生候选（auto=True、cap 2）',
+    {p['photo_id'] for p in sl2['side_other']['items']} == set(by2.values())
+    and all(p.get('auto') is True for p in sl2['side_other']['items'])
+    and sl2['side_other']['cap'] == 2,
+    [(p['photo_id'], p.get('auto')) for p in sl2['side_other']['items']])
+sn_first = sl2['side_no']['items'][0]['photo_id']    # UI 里点的是第 1 张
+
 edge = subprocess.Popen(
     [EDGE, '--headless=new', '--disable-gpu', '--no-sandbox',
      '--no-proxy-server',
@@ -309,9 +347,11 @@ async def main():
             return v
 
         # sup tab 快照：每块 {label, hint, shots:[{rec,pick,off}]}
+        # hint 取**全部** .faint 拼接 —— 档头可能有两段说明（槽位张数 + 未分侧提示）
         SNAP = """(()=>{const out=[];
           document.querySelectorAll('.wpane-sup .wcai-item').forEach(it=>{
-            const hint=(it.querySelector('.wcai-head .faint')||{}).innerText||'';
+            const hint=[...it.querySelectorAll('.wcai-head .faint')]
+              .map(x=>x.innerText||'').join(' ');
             const g={label:(it.querySelector('.code')||{}).innerText||'',
                      hint:hint.trim(), shots:[]};
             it.querySelectorAll('.wcai-shot').forEach(s=>{
@@ -482,6 +522,59 @@ async def main():
             .find(x=>x.indexOf('wizPicksSup:')===0);
             return k?k:'';})()""")
         chk('9b 恢复自动 → localStorage 键消失', ls2 == '', ls2)
+
+        # ── 11 未分侧老照片：点「带柜号」档那张 = 人工确认细分（2026-10-28）──
+        await cmd('Page.navigate',
+                  {'url': BASE + '/app/containers/%s/picks' % cid2})
+        await wait("document.querySelectorAll('.ptab-seg .el-radio-button')"
+                   ".length >= 2", 30)
+        await js("document.querySelectorAll('.ptab-seg .el-radio-button')[1].click()")
+        await wait("document.querySelectorAll('.wpane-sup .wcai-item').length >= 2", 25)
+        s8 = await snap()
+        b_no = next((b for b in s8 if '带柜号' in b['label']), None)
+        b_ot = next((b for b in s8 if '其他侧面' in b['label']), None)
+        chk('11a 未分侧的 3 张让「带柜号」档首次出现（以前整档不出现），'
+            '且都标「未分侧」、都没被自动选中',
+            b_no is not None and len(b_no['shots']) == 3
+            and all(x['rec'] == '未分侧' for x in b_no['shots'])
+            and sum(1 for x in b_no['shots'] if x['pick']) == 0, b_no)
+        chk('11b 其他侧面档照旧：3 张候选、自动选 2 张',
+            b_ot is not None and len(b_ot['shots']) == 3
+            and sum(1 for x in b_ot['shots'] if x['pick']) == 2, b_ot)
+        chk('11c 档头写明「点一张 = 确认就是拍到柜号的那一面」',
+            b_no is not None and '没细分' in (b_no['hint'] or ''),
+            (b_no or {}).get('hint'))
+
+        i_no = next((i for i, b in enumerate(s8) if '带柜号' in b['label']), -1)
+        await js(click_shot(i_no, 0))
+        await sleep(2.0)          # 写细分 + 重新拉候选
+        con = sqlite3.connect(os.path.join(DBHOME, 'productlib.db'))
+        t_now = con.execute('SELECT supervision_tag FROM photos WHERE id=?',
+                            (sn_first,)).fetchone()
+        con.close()
+        chk('11d 点它 = 人工确认细分（写 container_side_no，不是系统猜的）',
+            bool(t_now) and t_now[0] == 'container_side_no', t_now)
+
+        s9 = await snap()
+        b_no9 = next((b for b in s9 if '带柜号' in b['label']), None)
+        b_ot9 = next((b for b in s9 if '其他侧面' in b['label']), None)
+        chk('11e 它进了「带柜号」档并标「自动」，另外 2 张仍是未分侧兜底',
+            b_no9 is not None
+            and sum(1 for x in b_no9['shots'] if x['pick']) == 1
+            and any(x['rec'] == '自动' for x in b_no9['shots'])
+            and sum(1 for x in b_no9['shots'] if x['rec'] == '未分侧') == 2,
+            b_no9)
+        chk('11f 其他侧面档自动补满 2 张、不含它 → 侧面照合计 1+2 = 3 张',
+            b_ot9 is not None and len(b_ot9['shots']) == 2
+            and sum(1 for x in b_ot9['shots'] if x['pick']) == 2, b_ot9)
+        sp3 = _req('GET', '/api/containers/%s/supervision-photos' % cid2)[1] or {}
+        sl3 = {s['key']: s for s in (sp3.get('slots') or [])}
+        chk('11g 后端复核：带柜号档自动池就它一张、其他侧面池剩 2 张',
+            [p['photo_id'] for p in sl3['side_no']['items']
+             if p.get('auto') is not False] == [sn_first]
+            and len(sl3['side_other']['items']) == 2,
+            ([p['photo_id'] for p in sl3['side_no']['items']
+              if p.get('auto') is not False], len(sl3['side_other']['items'])))
 
         chk('10 全程无 JS 运行时异常', not excs, excs[:3])
     return True

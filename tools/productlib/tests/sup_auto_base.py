@@ -66,7 +66,9 @@ def front_init(sup):
     """initSupAuto 的 Python 镜像 —— 前端 JS 逐句对应的描述，两边漂了就红。
 
     ④：每槽取 items[0]（分组已是最新在前）。
-    ⑦：每槽内按 taken_at **升序**（叙事），取前 cap 张（cap=None 不限）。
+    ⑦：每槽内按 taken_at **升序**（叙事），取前 cap 张（cap=None 不限）；
+        跳过 items[].auto === False 的兜底候选（老照片没细分哪一侧，
+        系统不猜它是不是拍到柜号那一面）。
     """
     trucks, conds = [], {}
     for s in sup['slots']:
@@ -75,7 +77,7 @@ def front_init(sup):
         if s['section'] == 'cond':
             conds[s['key']] = [s['items'][0]['photo_id']]
         else:
-            picked = sorted(s['items'],
+            picked = sorted([p for p in s['items'] if p.get('auto') is not False],
                             key=lambda p: (p['taken_at'] or '', str(p['photo_id'])))
             if s['cap'] is not None:
                 picked = picked[:s['cap']]
@@ -119,6 +121,12 @@ def main():
         ('sot0.jpg', '2026-10-01T09:00:00', 'side_ot'),   # ⑦ 其他侧面取它（最早）
         ('sot1.jpg', '2026-10-01T09:30:00', 'side_ot'),   # ⑦ 其他侧面第 2 张
         ('sot2.jpg', '2026-10-01T09:40:00', 'side_ot'),   # ④ 柜侧取它（最新）；⑦ 被 cap 截掉
+        # 未分侧的老照片（只标了 container_side）：⑦「带柜号」档的**人工兜底**
+        # 候选 —— 自动不认它（系统不猜哪张拍到了柜号），老板点了才写细分。
+        # 时间放在 sot1(09:30) 之后、sot2(09:40) 之前：④ 柜侧仍取 sot2，
+        # ⑦ 其他侧面自动值仍是 sot0/sot1（升序前 2 张），不牵动既有断言。
+        ('side1.jpg', '2026-10-01T09:35:00', 'side'),
+        ('side2.jpg', '2026-10-01T09:37:00', 'side'),
         ('t1.jpg', '2026-10-01T12:00:00', 'head'),
         ('t2.jpg', '2026-10-01T11:00:00', 'head'),
         ('t3.jpg', '2026-10-01T10:00:00', 'head'),        # ⑦ 车头取它（最早）
@@ -174,7 +182,7 @@ def main():
     chk('A ④柜侧池子含三档，取最新那张（sot2 09:40）',
         cond_auto.get('container_side') == ids['sot2.jpg']
         and {p['tag'] for p in slots['container_side']['items']}
-        == {'container_side_no', 'container_side_other'},
+        == {'container_side_no', 'container_side_other', 'container_side'},
         cond_auto.get('container_side'))
     chk('A ④封条同秒两处同赢家（seal1/seal1b 之一）',
         cond_auto.get('container_seal') in (ids['seal1.jpg'], ids['seal1b.jpg']),
@@ -210,7 +218,7 @@ def main():
     chk('H ⑦ 车头 3 张候选只出 1 张',
         sum(1 for t in c_trucks if t in (ids['t1.jpg'], ids['t2.jpg'],
                                          ids['t3.jpg'])) == 1)
-    chk('H ⑦ 其他侧面 3 张候选只出 2 张（带柜号 1 + 其他侧面 2）',
+    chk('H ⑦ 其他侧面候选只出 2 张（带柜号 1 + 其他侧面 2）',
         sum(1 for t in c_trucks if t in (ids['sot0.jpg'], ids['sot1.jpg'],
                                          ids['sot2.jpg'])) == 2
         and ids['sot2.jpg'] not in c_trucks)
@@ -228,6 +236,52 @@ def main():
     chk('C ⑦ 槽位字段齐全（报告图注按槽位给）',
         all(t.get('slot') for t in base['trucks']),
         [t.get('slot') for t in base['trucks']])
+
+    # ═══ J ⑦「带柜号」档的人工兜底（2026-10-28 老板现场：M 柜 3 张侧面照
+    #     全是老标签「柜侧（未分侧）」，要 1 张带柜号 + 2 张其他侧面）═══
+    sn = slots['side_no']
+    so = slots['side_other']
+    sn_auto = {p['photo_id'] for p in sn['items'] if p.get('auto') is not False}
+    sn_back = {p['photo_id'] for p in sn['items'] if p.get('auto') is False}
+    chk('J1 ⑦带柜号档：自动池只认原生 container_side_no',
+        sn_auto == {ids['sno1.jpg'], ids['sno2.jpg']}, sn_auto)
+    chk('J2 ⑦带柜号档：未分侧老照片是兜底候选（auto=False）',
+        sn_back == {ids['side1.jpg'], ids['side2.jpg']}, sn_back)
+    chk('J3 ⑦自动值不认兜底候选（系统不猜哪张拍到柜号）',
+        not (sn_back & set(c_trucks)), [t for t in c_trucks if t in sn_back])
+    chk('J4 同一张未分侧照片在「其他侧面」档是原生候选（auto=True）',
+        all(p.get('auto') is not False for p in so['items']
+            if p['photo_id'] in sn_back),
+        [(p['photo_id'], p.get('auto')) for p in so['items']])
+    # 老板点了那张 → 细分改成 container_side_no → 它就进了「带柜号」档的自动池
+    # （不再是兜底），「其他侧面」档也不再把它算一份。
+    store.set_supervision_tag(con, [ids['side1.jpg']], 'container_side_no')
+    sup2 = store.supervision_photos_of(con, cid)
+    base2 = store.loading_report_data(con, cid)
+    c2 = [t['photo_id'] for t in base2['trucks']]
+    sn2 = next(s for s in sup2['slots'] if s['key'] == 'side_no')
+    so2 = next(s for s in sup2['slots'] if s['key'] == 'side_other')
+    chk('J5 人工确认后：它进「带柜号」档自动池（auto=True，不再是兜底）',
+        any(p['photo_id'] == ids['side1.jpg'] and p.get('auto') is not False
+            for p in sn2['items'])
+        and not any(p['photo_id'] == ids['side1.jpg'] for p in so2['items']),
+        [(p['photo_id'], p.get('auto')) for p in sn2['items']])
+    chk('J6 人工确认后：其他侧面自动仍是 2 张且不含它',
+        sum(1 for t in c2 if t in (ids['sot0.jpg'], ids['sot1.jpg'],
+                                   ids['side2.jpg'])) == 2
+        and ids['side1.jpg'] not in [t for t in c2
+                                     if t != ids['sno1.jpg']], c2)
+    # 显式指定（= 老板在选图里点过）时，报告按它的**新细分**给档位 →
+    # 图注写 "Container side picture (container no.)"，不会写错成「另一侧」
+    _p = store.loading_report_data(con, cid, picks={'trucks': [ids['side1.jpg']]})
+    chk('J7 人工确认后：报告里这张的槽位是 side_no（图注不会写错）',
+        [t['slot'] for t in _p['trucks']] == ['side_no'],
+        [t['slot'] for t in _p['trucks']])
+    store.set_supervision_tag(con, [ids['side1.jpg']], 'container_side')   # 还原
+    chk('J8 兜底池由 schema 唯一定义（改口径只改一处）',
+        set(schema.truck_slot_tags('side_no', ui=True))
+        - set(schema.truck_slot_tags('side_no'))
+        == set(schema.TRUCK_MANUAL_EXTRA['side_no']))
 
     # ═══ D ④ conditions 每槽相等 ═══
     for k in schema.CONTAINER_CONDITION_TAGS:

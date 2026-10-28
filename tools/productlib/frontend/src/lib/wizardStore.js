@@ -160,7 +160,10 @@ export function initSupAuto(sup) {
     if (s.section === 'cond') {
       auto.conds[s.key] = [String(s.items[0].photo_id)]
     } else {
-      const picked = s.items.slice().sort((a, b) => {
+      /* 🔴 items[].auto === false = 人工兜底候选（老照片只标了「未分侧」，
+         系统不知道它拍的是不是带柜号那一面）。自动值**必须跳过**：猜错了
+         报告图注就撒谎；要让老板自己点一下（点了会写细分）。 */
+      const picked = s.items.filter((p) => p.auto !== false).sort((a, b) => {
         const ta = String(a.taken_at || '')
         const tb = String(b.taken_at || '')
         if (ta !== tb) return ta < tb ? -1 : 1
@@ -175,15 +178,28 @@ export function initSupAuto(sup) {
 }
 
 /* ⑦ 的选中集合按**槽位**维护（UI 渲染与 cap 都靠它）：
-   从落盘的 trucks 反推每个槽位里有哪些 id。 */
+   从落盘的 trucks 反推每个槽位里有哪些 id。
+   🔴 2026-10-28：一张照片可能同时出现在两个档的候选里（没细分哪一侧的老照片：
+   「带柜号」档是兜底候选、「其他侧面」档是原生候选）。已选中的那张只能算在
+   **它的原生档**里，否则同一个勾会凭空出现在两档 —— 实测「已选 3/1」、
+   带柜号档明明 cap 1 却顶着 2 个勾。 */
 export function buildSupSel(slots, trucks) {
   const sel = {}
   const set = new Set((trucks || []).map(String))
+  const owner = {}
   for (const s of slots || []) {
     if (s.section !== 'truck') continue
-    sel[s.key] = (s.items || []).map((p) => String(p.photo_id))
-      .filter((id) => set.has(id))
+    sel[s.key] = []
+    for (const p of (s.items || [])) {
+      const id = String(p.photo_id)
+      if (!set.has(id)) continue
+      const cur = owner[id]
+      /* 原生候选（auto !== false）优先；同为兜底时按槽位顺序先到先得 */
+      if (!cur) owner[id] = { key: s.key, native: p.auto !== false }
+      else if (!cur.native && p.auto !== false) owner[id] = { key: s.key, native: true }
+    }
   }
+  Object.keys(owner).forEach((id) => { sel[owner[id].key].push(id) })
   return sel
 }
 

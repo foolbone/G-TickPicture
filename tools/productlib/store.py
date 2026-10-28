@@ -1425,6 +1425,12 @@ def supervision_photos_of(con, cid):
     不筛选 supervision_tag IS NULL：NULL 按 'other' 归（报告口径一致，
     见 loading_report_data 的 IFNULL(...,'other')）。
 
+    🔴 items[].auto（2026-10-28 老板）：False = 这张是「人工兜底候选」，细分
+    不原生属于本档（当前只有 ⑦「柜侧·带柜号」收未分侧的 container_side 老
+    照片）。前端算自动值时必须跳过它 —— 系统不猜哪张拍到了柜号；老板在选图
+    里点它 = 人工确认细分（写 container_side_no）。报告自动取值不经过这里
+    （走 TRUCK_SLOTS 原生 tags），所以两边天然一致。
+
     🔴 源文件缺失的监装照不进候选（2026-10-25 老板需求②）：口径与
     report_lookup 同一把尺子（_src_ok），「照片在库里」≠「选得了」。
     """
@@ -1449,9 +1455,16 @@ def supervision_photos_of(con, cid):
         slots.append({'key': key, 'section': 'cond', 'label': label,
                       'cap': 1, 'tags': list(tags), 'items': _items(tags)})
     for key, label, cap, tags, caption in schema.TRUCK_SLOTS:
+        # 界面可挑的池子比报告自动取值的池子宽一档：老照片只标了
+        # container_side（未分哪一侧）时，「带柜号」档也给位置让老板指认
+        # （2026-10-28 老板：M 柜 3 张侧面照要 1 张带柜号 + 2 张其他侧面）。
+        # items[].auto = 这张的细分**原生**属于本档？False 表示它只是人工兜底
+        # 候选 —— 自动值不认它（系统不猜哪张拍到了柜号），老板点了才会写细分。
+        ui_tags = schema.truck_slot_tags(key, ui=True)
         slots.append({'key': key, 'section': 'truck', 'label': label,
-                      'cap': cap, 'tags': list(tags), 'caption': caption,
-                      'items': _items(tags)})
+                      'cap': cap, 'tags': list(ui_tags), 'caption': caption,
+                      'items': [dict(it, auto=(it['tag'] in tags))
+                                for it in _items(ui_tags)]})
     return {'slots': slots, 'total': len(rows)}
 
 

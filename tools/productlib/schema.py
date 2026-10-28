@@ -196,6 +196,17 @@ TRUCK_SLOTS = (
      'Lock door picture'),
 )
 
+# ── ⑦ 选图里的「人工兜底候选」（2026-10-28 老板）
+# 老照片只标了 container_side（未分哪一侧），系统**不猜**它拍的是带柜号那一面
+# 还是另一面 —— 所以自动值里「带柜号」档只认 container_side_no，老照片全归
+# 「其他侧面」档（上限 2）。可现场就是会有「带柜号那张」只标了老标签的照片：
+# 老板在选图里把那张点进「带柜号」档 = 当场人工确认它的细分（前端会写
+# container_side_no），不是靠猜。这里只放宽**界面可挑的池子**，
+# 报告自动取值仍走 TRUCK_SLOTS 的原生 tags。
+TRUCK_MANUAL_EXTRA = {
+    'side_no': ('container_side',),
+}
+
 # 兼容旧调用方（报告分页/前端旧逻辑按「哪些 tag 归④、哪些归⑦」判断）
 # ④ 的槽位键；⑦ 的来源标签（去重后按出现顺序）。
 CONTAINER_CONDITION_TAGS = tuple(s[0] for s in CONDITION_SLOTS)
@@ -208,6 +219,22 @@ def cond_slot_tags(slot_key):
     for k, _label, tags in CONDITION_SLOTS:
         if k == slot_key:
             return tags
+    return ()
+
+
+def truck_slot_tags(slot_key, ui=False):
+    """⑦某槽位的细分标签池。
+
+    [ui] True = **选图界面**可挑的池子（原生 tags + TRUCK_MANUAL_EXTRA 兜底）；
+         默认 False = 报告自动取值的池子（只有原生 tags，绝不猜）。
+    两者刻意不同：老照片要能在界面上被老板指到「带柜号」档，但没人工
+    确认之前，自动绝不把它当成「拍到了柜号」的那张。
+    """
+    for s in TRUCK_SLOTS:
+        if s[0] == slot_key:
+            if ui:
+                return tuple(s[3]) + tuple(TRUCK_MANUAL_EXTRA.get(slot_key, ()))
+            return tuple(s[3])
     return ()
 
 

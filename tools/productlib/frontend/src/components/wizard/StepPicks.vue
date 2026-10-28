@@ -136,7 +136,7 @@
                  class="wcai-shot"
                  :class="{ pick: supPicked(s, p.photo_id),
                            off: supOff(s, p.photo_id) }"
-                 :title="supTitle(s, p.photo_id)"
+                 :title="supTitle(s, p)"
                  @click="toggleSlot(s, p.photo_id)">
               <img loading="lazy" :src="'/thumb/' + p.photo_id" :alt="s.label" />
               <span class="wcai-zoom" title="看大图"
@@ -162,18 +162,25 @@
               已选 {{ (supSel[s.key] || []).length }}/{{ s.cap == null ? '不限' : s.cap }}
               · 候选 {{ s.items.length }} 张
             </span>
+            <span v-if="undecidedN(s)" class="faint hint">
+              · 其中 {{ undecidedN(s) }} 张还没细分是哪一侧：点一张 = 确认它就是
+              「拍到柜号的那一面」
+            </span>
           </div>
           <div class="wcai-shots">
             <div v-for="p in s.items" :key="p.photo_id"
                  class="wcai-shot"
                  :class="{ pick: supPicked(s, p.photo_id),
-                           off: supOff(s, p.photo_id) }"
-                 :title="supTitle(s, p.photo_id)"
-                 @click="toggleSlot(s, p.photo_id)">
+                           off: supOff(s, p.photo_id),
+                           undecided: p.auto === false }"
+                 :title="supTitle(s, p)"
+                 @click="onSupClick(s, p)">
               <img loading="lazy" :src="'/thumb/' + p.photo_id" :alt="s.label" />
               <span class="wcai-zoom" title="看大图"
                     @click.stop="zoom(p.photo_id, s.label, p.taken_at)">⤢</span>
-              <span v-if="supState(s.section, s.key, p.photo_id) === 'auto'" class="rec"
+              <span v-if="p.auto === false" class="rec undecided"
+                    title="还没细分是哪一侧；点它 = 确认这张拍到了柜号">未分侧</span>
+              <span v-else-if="supState(s.section, s.key, p.photo_id) === 'auto'" class="rec"
                     title="自动选的这张在报告里；点一下取消">自动</span>
               <span v-else-if="supState(s.section, s.key, p.photo_id) === 'mine'"
                     class="rec mine">✓⑦</span>
@@ -397,15 +404,56 @@ const supPicked = (s, pid) => (s.section === 'cond'
   ? (wiz.conds[s.key] || []).map(String).includes(String(pid))
   : (supSel.value[s.key] || []).map(String).includes(String(pid)))
 const supOff = (s, pid) => supState(s.section, s.key, pid) === 'off'
+/* 兜底候选：老照片只标了「柜侧」、没细分哪一侧（后端 items[].auto === false）。
+   系统不猜它拍的是不是带柜号那一面，要让老板点一下确认。 */
+const undecidedN = (s) => (s.items || []).filter((p) => p.auto === false).length
 
-function supTitle(s, pid) {
+function supTitle(s, p) {
+  const pid = p.photo_id
   const st = supState(s.section, s.key, pid)
   if (st === 'auto') return '自动选的这张在报告里；点一下取消'
   if (st === 'mine') return '手动挑的这张在报告里；点一下取消'
   if (st === 'off') return '自动会选它，你已取消；点一下恢复'
   if (s.section === 'cond') return '选这张当报告④「' + s.label + '」'
+  if (p.auto === false) {
+    return '这张还没细分是哪一侧。点它 = 确认它是「拍到柜号的那一面」'
+      + '（会把照片细分改成「柜侧·带柜号」，并放进报告⑦「' + s.label + '」）'
+  }
   const cap = s.cap == null ? '' : '（该档最多 ' + s.cap + ' 张）'
   return '加进报告⑦「' + s.label + '」' + cap
+}
+
+/* ⑦「柜侧·带柜号」档里的未分侧老照片：点它 = 人工确认细分。
+   🔴 2026-10-28 老板：M 柜 3 张侧面照要「1 张带柜号 + 2 张其他侧面」，
+   但这 3 张全是老标签（未分哪一侧）。系统不猜哪张拍到了柜号 —— 老板在
+   这里点一下就是人工确认：写 supervision_tag=container_side_no，
+   于是它自动进「带柜号」档、图注也正确，其余 2 张继续待在「其他侧面」。 */
+async function designateSideNo(s, p) {
+  const pid = String(p.photo_id)
+  if (supPicked(s, pid)) { toggleSlot(s, pid); return }   // 已选 → 只是取消，不动细分
+  try {
+    await post('/api/photos/supervision-tag',
+      { photo_ids: [pid], tag: 'container_side_no' })
+  } catch (e) {
+    ElMessage.error('标注「柜侧·带柜号」失败：' + e.message)
+    return
+  }
+  await loadSupPhotos()          // 细分变了 → 它从「其他侧面」挪到「带柜号」
+  const cur = (supSel.value[s.key] || []).map(String)
+  if (!cur.includes(pid)) {
+    if (s.cap != null && cur.length >= s.cap) cur.shift()
+    cur.push(pid)
+    supSel.value = { ...supSel.value, [s.key]: cur }
+    wiz.trucks = flattenSupSel(truckSlots.value, supSel.value)
+    saveSup()
+  }
+  emit('picked')
+  ElMessage.success('已标为「柜侧·带柜号」并放进报告⑦')
+}
+
+function onSupClick(s, p) {
+  if (s.section === 'truck' && p.auto === false) { designateSideNo(s, p); return }
+  toggleSlot(s, p.photo_id)
 }
 
 function toggleSlot(s, pid) {
@@ -620,6 +668,10 @@ defineExpose({
 }
 .rec.mine { background: var(--el-color-primary); }
 .rec.off { background: rgba(0, 0, 0, .6); color: #ffd29a; }
+/* 未分侧的老照片：虚线框 + 角标，暗示「点它才算表态」 */
+.wcai-shot.undecided img { border-style: dashed; }
+.rec.undecided { background: rgba(230, 162, 60, .9); color: #2b1a00; }
+.hint { color: var(--el-color-warning); }
 </style>
 <style scoped>
 /* 缺口可点：统计条那格 + 工具栏里的小链接 */
