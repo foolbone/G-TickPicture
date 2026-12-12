@@ -3,7 +3,7 @@
 ## 环境与跑法
 - Flutter App（3.29+Riverpod+drift，minSdk26）+ Web 端 productlib（FastAPI+SQLite+PyInstaller 绿色包，`tools/productlib/`）。细节看当日 daily log。
 - Flutter `D:\dev\flutter`；SDK `D:\dev\Android\SDK`；JDK21；flutter 一律经 `tools/run_unsandboxed.ps1`（只认 `EXIT=` 行）。Python `C:/Users/Bone/.workbuddy/binaries/python/versions/3.13.12/python.exe`。
-- productlib 三实例：主装 `D:\集刻产品库`（8766/8767，老板实际用）、验证测试版（8765）、dev 源码本仓库（8766，data=`productlib/data`）；端口避让在 exe 内。
+- productlib 三实例：主装 `D:\集刻产品库`、验证测试版 `D:\集刻产品库_验证测试版`、dev 源码本仓库（`productlib/data`）。**绿色包默认端口 8765**（`server.py --port default=8765`），被占才依次往后挪 → 主装平时就在 8765，8766/8767 是「8765 被验证测试版占着」时才出现；端口避让在 exe 内，脚本不再重复探测。
 - **沙箱留不住常驻服务**：拉活+校验写同一条命令，常驻只能用户双击（`启动产品库_dev.cmd` / `升级助手.cmd`）。**长任务一律后台**（前台会被 600s 回收）。
 - 多会话同工作树：别人的分支切换会把未提交改动卷进 checkpoint 提交 → **小步快提交**，动手前先 `git log`/`git status`。
 
