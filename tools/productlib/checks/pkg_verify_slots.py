@@ -11,8 +11,9 @@ schema / store / report_gen 和一个新前端 bundle，任何一处没进包，
   3. /api/containers/{cid}/supervision-photos 按槽位下发（老包是按 tag 分组）
   4. 出报告后解 docx：
      ④ 恰好 4 张（四槽各一，空柜格取**最新**那张）
-     ⑦ 恰好 10 张，且**图片在文档里的先后 = 槽位顺序**
-        （车头 → 带柜号侧面1 → 其他侧面2 → 空柜取**最早**3张 → 装柜过程 → 锁门）
+     ⑦ 恰好 12 张，且**图片在文档里的先后 = 槽位顺序**
+        （车头 → 带柜号侧面1 → 其他侧面2 → 空柜取**最早**3张 → 装柜过程
+          → 锁门3 张，2026-12-12 老板口径）
 
 fixture 每个槽位一种高区分度纯色，靠 word/media 的平均色认图 ——
 「报告到底出了哪几张、按什么顺序」这句话只有这样才是硬证据。
@@ -201,7 +202,10 @@ FIXTURES = [
     ('20261027_090010_00010', (120, 10, 120), 'loading_process', '紫 = 装柜1'),
     ('20261027_090011_00011', (10, 120, 120), 'loading_process', '青绿 = 装柜2'),
     ('20261027_090012_00012', (250, 130, 10), 'container_seal', '橙 = 封条'),
-    ('20261027_090013_00013', (60, 60, 60), 'container_lock', '深灰 = 锁门'),
+    ('20261027_090013_00013', (60, 60, 60), 'container_lock', '深灰 = 锁门1'),
+    # 锁门 3 张（2026-12-12 老板）：后两张只是时间更晚，cap=3 全进报告
+    ('20261027_090014_00014', (139, 69, 19), 'container_lock', '棕 = 锁门2'),
+    ('20261027_090015_00015', (250, 150, 200), 'container_lock', '粉 = 锁门3'),
 ]
 COLOR_OF = {name: rgb for name, rgb, _t, _d in FIXTURES}
 
@@ -248,8 +252,8 @@ try:
         == ['truck_head', 'side_no', 'side_other', 'empty_container',
             'loading_process', 'other', 'container_lock'],
         [s.get('key') for s in truck_slots])
-    chk('7 ⑦ 张数上限 = 1/1/2/3/不限/不限/1（带柜号1 + 其他侧面2）',
-        [s.get('cap') for s in truck_slots] == [1, 1, 2, 3, None, None, 1],
+    chk('7 ⑦ 张数上限 = 1/1/2/3/不限/不限/3（带柜号1 + 其他侧面2 + 锁门3）',
+        [s.get('cap') for s in truck_slots] == [1, 1, 2, 3, None, None, 3],
         [s.get('cap') for s in truck_slots])
 
     # 3) fixture 入库 + 打监装细分
@@ -263,12 +267,14 @@ try:
         Image.new('RGB', (900, 675), rgb).save(p, quality=92)
         files.append(('files', p, os.path.basename(p)))
     code, up = post_file('/api/photos/upload', {'container_id': cid}, files)
-    chk('8 上传 13 张 fixture', code == 200 and (up or {}).get('added') == 13,
+    chk('8 上传 %d 张 fixture' % len(FIXTURES),
+        code == 200 and (up or {}).get('added') == len(FIXTURES),
         '%s %s' % (code, json.dumps(up, ensure_ascii=False)[:200]))
 
     ph = http_json('/api/photos?container_id=%s&limit=50' % cid) or {}
     items = ph.get('items') or []
-    chk('9 库里读到 13 张', len(items) == 13, len(items))
+    chk('9 库里读到 %d 张' % len(FIXTURES), len(items) == len(FIXTURES),
+        len(items))
     by_file = {os.path.basename(it['file']): it for it in items}
     for stem, _rgb, tag, _d in FIXTURES:
         it = by_file.get(stem + '.jpg')
@@ -372,11 +378,12 @@ try:
 
         got = [color_name(s[2]) for s in sec7]
         want = ['红', '绿', '蓝', '天蓝', '黄', '青', '洋红',
-                '紫', '青绿', '深灰']
-        chk('17 ⑦ 恰好 10 张（其他侧面 cap=2 截掉金、空柜 cap=3 截掉橄榄）',
-            len(sec7) == 10, '%d 张 %s' % (len(sec7), got))
+                '紫', '青绿', '深灰', '棕', '粉']
+        chk('17 ⑦ 恰好 12 张（其他侧面 cap=2 截掉金、空柜 cap=3 截掉橄榄、'
+            '锁门 cap=3 三张全进）',
+            len(sec7) == 12, '%d 张 %s' % (len(sec7), got))
         chk('18 🔴 ⑦ 媒体顺序 = 固定叙事顺序（车头→带柜号→另一侧→空柜3→'
-            '装柜→锁门）', got == want, '\n     got = %s\n     want= %s'
+            '装柜→锁门3）', got == want, '\n     got = %s\n     want= %s'
             % (got, want))
         chk('19 ⑦ 不含被封条占用的那张（封条只进④）',
             '橙' not in got, got)

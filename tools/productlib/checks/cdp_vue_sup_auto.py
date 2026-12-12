@@ -11,18 +11,18 @@
     点已选=这一类留空（报告④该格空着，不回落自动）
   · ⑦ 按槽位顺序渲染 7 档（车头/带柜号/其他侧面/空柜/装柜过程/其他/锁门），
     每档张数上限由后端下发：车头 1、带柜号 1、其他侧面 2、空柜 3、
-    装柜过程不限、锁门 1
+    装柜过程不限、锁门 3
   · 满员再点新的 = 挤掉同档最早加的那张（勾新的自动替换旧的）
   · 落盘：conds 每槽 ≤1；trucks 顺序 = 槽位顺序 + 槽内拍摄时间升序
   · 刷新恢复、恢复自动、全程无 JS 异常
 
-fixture（柜 VSUP，清单 1 行只为准入），19 张监装照，时间刻意错开：
+fixture（柜 VSUP，清单 1 行只为准入），21 张监装照，时间刻意错开：
   ④/⑦ 共用：seal_a 12:00 seal_b 11:00（封条）
             emp1 08:30 emp2 08:40 emp3 08:50 emp4 09:00（空柜，④取最新=emp4）
             sno1 09:10 sno2 09:20（柜侧·带柜号）
             sot0 09:05 sot1 09:30 sot2 09:40（柜侧·其他侧面，④取最新=sot2，
               ⑦ 只取最早两张 sot0/sot1 —— 老板口径「带柜号 1 张 + 其他侧面 2 张」）
-            lk1 18:00（锁门）
+            lk2 17:40 lk3 17:50 lk1 18:00（锁门，2026-12-12 老板：要 3 张进报告）
   ⑦ 专有：t1 12:00 t2 11:00 t3 10:00（车头，取最早=t3）
           ld1 14:00 ld3 14:10 ld2 14:20（装柜过程，按时间序）
           ot1 16:00（其他）
@@ -167,7 +167,7 @@ def jpg(name, seed):
     return p
 
 
-# ── fixture：19 张监装照（时间刻意错开，⑦ 的档内顺序/上限才测得出）──
+# ── fixture：21 张监装照（时间刻意错开，⑦ 的档内顺序/上限才测得出）──
 PLAN = [
     ('seal_a.jpg', '2026-10-01T12:00:00', 'container_seal'),
     ('seal_b.jpg', '2026-10-01T11:00:00', 'container_seal'),
@@ -187,6 +187,8 @@ PLAN = [
     ('ld3.jpg', '2026-10-01T14:10:00', 'loading_process'),
     ('ld2.jpg', '2026-10-01T14:20:00', 'loading_process'),
     ('ot1.jpg', '2026-10-01T16:00:00', 'other'),
+    ('lk2.jpg', '2026-10-01T17:40:00', 'container_lock'),
+    ('lk3.jpg', '2026-10-01T17:50:00', 'container_lock'),
     ('lk1.jpg', '2026-10-01T18:00:00', 'container_lock'),
 ]
 
@@ -234,18 +236,20 @@ chk('1 后端槽位：④ 四槽 + ⑦ 七档，顺序固定',
                        'container_lock'],
     (cond_keys, truck_keys))
 chk('1b 候选数与上限：空柜4/车头3/带柜号2/其他侧面5（3 原生 + 2 张'
-    '「标成带柜号」的兜底指认候选）；车头 cap1、其他侧面 cap2、空柜 cap3、'
-    '装柜过程不限',
+    '「标成带柜号」的兜底指认候选）/锁门3；车头 cap1、其他侧面 cap2、'
+    '空柜 cap3、锁门 cap3、装柜过程不限',
     len(sl['empty_container']['items']) == 4
     and len(sl['truck_head']['items']) == 3
     and len(sl['side_no']['items']) == 2
     and len(sl['side_other']['items']) == 5
     and sum(1 for p in sl['side_other']['items']
             if p.get('auto') is False) == 2
+    and len(sl['container_lock']['items']) == 3
     and sl['truck_head']['cap'] == 1 and sl['side_other']['cap'] == 2
     and sl['empty_container']['cap'] == 3
+    and sl['container_lock']['cap'] == 3
     and sl['loading_process']['cap'] is None,
-    {k: len(v['items']) for k, v in sl.items()})
+    {k: (len(v['items']), v['cap']) for k, v in sl.items()})
 
 # ── 第 2 柜：3 张「未分侧」的柜侧老照片（2026-10-28 老板现场 M 柜同款）──
 # 老板：这 3 张要「有柜号的侧面 1 张 + 其他侧面 2 张」，可它们只标了
@@ -415,7 +419,7 @@ async def main():
             and len(blk(cond, 1)['shots']) == 5,
             cond[1]['shots'])
         picks_per = [sum(1 for x in b['shots'] if x['pick']) for b in truck]
-        chk('3d ⑦ 各档已选张数 = 1/1/2/3/3/1/1', picks_per == [1, 1, 2, 3, 3, 1, 1],
+        chk('3d ⑦ 各档已选张数 = 1/1/2/3/3/1/3', picks_per == [1, 1, 2, 3, 3, 1, 3],
             picks_per)
         chk('3e ⑦ 全部已选的都标「自动」',
             all(x['rec'] == '自动' for b in truck for x in b['shots'] if x['pick']),
@@ -520,7 +524,7 @@ async def main():
         chk('9a 恢复自动 → ④ 四槽各回一张自动、⑦ 各档张数回基线',
             all(sum(1 for x in b['shots'] if x['pick']) == 1 for b in cond7)
             and [sum(1 for x in b['shots'] if x['pick']) for b in truck7]
-            == [1, 1, 2, 3, 3, 1, 1],
+            == [1, 1, 2, 3, 3, 1, 3],
             ([sum(1 for x in b['shots'] if x['pick']) for b in cond7],
              [sum(1 for x in b['shots'] if x['pick']) for b in truck7]))
         ls2 = await js("""(()=>{const k=Object.keys(localStorage)

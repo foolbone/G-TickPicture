@@ -3,8 +3,9 @@
 
 老板把报告这两章定死了：
   ④ 四槽（空柜 / 柜侧 / 封条 / 锁门），**每槽只出一张**；
-  ⑦ 固定顺序：车头1 → 带柜号侧面1 → 另一侧侧面1 → 空柜≤3 →
-     装柜过程(不限，按拍摄时间升序) → 其他(不限) → 锁门1；
+  ⑦ 固定顺序：车头1 → 带柜号侧面1 → 另一侧侧面2 → 空柜≤3 →
+     装柜过程(不限，按拍摄时间升序) → 其他(不限) → 锁门≤3
+     （2026-12-12 老板：最后锁门照片要 3 张进报告）；
      缺档直接不出现，锁门永远是最后一档。
 
 这份测试锁三件事：
@@ -137,6 +138,11 @@ def main():
         ('load3.jpg', '2026-10-01T14:15:00', 'load'),     # 名的顺序≠时间顺序
         ('load2.jpg', '2026-10-01T14:30:00', 'load'),
         ('oth1.jpg', '2026-10-01T16:00:00', 'other'),
+        # 锁门 4 张候选、cap 3（2026-12-12 老板：锁门要 3 张）——
+        # 升序取最早 3 张，最晚那张（lock1 18:00）被 cap 截掉。
+        ('lock0.jpg', '2026-10-01T17:35:00', 'lock'),
+        ('lock2.jpg', '2026-10-01T17:45:00', 'lock'),
+        ('lock3.jpg', '2026-10-01T17:50:00', 'lock'),
         ('lock1.jpg', '2026-10-01T18:00:00', 'lock'),     # ⑦ 永远最后一档
     ]
     for n, _ts, _k in plan:
@@ -220,9 +226,16 @@ def main():
         ids['empty4.jpg'], ids['empty3.jpg'], ids['empty2.jpg'],  # 空柜 3（升序）
         ids['load1.jpg'], ids['load3.jpg'], ids['load2.jpg'],     # 装柜过程（升序）
         ids['oth1.jpg'],                                # 其他
-        ids['lock1.jpg'],                               # 锁门（永远最后）
+        ids['lock0.jpg'], ids['lock2.jpg'], ids['lock3.jpg'],  # 锁门 3（升序）
     ]
     chk('H ⑦ 顺序与张数严格按槽位定义', c_trucks == want, c_trucks)
+    chk('H ⑦ 锁门 4 张候选只出 3 张（升序取最早，最晚那张 18:00 被截）',
+        sum(1 for t in c_trucks if t in (ids['lock0.jpg'], ids['lock1.jpg'],
+                                         ids['lock2.jpg'], ids['lock3.jpg']))
+        == 3
+        and ids['lock1.jpg'] not in c_trucks,
+        [t for t in c_trucks if t in (ids['lock0.jpg'], ids['lock1.jpg'],
+                                      ids['lock2.jpg'], ids['lock3.jpg'])])
     chk('H ⑦ 车头 3 张候选只出 1 张',
         sum(1 for t in c_trucks if t in (ids['t1.jpg'], ids['t2.jpg'],
                                          ids['t3.jpg'])) == 1)
@@ -238,7 +251,7 @@ def main():
         [t for t in c_trucks if t in (ids['load1.jpg'], ids['load2.jpg'],
                                       ids['load3.jpg'])]
         == [ids['load1.jpg'], ids['load3.jpg'], ids['load2.jpg']])
-    chk('I ⑦ 锁门是最后一档', c_trucks[-1] == ids['lock1.jpg'], c_trucks[-1:])
+    chk('I ⑦ 锁门是最后一档', c_trucks[-1] == ids['lock3.jpg'], c_trucks[-1:])
     chk('C ⑦ 无效照不在结果里',
         all(t['photo_id'] != ids['tinv.jpg'] for t in base['trucks']))
     chk('C ⑦ 槽位字段齐全（报告图注按槽位给）',
