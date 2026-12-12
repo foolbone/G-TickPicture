@@ -36,7 +36,7 @@
 - 柜号：`container_id→containers.container_no` 权威 + `batches.container_no` 老库兜底，两路取 max 不相加。
 - 部类双口径：预检墙查「组」、监装墙查「照片行」，改部类要组+行事务两写；改回预检要摘组。
 - 测试：不写真实库；UI 数据必须真生成 jpg；**入库按内容 hash 去重（同色 PIL 图只进 1 张）**，张数断言会假绿；别断言「各柜之和==总数」。**exit 2 = SKIP**（缺 `9.13 5x40HQ\MIEU2012616.xlsx` 的用例），非零一律当红会连报假失败。
-- 报告：每页 6 张（2×3）；**纸型显式设 A4**。④/⑦ 槽位唯一真源 `schema.CONDITION_SLOTS`/`TRUCK_SLOTS`：④ 四槽各 cap1、柜侧槽=带柜号/其他/未分侧并集；⑦ 车头1→带柜号1→**其他侧面2**→空柜3→装柜过程(不限,时间升序)→其他(不限)→锁门1，缺档不留位；老照片只标「柜侧」不用重标。回归 `checks/pkg_verify_slots.py`、`probe_realdata_slots.py`；docx 验图靠解压 `word/media/*` 算平均色。
+- 报告：每页 6 张（2×3）；**纸型显式设 A4**。④/⑦ 槽位唯一真源 `schema.CONDITION_SLOTS`/`TRUCK_SLOTS`：④ 四槽各 cap1、柜侧槽=带柜号/其他/未分侧并集；⑦ 车头1→带柜号1→**其他侧面2**→空柜3→装柜过程(不限,时间升序)→其他(不限)→**锁门3**（2026-12-12 老板），缺档不留位；老照片只标「柜侧」不用重标。回归 `checks/pkg_verify_slots.py`、`probe_realdata_slots.py`；docx 验图靠解压 `word/media/*` 算平均色。
 - **侧面照兜底是双向的**（`schema.TRUCK_MANUAL_EXTRA` + `truck_slot_tags(key, ui)`）：界面可挑池子比报告自动池宽 → 「带柜号」档列未分侧老照片、「其他侧面」档列**标成带柜号的**照片（实测 MRSU2065286 四张全标 no，该档 0 候选、整档不出现）。`items[].auto=false` = 兜底；点它 = 人工确认，写**后端下发的 `confirm_tag`**（本档原生第一个细分，别前端硬编码）。`initSupAuto` 跳过 auto=false；`buildSupSel` 按**原生档优先**归属，否则同张在两档候选里勾会串档（实测「已选 3/1」）。
 - **新增细分键必须三处同步**：`schema.SUPERVISION_TAGS`（枚举/报告）→ `frontend/src/lib/core.js` `SUPTAGS`（详情页下拉，漏了只显示原文键名、下拉选不到）→ `web/static/js/drawer.js`（旧页）。前端下拉项 = `SUPTAG_KEYS`，不看后端。
 - **监装候选排序 = 报告⑦同尺子：`taken_at ASC`**（2026-10-28 老板「每类按时间顺序，报告也一样」）。但 ④ 代表图仍取**最新**，所以不能再取 `items[0]`（升序后最新在末尾）：后端下发 `auto_pick`，前端 `initSupAuto` 用它；`_items` 的 rows 是同一把尺子的升序，`items[-1]` 才等于旧 DESC 的 `items[0]`。
