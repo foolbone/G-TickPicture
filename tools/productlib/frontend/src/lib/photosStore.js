@@ -155,6 +155,13 @@ export function loadAllOptions() {
 export async function purgeAsync(payload, onProgress) {
   const r = await post('/api/photos/purge-async', payload)
   if (!r.started) throw new Error(r.reason || '无法启动删除任务')
+  return waitPurgeStatus(onProgress)
+}
+
+/* 轮询后台删除任务直到结束（purgeAsync 与「删柜」共用同一状态端点：
+   删柜接口返回 {started:true} 之后也走这里等结果）。
+   resolve = 任务 result；error 非空时 throw。 */
+export async function waitPurgeStatus(onProgress) {
   for (;;) {
     await new Promise((res) => setTimeout(res, 900))
     const s = await api('/api/photos/purge-status').catch(() => null)

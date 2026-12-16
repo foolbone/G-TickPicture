@@ -926,6 +926,39 @@ _PURGE_TASK = {'running': False, 'phase': '', 'done': 0, 'total': 0,
                'result': None, 'error': '', 'started': 0.0}
 
 
+def start_purge_task(phase, work):
+    """在全局删除任务槽里跑 work(con, progress)（与 purge-async 共用一把锁）。
+
+    为什么共用：删除文件被杀软实时扫描拖到 ~0.4s/个，两个删除任务同时跑
+    只会互相拖慢，且状态只有一个 /api/photos/purge-status。柜删除（带照片）
+    走这里启动后台任务；空柜 / 只有清单的柜走同步分支，不用排队。
+    """
+    with _PURGE_LOCK:
+        if _PURGE_TASK['running']:
+            return {'started': False,
+                    'reason': '还有一批照片正在删除（%d/%d），等它完成再操作'
+                              % (_PURGE_TASK.get('done') or 0,
+                                 _PURGE_TASK.get('total') or 0)}
+        _PURGE_TASK.update(running=True, phase=phase, done=0, total=0,
+                           result=None, error='', started=time.time())
+
+    def work_thread():
+        c = con()
+        try:
+            def prog(done, total):
+                _PURGE_TASK['done'] = done
+                _PURGE_TASK['total'] = total
+            _PURGE_TASK['result'] = work(c, prog)
+        except Exception as e:  # noqa: BLE001 —— 校验错误也走 error 字段
+            _PURGE_TASK['error'] = str(e)[:300]
+        finally:
+            _PURGE_TASK['running'] = False
+            c.close()
+
+    threading.Thread(target=work_thread, daemon=True).start()
+    return {'started': True}
+
+
 @router.post('/api/photos/purge-async')
 def api_purge_async(payload: dict):
     """启动后台永久删除任务。

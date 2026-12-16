@@ -8,9 +8,13 @@
       <div class="cd-head">
         <b>{{ title }}</b>
         <span class="faint">{{ sub }}</span>
+        <span v-if="removeProgress" class="faint">{{ removeProgress }}</span>
         <span class="spacer"></span>
         <el-button size="small" @click="emit('report', cid)">出报告</el-button>
         <el-button size="small" @click="load">刷新</el-button>
+        <!-- 2026-12-16 老板：误建 / 重复建的柜删不掉 → 删柜入口 -->
+        <el-button v-if="d && !d.is_uncategorized" size="small" type="danger" plain
+                   :loading="removing" @click="delContainer">删除柜</el-button>
         <el-button size="small" @click="emit('close')">关闭</el-button>
       </div>
 
@@ -217,8 +221,8 @@
 import { ref, reactive, computed, watch, onBeforeUnmount, onMounted } from 'vue'
 import { useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { api, post, put } from '../api.js'
-import { filters, bus, purgeAsync } from '../lib/photosStore.js'
+import { api, del, post, put } from '../api.js'
+import { filters, bus, purgeAsync, waitPurgeStatus } from '../lib/photosStore.js'
 import { fmtDur, fmtTaken, workRange, workDur } from '../lib/core.js'
 import PhotoViewer from './PhotoViewer.vue'
 
@@ -318,6 +322,49 @@ async function saveMeta() {
   } catch (e) {
     saveMsg.value = '保存失败：' + e.message
   } finally { saving.value = false }
+}
+
+/* ── 删柜（2026-12-16）──────
+ * 误建 / 重复建的柜删不掉 → 抽屉头部也给入口（不用退回列表找）。
+ * 确认弹窗把「连什么一起删」写清楚；照片多时后端转后台任务，这里轮询进度。 */
+const removing = ref(false)
+const removeProgress = ref('')
+async function delContainer() {
+  const dd = d.value
+  if (!dd || dd.is_uncategorized) return
+  const bs = dd.batches || []
+  const nPhotos = bs.reduce((s, b) => s + ((b.stats && b.stats.total) || 0), 0)
+  const nRows = dd.row_total || 0
+  const tip = '永久删除柜「' + dd.container_no + '」？\n\n'
+    + '将一并删除：\n'
+    + '· 照片 ' + nPhotos + ' 张（记录 + 原始文件 + 缩略图 + 与产品的关联）\n'
+    + '· 清单 ' + nRows + ' 行（清单快照与核对结论；产品库里的产品不删）\n'
+    + '· 这个柜已生成的报告文件\n'
+    + '· 柜本身（柜号 / 封条号 / 客户等信息）\n\n'
+    + '不可恢复'
+  try {
+    await ElMessageBox.confirm(tip, '永久删除柜',
+      { type: 'error', confirmButtonText: '永久删除', cancelButtonText: '取消' })
+  } catch { return }
+  removing.value = true
+  try {
+    let r = await del('/api/containers/' + encodeURIComponent(props.cid) + '?cascade=1')
+    if (r && r.started) {
+      r = await waitPurgeStatus((done, total) => {
+        removeProgress.value = '正在删除照片 ' + done + ' / ' + Math.max(total, nPhotos) + '…'
+      })
+    }
+    const n = (r && r.deleted_photos) || 0
+    ElMessage.success('已删除柜「' + dd.container_no + '」'
+      + (n ? ('（连 ' + n + ' 张照片，释放 ' + (r.freed_mb || 0) + ' MB）') : ''))
+    emit('saved')
+    emit('close')
+  } catch (e) {
+    ElMessage.error('删除失败：' + e.message)
+  } finally {
+    removing.value = false
+    removeProgress.value = ''
+  }
 }
 
 /* ── 批次删除（2026-10-24 老板需求）────────────────────────────

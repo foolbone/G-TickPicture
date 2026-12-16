@@ -6478,6 +6478,126 @@ def delete_photo_batch(con, bid):
             'freed_mb': r['freed_mb'], 'container_id': b['container_id']}
 
 
+def _container_report_files(con, container_no):
+    """该柜在 data/reports 下的报告文件（文件名 `CNTR#<柜号>-` 精确匹配）。
+
+    只认 `CNTR#<柜号>-` 这一段：柜号 "e" 不能误伤 "CNTR#e2-…"，
+    所以紧跟 `-`。报告文件不在库里（磁盘扫描），删柜时一起清掉。
+    """
+    no = (container_no or '').strip()
+    if not no:
+        return []
+    d = os.path.join(_data_root(con), 'reports')
+    if not os.path.isdir(d):
+        return []
+    pat = re.compile(r'CNTR#%s-' % re.escape(no))
+    out = []
+    try:
+        names = sorted(os.listdir(d))
+    except OSError:
+        return []
+    for fn in names:
+        if fn.lower().endswith('.docx') and pat.search(fn):
+            out.append(fn)
+    return out
+
+
+def container_delete_preview(con, cid):
+    """删柜前的「账单」：删这个柜会连带删掉什么（确认弹窗 + 分支判断用）。
+
+    只读，不写库。柜不存在 / 是「（未分柜）」汇总桶 → ContainerError。
+    """
+    row = con.execute('SELECT id, container_no FROM containers WHERE id=?',
+                      (cid,)).fetchone()
+    if row is None:
+        raise ContainerError('柜不存在：%s' % cid)
+    no = row['container_no']
+    if no == schema.UNCATEGORIZED_NO:
+        raise ContainerError('「（未分柜）」是系统汇总桶，不能删除')
+    row = con.execute(
+        'SELECT COUNT(*) FROM photos p JOIN batches b ON b.id=p.batch_id'
+        ' WHERE b.container_id=?', (cid,)).fetchone()[0]
+    checklist_rows = con.execute(
+        'SELECT COUNT(*) FROM checklist_rows cr JOIN batches b ON b.id=cr.batch_id'
+        ' WHERE b.container_id=?', (cid,)).fetchone()[0]
+    return {
+        'id': cid, 'container_no': no,
+        'batches': con.execute('SELECT COUNT(*) FROM batches WHERE container_id=?',
+                               (cid,)).fetchone()[0],
+        'photo_batches': con.execute(
+            "SELECT COUNT(*) FROM batches WHERE container_id=? AND kind='photos'",
+            (cid,)).fetchone()[0],
+        'checklist_batches': con.execute(
+            "SELECT COUNT(*) FROM batches WHERE container_id=? AND kind='checklist'",
+            (cid,)).fetchone()[0],
+        'photos': row, 'checklist_rows': checklist_rows,
+        'reports': _container_report_files(con, no),
+    }
+
+
+def delete_container(con, cid, cascade=False, progress=None):
+    """删除柜（2026-12-16 老板：误建 / 重复建出来的柜没法删）。
+
+    [cascade=False] 只放行**空柜**（没有任何批次 —— 清单和照片都没有）。
+                    有内容直接 ContainerError，把里面有什么说清楚，
+                    绝不静默连删（那是另一种事故）。
+    [cascade=True]  连批次一起删，口径与「按批次删除」完全一致：
+                      清单批次：checklist_rows + batches 行（产品主记录不动）；
+                      照片批次：_purge_rows 删记录 + 原图/缩略图/预览/关联；
+                      报告文件：data/reports 下 CNTR#<柜号>- 的 docx；
+                    最后删 containers 行。
+    [progress]      fn(done, total) 透传给 _purge_rows（照片多时删除被杀软
+                    拖到分钟级，调用方走后台任务 + 进度轮询）。
+
+    返回 {container_no, deleted_photos, files_removed, freed_mb,
+          deleted_batches, deleted_rows, deleted_reports}。
+    """
+    prev = container_delete_preview(con, cid)
+    if not cascade and prev['batches']:
+        raise ContainerError(
+            '这个柜还有 %d 个批次（清单 %d 行、照片 %d 张），不能只删柜；'
+            '确认「连数据一起删」请带 cascade=1'
+            % (prev['batches'], prev['checklist_rows'], prev['photos']))
+    purge = {'deleted': 0, 'files_removed': 0, 'freed_mb': 0}
+    rows_deleted = 0
+    reports_deleted = 0
+    if cascade:
+        # ① 照片（记录 + 文件 + 引用）—— 慢，先做；中途失败时柜/批次还在，
+        #    重试即可（_purge_rows 按 photo_id 幂等）
+        rows = {}
+        for r in con.execute(
+                'SELECT p.id, p.path FROM photos p JOIN batches b ON b.id=p.batch_id'
+                ' WHERE b.container_id=?', (cid,)):
+            rows[r['id']] = r
+        if rows:
+            purge = _purge_rows(con, rows, progress=progress)
+        # ② 清单行 + 批次行（产品库产品保留）
+        rows_deleted = con.execute(
+            'SELECT COUNT(*) FROM checklist_rows WHERE batch_id IN'
+            ' (SELECT id FROM batches WHERE container_id=?)', (cid,)).fetchone()[0]
+        con.execute('DELETE FROM checklist_rows WHERE batch_id IN'
+                    ' (SELECT id FROM batches WHERE container_id=?)', (cid,))
+        con.execute('DELETE FROM batches WHERE container_id=?', (cid,))
+        # ③ 报告文件
+        for fn in prev['reports']:
+            try:
+                os.remove(os.path.join(_data_root(con), 'reports', fn))
+                reports_deleted += 1
+            except OSError:
+                pass
+    con.execute('DELETE FROM containers WHERE id=?', (cid,))
+    con.commit()
+    return {
+        'container_no': prev['container_no'],
+        'deleted_photos': purge['deleted'],
+        'files_removed': purge['files_removed'],
+        'freed_mb': purge['freed_mb'],
+        'deleted_batches': prev['batches'] if cascade else 0,
+        'deleted_rows': rows_deleted,
+        'deleted_reports': reports_deleted,
+    }
+
+
 def _container_supplier(con, d):
     """报告用的供应商信息；没选或记录被删 → None（报告回退内置模板）。
 

@@ -174,6 +174,47 @@ def api_update_container(cid: str, payload: dict):
         c.close()
 
 
+@router.delete('/api/containers/{cid}')
+def api_delete_container(cid: str, cascade: bool = False):
+    """删除柜（2026-12-16 老板：误建 / 重复建出来的柜没法删）。
+
+    两层闸门：
+      · 空柜（没有批次）→ 直接删，同步返回汇总；
+      · 有数据必须显式 cascade=1（前端确认弹窗已把将删内容列清）：
+        连清单行、照片（含原始文件）、报告文件一起删，产品库产品保留。
+    照片多时删除文件被杀软拖慢（~0.4s/张）→ 照片 > 0 走后台任务 +
+    轮询 /api/photos/purge-status（与批量删除照片同一套进度机制）。
+    """
+    from tools.productlib.routes.photos import start_purge_task
+
+    c = con()
+    try:
+        try:
+            prev = store.container_delete_preview(c, cid)
+        except store.ContainerError as e:
+            raise HTTPException(400, str(e))
+        if not cascade:
+            if prev['batches']:
+                raise HTTPException(
+                    400, '这个柜还有 %d 个批次（清单 %d 行、照片 %d 张），'
+                         '不能直接删；确认连数据一起删请带 cascade=1'
+                         % (prev['batches'], prev['checklist_rows'], prev['photos']))
+            r = store.delete_container(c, cid, cascade=False)
+            return {'deleted': True, **r}
+        if prev['photos'] > 0:
+            task = start_purge_task(
+                '删除柜 %s' % prev['container_no'],
+                lambda con_, prog: store.delete_container(con_, cid, cascade=True,
+                                                          progress=prog))
+            if not task.get('started'):
+                raise HTTPException(409, task.get('reason') or '删除任务没起来')
+            return task
+        r = store.delete_container(c, cid, cascade=True)
+        return {'deleted': True, **r}
+    finally:
+        c.close()
+
+
 @router.post('/api/containers/{cid}/reassign')
 def api_reassign(cid: str, payload: dict):
     """把批次改挂到本柜（迁移产生的「未分柜」补柜号后用）。"""

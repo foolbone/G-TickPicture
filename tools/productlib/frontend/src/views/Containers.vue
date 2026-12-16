@@ -24,6 +24,7 @@
                           value-format="YYYY-MM-DD" style="width:140px" @change="load" />
           <el-button v-if="hasFilter" size="small" text @click="clearFilter">清筛选</el-button>
           <span class="spacer"></span>
+          <span v-if="delProgress" class="faint">{{ delProgress }}</span>
           <span class="faint">{{ countText }}</span>
         </div>
 
@@ -106,11 +107,18 @@
                 <span v-else class="faint">未记录（没有可用拍摄时间）</span>
               </template>
             </el-table-column>
-            <el-table-column label="操作" width="190" fixed="right">
+            <el-table-column label="操作" width="240" fixed="right">
               <template #default="{ row }">
-                <el-button v-if="!row.is_uncategorized" size="small" text @click="openDetail(row)">详情</el-button>
-                <el-button v-if="!row.is_uncategorized" size="small" type="primary" plain
-                           @click="enterWizard(row)">柜作业 →</el-button>
+                <template v-if="!row.is_uncategorized">
+                  <el-button size="small" text @click="openDetail(row)">详情</el-button>
+                  <el-button size="small" type="primary" plain
+                             @click="enterWizard(row)">柜作业 →</el-button>
+                  <!-- 2026-12-16 老板：误建 / 重复建的柜删不掉 → 删柜入口。
+                       连数据一起删（确认弹窗列清删什么），照片多时后台删 + 进度。 -->
+                  <el-button size="small" text type="danger"
+                             :loading="deletingId === row.id"
+                             @click="delContainer(row)">删除</el-button>
+                </template>
                 <span v-else class="faint">—</span>
               </template>
             </el-table-column>
@@ -139,8 +147,10 @@
  */
 import { ref, computed, onMounted } from 'vue'
 import { useRouter } from 'vue-router'
+import { ElMessage, ElMessageBox } from 'element-plus'
 import { Plus, WarningFilled } from '@element-plus/icons-vue'
-import { api } from '../api.js'
+import { api, del } from '../api.js'
+import { waitPurgeStatus } from '../lib/photosStore.js'
 import { workRange, workDur } from '../lib/core.js'
 import ContainerDetailDrawer from '../components/ContainerDetailDrawer.vue'
 import NewContainerDialog from '../components/NewContainerDialog.vue'
@@ -202,6 +212,47 @@ async function onContainerCreated(c) {
   await load()
   const row = items.value.find((x) => x.container_no === (c && c.container_no))
   if (row) enterWizard(row)
+}
+
+/* ── 删柜（2026-12-16）──────
+ * 误建 / 重复建的柜要能删掉：确认弹窗把「连什么一起删」写清楚，
+ * 确认后走 DELETE /api/containers/{cid}?cascade=1。
+ * 照片多时后端返回 {started:true}（文件删除被杀软拖到分钟级），
+ * 再轮询 /api/photos/purge-status 显示进度（与按批次删照片同一套）。 */
+const deletingId = ref('')
+const delProgress = ref('')
+async function delContainer(row) {
+  const nPhotos = row.photos || 0
+  const nRows = row.checklist_rows || 0
+  const tip = '永久删除柜「' + row.container_no + '」？\n\n'
+    + '将一并删除：\n'
+    + '· 照片 ' + nPhotos + ' 张（记录 + 原始文件 + 缩略图 + 与产品的关联）\n'
+    + '· 清单 ' + nRows + ' 行（清单快照与核对结论；产品库里的产品不删）\n'
+    + '· 这个柜已生成的报告文件\n'
+    + '· 柜本身（柜号 / 封条号 / 客户等信息）\n\n'
+    + '不可恢复'
+  try {
+    await ElMessageBox.confirm(tip, '永久删除柜',
+      { type: 'error', confirmButtonText: '永久删除', cancelButtonText: '取消' })
+  } catch { return }
+  deletingId.value = row.id
+  try {
+    let r = await del('/api/containers/' + encodeURIComponent(row.id) + '?cascade=1')
+    if (r && r.started) {
+      r = await waitPurgeStatus((done, total) => {
+        delProgress.value = '正在删除照片 ' + done + ' / ' + Math.max(total, nPhotos) + '…'
+      })
+    }
+    const n = (r && r.deleted_photos) || 0
+    ElMessage.success('已删除柜「' + row.container_no + '」'
+      + (n ? ('（连 ' + n + ' 张照片，释放 ' + (r.freed_mb || 0) + ' MB）') : ''))
+    await load()
+  } catch (e) {
+    ElMessage.error('删除失败：' + e.message)
+  } finally {
+    deletingId.value = ''
+    delProgress.value = ''
+  }
 }
 
 /* ── 柜详情抽屉 ── */

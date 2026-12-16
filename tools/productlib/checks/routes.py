@@ -74,6 +74,8 @@ ADDED = {
     ('POST', '/api/containers'): '柜页（新建柜）',
     ('GET', '/api/containers/{cid}'): '柜详情（聚合面板）',
     ('PUT', '/api/containers/{cid}'): '柜详情（编辑柜信息）',
+    ('DELETE', '/api/containers/{cid}'):
+        'Containers.vue / ContainerDetailDrawer.vue（删柜：空柜同步删，cascade=1 连数据删，照片多时后台任务）',
     ('POST', '/api/containers/{cid}/reassign'): '柜详情（未分柜批次改挂）',
     ('GET', '/api/containers/{cid}/checklist'): '柜详情（核对清单表）',
     ('GET', '/api/containers/{cid}/supervision-photos'):
