@@ -87,8 +87,8 @@ def api_govern_stop(payload: dict = None):
 # 与 _GOVERN 分开记账：补跑是纯本地小模型，可以和「重治理」共存与否要
 # 明确判断，不能共用一个 running 位互相看不见。
 _OCRBF = {'running': False, 'done': 0, 'total': 0, 'linked': 0,
-          'file': '', 'error': None,
-          'started': ''}
+          'file': '', 'error': None, 'ok': 0, 'failed': 0, 'empty': 0,
+          'error_samples': [], 'started': ''}
 
 
 @router.post('/api/govern/ocr-backfill')
@@ -107,7 +107,7 @@ def api_ocr_backfill(payload: dict):
             return {'started': False,
                     'reason': '已有治理任务在跑（%s），先等它完成' % '、'.join(_running)}
         _OCRBF.update(running=True, done=0, total=0, linked=0, file='',
-                      error=None,
+                      error=None, ok=0, failed=0, empty=0, error_samples=[],
                       started=datetime.now().isoformat(timespec='seconds'))
     cid = (payload.get('container_id') or '').strip()
     bid = (payload.get('batch_id') or '').strip()
@@ -134,7 +134,8 @@ def _run_ocrbf(cid, bid):
                                     progress=prog)
         with _LOCK:
             _OCRBF.update(running=False, done=res['done'], total=res['total'],
-                          linked=res['linked'], file='')
+                          linked=res['linked'], file='', ok=res['ok'], failed=res['failed'],
+                          empty=res['empty'], error_samples=res['error_samples'])
     except Exception as e:  # noqa: BLE001
         with _LOCK:
             _OCRBF.update(running=False, error=str(e)[:500])

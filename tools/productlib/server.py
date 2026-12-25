@@ -56,7 +56,7 @@ ROOT = paths.app_root()
 from fastapi import FastAPI  # noqa: E402
 from fastapi.staticfiles import StaticFiles  # noqa: E402
 
-APP_VERSION = '0.18.28'
+APP_VERSION = '0.18.29'
 app = FastAPI(title='集刻 产品库', version=APP_VERSION)
 
 
@@ -87,6 +87,13 @@ async def no_cache_static(request, call_next):
 
 # 前端已拆成外置资源（app.css + js 模块），静态目录必须挂上
 app.mount('/static', StaticFiles(directory=STATIC_DIR), name='static')
+@app.get('/data-health', include_in_schema=False)
+def data_health():
+    from fastapi.responses import HTMLResponse
+    from tools.productlib.health import page
+    return HTMLResponse(page(store.DEFAULT_DB), headers={'Cache-Control': 'no-store'})
+
+
 app.include_router(api_router)
 
 
@@ -167,8 +174,15 @@ def main():
 
     if a.data:
         os.environ['PL_HOME'] = os.path.abspath(a.data)
+        os.environ.pop('PL_DB', None)
         import subprocess
-        argv = [x for x in sys.argv if x != '--data' and not x.startswith(a.data)]
+        argv = [] if paths.IS_FROZEN else [sys.argv[0]]
+        args = iter(sys.argv[1:])
+        for arg in args:
+            if arg == '--data':
+                next(args, None)
+            elif not arg.startswith('--data='):
+                argv.append(arg)
         # ⚠️ 必须去掉 --data 再 exec，否则子进程又看到它 → 又 exec → 无限重启
         _say('[ .. ] 以数据目录 %s 重启…' % os.path.abspath(a.data))
         raise SystemExit(subprocess.call([sys.executable] + argv))
@@ -186,14 +200,23 @@ def main():
         return 2
     _dd = a.data or paths.data_dir()
     try:
-        res = _up.auto_upgrade(_dd)
+        db = os.path.abspath(store.DEFAULT_DB)
+        if os.path.normcase(db) != os.path.normcase(os.path.abspath(os.path.join(_dd, 'productlib.db'))):
+            if store.needs_migration(db):
+                raise ValueError('PL_DB 指向独立旧库，请先将其和配套文件复制到独立 data 目录，使用升级助手')
+            res = {'needed': False}
+        else:
+            res = _up.auto_upgrade(_dd)
+        # 已完成升级或无需升级时，正常启动不再回写旧路径或移动标准图。
+        if not res.get('failed') and os.path.isfile(db):
+            store._schema_initialized.add(db)
     except Exception as _e:
         _say('[FAIL] 启动前自动升级异常：%s' % _e)
         return 3
     if res.get('failed'):
         _say('[FAIL] 库自动升级未通过：%s' % res.get('error', ''))
         if res.get('backup'):
-            _say('       请用备份还原：%s' % res['backup'])
+            _say('       升级前备份（请保留）：%s' % res['backup'])
         return 3
     if res.get('needed'):
         _say('[ OK ] 已自动升级库结构（升级前已备份到：%s）' % res.get('backup'))
@@ -234,7 +257,20 @@ def main():
     _say('[ .. ] 关掉本窗口 = 关闭产品库')
     _say('[ .. ] 旧版界面仍在: http://%s:%d/（新页面左下角「返回旧版」可随时回）' % (a.host, port))
     if not a.no_browser:
-        threading.Timer(1.0, lambda: webbrowser.open(url)).start()
+        def _open_browser(target_url: str) -> None:
+            if sys.platform == 'darwin':
+                try:
+                    import subprocess
+                    subprocess.Popen(
+                        ['open', target_url],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                    )
+                    return
+                except Exception:
+                    pass
+            webbrowser.open(target_url)
+        threading.Timer(1.0, lambda: _open_browser(url)).start()
 
     import uvicorn
     try:

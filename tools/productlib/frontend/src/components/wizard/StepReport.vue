@@ -171,8 +171,19 @@ async function fetchStatus() {
 }
 
 /** 轮询进度；完成/失败都收口（busy 必须复位，否则按钮永远转圈）。 */
+let epoch = 0
+let taskId = ''
 async function tick() {
+  const current = epoch
   const s = await fetchStatus()
+  if (current !== epoch || !busy.value) return
+  if (s && (s.cid !== props.cid || (taskId && taskId !== s.task_id))) {
+    stopPoll()
+    busy.value = false
+    genError.value = '任务已切换，请查看本柜报告档案'
+    wiz.reports = null
+    return
+  }
   if (!s) {                       // 旧后端 / 接口不可用：直接收口，别转个没完
     stopPoll()
     busy.value = false
@@ -199,6 +210,7 @@ async function tick() {
 async function gen() {
   if (busy.value || !props.canGen) return
   genError.value = ''
+  const current = ++epoch
   const sup = supTouched()
   const picks = (usePicks.value && (pickCount() || sup))
     ? Object.assign(
@@ -216,6 +228,8 @@ async function gen() {
       picks: picks || undefined,
       async: true,          // 新前端要进度：起后台任务 + 轮询；旧版页面不传=同步
     })
+    if (current !== epoch) return
+    taskId = r?.task_id || ''
     if (r && r.started === false) {
       busy.value = false
       genError.value = r.reason || '无法启动'
@@ -239,6 +253,7 @@ async function gen() {
     timer = setInterval(tick, 1000)
     tick()
   } catch (e) {
+    if (current !== epoch) return
     busy.value = false
     genError.value = '生成失败：' + e.message
     ElMessage.error(genError.value)
@@ -246,20 +261,28 @@ async function gen() {
 }
 
 defineExpose({ gen })
-watch(() => props.cid, () => { genError.value = '' })
+watch(() => props.cid, () => {
+  epoch++
+  stopPoll()
+  busy.value = false
+  taskId = ''
+  progress.error = genError.value = ''
+})
 
 /* 进来时如果服务端有一份正在跑，接上进度（切步骤/刷新都不丢反馈） */
 onMounted(async () => {
+  const current = epoch
   if (!wiz.reports) loadReports()
   const s = await fetchStatus()
-  if (s && s.running) {
+  if (current === epoch && s?.running && s.cid === props.cid) {
+    taskId = s.task_id || ''
     Object.assign(progress, s)
     busy.value = true
     stopPoll()
     timer = setInterval(tick, 1000)
   }
 })
-onBeforeUnmount(stopPoll)
+onBeforeUnmount(() => { epoch++; stopPoll() })
 </script>
 
 <style scoped>

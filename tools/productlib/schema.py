@@ -569,6 +569,27 @@ CREATE TABLE IF NOT EXISTS links (
     UNIQUE(code_norm, photo_id)
 );
 
+-- 人工解除后仍允许人工重新选择，但自动任务不得恢复该对。
+CREATE TABLE IF NOT EXISTS delivery_volumes (
+    batch_id TEXT PRIMARY KEY, package TEXT NOT NULL,
+    part INTEGER NOT NULL, total INTEGER NOT NULL, missing INTEGER NOT NULL
+);
+CREATE TRIGGER IF NOT EXISTS clear_delivery_volume AFTER DELETE ON batches
+BEGIN
+    DELETE FROM delivery_volumes WHERE batch_id=OLD.id;
+END;
+
+CREATE TABLE IF NOT EXISTS cleanup_pending (
+    path TEXT PRIMARY KEY, queued_at TEXT NOT NULL, last_error TEXT
+);
+
+CREATE TABLE IF NOT EXISTS auto_link_blocks (
+    photo_id TEXT NOT NULL,
+    code_norm TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY(photo_id, code_norm)
+);
+
 CREATE INDEX IF NOT EXISTS idx_links_code ON links(code_norm);
 CREATE INDEX IF NOT EXISTS idx_links_photo ON links(photo_id);
 CREATE INDEX IF NOT EXISTS idx_links_source ON links(source);

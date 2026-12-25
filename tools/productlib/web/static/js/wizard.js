@@ -50,6 +50,7 @@ let _lastRp = null;               // ④ 最近一次检索结果（局部重绘
 let _anchorWarn = '';             // 脏柜锚点的持久提示（自愈后仍要看得到）
 let _lpFor = '';                  // ④ 已为哪个柜自动载过编码+检索过（避免每次进都重跑）
 let _clBatch = '', _clRows = [], _clPage = 0, _clFor = '';
+let _clRequest = 0, _clErr = '', _clSaving = false, _progRequest = 0;
 const CL_PAGE_MAX = 50;
 /** 清单每页行数：按视口高度算，保证「表格 + 页码」一屏装下（老板要「不要往下滚」）。
  *  一页 50 行时表格比视口还高，页码被挤到下面，看着像没有翻页。 */
@@ -185,22 +186,28 @@ function defaultActive(){
 function nextStepKey(k){ const i = STEPS.indexOf(k); return STEPS[Math.min(i + 1, STEPS.length - 1)]; }
 
 async function loadProgress(advance){
+  const request = ++_progRequest;
   const cid = getCid();
+  const current = ()=>request === _progRequest && getCid() === cid;
   if(!cid){ _prog = null; _detail = null; _loadErr = ''; render(); return; }
   _loadErr = '';
+  let prog;
   try{
-    _prog = await api('/api/containers/' + cid + '/progress');
+    prog = await api('/api/containers/' + cid + '/progress');
+    if(!current()) return;
   }catch(e){
+    if(!current()) return;
     // 🔴 404 = 后端没这个端点 —— 十有八九是**服务进程是旧的**（路由在进程启动时
     //    加载、静态文件每请求现读，于是「界面是新的、接口 404」）。别只甩 Not Found。
     // 🔴 400 + 「柜不存在」= **锚点脏了**：localStorage['plCid'] 按 origin 存、
     //    跨库共用，换机器/换库后还指着旧库的柜（老板 10-07 用绿色包在全新环境
     //    撞到，整页 500）。这种就地把锚点清掉并落到第一个柜，别只弹一句报错。
     const raw = (e && e.message) ? e.message : String(e);
-    _prog = null;
+    _prog = null; _detail = null;
     if(/柜不存在/.test(raw)){
       setCid('');
       const items = await loadContainerOptions().catch(()=>[]);
+      if(getCid() && getCid() !== cid) return;
       if(items && items.length){
         _anchorWarn = '上次选的柜在这个库里没有（换机器或换库后，浏览器里还留着旧柜号「'
                     + cid + '」），已经帮你切到「' + (items[0].container_no || '（未分柜）')
@@ -219,11 +226,15 @@ async function loadProgress(advance){
          '路由在进程启动时加载、页面是每次现读的，所以会「界面是新的、接口 404」。' +
          '重启产品库服务即可。')
       : ('读取向导进度失败：' + raw);
-    toast(_loadErr, 'err');
+    toast(_loadErr, 'err'); render(); return;
   }
   // 柜详情（①②③④ 的结果详情都从它出）—— 单独 try：详情挂了不连累进度
-  try{ _detail = await api('/api/containers/' + cid); }
-  catch(e){ _detail = null; }
+  let detail;
+  try{ detail = await api('/api/containers/' + cid); }
+  catch(e){ if(current()){ _detail = null; _prog = null; _loadErr = '读取柜详情失败：' + e.message; render(); } return; }
+  if(!current()) return;
+  if(!detail || detail.id !== cid){ _prog = null; _detail = null; _loadErr = '柜详情不匹配，请重试'; render(); return; }
+  _detail = detail; _prog = prog;
   // 自动跳步只在**这一步真的完成**时发生。
   // ⚠️ v6 把「导入照片」与「跑治理」并成一步后，不能再"导完就跳"——
   //    治理还没跑呢，跳到④等于把老板从治理面板上带走（实测 Photos 已入库
@@ -298,7 +309,7 @@ function renderBody(){
     const pb = $('#wizPick'); if(pb) pb.onclick = ()=>{ const s = $('#wizCid'); if(s) s.focus(); };
     return;
   }
-  if(!_prog){
+  if(!_prog || !_detail || _detail.id !== cid){
     // ⚠️「还没查完」不等于「没问题」—— 读失败渲染成错误态 + 重试，不停在「读取中」
     body.innerHTML = _loadErr
       ? '<div class="wcard" style="border-color:var(--err)">' +
@@ -338,6 +349,7 @@ function clDirty(){
 }
 function anyDirty(){ return metaDirty() + clDirty(); }
 function confirmLeave(){
+  if(_clSaving){ toast('清单正在保存，请稍候', 'warn'); return false; }
   if(!anyDirty()) return true;
   const what = [];
   if(metaDirty()) what.push('柜信息 ' + metaDirty() + ' 处');
@@ -538,28 +550,34 @@ async function saveMeta(){
 
 /* ── ② 清单内容（可查看 + 可编辑；品名/规格写产品库，行核对写快照）── */
 async function loadChecklistRows(cid){
-  const bs = (_detail ? _detail.batches : []).filter(b => b.kind === 'checklist');
-  if(!bs.length){ _clRows = []; _clBatch = ''; _clFor = ''; return; }
+  if(getCid() !== cid || !_detail || _detail.id !== cid) return false;
+  const request = ++_clRequest;
+  const bs = (_detail.batches || []).filter(b => b.kind === 'checklist');
+  _clErr = '';
+  if(!bs.length){ _clRows = []; _clBatch = ''; _clFor = ''; return true; }
   if(!_clBatch || !bs.some(b => b.id === _clBatch)){
-    // ⚠️ 默认必须挑**行数最多**的那批，不能挑「最后一个」——
-    //    同柜重导会留下一个 0 行的空批次（replace 语义），挑它表格就是空的，
-    //    看起来像「清单没导进来」（实测踩过：1003 行的柜默认显示 0 行）。
     const best = bs.reduce((a, b)=> ((b.rows || 0) > (a.rows || 0) ? b : a), bs[0]);
     _clBatch = (best.rows || 0) > 0 ? best.id : bs[bs.length - 1].id;
   }
-  if(_clFor === cid + '|' + _clBatch) return;      // 已拉过，别重复拉（1000+ 行不便宜）
+  const batch = _clBatch, key = cid + '|' + batch;
+  const current = ()=>request === _clRequest && getCid() === cid && _clBatch === batch;
+  if(_clFor === key) return true;
+  _clRows = []; _clFor = '';
   try{
-    const d = await api('/api/containers/' + cid + '/checklist?batch=' + encodeURIComponent(_clBatch));
+    const d = await api('/api/containers/' + cid + '/checklist?batch=' + encodeURIComponent(batch));
+    if(!current()) return false;
+    if((d.items || []).some(r=>r.batch_id !== batch)) throw new Error('清单批次不匹配');
     _clRows = d.items || [];
     _clPage = 0;
-    _clFor = cid + '|' + _clBatch;
-  }catch(e){ _clRows = []; }
+    _clFor = key;
+  }catch(e){ if(!current()) return false; _clErr = e.message; }
+  return current();
 }
 function detailChecklist(){
   const d = _detail;
   const bs = (d.batches || []).filter(b => b.kind === 'checklist');
   if(!bs.length) return '<div class="faint">这个柜还没有清单批次 —— 在上面点「选择 Excel 导入」。</div>';
-  const total = _clRows.length;
+  const total = _clFor === getCid()+'|'+_clBatch ? _clRows.length : 0;
   const PS = clPageSize();          // 每页行数按视口算，保证表格+页码一屏装下
   const pages = Math.max(1, Math.ceil(total / PS));
   if(_clPage > pages - 1) _clPage = pages - 1;
@@ -602,6 +620,8 @@ function detailChecklist(){
           '<span>第 ' + (_clPage + 1) + ' / ' + pages + ' 页 · 本批 ' + total + ' 行</span>' +
           '<button id="wClNext"' + (_clPage >= pages - 1 ? ' disabled' : '') + '>下一页 ›</button>' +
         '</div>'
+      : _clErr ? '<div class="faint">读取清单失败：' + esc(_clErr) + ' <button id="wClRetry">重试</button></div>'
+      : _clFor !== getCid()+'|'+_clBatch ? '<div class="faint">正在读取清单…</div>'
       : '<div class="faint">这个批次没有行快照（旧清单导入，重导一次即可生成）。</div>') +
     '<div class="wclnote">品名 / 规格保存后写入<b>产品库</b>的产品主记录 —— 和「产品库」页改的是同一份；' +
     'Loading / 核对保存后写入本批次的<b>人工核对结论</b>（留空 = 未核对，报告沿用清单预填值，不会替你猜 PASS）。</div>';
@@ -619,6 +639,8 @@ function clSync(){
   });
 }
 async function saveChecklist(){
+  const cid = getCid(), batch = _clBatch;
+  if(_clSaving || _clFor !== cid+'|'+batch || _clRows.some(r=>r.batch_id !== batch)) return;
   const prods = {}, rowChg = [];
   $$('#wizClBody [data-cl]').forEach(el=>{
     const r = _clRows[+el.dataset.i];
@@ -642,6 +664,8 @@ async function saveChecklist(){
   });
   const np = Object.keys(prods).length;
   if(!np && !rowChg.length) return;
+  _clSaving = true;
+  $$('#wDetail input, #wDetail button, #wDetail select').forEach(el=>el.disabled=true);
   try{
     for(const cn in prods) await patch('/api/products/' + encodeURIComponent(cn), prods[cn]);
     for(const t of rowChg){
@@ -649,8 +673,11 @@ async function saveChecklist(){
         check_result:t.check_result, loading_qty:t.loading_qty, by:'web' });
     }
     toast('已保存：' + np + ' 个产品字段 / ' + rowChg.length + ' 行核对', 'ok');
-    loadProgress(false);
-  }catch(e){ toast('保存失败：' + e.message, 'err'); }
+    if(getCid() === cid && _clBatch === batch){ _clFor = ''; loadProgress(false); }
+  }catch(e){
+    toast('保存失败：' + e.message, 'err');
+    if(getCid() === cid && _clBatch === batch){ _clFor = ''; loadProgress(false); }
+  }finally{ _clSaving = false; }
 }
 
 /* ── ③ 照片浏览：按治理状态 / 分类 / 编码等筛，且能一路加载完 ──
@@ -1838,16 +1865,17 @@ function metaReset(){
   metaSync();
 }
 async function bindChecklist(cid){
-  await loadChecklistRows(cid);
-  if(_active !== 'checklist') return;
+  if(!await loadChecklistRows(cid) || getCid() !== cid || _active !== 'checklist') return;
   const body = $('#wDetail');
   if(body) body.innerHTML = detailChecklist();      // 行数据到位后重画表格
   const bs = $('#wClBatch');
   if(bs) bs.onchange = async ()=>{
     if(!confirmLeave()) { bs.value = _clBatch; return; }
-    _clBatch = bs.value; _clFor = '';
+    _clBatch = bs.value; _clFor = ''; _clRows = []; _clErr = '';
+    if(body) body.innerHTML = detailChecklist();
     await bindChecklist(cid);
   };
+  const retry = $('#wClRetry'); if(retry) retry.onclick = ()=>bindChecklist(cid);
   const sv = $('#wClSave'); if(sv) sv.onclick = saveChecklist;
   const rs = $('#wClReset'); if(rs) rs.onclick = ()=>{
     $$('#wizClBody [data-cl]').forEach(el=>{
@@ -1886,7 +1914,9 @@ async function loadRecent(){
 /* ── 启动与跨模块跳转 ── */
 onCidChange(()=>{
   _genResultHtml = ''; _reports = null;
-  _clBatch = ''; _clRows = []; _clFor = '';
+  ++_clRequest; ++_progRequest; _prog = null; _detail = null;
+  _clBatch = ''; _clRows = []; _clFor = ''; _clErr = '';
+  render();
   _lpFor = ''; _lastRp = null; _wCodes = [];   // ④ 的编码池/检索结果是柜的
   _shOffset = 0;
   _supGroups = null;                            // 监装照片候选同样是柜的

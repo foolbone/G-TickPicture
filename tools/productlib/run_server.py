@@ -33,8 +33,8 @@ def _fix_sys_path():
 def main():
     _fix_sys_path()
     from tools.productlib.server import main as _main
-    _main()
+    return _main()
 
 
 if __name__ == '__main__':
-    main()
+    raise SystemExit(main() or 0)

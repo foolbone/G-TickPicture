@@ -141,7 +141,8 @@ for pid, full in real_map.items():
     rel = s[i + 6:] if i >= 0 else s.split('/')[-1]
     dst = os.path.join(DATA, *rel.split('/'))
     os.makedirs(os.path.dirname(dst), exist_ok=True)
-    shutil.copy2(full, dst)
+    if os.path.realpath(full) != os.path.realpath(dst):
+        shutil.copy2(full, dst)
 chk('Bp 图片已随 data 拷到新位置（6 张）',
     sum(os.path.exists(os.path.join(DATA, *str(v).replace('\\', '/')
                                     .split('/data/')[-1].split('/')))

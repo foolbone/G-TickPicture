@@ -235,7 +235,8 @@ def _run_report_task(payload):
         date = meta.get('inspection_date') or ''
         safe_cno = _safe_fn(meta['container_no'])
         fname = 'LOADING REPORT-CNTR#%s-%s.docx' % (
-            safe_cno, date.replace(' ', '_').replace(',', ''))
+            safe_cno, _safe_fn(date.replace(' ', '_').replace(',', '')))
+        fname = fname[:-5] + '--cid_%s_%s.docx' % (cid, uuid.uuid4().hex[:12])
         out = os.path.join(REPORT_DIR, fname)
         try:
             r = report_gen.build_loading_report(
@@ -287,7 +288,8 @@ def api_loading_docx(payload: dict):
             return {'started': False,
                     'reason': '正在生成另一份报告（%s），等它完成再点' % (
                         _RTASK.get('cid') or '')}
-        _RTASK.update(running=True, phase='准备…', done=0, total=0,
+        task_id = uuid.uuid4().hex
+        _RTASK.update(task_id=task_id, running=True, phase='准备…', done=0, total=0,
                       result=None, error='', started=time.time(), cid=cid)
     if not payload.get('async'):
         # 同步路径（旧前端）：跑完直接回结果，错误照旧抛 HTTPException
@@ -298,7 +300,7 @@ def api_loading_docx(payload: dict):
             raise HTTPException(500, st['error'])
         return st.get('result') or {}
     threading.Thread(target=_run_report_task, args=(payload,), daemon=True).start()
-    return {'started': True, 'container_id': cid}
+    return {'started': True, 'container_id': cid, 'task_id': task_id}
 
 
 @router.get('/api/report/loading-status')
@@ -345,10 +347,13 @@ def api_loading_list():
     """已生成报告列表 + 占用空间。老板常要「上周那版再发一次」—— 没有列表
     就只能重跑一遍（1000 行 250 图 = 20 秒 + 一份重复文件）。"""
     items = _report_files()
-    import re as _re
+    c = con()
+    try:
+        owners = dict(c.execute('SELECT id,container_no FROM containers'))
+    finally:
+        c.close()
     for it in items:
-        m = _re.search(r'CNTR#([^-]+)-', it.get('name', ''))
-        it['container_no'] = m.group(1) if m else None
+        it['container_no'] = store.report_owner(it['name'], owners)
     return {'items': items, 'total_bytes': sum(x['bytes'] for x in items),
             'dir': REPORT_DIR}
 

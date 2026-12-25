@@ -49,7 +49,7 @@ HOST = {
     'clearInterval', 'requestAnimationFrame', 'cancelAnimationFrame', 'navigator',
     'location', 'history', 'alert', 'confirm', 'prompt', 'atob', 'btoa',
     'encodeURIComponent', 'decodeURIComponent', 'encodeURI', 'parseInt',
-    'parseFloat', 'isNaN', 'Intl', 'RegExp', 'Symbol', 'undefined', 'NaN',
+    'parseFloat', 'isFinite', 'requestIdleCallback', 'isNaN', 'Intl', 'RegExp', 'Symbol', 'undefined', 'NaN',
     'Infinity', 'structuredClone', 'performance', 'CustomEvent', 'Event',
     'KeyboardEvent', 'MouseEvent', 'HTMLElement', 'Node', 'NodeList', 'PL',
 }
@@ -82,6 +82,11 @@ def check_undefined(files):
             local.add(m.group(1))
         # 解构/赋值形成的局部名（如 const/let const {a,b} = ...）不必精确到
         # 作用域，这里只需保证「顶层一定有的是合法名」，误报靠 HOST/局部白名单压
+        # 包括具名自执行函数以及形参传入的回调。
+        for fn in re.finditer(r'\bfunction\s*(\w*)\s*\(([^()]*)\)', strip_code(src)):
+            if fn[1]:
+                local.add(fn[1])
+            local.update(x.strip() for x in fn[2].split(',') if x.strip().isidentifier())
         per_local[f] = local
         top |= local
         names = set()

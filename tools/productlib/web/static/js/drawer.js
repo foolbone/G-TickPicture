@@ -2,7 +2,7 @@
 import { $, $$, api, post, patch, del, esc, toast, emptyHtml, busy, go, onTab, onEscape, revTab, setRevCount, kindCls, kindName, kindChip, kindBadge, KIND_LABELS, fmtTaken, fmtGap, diffSec } from './core.js';
 import { openStdEditor, stdSuggest } from './standard.js';
 import { loadStats } from './home.js';
-import { resetViewer } from './photos.js';
+import { resetViewer } from './viewer.js';
 // 注意：产品列表工具栏 / 清单导入属于 products.js，不在这里（曾因机械拆分串到这里，
 // 导致 loadProducts 未定义 —— 已迁回 products.js）
 
@@ -454,7 +454,9 @@ async function openDrawer(pid){
       if(r.tokens_n) bits.push('文字 '+r.tokens_n+' 条');
       if(r.links_added) bits.push('自动关联 '+r.links_added+' 条');
       if(r.hits_n > r.links_added) bits.push((r.hits_n - r.links_added)+' 条进待确认');
-      toast(label+'完成'+(bits.length?'：'+bits.join('，'):''), 'ok');
+      if(r.ocr_ok === false) toast('本地 OCR 失败：'+(r.ocr_error||'未知错误'), 'err');
+      else if(mode === 'ocr' && !r.tokens_n) toast('OCR 未识别到文字，请检查源照片', 'err');
+      else toast(label+'完成'+(bits.length?'：'+bits.join('，'):''), 'ok');
       const fresh = await api('/api/photos/'+pid);
       _drawerCache.set(pid, fresh);
       await openDrawer(pid);

@@ -207,7 +207,7 @@ def photo_rel_path(path):
     return p.lstrip('/') or None
 
 
-def resolve_photo_path(con, pid, path):
+def resolve_photo_path(con, pid, path, *, repair=True):
     """把 photos.path 解析为当前机器上可用的绝对路径（便携化读侧）。
 
     三级解析，命中即返回：
@@ -224,7 +224,7 @@ def resolve_photo_path(con, pid, path):
         return p
     full = os.path.join(_data_root(con), *rel.split('/'))
     if os.path.exists(full):
-        if p != rel:
+        if repair and p != rel:
             try:
                 con.execute('UPDATE photos SET path=? WHERE id=? AND path<>?',
                             (rel, pid, rel))
@@ -357,7 +357,8 @@ def _migrate(con):
     # 照片路径便携化（2026-10-18）：存量绝对路径统一相对化（幂等）。
     # 放最后 —— 依赖上面所有列迁移先完成，且每次 connect 只跑一次。
     try:
-        _migrate_photo_paths(con)
+        if not getattr(con, "atomic_upgrade", False):
+            _migrate_photo_paths(con)
     except Exception:  # noqa: BLE001 —— 迁移失败不锁库，读侧 resolve 还能自愈
         pass
     if not _has_index(con, 'idx_photos_suptag'):
@@ -443,11 +444,12 @@ def _migrate(con):
     # 回填：把已有 products.source_batch 迁到 product_batch（只迁有值的）
     con.execute('''INSERT OR IGNORE INTO product_batch(code_norm, batch_id, created_at)
                    SELECT code_norm, source_batch, created_at FROM products
-                   WHERE source_batch IS NOT NULL AND source_batch != '' ''')
+                   WHERE source_batch IN (SELECT id FROM batches) ''')
     con.commit()
 
     # 标准图落盘布局迁移：扁平 <sid>.jpg → <编码>/<类别>.jpg（幂等，失败不崩）
-    _migrate_standard_layout(con)
+    if not getattr(con, "atomic_upgrade", False):
+        _migrate_standard_layout(con)
 
     # v3：老批次归柜。把还挂在 container_no 上的批次按柜号建 containers 并回填。
     _migrate_containers(con)
@@ -539,18 +541,22 @@ def needs_migration(db_path=None):
         tables = {r[0] for r in con.execute(
             "SELECT name FROM sqlite_master WHERE type='table'")}
         for t in ('products', 'containers', 'batches', 'photos', 'ocr_tokens',
-                  'links', 'runs', 'discover_ignore', 'cand_reject',
+                  'links', 'runs', 'discover_ignore', 'cand_reject', 'suppliers', 'auto_link_blocks', 'cleanup_pending', 'delivery_volumes',
                   'product_batch', 'standard_images', 'checklist_rows'):
             if t not in tables:
                 return True
+        if not con.execute("SELECT 1 FROM sqlite_master WHERE type='trigger' "
+                           "AND name='clear_delivery_volume'").fetchone():
+            return True
         def _cols(t):
             return {r[1] for r in con.execute('PRAGMA table_info(%s)' % t)}
-        if 'review_state' not in _cols('products'):
+        if 'supplier_id' not in _cols('containers') or 'review_state' not in _cols('products'):
             return True
         for c in ('manual_skip', 'skip_at', 'skip_by', 'vision_meta',
                   'photo_usage', 'carton_no', 'supervision_tag', 'sup_tag_ai',
                   'sup_tag_ai_conf', 'sup_tag_ai_reason', 'sup_tag_confirmed',
-                  'import_seq', 'is_invalid', 'invalid_at', 'invalid_by'):
+                  'import_seq', 'is_invalid', 'invalid_at', 'invalid_by', 'photo_ignored',
+                  'ignored_at', 'ignored_by', 'phash'):
             if c not in _cols('photos'):
                 return True
         for c in ('origin', 'orig_name'):
@@ -1378,7 +1384,8 @@ def container_detail(con, cid):
         " IFNULL(p.supervision_tag,'other') AS tag"
         ' FROM photos p JOIN batches b ON b.id=p.batch_id'
         " WHERE b.container_id=? AND p.photo_usage='监装' AND p.is_dup=0"
-        ' AND IFNULL(p.is_invalid,0)=0'
+        ' AND IFNULL(p.is_invalid,0)=0 AND IFNULL(p.photo_ignored,0)=0'
+        ' AND IFNULL(p.manual_skip,0)=0'
         ' ORDER BY p.taken_at DESC, p.created_at DESC, p.id DESC',
         (cid,)).fetchall()
     d['condition_photos'] = {}
@@ -1445,7 +1452,8 @@ def supervision_photos_of(con, cid):
         ' IFNULL(p.supervision_tag,\'other\') AS tag'
         ' FROM photos p JOIN batches b ON b.id=p.batch_id'
         " WHERE b.container_id=? AND p.photo_usage='监装' AND p.is_dup=0"
-        ' AND IFNULL(p.is_invalid,0)=0'
+        ' AND IFNULL(p.is_invalid,0)=0 AND IFNULL(p.photo_ignored,0)=0'
+        ' AND IFNULL(p.manual_skip,0)=0'
         ' ORDER BY p.taken_at ASC, p.created_at ASC, p.id ASC',
         (cid,)).fetchall()
     rows = [r for r in rows if _src_ok(con, r['path'])]
@@ -1641,13 +1649,7 @@ def container_progress(con, cid):
     files = 0
     last_at = None
     if not is_unc:
-        rdir = _paths.reports_dir()
-        if os.path.isdir(rdir):
-            import re as _re
-            pat = _re.compile(r'CNTR#%s' % _re.escape(cno))
-            for fn in os.listdir(rdir):
-                if fn.lower().endswith('.docx') and pat.search(fn):
-                    files += 1
+        files = len(_container_report_files(con, cno))
 
     ready_pct = ((20 if c_done else 0) + (15 if cl_done else 0) +
                  (15 if ph_done else 0) + (25 if gov_done else 0) +
@@ -1971,18 +1973,27 @@ def _rel_under(path, root):
     return rel
 
 
-def _dup_key_map(photos, root):
-    """basename(dup_of) → 相对路径。
-
-    `scan_photos` 的去重是按 basename 记 `dup_of` 的，而入库改用相对路径 ——
-    不映射的话 dup_of 会指向一个库里不存在的 file（同批同名的另一张），
-    「重复件」就变成了「指向空气的指针」。
-    """
-    out = {}
-    for ph in photos:
-        if ph.get('dup_of'):
-            out.setdefault(ph['dup_of'], _rel_under(ph['path'], root))
-    return out
+def _copy_asset(src, dest, batch, digest):
+    """首次沿用旧目录。冲突时另存，不复用其他记录的文件。"""
+    import hashlib
+    import shutil
+    os.makedirs(os.path.dirname(dest), exist_ok=True)
+    try:
+        out = open(dest, 'xb')
+    except FileExistsError:
+        dest = os.path.join(os.path.dirname(dest), batch + '_' + uuid.uuid4().hex[:8]
+                            + '_' + os.path.basename(dest))
+        out = open(dest, 'xb')
+    try:
+        with out, open(src, 'rb') as inp:
+            shutil.copyfileobj(inp, out)
+        with open(dest, 'rb') as check:
+            if digest and hashlib.md5(check.read()).hexdigest() != digest:
+                raise OSError('复制后照片内容不一致')
+        return dest
+    except BaseException:
+        os.remove(dest)
+        raise
 
 
 def add_photos(con, folder, batch_name=None, storage_dir=None, container_id=None,
@@ -2031,19 +2042,26 @@ def add_photos(con, folder, batch_name=None, storage_dir=None, container_id=None
     #
     # 改法：file 存**相对导入根的路径**（`预检/箱A/P_00.jpg`）。天然唯一、
     # 可追溯，展示时还多带箱号信息；读图一直走 `path`（绝对路径），不受影响。
-    dup_map = _dup_key_map(photos, folder)
+    # 只引用本批次实际成功插入的、内容完全一致的原图。
+    canonical_by_hash = {}
     for ph in photos:
         pid = uuid.uuid4().hex[:12]
         path = ph['path']
         _abs_for_hash = path          # 归一前的绝对路径（dhash 要真开文件）
         rel = _rel_under(ph['path'], folder)
+        original_rel = rel
+        prev = con.execute("SELECT p.path FROM photos p JOIN batches b ON p.batch_id=b.id "
+                           "WHERE b.container_id=? AND p.md5=? AND (p.file=? OR substr(p.file,-?)=?)",
+                           (container_id, ph['md5'], rel, len(rel)+1, '/'+rel)).fetchall()
+        if any(_src_ok(con, r[0]) for r in prev):
+            skipped += 1
+            continue
+        if con.execute('SELECT 1 FROM photos WHERE file=?', (rel,)).fetchone():
+            rel = bid + '/' + rel
         if storage_dir:
             os.makedirs(storage_dir, exist_ok=True)
             dst = os.path.join(storage_dir, os.path.basename(rel))
-            if not os.path.exists(dst):
-                import shutil
-                shutil.copy2(ph['path'], dst)
-            path = dst
+            path = _copy_asset(path, dst, bid, ph['md5'])
         elif force_copy or not os.path.abspath(folder).lower().startswith(
                 os.path.abspath(_data_root(con)).lower() + os.sep):
             # 便携化（2026-10-18 老板问题 1）：源目录在 data 根**之外**时，
@@ -2054,12 +2072,9 @@ def add_photos(con, folder, batch_name=None, storage_dir=None, container_id=None
             import shutil as _sh
             _sub = (src_label or os.path.basename(folder.rstrip('\\/'))
                     or 'imported')
-            _dst_dir = os.path.join(paths.data_dir(), 'origin', _sub)
-            _dst = os.path.join(_dst_dir, *rel.split('/'))
-            os.makedirs(os.path.dirname(_dst), exist_ok=True)
-            if not os.path.exists(_dst):
-                _sh.copy2(ph['path'], _dst)
-            path = _dst
+            _dst_dir = os.path.join(_data_root(con), 'origin', _sub)
+            _dst = os.path.join(_dst_dir, *original_rel.split('/'))
+            path = _copy_asset(path, _dst, bid, ph['md5'])
         # 统一归一：文件在库根之内 → path 存相对形态（便携）
         _relp = photo_rel_path(path)
         if _relp and os.path.exists(
@@ -2069,7 +2084,7 @@ def add_photos(con, folder, batch_name=None, storage_dir=None, container_id=None
             carton = (carton_map or {}).get(ph['file'])
             if not carton:
                 carton = carton_from_relpath(ph['path'], root or folder)
-            dup_of = dup_map.get(ph['dup_of']) if ph['dup_of'] else None
+            dup_of = canonical_by_hash.get(ph['md5'])
             con.execute(
                 'INSERT INTO photos(id,file,path,batch_id,taken_at,time_src,bytes,'
                 'md5,is_dup,dup_of,group_idx,govern_state,created_at,carton_no,phash)'
@@ -2078,6 +2093,7 @@ def add_photos(con, folder, batch_name=None, storage_dir=None, container_id=None
                  ph.get('time_src'), ph['bytes'], ph['md5'],
                  1 if dup_of else 0, dup_of, ph['group_idx'],
                  'pending', ts, carton, dhash_of(_abs_for_hash)))
+            canonical_by_hash.setdefault(ph['md5'], rel)
             added += 1
         except sqlite3.IntegrityError:
             # file 唯一冲突 = 这张已经在库里了（同一批交付重复导入）
@@ -2142,16 +2158,12 @@ def scan_standard_folder(root):
                 except Exception:
                     pass
 
-        # 从 manifest 构建 fileName -> carton 映射
         carton_by_file = {}
         if manifest:
             for item in manifest.get('unmatched', []):
-                fn = item.get('fileName', '')
-                carton = item.get('carton')
-                if fn and carton:
-                    # fileName 格式：预检/箱号/文件名，取最后一段作为文件名
-                    basename = os.path.basename(fn)
-                    carton_by_file[basename] = carton
+                key = (item.get('fileName') or '').replace('\\', '/').strip('/')
+                if key and item.get('carton'):
+                    carton_by_file[key] = item['carton']
 
         # ① 预检：{柜}/预检/{箱号}/照片.jpg
         precheck_dir = os.path.join(cdir, '预检')
@@ -2164,7 +2176,7 @@ def scan_standard_folder(root):
                     if not fname.lower().endswith(IMG_EXT):
                         continue
                     full = os.path.join(carton_dir, fname)
-                    carton = carton_by_file.get(fname, carton_name)
+                    carton = carton_by_file.get('预检/%s/%s' % (carton_name, fname), carton_name)
                     results.append((src_dir, carton, full, '预检'))
 
         # ② 监装：{柜}/监装/照片.jpg（App 交付的是平铺目录，无箱号）
@@ -2280,31 +2292,14 @@ def import_standard_folder(con, root, storage_dir=None, container_id=None,
         from PIL import Image
 
         ts = datetime.now().isoformat(timespec='seconds')
-        bid = 'ph_' + hashlib.md5((src_dir + container_no + ts).encode()).hexdigest()[:12]
-
-        # ⚠️ 判重按**来源目录**（批次名带 src_dir），不能按柜号 ——
-        #    现在多个来源目录都挂到同一个柜（柜号以界面选择为准），
-        #    按柜号判重会把第二个目录整批当成"重复"吃掉，静默少导照片。
-        existing = con.execute(
-            'SELECT id, name FROM batches WHERE container_id=? AND kind=?'
-            ' AND name=?',
-            (cid, 'photos', f'标准采集-{src_dir}')).fetchone()
-        if existing:
-            # 该来源目录已导过，检查是否有照片
-            cnt = con.execute('SELECT COUNT(*) FROM photos WHERE batch_id=?',
-                              (existing['id'],)).fetchone()[0]
-            if cnt > 0:
-                container_results.append({
-                    'container_no': container_no,
-                    'src_dir': src_dir,
-                    'added': 0, 'skipped': len(photo_items),
-                    'batch_id': existing['id'],
-                    'all_duplicate': True,
-                    'note': '该照片目录已导入过（同名批次「%s」已有照片）' % existing['name']
-                })
-                total_skipped += len(photo_items)
-                continue
-
+        bid = 'ph_' + uuid.uuid4().hex[:16]
+        # 目录名不能证明整批一致。逐图核对来源、内容、用途、箱号与相对路径。
+        prior = {}
+        for prev in con.execute("SELECT p.* FROM photos p JOIN batches b ON b.id=p.batch_id "
+                                "WHERE b.container_id=? AND b.kind='photos' AND b.name=?",
+                                (cid, '标准采集-' + src_dir)):
+            k = (prev['md5'], prev['carton_no'] or '', prev['photo_usage'])
+            prior.setdefault(k, []).append(prev['path'])
         # 创建批次
         con.execute(
             'INSERT INTO batches(id,kind,name,container_no,item_count,created_at,'
@@ -2319,15 +2314,11 @@ def import_standard_folder(con, root, storage_dir=None, container_id=None,
                 with open(full_path, 'rb') as f:
                     data = f.read()
                 md5 = hashlib.md5(data).hexdigest()
-                # 检查重复（按 md5 + 路径）
-                # ⚠️ 必须**加上路径**：两个来源目录里可能各有一张内容相同但
-                #    路径不同的照片（同一柜的两批交付、或测试/重拍场景）。
-                #    只按 md5 全库判重会把它们当同一张，于是第二个目录整批
-                #    被"重复"吃掉 —— 照片数静默变少，用户看不出来（踩到过）。
-                #    真正该跳过的只有「同一文件被重复导」：那必然是同一路径。
-                dup = con.execute('SELECT id FROM photos WHERE md5=? AND path=?',
-                                  (md5, full_path)).fetchone()
-                if dup:
+                suffix = '/' + os.path.basename(full_path)
+                matches = prior.get((md5, carton or '', usage), [])
+                if any((old.replace('\\','/').endswith(suffix) or
+                        os.path.basename(old).endswith('_' + suffix[1:])) and _src_ok(con, old)
+                       for old in matches):
                     skipped += 1
                     continue
                 # 读取图片尺寸 + EXIF 拍摄时间兜底
@@ -2358,7 +2349,7 @@ def import_standard_folder(con, root, storage_dir=None, container_id=None,
                                     taken_at = t[:19]
                     except Exception:
                         pass
-                pid = 'p_' + hashlib.md5((full_path + ts).encode()).hexdigest()[:16]
+                pid = 'p_' + uuid.uuid4().hex[:16]
                 # 🔴 便携化补漏（2026-10-22）：这条路径此前**只记原地绝对路径**，
                 #    与 add_photos 的便携化口径不一致 —— 而 App 交付包恰恰都是
                 #    「预检/{箱号}/xxx.jpg」标准格式，全走这条。结果：照片留在
@@ -2381,9 +2372,7 @@ def import_standard_folder(con, root, storage_dir=None, container_id=None,
                     _dst = os.path.join(_droot, 'origin', *_parts)
                     try:
                         os.makedirs(os.path.dirname(_dst), exist_ok=True)
-                        if not os.path.exists(_dst):
-                            shutil.copy2(full_path, _dst)
-                        stored_path = _dst
+                        stored_path = _copy_asset(full_path, _dst, bid, md5)
                     except Exception as e:  # noqa: BLE001
                         # 拷不进去不能让照片丢掉：退回原地引用，并且**说出来**
                         print('[WARN] 照片复制进库失败（继续用原路径）：%s (%s)'
@@ -2424,8 +2413,8 @@ def import_standard_folder(con, root, storage_dir=None, container_id=None,
                      usage if usage in schema.PHOTO_USAGES else None, added))
                 added += 1
             except Exception as e:
-                skipped += 1
-                continue
+                con.rollback()
+                raise ContainerError('照片导入失败，请保留原包：%s (%s)' % (full_path, e)) from e
 
         if added == 0:
             con.execute('DELETE FROM batches WHERE id=?', (bid,))
@@ -2496,7 +2485,7 @@ def set_govern(con, photo_id, state, kind=None, kind_conf=None,
          sup_tag, sup_tag_conf, sup_tag_reason, photo_id))
 
 
-def add_tokens(con, photo_id, tokens):
+def add_tokens(con, photo_id, tokens, *, commit=True):
     ts = now_iso()
     con.execute('DELETE FROM ocr_tokens WHERE photo_id=?', (photo_id,))
     for t in tokens:
@@ -2504,7 +2493,8 @@ def add_tokens(con, photo_id, tokens):
                     ' VALUES (?,?,?,?)',
                     (photo_id, t.get('t') or t.get('raw_text', ''),
                      t.get('c') or t.get('confidence', 0.0), ts))
-    con.commit()
+    if commit:
+        con.commit()
 
 
 # ═══════════════════════════════════════════════════════════════════
@@ -2512,7 +2502,7 @@ def add_tokens(con, photo_id, tokens):
 # ═══════════════════════════════════════════════════════════════════
 
 def link(con, code_norm, photo_id, source, confidence=None,
-         evidence=None, created_by='system'):
+         evidence=None, created_by='system', *, commit=True):
     """建立关联。**唯一的写入口**。
 
     手动关联必须传 created_by（人），自动关联记 'system'。
@@ -2524,6 +2514,21 @@ def link(con, code_norm, photo_id, source, confidence=None,
     """
     code_norm = BL.normalize(code_norm)
     ts = now_iso()
+    if source.startswith('auto_'):
+        # 同一条 SQL 内判断并写入，避免后台任务覆盖刚提交的人工决定。
+        cur = con.execute(
+            'INSERT OR REPLACE INTO links(code_norm,photo_id,source,confidence,'
+            'evidence,created_at,created_by) SELECT ?,?,?,?,?,?,? '
+            "WHERE NOT EXISTS (SELECT 1 FROM links WHERE photo_id=? AND source='manual') "
+            'AND NOT EXISTS (SELECT 1 FROM auto_link_blocks WHERE photo_id=? AND code_norm=?) '
+            'AND NOT EXISTS (SELECT 1 FROM cand_reject WHERE photo_id=? AND code_norm=?)',
+            (code_norm, photo_id, source, confidence, evidence, ts, created_by,
+             photo_id, photo_id, code_norm, photo_id, code_norm))
+        if cur.rowcount:
+            if commit:
+                recalc_product_counts(con)
+            return True
+        return False
     con.execute(
         'INSERT OR REPLACE INTO links(code_norm,photo_id,source,confidence,'
         'evidence,created_at,created_by) VALUES (?,?,?,?,?,?,?)',
@@ -2531,7 +2536,10 @@ def link(con, code_norm, photo_id, source, confidence=None,
     # 人工关联 = 老板改主意了。清掉同对的「无关联」否决，否则旧否决会
     # 把这张照片继续挡在候选之外 —— 他明明刚亲手关联了它。
     # 只清人工这一路：自动关联绝不能走到这里（它自己就被否决挡着）。
-    if created_by not in ('system', None):
+    if source == 'manual':
+        con.execute('DELETE FROM auto_link_blocks WHERE code_norm=? AND photo_id=?',
+                    (code_norm, photo_id))
+    if source == 'manual' or created_by not in ('system', None):
         con.execute('DELETE FROM cand_reject WHERE code_norm=? AND photo_id=?',
                     (code_norm, photo_id))
     recalc_product_counts(con)
@@ -2542,6 +2550,9 @@ def unlink(con, code_norm, photo_id):
     cn = BL.normalize(code_norm)
     cur = con.execute('DELETE FROM links WHERE code_norm=? AND photo_id=?',
                       (cn, photo_id))
+    if cur.rowcount:
+        con.execute('INSERT OR IGNORE INTO auto_link_blocks(photo_id,code_norm,created_at) '
+                    'VALUES (?,?,?)', (photo_id, cn, now_iso()))
     # 同时清掉同对的「无关联」否决（10-05）。
     # 理由：老板先否过 → 又亲手关联了 → 现在又解除，这串动作说明他已经
     # 改了主意。留着否决的话，解除后这张照片**不回候选**（它被否决挡着），
@@ -3423,6 +3434,13 @@ def _q_filter(q):
     """
     import build_library as BLM
     qn = BLM.normalize(q)
+    # 完整数字料号精确查关联，未关联的模型命中单独标识，不匹配长码子串。
+    if qn.isdigit() and len(qn) >= 10 and not any(c in q for c in './\\_'):
+        return (" AND (EXISTS (SELECT 1 FROM links l WHERE l.photo_id=p.id AND l.code_norm=?)"
+                " OR (NOT EXISTS (SELECT 1 FROM links l WHERE l.photo_id=p.id)"
+                " AND NOT EXISTS (SELECT 1 FROM auto_link_blocks a WHERE a.photo_id=p.id AND a.code_norm=?)"
+                " AND NOT EXISTS (SELECT 1 FROM cand_reject r WHERE r.photo_id=p.id AND r.code_norm=?)"
+                " AND p.vision_codes LIKE ?))"), [qn, qn, qn, '%"'+qn+'"%']
     terms = [q] if (not qn or qn == q) else [q, qn]
     parts, args = [], []
     for t in terms:
@@ -5396,6 +5414,11 @@ def _dedup_same_shot(rows):
     return [r for r in rows if r['id'] in keep]
 
 
+def _carton_key(value):
+    """只等同 Cage-M501 和 501 等明确写法，保留分箱后缀。"""
+    return re.sub(r'^CAGE-M(?=[0-9])', '', str(value or '').strip().upper())
+
+
 def report_lookup(con, codes, batch_ids=None, per_code=24,
                   std_only=False, std_prefer=True, container_id=None,
                   strategy='balanced'):
@@ -5469,7 +5492,8 @@ def report_lookup(con, codes, batch_ids=None, per_code=24,
         # 让 scoped / photo_count / in_container / container_n 全部同源 ——
         # 只在 scoped 上去重会让「N 张可用」和「柜内 N 张」对不上。
         base = _dedup_same_shot(
-            [r for r in product_photos(con, p['code_norm']) if not r['is_dup']])
+            [r for r in product_photos(con, p['code_norm']) if not r['is_dup'] and not r['is_invalid']
+             and not r['photo_ignored'] and r['photo_usage'] in (None, '预检')])
         if std_only:
             base = [r for r in base if standard_for_photo(con, r['id'])]
         # 老板 10-25 需求②：选图时，没有源文件的图片不要选 —— 候选最上游
@@ -5573,6 +5597,13 @@ def report_lookup(con, codes, batch_ids=None, per_code=24,
                 zip(_rank, items), key=lambda p: (p[0], -p[1]['score'], p[1]['file']))]
             items[0]['reasons'].insert(
                 0, '按策略「%s」优先选中' % PICK_STRATEGY_LABELS.get(strategy, strategy))
+        if _rank is None and cbset:
+            expected = {_carton_key(v) for v in cartons_by_code.get(p['code_norm'], []) if v.strip()}
+            same = {r['id'] for r in scoped if r['batch_id'] in cbset
+                    and _carton_key(r['carton_no']) in expected}
+            if same:
+                items.sort(key=lambda it: it['photo_id'] not in same)
+                items[0]['reasons'].insert(0, '本柜箱号与清单一致')
         items[0]['recommended'] = True
         out.append({
             'input': c, 'found': True,
@@ -5610,10 +5641,14 @@ def report_export(con, out_dir, codes, batch_ids=None, all_photos=False,
     """
     import csv
     os.makedirs(out_dir, exist_ok=True)
-    results = report_lookup(con, codes, batch_ids=batch_ids)
+    results = report_lookup(con, codes, batch_ids=batch_ids, per_code=None)
     pmap = {}
     for k, v in (picks or {}).items():
         if v:
+            if isinstance(v, list):
+                if len(v) != 1:
+                    raise ContainerError('素材导出每码只能指定一张，请检查选图')
+                v = v[0]
             pmap[BL.normalize(str(k))] = str(v)
     csv_rows = []
     n_files = 0
@@ -5632,12 +5667,14 @@ def report_export(con, out_dir, codes, batch_ids=None, all_photos=False,
         sub = os.path.join(out_dir, '%03d_%s' % (seq, safe))
         os.makedirs(sub, exist_ok=True)
         pick_id = pmap.get(r['code_norm'])
-        if all_photos:
+        if all_photos and not pick_id:
             picked = list(r['photos'])
         else:
             chosen = next((x for x in r['photos'] if x['photo_id'] == pick_id),
                           None) if pick_id else None
             if chosen is None:
+                if pick_id:
+                    raise ContainerError('选图已失效，请重新选择：' + r['code_norm'])
                 chosen = next(x for x in r['photos'] if x['recommended'])
             picked = [chosen]
         b64_map = {}
@@ -6194,27 +6231,44 @@ def loading_report_data(con, container_id, reverse_checks=True, picks=None):
         qs = ','.join('?' * len(codes))
         # 每个编码默认取**一张**代表照（想要多张就在②里用「采用」勾选）
         auto = {}
-        for pid, cn in con.execute(
-                'SELECT l.photo_id, l.code_norm FROM links l'
+        expected = {k: {_carton_key(v) for v in vals} for k, vals in cartons.items()}
+        matched = set()
+        # GROUP BY 无法保证 photo_id 来自哪一行。按时间稳定排序后优先同箱。
+        fallback = {}
+        for pid, cn, carton, path in con.execute(
+                'SELECT l.photo_id, l.code_norm, p.carton_no,p.path FROM links l'
                 ' JOIN photos p ON p.id=l.photo_id'
                 ' JOIN batches b ON b.id=p.batch_id'
-                " WHERE b.container_id=? AND p.is_dup=0"
+                " WHERE b.container_id=? AND p.is_dup=0 AND IFNULL(p.is_invalid,0)=0 AND IFNULL(p.photo_ignored,0)=0"
                 "   AND (p.photo_usage IS NULL OR p.photo_usage='预检')"
                 '   AND l.code_norm IN (%s)'
-                ' GROUP BY l.code_norm'
-                ' ORDER BY p.taken_at DESC' % qs,
+                ' ORDER BY p.taken_at DESC, p.id' % qs,
                 [container_id] + sorted(codes)):
+            fallback.setdefault(cn, [pid])
+            if cn in matched or not _src_ok(con, path):
+                continue
             auto.setdefault(cn, [pid])
+            if cn not in matched and _carton_key(carton) in expected.get(cn, ()):
+                auto[cn] = [pid]
+                matched.add(cn)
         # [picks] **叠加覆盖**且支持多张（10-05 只覆盖一张；10-06 老板要求一个
         # 编码可多图）：值可以是 photo_id 或 [photo_id, ...]。
-        merged = {cn: list(v) for cn, v in auto.items()}
+        merged = {cn: auto.get(cn, v) for cn, v in fallback.items()}
         for cn, val in (code_picks or {}).items():
             if cn not in codes:
                 continue
             want = [val] if isinstance(val, str) else list(val or [])
             want = [str(x) for x in want if x]
             if want:
-                merged[cn] = want
+                for pid in set(want):
+                    picked = con.execute(
+                        "SELECT p.path FROM photos p JOIN links l ON l.photo_id=p.id "
+                        "WHERE p.id=? AND l.code_norm=? AND p.is_dup=0 AND COALESCE(p.is_invalid,0)=0 "
+                        "AND COALESCE(p.photo_ignored,0)=0 AND COALESCE(p.photo_usage,'预检')='预检'",
+                        (pid, cn)).fetchone()
+                    if not picked or not _src_ok(con, picked[0]):
+                        raise ContainerError('编码 %s 的选图已失效（%s），请回到第④步重新选图' % (cn, pid))
+                merged[cn] = list(dict.fromkeys(want))
         # (编码, 照片) 对 —— 编码**显式带上**，不靠 links 反查（一张图可能被
         # 多个编码关联，反查会张冠李戴，图注编码就会错）
         pairs = [(cn, pid) for cn in sorted(merged) for pid in merged[cn]]
@@ -6246,28 +6300,20 @@ def loading_report_data(con, container_id, reverse_checks=True, picks=None):
 
     # ── 区块⑦：监装照（卡车头/装柜过程/其他）────────────────────
     # 人工指定（picks.trucks = [photo_id,...]）→ 只出指定的这几张，
-    # 顺序跟人工点的顺序一致；id 不属于本柜监装照的静默丢弃（防脏数据）。
+    # 顺序跟人工点的顺序一致；若不再是本柜的有效监装候选则中止。
     # 没表态（trucks=None）→ 自动：TRUCK_PICTURE_TAGS 全部进。
     trucks = []
     if truck_ids is not None:
-        want = [str(x) for x in (truck_ids or []) if x]
+        want = list(dict.fromkeys(str(x) for x in truck_ids if x))
         if want:
-            qs_t = ','.join('?' * len(want))
-            rows_t = {str(r['id']): r for r in con.execute(
-                'SELECT id, path, supervision_tag, taken_at FROM photos'
-                ' WHERE id IN (%s)' % qs_t, want)}
+            allowed = {i['photo_id'] for slot in supervision_photos_of(con, container_id)['slots']
+                       if slot['section'] == 'truck' for i in slot['items']}
             for pid in want:
-                r = rows_t.get(pid)
-                if not r:
-                    continue
-                chk = con.execute(
-                    'SELECT 1 FROM photos p JOIN batches b ON b.id=p.batch_id'
-                    ' WHERE p.id=? AND b.container_id=?'
-                    " AND p.photo_usage='监装' AND p.is_dup=0",
-                    (pid, container_id)).fetchone()
-                if not chk:
-                    continue
-                images[r['id']] = r['path']
+                if pid not in allowed:
+                    raise ContainerError('监装选图已失效，请重新选择：' + pid)
+                r = con.execute('SELECT id,path,supervision_tag,taken_at FROM photos WHERE id=?',
+                                (pid,)).fetchone()
+                images[pid] = resolve_photo_path(con, pid, r['path'])
                 _tag = r['supervision_tag'] or 'other'
                 _slot = schema.truck_slot_of_tag(_tag)
                 trucks.append({'photo_id': r['id'],
@@ -6287,8 +6333,8 @@ def loading_report_data(con, container_id, reverse_checks=True, picks=None):
             'SELECT id, path, supervision_tag, taken_at FROM photos'
             ' WHERE batch_id IN (SELECT id FROM batches WHERE container_id=?)'
             "   AND photo_usage='监装' AND is_dup=0"
-            '   AND IFNULL(is_invalid,0)=0'
-            ' ORDER BY taken_at ASC, id ASC',
+            '   AND IFNULL(is_invalid,0)=0 AND IFNULL(photo_ignored,0)=0 AND IFNULL(manual_skip,0)=0'
+            ' ORDER BY taken_at ASC, created_at ASC, id ASC',
             (container_id,)).fetchall()
         auto_rows = [r for r in auto_rows if _src_ok(con, r['path'])]
         for slot_key, _label, cap, tags, _caption in schema.TRUCK_SLOTS:
@@ -6338,13 +6384,16 @@ def loading_report_data(con, container_id, reverse_checks=True, picks=None):
                 'SELECT p.id, p.path FROM photos p'
                 ' JOIN batches b ON b.id=p.batch_id'
                 ' WHERE p.id=? AND b.container_id=? AND p.is_dup=0'
+                "   AND p.photo_usage='监装' AND IFNULL(p.is_invalid,0)=0"
+                "   AND IFNULL(p.photo_ignored,0)=0 AND IFNULL(p.manual_skip,0)=0"
                 "   AND IFNULL(p.supervision_tag,'other') IN (%s)"
                 % ','.join('?' * len(pool)),
                 (pid, container_id) + tuple(pool)).fetchone()
-            if row:
-                images[row['id']] = resolve_photo_path(con, row['id'], row['path'])
-                conditions[tag] = [_report_image_path(con, row['id'], images)]
-                break
+            if not row or not _src_ok(con, row['path']):
+                raise ContainerError('柜况选图已失效，请重新选择：' + pid)
+            images[pid] = resolve_photo_path(con, pid, row['path'])
+            conditions[tag] = [_report_image_path(con, pid, images)]
+            break
 
     # ── 汇总 ─────────────────────────────────────────────────
     def _tot(key):
@@ -6415,6 +6464,7 @@ def delete_checklist_batch(con, bid):
         raise ContainerError('这不是清单批次（kind=%s）' % b['kind'])
     n = con.execute('SELECT COUNT(*) FROM checklist_rows WHERE batch_id=?',
                     (bid,)).fetchone()[0]
+    con.execute('DELETE FROM product_batch WHERE batch_id=?', (bid,))
     con.execute('DELETE FROM checklist_rows WHERE batch_id=?', (bid,))
     con.execute('DELETE FROM batches WHERE id=?', (bid,))
     con.commit()
@@ -6475,31 +6525,31 @@ def delete_photo_batch(con, bid):
     con.execute('DELETE FROM batches WHERE id=?', (bid,))
     con.commit()
     return {'deleted_photos': r['deleted'], 'files_removed': r['files_removed'],
+            'failed_files': r.get('failed_files', []),
             'freed_mb': r['freed_mb'], 'container_id': b['container_id']}
 
 
-def _container_report_files(con, container_no):
-    """该柜在 data/reports 下的报告文件（文件名 `CNTR#<柜号>-` 精确匹配）。
+def report_owner(filename, containers):
+    # 新文件使用柜 ID；旧档仅在柜号唯一且日期格式明确时认领。
+    tagged = re.search(r'--cid_([a-f0-9]{12})_[a-f0-9]{12}\.docx$', filename)
+    if tagged:
+        return containers.get(tagged[1])
+    hits = []
+    for cid, no in containers.items():
+        safe = re.sub(r'[\\/:*?"<>|]', '_', no.strip())
+        if re.fullmatch(r'.*CNTR#' + re.escape(safe) +
+                        r'-(?:\d{8}-\d{4}|\d{1,2}(?:st|nd|rd|th)_[A-Za-z]{3}_\d{4}|\d{4}-\d\d-\d\d|[A-Za-z]{3}-\d{1,2}-\d{4})(?:-\d{6})?\.docx', filename):
+            hits.append(no)
+    return hits[0] if len(hits) == 1 else None
 
-    只认 `CNTR#<柜号>-` 这一段：柜号 "e" 不能误伤 "CNTR#e2-…"，
-    所以紧跟 `-`。报告文件不在库里（磁盘扫描），删柜时一起清掉。
-    """
-    no = (container_no or '').strip()
-    if not no:
-        return []
+
+def _container_report_files(con, container_no):
     d = os.path.join(_data_root(con), 'reports')
+    containers = dict(con.execute('SELECT id,container_no FROM containers'))
     if not os.path.isdir(d):
         return []
-    pat = re.compile(r'CNTR#%s-' % re.escape(no))
-    out = []
-    try:
-        names = sorted(os.listdir(d))
-    except OSError:
-        return []
-    for fn in names:
-        if fn.lower().endswith('.docx') and pat.search(fn):
-            out.append(fn)
-    return out
+    return sorted(fn for fn in os.listdir(d)
+                  if not fn.startswith('~$') and report_owner(fn, containers) == container_no)
 
 
 def container_delete_preview(con, cid):
@@ -6575,18 +6625,20 @@ def delete_container(con, cid, cascade=False, progress=None):
         rows_deleted = con.execute(
             'SELECT COUNT(*) FROM checklist_rows WHERE batch_id IN'
             ' (SELECT id FROM batches WHERE container_id=?)', (cid,)).fetchone()[0]
+        con.execute('DELETE FROM product_batch WHERE batch_id IN (SELECT id FROM batches WHERE container_id=?)', (cid,))
         con.execute('DELETE FROM checklist_rows WHERE batch_id IN'
                     ' (SELECT id FROM batches WHERE container_id=?)', (cid,))
         con.execute('DELETE FROM batches WHERE container_id=?', (cid,))
-        # ③ 报告文件
+    con.execute('DELETE FROM containers WHERE id=?', (cid,))
+    con.commit()
+    failed_files = list(purge.get('failed_files', []))
+    if cascade:
         for fn in prev['reports']:
             try:
                 os.remove(os.path.join(_data_root(con), 'reports', fn))
                 reports_deleted += 1
             except OSError:
-                pass
-    con.execute('DELETE FROM containers WHERE id=?', (cid,))
-    con.commit()
+                failed_files.append(fn)
     return {
         'container_no': prev['container_no'],
         'deleted_photos': purge['deleted'],
@@ -6594,7 +6646,7 @@ def delete_container(con, cid, cascade=False, progress=None):
         'freed_mb': purge['freed_mb'],
         'deleted_batches': prev['batches'] if cascade else 0,
         'deleted_rows': rows_deleted,
-        'deleted_reports': reports_deleted,
+        'deleted_reports': reports_deleted, 'failed_files': failed_files,
     }
 
 
@@ -6694,19 +6746,29 @@ def _purge_rows(con, rows, progress=None):
     （实测 167 张 / 321 文件 = 178s），大批量必须走后台任务 + 进度反馈。
     """
     root = _data_root(con)
-    files, freed = [], 0
+    queued = set()
+    def canonical(path):
+        return os.path.normcase(os.path.realpath(path))
 
-    def _rm(p):
-        nonlocal freed
-        if p and os.path.exists(p):
-            try:
-                sz = os.path.getsize(p)
-                os.remove(p)
-                files.append(p)
-                freed += sz
-            except OSError as e:
-                files.append('%s（删除失败：%s）' % (p, e))
+    def locate(path):
+        if not path:
+            return None
+        if os.path.isabs(path) and os.path.exists(path):
+            return path
+        rel = photo_rel_path(path)
+        return os.path.join(root, *rel.split('/')) if rel else None
 
+    def _rm(path):
+        if not path or not os.path.isfile(path) or os.path.islink(path):
+            return
+        target = canonical(path)
+        # 库外原件、旧库绝对路径及其他数据库文件均禁止联删。
+        if any(target.startswith(canonical(os.path.join(root, name)) + os.sep)
+               for name in ('origin', 'standard', 'uploads', 'thumbs', 'view')):
+            queued.add(target)
+
+    if not con.in_transaction:
+        con.execute('BEGIN IMMEDIATE')
     _n = 0
     _total = max(1, len(rows))
     for pid, r in rows.items():
@@ -6733,13 +6795,29 @@ def _purge_rows(con, rows, progress=None):
             for nm in os.listdir(vdir):
                 if nm.startswith(prefix):
                     _rm(os.path.join(vdir, nm))
-        # ④ 原图（最后删 —— 万一中途抛错，记录还在，文件还在）
-        try:
-            full = resolve_photo_path(con, pid, r['path'])
-        except Exception:  # noqa: BLE001
-            full = None
-        _rm(full)
+        _rm(locate(r["path"]))
+        con.execute('DELETE FROM auto_link_blocks WHERE photo_id=?', (pid,))
         con.execute('DELETE FROM photos WHERE id=?', (pid,))
+    for (path,) in con.execute('SELECT path FROM photos UNION ALL SELECT file FROM standard_images'):
+        full = locate(path)
+        if full:
+            queued.discard(canonical(full))
+    con.executemany('INSERT OR IGNORE INTO cleanup_pending(path, queued_at) VALUES (?,?)',
+                    [(p, now_iso()) for p in queued])
+    # 先提交数据库，再清文件。崩溃或占用时保留清理清单，不自动重试旧路径。
+    recalc_product_counts(con)
+    files, failed, freed = [], [], 0
+    for path in queued:
+        try:
+            size = os.path.getsize(path)
+            os.remove(path)
+        except OSError as exc:
+            failed.append(path)
+            con.execute('UPDATE cleanup_pending SET last_error=? WHERE path=?', (str(exc), path))
+        else:
+            files.append(path)
+            freed += size
+            con.execute('DELETE FROM cleanup_pending WHERE path=?', (path,))
     con.commit()
-    return {'deleted': len(rows), 'files_removed': len(files),
+    return {'deleted': len(rows), 'files_removed': len(files), 'failed_files': failed,
             'freed_mb': round(freed / 1048576.0, 1), 'files': files[:20]}

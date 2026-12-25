@@ -67,6 +67,17 @@ BEFORE = [
 #   改成登记制：新增端点写清前端落点才放行；**没登记的**仍然 FAIL，
 #   那才是真问题（幽灵端点：后端有、前端无，永远没人调）。
 ADDED = {
+    ('GET', '/data-health'): '产品库数据健康检查',
+    ('GET', '/api/photos/purge-status'): '照片库清理进度',
+    ('POST', '/api/photos/purge'): '照片库清理',
+    ('POST', '/api/photos/purge-async'): '照片库后台清理',
+    ('POST', '/api/photos/import-zip'): '交付 ZIP 导入',
+    ('DELETE', '/api/checklists/{bid}'): '柜清单批次删除',
+    ('DELETE', '/api/photos/batches/{bid}'): '照片批次删除',
+    ('GET', '/api/suppliers'): '供应商列表',
+    ('POST', '/api/suppliers'): '供应商新增',
+    ('PUT', '/api/suppliers/{sid}'): '供应商更新',
+    ('DELETE', '/api/suppliers/{sid}'): '供应商移除',
     ('GET', '/api/discover/count'):
         'App.vue / Products.vue（新产品待审数量角标）',
     # ── 柜号主线（2026-10-05 v3）──

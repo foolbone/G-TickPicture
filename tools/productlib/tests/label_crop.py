@@ -71,14 +71,15 @@ def make_label_photo(path):
     # 标签底板：白底黑框，占左上角一块（约 1200×420 —— 面积 4% < 45%）
     d.rectangle([80, 120, 1280, 540], fill=(255, 255, 255), outline=(0, 0, 0), width=6)
     f = None
-    for size in (110, 90, 72, 56, 44):
+    for font in ('arial.ttf', '/System/Library/Fonts/Supplemental/Arial.ttf',
+                 '/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf'):
         try:
-            f = ImageFont.truetype('arial.ttf', size)
+            f = ImageFont.truetype(font, 110)
             break
         except OSError:
             continue
     if f is None:
-        f = ImageFont.load_default()
+        f = ImageFont.load_default(size=110)
     d.text((110, 200), CODE, fill=(10, 10, 10), font=f)
     d.text((110, 380), 'VALVE DN50', fill=(30, 30, 30), font=f)
     im.save(path, 'JPEG', quality=92)

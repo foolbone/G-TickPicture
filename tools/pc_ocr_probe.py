@@ -275,8 +275,6 @@ MAX_REC_CROPS = 40
 
 
 def rotate(img, code):
-    if code == 0:
-        return img
     return cv2.rotate(img, code)
 
 
@@ -295,6 +293,19 @@ def run_photo(path, four_dir=False):
     t_det = time.time() - t0
     boxes = boxes_from_prob_map(prob, ow, oh, 1.0)
     boxes = boxes[:MAX_REC_CROPS]  # 已按面积降序
+    # Preserve upright detections first; supplement vertical text in four-direction mode.
+    if four_dir and len(boxes) < MAX_REC_CROPS:
+        extra_start = time.time()
+        for x0, y0, x1, y1, sc in det_boxes_multi(path, dirs=(1, 2), image=img):
+            # Rotated detection is meant for elongated vertical text, not fragments of upright lines.
+            if y1 - y0 < 1.5 * (x1 - x0):
+                continue
+            b = [x0, y0, x1, y1, sc, (x1 - x0) * (y1 - y0)]
+            if all(iou_of(b, k) <= NMS_IOU for k in boxes):
+                boxes.append(b)
+                if len(boxes) >= MAX_REC_CROPS:
+                    break
+        t_det += time.time() - extra_start
     texts = []
     t_rec = 0.0
     for (x0, y0, x1, y1, sc, _) in boxes:
@@ -322,20 +333,9 @@ def run_photo(path, four_dir=False):
             "texts": texts, "det_boxes": boxes}
 
 
-def det_boxes_multi(path, dirs=(0, 1, 2)):
-    """整图多方向 det 合并：对原图及旋转 ±90° 分别跑文本检测，把旋转图的
-    框坐标换算回原图，合并返回（原图坐标系 [x0,y0,x1,y1,score]）。
-
-    背景：det 模型对竖排（旋转 90°）的小字标签文字召回弱（如一张竖排 label
-    只在 0° 检出右半 2 框、漏左半 PNUM/PNAME）。把整图旋转 ±90° 再 det 能补
-    回竖排字段，合并框后聚类区即可覆盖完整标签，避免裁剪把标签一部分裁掉。
-
-    坐标系换算（cv2.rotate，新图点 (x,y)）：
-      ROTATE_90_CLOCKWISE        -> 原图 (y, ow-1-x)
-      ROTATE_90_COUNTERCLOCKWISE -> 原图 (oh-1-y, x)
-    dirs: 0=原图, 1=顺时针90°, 2=逆时针90°（默认全开）
-    """
-    img = cv2.imdecode(np.fromfile(path, dtype=np.uint8), cv2.IMREAD_COLOR)
+def det_boxes_multi(path, dirs=(0, 1, 2), image=None):
+    """Detect in multiple orientations and map half-open boxes to the original image."""
+    img = image if image is not None else cv2.imdecode(np.fromfile(path, dtype=np.uint8), cv2.IMREAD_COLOR)
     if img is None:
         return []
     oh, ow = img.shape[:2]
@@ -347,17 +347,16 @@ def det_boxes_multi(path, dirs=(0, 1, 2)):
         elif d == 2:
             w = cv2.rotate(img, cv2.ROTATE_90_COUNTERCLOCKWISE)
         wh, ww = w.shape[:2]
-        xin, small = det_input(w)
+        xin, _ = det_input(w)
         prob = det_sess.run(None, {DET_IN: xin})[0][0, 0]
-        boxes = boxes_from_prob_map(prob, ww, wh, 1.0)
-        for (x0, y0, x1, y1, sc, _) in boxes:
+        for x0, y0, x1, y1, sc, _ in boxes_from_prob_map(prob, ww, wh, 1.0):
             if d == 1:
-                px0, py0, px1, py1 = int(y0), ow - 1 - int(x1), int(y1), ow - 1 - int(x0)
+                px0, py0, px1, py1 = y0, oh - x1, y1, oh - x0
             elif d == 2:
-                px0, py0, px1, py1 = int(x0), oh - 1 - int(y1), int(x1), oh - 1 - int(y0)
+                px0, py0, px1, py1 = ow - y1, x0, ow - y0, x1
             else:
-                px0, py0, px1, py1 = int(x0), int(y0), int(x1), int(y1)
-            allb.append([px0, py0, px1, py1, float(sc)])
+                px0, py0, px1, py1 = x0, y0, x1, y1
+            allb.append([max(0, math.floor(px0)), max(0, math.floor(py0)), min(ow, math.ceil(px1)), min(oh, math.ceil(py1)), float(sc)])
     return allb
 
 

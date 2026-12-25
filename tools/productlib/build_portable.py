@@ -20,6 +20,7 @@
    脚本会自己探测并打印用的是哪个，别拿没有 fastapi/Pillow 的那个去打。
 """
 import argparse
+import hashlib
 import os
 import shutil
 import subprocess
@@ -34,6 +35,7 @@ SPEC = os.path.join(HERE, 'productlib.spec')
 ENTRY = os.path.join(HERE, 'run_server.py')
 LAUNCHER = os.path.join(HERE, '启动产品库.ps1')
 APP_NAME = '集刻产品库'
+APP_VERSION = '0.18.29'
 
 # 候选解释器：优先 workbuddy 管理的那个，其次系统 Python，最后当前这个
 CANDIDATES = [
@@ -46,7 +48,7 @@ CANDIDATES = [
 #    onnxruntime + opencv，两者合计约 75MB。**曾经不在这里**，
 #    于是在开发机上这两个包一消失，打包照样「成功」，只是产出一个
 #    OCR 静默失灵的包 —— 缺依赖要在打包这一步就炸，不能等用户导入照片才发现。
-REQUIRED = ['PyInstaller', 'fastapi', 'uvicorn', 'PIL', 'docx', 'openpyxl',
+REQUIRED = ['PyInstaller', 'fastapi', 'multipart', 'uvicorn', 'PIL', 'docx', 'openpyxl',
             'xlrd', 'numpy', 'lxml', 'cv2', 'onnxruntime']
 
 
@@ -65,7 +67,7 @@ def fail(msg):
 
 def pick_python():
     """挑一个依赖齐全的解释器。找不到就明说，别默默打出一个跑不起来的包。"""
-    for p in CANDIDATES + [sys.executable]:
+    for p in [sys.executable] + CANDIDATES:
         if not p or not os.path.exists(p):
             continue
         r = subprocess.run([p, '-c',
@@ -117,24 +119,27 @@ def post_build(app_dir):
     # 启动脚本
     if os.path.exists(LAUNCHER):
         shutil.copy2(LAUNCHER, os.path.join(app_dir, '启动产品库.ps1'))
+        shutil.copy2(LAUNCHER, os.path.join(app_dir, 'launch.ps1'))
         ok('已放入 启动产品库.ps1（自动挑空闲端口）')
     # 双击入口：多数人不会去 cmd 里敲命令
     cmd = os.path.join(app_dir, '启动产品库.cmd')
-    with open(cmd, 'w', encoding='gbk', errors='replace') as f:
+    with open(cmd, 'w', encoding='ascii', newline='') as f:
         f.write('@echo off\r\n'
-                'rem 由 build_portable.py 生成：双击即启动产品库\r\n'
                 'powershell -NoProfile -ExecutionPolicy Bypass '
-                '-File "%~dp0启动产品库.ps1"\r\n'
+                '-File "%~dp0launch.ps1"\r\n'
                 'if errorlevel 1 pause\r\n')
     ok('已放入 启动产品库.cmd（双击入口）')
     # 升级启动器：绿色包里没有 Python，双击 .py 打不开；所以用 .cmd 调 exe
     # 的 --upgrade 子命令（server.py 接到它后跑 upgrade.main）。exe 同级 data/
     # 就是默认数据目录 —— 正好是「把老 data\\ 拷进新目录」后的位置。
     ucmd = os.path.join(app_dir, '升级助手.cmd')
-    with open(ucmd, 'w', encoding='gbk', errors='replace') as f:
+    with open(os.path.join(app_dir, 'upgrade.ps1'), 'w', encoding='utf-8-sig', newline='') as f:
+        f.write("& (Join-Path $PSScriptRoot '集刻产品库.exe') --upgrade\r\n"
+                "exit $LASTEXITCODE\r\n")
+    with open(ucmd, 'w', encoding='ascii', newline='') as f:
         f.write('@echo off\r\n'
-                'rem 由 build_portable.py 生成：双击即备份+升级库结构+逐表核对\r\n'
-                '"%~dp0集刻产品库.exe" --upgrade\r\n'
+                'powershell -NoProfile -ExecutionPolicy Bypass '
+                '-File "%~dp0upgrade.ps1"\r\n'
                 'if errorlevel 1 pause\r\n')
     ok('已放入 升级助手.cmd（双击即跑升级流程）')
     # OCR 模型：spec 已收进 _internal/ocr，这里**再放一份到 exe 同级 ocr/**。
@@ -214,8 +219,8 @@ def post_build(app_dir):
             '    reports\\        生成的装柜报告 docx\n'
             '    thumbs\\ uploads\\  缩略图与上传临时文件（可删，会自动重建）\n'
             '  ⚠️ 备份 = 把整个 data\\ 文件夹拷走。换电脑也这么做。\n'
-            '  ⚠️ 原照片不在这里（照片库是「原地引用」照片所在目录的），\n'
-            '     换机器后照片路径会失效，需要重新导入照片批次。\n\n'
+            '  ⚠️ 新版导入的原照片通常在 data\\origin\\，历史记录可能引用库外位置。\n'
+            '     升级前另行备份库外原图，换机器后检查缺失源文件。\n\n'
             'ocr\\ 目录（图片治理的本地 OCR 模型）\n'
             '  det.onnx / rec.onnx / keys.txt 三个文件，缺一不可。\n'
             '  想提高识别率可以自己换一套同名文件进来，无需重打包。\n\n'
@@ -234,7 +239,7 @@ def post_build(app_dir):
             '    照片就提交一次，锁的时间极短。\n'
             '  · 别把产品库开两份：同一个 data\\ 只能被一个进程写。\n'
             '  · 双击没反应：看黑窗口里的报错；多半是端口被占，会自动换端口\n'
-            '  · 杀毒软件拦：本程序未做数字签名，被拦时加信任即可\n'
+            '  · 杀毒软件拦：本程序未做数字签名，请先核对来源和哈希，再联系维护人员\n'
             '  · 界面打开但功能 404：说明打包漏了模块，把报错发给技术支持\n')
     ok('已放入 使用说明.txt')
 
@@ -253,10 +258,10 @@ def make_zip(app_dir):
     # zip 放在 app_dir 的**上级**（与 <时间戳> 同级），名字带上时间戳，
     # 这样"哪个 zip 对应哪次构建"一眼可见，也不会覆盖上一次的包。
     zpath = os.path.join(os.path.dirname(app_dir),
-                         APP_NAME + '_绿色包_%s.zip'
-                         % time.strftime('%Y%m%d_%H%M'))
+                         APP_NAME + '_绿色包_%s_%s.zip'
+                         % (APP_VERSION, time.strftime('%Y%m%d_%H%M%S')))
     if os.path.exists(zpath):
-        os.remove(zpath)
+        fail('发布 ZIP 已存在，拒绝覆盖')
     t0 = time.time()
     with zipfile.ZipFile(zpath, 'w', zipfile.ZIP_DEFLATED) as z:
         for root, _dirs, files in os.walk(app_dir):
@@ -264,6 +269,14 @@ def make_zip(app_dir):
                 full = os.path.join(root, fn)
                 z.write(full, os.path.join(
                     APP_NAME, os.path.relpath(full, app_dir)))
+    with zipfile.ZipFile(zpath) as z:
+        bad = z.testzip()
+        if bad:
+            fail('发布 ZIP CRC 校验失败：' + bad)
+    with open(zpath, 'rb') as f:
+        digest = hashlib.file_digest(f, 'sha256').hexdigest()
+    with open(zpath + '.sha256', 'w', encoding='utf-8') as f:
+        f.write(digest + '  ' + os.path.basename(zpath) + '\n')
     ok('已打包 zip：%s（%.0f MB，用时 %.0f 秒）'
        % (zpath, os.path.getsize(zpath) / 1048576, time.time() - t0))
     return zpath
@@ -276,7 +289,9 @@ def main():
     ap.add_argument('--zip', action='store_true', help='构建后打 zip（拷到别的电脑）')
     a = ap.parse_args()
 
-    for f in (SPEC, ENTRY):
+    if sys.platform != 'win32':
+        fail('Windows EXE 必须在 Windows 上使用 PyInstaller 构建，不能把 macOS/Linux 产物当成 Windows 绿色包。')
+    for f in (SPEC, ENTRY, os.path.join(HERE, 'web-app-dist', 'index.html')):
         if not os.path.exists(f):
             fail('缺文件：%s' % f)
     py = pick_python()
@@ -287,6 +302,22 @@ def main():
     if not os.path.isdir(app_dir):
         fail('产物目录不存在：%s' % app_dir)
     post_build(app_dir)
+    # 真实运行冻结后的程序，核验路由、前端、OCR、报告和独立数据目录。
+    # 通过才发布 ZIP；失败时保留构建目录供排查，不生成绿色包。
+    smoke = subprocess.run([py, os.path.join(HERE, 'checks', 'package_smoke.py'),
+                            '--exe', os.path.join(app_dir, APP_NAME + '.exe')],
+                           cwd=REPO_ROOT)
+    if smoke.returncode:
+        fail('冻结版实测未通过，停止生成发布 ZIP')
+    ok('冻结版隔离数据库、OCR、报告实测通过')
+    with open(os.path.join(app_dir, 'BUILD_INFO.txt'), 'w', encoding='utf-8') as f:
+        f.write('集刻产品库 ' + APP_VERSION + '\n')
+        f.write('Windows released candidate / frozen smoke passed\n')
+        f.write(subprocess.check_output([py, '--version'], text=True))
+        f.write(subprocess.check_output([py, '-m', 'pip', 'freeze'], text=True))
+    guide = os.path.join(REPO_ROOT, 'doc', '升级说明.md')
+    if os.path.isfile(guide):
+        shutil.copy2(guide, os.path.join(app_dir, '升级说明.md'))
     if a.zip:
         make_zip(app_dir)
     total = 0

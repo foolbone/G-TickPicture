@@ -61,14 +61,32 @@ def backup(data_dir):
     """
     if not os.path.isdir(data_dir):
         fail('数据目录不存在：%s' % data_dir)
-    stamp = time.strftime('%Y%m%d_%H%M%S')
+    import uuid
+    stamp = time.strftime('%Y%m%d_%H%M%S') + '_' + uuid.uuid4().hex[:6]
     dst = os.path.join(os.path.dirname(os.path.abspath(data_dir)),
                        '%s_备份_%s' % (os.path.basename(os.path.abspath(data_dir)), stamp))
     if os.path.exists(dst):
         fail('备份目标已存在：%s' % dst)
     log('备份 %s → %s' % (data_dir, dst))
     t0 = time.time()
-    shutil.copytree(data_dir, dst)
+    db = os.path.join(data_dir, 'productlib.db')
+    required = sum(os.path.getsize(os.path.join(root, name))
+                   for root, _, names in os.walk(data_dir) for name in names)
+    required += os.path.getsize(db) + 32 * 1024 * 1024
+    if shutil.disk_usage(data_dir).free < required:
+        raise OSError('磁盘空间不足，未升级。请至少留出 %d MB' % (required // 1048576 + 1))
+    def exclude(root, names):
+        return ['productlib.db', 'productlib.db-wal', 'productlib.db-shm',
+                'productlib.db-journal'] if os.path.abspath(root) == os.path.abspath(data_dir) else []
+    staging = dst + '.partial'
+    shutil.copytree(data_dir, staging, ignore=exclude)
+    from contextlib import closing
+    with closing(sqlite3.connect(db)) as src, closing(sqlite3.connect(
+            os.path.join(staging, 'productlib.db'))) as out:
+        src.backup(out)
+        if out.execute('PRAGMA integrity_check').fetchone()[0] != 'ok':
+            raise ValueError('备份数据库校验失败，原库未改动')
+    os.rename(staging, dst)
     ok('备份完成，用时 %.0f 秒（%.1f MB）'
        % (time.time() - t0, _dir_mb(dst)))
     return dst
@@ -103,42 +121,11 @@ def snapshot(db_path):
 # ═══════════════════════════════════════════════════════════════════
 
 def upgrade(data_dir):
-    """用当前代码直接跑幂等迁移（不依赖 store.connect 的进程内缓存）。
+    result = auto_upgrade(data_dir)
+    if result.get('failed'):
+        raise RuntimeError(result['error'])
+    return result
 
-    为什么可以放心：schema.py 里全是 `CREATE TABLE IF NOT EXISTS`，
-    store._migrate 里全是 `ALTER TABLE ... ADD COLUMN`（且都有 `_has_col`
-    幂等探针）——**没有任何 DROP / DELETE / UPDATE 已有数据**。
-
-    ⚠️ 不用 store.connect：它的迁移受 `_schema_initialized` 缓存保护，
-    同进程里若先前 connect 过该库，再次 connect 会跳过迁移。升级必须
-    **每次都真跑一遍**迁移（幂等探针保证安全），所以用原始连接显式
-    executescript(SCHEMA) + store._migrate。
-    """
-    db = os.path.join(data_dir, 'productlib.db')
-    if not os.path.isfile(db):
-        fail('找不到数据库：%s' % db)
-    t0 = time.time()
-    con = sqlite3.connect(db, timeout=30)
-    # 🔴 必须与 store.connect 一样设 row_factory=sqlite3.Row：_migrate 链路上
-    #    只要有一处用了命名访问（r['x']），裸连接就会抛
-    #    "tuple indices must be integers or slices, not str"，而它抛在**启动
-    #    链路**上 —— 服务直接拒启动（2026-10-11 发 v0.7.0 时真实旧库实测踩到：
-    #    _migrate_standard_layout 里的 r['file']）。
-    #    一行设置给整条迁移链兜底，比逐处改用下标更抗后续新增代码。
-    con.row_factory = sqlite3.Row
-    try:
-        con.execute('PRAGMA journal_mode=WAL')
-        con.executescript(schema.SCHEMA)   # CREATE TABLE IF NOT EXISTS（幂等）
-        store._migrate(con)                # 增量补列/索引（幂等探针）
-        con.commit()
-    finally:
-        con.close()
-    ok('库结构已升级到当前版本，用时 %.2f 秒' % (time.time() - t0))
-
-
-# ═══════════════════════════════════════════════════════════════════
-# 3. 自检
-# ═══════════════════════════════════════════════════════════════════
 
 def selfcheck(data_dir, before):
     db = os.path.join(data_dir, 'productlib.db')
@@ -209,7 +196,7 @@ def main(argv=None):
     ap.add_argument('--dry-run', action='store_true',
                     help='只报告将要做什么，不备份也不改库')
     ap.add_argument('--no-backup', action='store_true',
-                    help='⚠️ 跳过备份（不建议；出问题就没得还原了）')
+                    help='保留旧命令兼容性，实际升级始终先备份')
     # argv 允许外部传入（绿色包里由 server.main(['--upgrade']) 调进来）
     a = ap.parse_args(argv)
 
@@ -248,33 +235,32 @@ def main(argv=None):
         log('去掉 --dry-run 就会先备份再升级。')
         return 0
 
-    print()
-    # ── 1 备份 ──
-    bak = None
     if a.no_backup:
-        warn('跳过了备份（--no-backup）。出问题时没有还原点。')
-    else:
-        bak = backup(data_dir)
-
-    print()
-    # ── 2 升级 ──
-    upgrade(data_dir)
-
-    print()
-    # ── 3 自检 ──
-    selfcheck(data_dir, before)
-    print()
-    smoke(data_dir)
-
-    print()
-    if bak:
-        ok('出问题怎么还原：')
-        print('       1. 关掉产品库')
-        print('       2. 把当前 data 目录改名成 data_坏的（别删）')
-        print('       3. 把刚才的备份改名回 data')
-        print('       4. 重新双击启动产品库.cmd')
-        print('       备份位置：%s' % bak)
+        warn('为保护历史数据，升级现始终生成备份。')
+    result = auto_upgrade(data_dir)
+    if result.get('failed'):
+        fail(result['error'])
+    ok('升级完成，备份目录：%s' % result.get('backup'))
     return 0
+
+
+class _UpgradeConnection(sqlite3.Connection):
+    """旧迁移函数的分步 commit 由外层统一提交。"""
+    atomic_upgrade = True
+
+    def commit(self):
+        pass
+
+
+def _check_upgrade(con, before):
+    for table, old_count in before.items():
+        quoted = '"' + table.replace('"', '""') + '"'
+        if con.execute('SELECT count(*) FROM ' + quoted).fetchone()[0] < old_count:
+            raise ValueError('升级后行数减少：' + table)
+    if con.execute('PRAGMA integrity_check').fetchone()[0] != 'ok':
+        raise ValueError('数据库校验失败')
+    for table in ('products', 'photos', 'containers', 'links', 'auto_link_blocks'):
+        con.execute('SELECT 1 FROM ' + table + ' LIMIT 1').fetchone()
 
 
 def auto_upgrade(data_dir, quiet=False):
@@ -303,19 +289,37 @@ def auto_upgrade(data_dir, quiet=False):
         return {'needed': False}            # 已是最新，静默跳过（不备份、不打扰）
     if not quiet:
         log('检测到旧版库结构，启动前自动升级（先备份，再迁移，再核对行数）')
-    before = snapshot(db)
-    bak = backup(data_dir)                  # 迁移前先备份（关键）
+    bak = None
+    con = sqlite3.connect(db, timeout=10, factory=_UpgradeConnection)
+    con.row_factory = sqlite3.Row
     try:
-        upgrade(data_dir)                   # 触发幂等迁移（store.connect 内部跑 _migrate）
-        selfcheck(data_dir, before)         # 掉行会 sys.exit(1)
-        smoke(data_dir)
-    except SystemExit:
-        return {'needed': True, 'backup': bak, 'failed': True,
-                'error': '升级后逐表核对未通过，请用备份还原后再启动'}
-    except Exception as e:                  # 任何意外都不要静默吞掉
-        return {'needed': True, 'backup': bak, 'failed': True,
-                'error': '升级过程异常：%s' % e}
-    return {'needed': True, 'backup': bak, 'failed': False}
+        # 禁止并发写入，SQLite backup 使用独立只读快照，包含 WAL。
+        con.execute('BEGIN IMMEDIATE')
+        before = snapshot(db)
+        if not {'products', 'photos'}.issubset(before):
+            raise ValueError('未识别为集刻产品库，请检查数据目录')
+        bak = backup(data_dir)
+        sql = ''
+        for line in schema.SCHEMA.splitlines(True):
+            sql += line
+            if sqlite3.complete_statement(sql):
+                con.execute(sql)
+                sql = ''
+        if sql.strip():
+            con.execute(sql)
+        store._migrate(con)
+        _check_upgrade(con, before)
+        if not con.in_transaction:
+            raise RuntimeError('迁移事务意外结束')
+        sqlite3.Connection.commit(con)
+        store._schema_initialized.add(os.path.abspath(db))
+    except (Exception, SystemExit) as exc:
+        con.rollback()
+        return dict(needed=True, backup=bak, failed=True,
+                    error='未完成升级，已中止并回滚数据库事务：%s' % exc)
+    finally:
+        con.close()
+    return dict(needed=True, backup=bak, failed=False)
 
 
 if __name__ == '__main__':

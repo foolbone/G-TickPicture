@@ -182,10 +182,16 @@ def main():
         if os.path.isdir(sub) else []
     chk('6 不导出坏图（全缺失 → 0 张）', len(jpgs) == 0, jpgs)
 
-    # 恢复 a1 再导一次：picks 引用已删的 a2 → 回落 recommended（a1）
+    # 显式选图失效不能静默换图，清空选择后方可自动推荐。
     jpg(paths[ph['a1.jpg']], hash('a1.jpg') % 9973)
     out_dir2 = os.path.join(tmp, 'export2')
-    r2 = store.report_export(con, out_dir2, ['A100'], picks={'A100': ph['a2.jpg']})
+    try:
+        store.report_export(con, out_dir2, ['A100'], picks={'A100': ph['a2.jpg']})
+    except store.ContainerError:
+        pass
+    else:
+        raise AssertionError('已失效的指定图被静默替换')
+    r2 = store.report_export(con, out_dir2, ['A100'])
     chk('6 export 命中 1', r2.get('matched') == 1, r2)
     sub2 = os.path.join(out_dir2, '001_A100')
     jpgs2 = [f for f in os.listdir(sub2) if f.lower().endswith('.jpg')] \

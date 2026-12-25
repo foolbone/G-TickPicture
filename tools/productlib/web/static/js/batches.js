@@ -121,11 +121,11 @@ $('#gReset').onclick = async ()=>{
     : '当前未配多模态，将按降级规则重跑（很快）。';
   const skipLinked = !!($('#gSkipLinked') && $('#gSkipLinked').checked);
   if(!confirm('把' + scopeName + '（' + n + ' 张）重置为待治理并重新跑？\n'
-      + '· OCR 结果有缓存，这部分秒级\n'
+      + '· 重新读取本地 OCR，成功后更新文字\n'
       + '· ' + cost + '\n'
       + (skipLinked
-        ? '· 已关联的照片会跳过（关联保持不动）；其余的自动关联清掉重算\n'
-        : '· 范围内的自动关联会清掉重算')
+        ? '· 已关联的照片会跳过（关联保持不动）；其余按可靠 OCR 结果更新\n'
+        : '· 范围内的自动关联仅在可靠新结果出现时替换')
       + '；人工关联不受影响')) return;
   try{
     const r = await post('/api/govern',{reset:true, batch_id:bid,
@@ -185,15 +185,15 @@ async function pollOcrBackfill(){
   $('#gText').textContent = s.running
     ? ('OCR 补跑中 '+s.done+'/'+s.total+'（'+pct+'%）· 已自动关联 '+s.linked+' 条 · 当前：'+s.file)
     : (s.error ? ('失败：'+s.error)
-      : ('OCR 补跑完成：补提 '+s.done+' 张，自动关联 '+s.linked+' 条'
-        + '（其余命中进「待确认关联」，抽屉里也能看到 OCR 文本了）'));
+      : ('OCR 补跑结束：处理 '+s.done+' 张，成功 '+s.ok+' 张（无文字 '+s.empty+' 张），失败 '+s.failed+' 张，自动关联 '+s.linked+' 条'
+        + ((s.error_samples||[]).length ? ' · 失败示例：'+s.error_samples[0].join('：') : '')));
   if(!s.running){
     clearInterval(ocrbfTimer); ocrbfTimer=null;
     loadStats(); loadGovernInfo(); loadBatches();
     window.dispatchEvent(new Event('photos:changed'));
     window.dispatchEvent(new Event('wizard:refresh'));
     if(s.error) toast('OCR 补跑失败：'+s.error, 'err');
-    else toast('OCR 补跑完成：补提 '+s.done+' 张，自动关联 '+s.linked+' 条', 'ok');
+    else toast('OCR 补跑结束：成功 '+s.ok+' 张，失败 '+s.failed+' 张，自动关联 '+s.linked+' 条', s.failed ? 'err' : 'ok');
   }
 }
 /* 多任务（2026-10-18 老板需求 4）：不同批次可并行治理。
@@ -420,11 +420,11 @@ async function govBatch(bid, reset, retry_failed){
   const skipLinked = !!($('#gSkipLinked') && $('#gSkipLinked').checked);
   if(reset && !confirm('把批次「'+(b.name||bid)+'」的 '+n+' 张照片重置为待治理并重跑？\n'
       + (skipLinked
-        ? '已关联的照片会跳过（关联保持不动）；其余的自动关联清掉重算。\n'
-        : '该批次的自动关联会清掉重算。\n')
+        ? '已关联的照片会跳过（关联保持不动）；其余按可靠 OCR 结果更新。\n'
+        : '该批次的自动关联仅在可靠新结果出现时替换。\n')
       + '人工关联不受影响。')) return;
   if(retry_failed && !confirm('重试批次「'+(b.name||bid)+'」的 '+n+' 张失败照片？\n'
-      + '只重跑失败的，已完成/已跳过的不动；不会清掉任何关联。')) return;
+      + '只重跑失败的，已完成/已跳过的不动；可靠新结果才更新自动关联，人工关联不动。')) return;
   try{
     const r = await post('/api/govern',{batch_id:bid, reset:!!reset,
       retry_failed:!!retry_failed,

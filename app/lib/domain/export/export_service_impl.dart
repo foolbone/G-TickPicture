@@ -78,15 +78,17 @@ class ExportServiceImpl implements ExportService {
 
   String _watermarkFor(DeliveryPlan plan, DeliveryPhoto photo) {
     final time = DateTime.fromMillisecondsSinceEpoch(photo.takenAt);
-    final stamp = '${time.year.toString().padLeft(4, '0')}-'
+    final stamp =
+        '${time.year.toString().padLeft(4, '0')}-'
         '${time.month.toString().padLeft(2, '0')}-'
         '${time.day.toString().padLeft(2, '0')} '
         '${time.hour.toString().padLeft(2, '0')}:'
         '${time.minute.toString().padLeft(2, '0')}';
     final carton = (photo.carton ?? '').trim();
-    final context = carton.isEmpty
-        ? (photo.category == PhotoCategory.supervision ? '监装' : '未分箱')
-        : '箱号: $carton';
+    final context =
+        carton.isEmpty
+            ? (photo.category == PhotoCategory.supervision ? '监装' : '未分箱')
+            : '箱号: $carton';
     return '${plan.projectName}\n$context\n$stamp';
   }
 
@@ -95,9 +97,11 @@ class ExportServiceImpl implements ExportService {
     String projectId,
     ExportOptions options,
   ) async {
-    final plan = await DeliveryPlanBuilder(_db)
-        .build(projectId,
-            groupByCarton: options.groupByCarton, scope: options.scope);
+    final plan = await DeliveryPlanBuilder(_db).build(
+      projectId,
+      groupByCarton: options.groupByCarton,
+      scope: options.scope,
+    );
     final est = _estimate(plan, options);
 
     // 老板 2026-09-27 拍板：「交付时，去掉原来的检查，直接按分组打包」。
@@ -121,8 +125,10 @@ class ExportServiceImpl implements ExportService {
     // 微信单文件 1GB 上限（老板 09-30）：关了分卷又超限时必须提前说，
     // 别让人打完 3GB 的包才发现微信发不出去。
     if (!options.splitVolumes && est.totalBytes > 1024 * 1024 * 1024) {
-      warnings.add('单包超过微信 1GB 上限，微信发不出去 —— '
-          '建议打开「自动分卷」或改走网盘');
+      warnings.add(
+        '单包超过微信 1GB 上限，微信发不出去 —— '
+        '建议打开「自动分卷」或改走网盘',
+      );
     }
 
     return ExportPrecheck(
@@ -148,9 +154,11 @@ class ExportServiceImpl implements ExportService {
     String projectId,
     ExportOptions options,
   ) async {
-    final plan = await DeliveryPlanBuilder(_db)
-        .build(projectId,
-            groupByCarton: options.groupByCarton, scope: options.scope);
+    final plan = await DeliveryPlanBuilder(_db).build(
+      projectId,
+      groupByCarton: options.groupByCarton,
+      scope: options.scope,
+    );
     return _estimate(plan, options);
   }
 
@@ -169,9 +177,10 @@ class ExportServiceImpl implements ExportService {
 
     // 压缩开 → 按长边 2560/q85 的经验系数估（0.45，宁大勿小）；
     // 原图直出的部分会高估 —— 空间检查宁可保守。
-    final payloadBytes = (options.compressPhotos || options.includeWatermark)
-        ? (rawBytes * 0.45).round()
-        : rawBytes;
+    final payloadBytes =
+        (options.compressPhotos || options.includeWatermark)
+            ? (rawBytes * 0.45).round()
+            : rawBytes;
 
     // JPEG 已压缩，再压几乎无收益；留 0.5% + 64KB 给文本文件与 ZIP 目录项
     const overheadFloor = 64 * 1024;
@@ -208,9 +217,11 @@ class ExportServiceImpl implements ExportService {
 
     tick(0.0, '正在统计照片');
 
-    final plan = await DeliveryPlanBuilder(_db)
-        .build(projectId,
-            groupByCarton: options.groupByCarton, scope: options.scope);
+    final plan = await DeliveryPlanBuilder(_db).build(
+      projectId,
+      groupByCarton: options.groupByCarton,
+      scope: options.scope,
+    );
 
     // ── 归属完整性（老板 09-26 + 09-27 两次拍板：交付不设任何检查）──
     // orphan > 0 意味着归属数据被绕开 AssignService 改过（正常操作造不出来）。
@@ -230,15 +241,16 @@ class ExportServiceImpl implements ExportService {
     //
     // 命名规则见 `deliveryPackageName`：项目名 + 打包类型 + 日期。
     // 项目名里通常已经带柜号，微信聊天列表只显示前半段也认得出。
-    final folderName = deliveryPackageName(
+    final packageLabel = deliveryPackageName(
       projectName: plan.projectName,
       scopeLabel: options.scope.shortLabel,
       at: DateTime.now(),
     );
     final base = await ProjectPaths.deliveryDir(projectId);
+    final folderName = packageLabel + '_' + _uuid.v4().substring(0, 12);
     final outRoot = Directory(p.join(base.path, folderName));
-    if (await outRoot.exists()) {
-      await outRoot.delete(recursive: true);
+    if (await outRoot.exists() || await File(outRoot.path + '.zip').exists()) {
+      throw StateError('交付文件已存在，请重新导出');
     }
     await outRoot.create(recursive: true);
 
@@ -290,12 +302,13 @@ class ExportServiceImpl implements ExportService {
 
     final compressFlags = List<bool>.filled(files.length, false);
     final transformCopies = options.compressPhotos || options.includeWatermark;
-    final watermarkByPath = options.includeWatermark
-        ? {
-            for (final photo in [...plan.packagePhotos, ...plan.unusedPhotos])
-              photo.sourcePath: _watermarkFor(plan, photo),
-          }
-        : const <String, String>{};
+    final watermarkByPath =
+        options.includeWatermark
+            ? {
+              for (final photo in [...plan.packagePhotos, ...plan.unusedPhotos])
+                photo.sourcePath: _watermarkFor(plan, photo),
+            }
+            : const <String, String>{};
     if (transformCopies && files.isNotEmpty) {
       const chunk = 8;
       final n = files.length;
@@ -385,11 +398,14 @@ class ExportServiceImpl implements ExportService {
         for (final e in parent.listSync()) {
           if (e is File &&
               e.path.endsWith('.zip') &&
-              p.basename(e.path).startsWith(baseName)) {
+              (p.basename(e.path) == baseName + '.zip' ||
+                  p.basename(e.path).startsWith(baseName + '_第'))) {
             e.deleteSync();
           }
         }
-      } catch (_) {/* 忽略：句柄未释放时删不掉 */}
+      } catch (_) {
+        /* 忽略：句柄未释放时删不掉 */
+      }
       rethrow;
     }
 
@@ -402,7 +418,9 @@ class ExportServiceImpl implements ExportService {
     // ── 落库（交付记录）──
     final deliveryId = _uuid.v4();
     await _db.transaction(() async {
-      await _db.into(_db.deliveries).insert(
+      await _db
+          .into(_db.deliveries)
+          .insert(
             DeliveriesCompanion.insert(
               id: deliveryId,
               projectId: projectId,
@@ -418,10 +436,9 @@ class ExportServiceImpl implements ExportService {
           );
       // 成功的交付包一落库，项目就不再是「整理中」；用户可继续分享，
       // 分享后由交付卡片上的单步动作确认「已交付」。
-      await (_db.update(_db.projects)..where((t) => t.id.equals(projectId)))
-          .write(ProjectsCompanion(
-        status: Value(ProjectStatus.delivering.code),
-      ));
+      await (_db.update(_db.projects)..where(
+        (t) => t.id.equals(projectId),
+      )).write(ProjectsCompanion(status: Value(ProjectStatus.delivering.code)));
     });
 
     // ZIP 已完成且交付记录已落库，解压目录只是生成过程中的中间产物。
@@ -438,8 +455,9 @@ class ExportServiceImpl implements ExportService {
     }
     if (enforceDeliveryRetention) {
       try {
-        await StorageCleanupService(DeliveryRepository(_db))
-            .cleanupOldDeliveries(projectId);
+        await StorageCleanupService(
+          DeliveryRepository(_db),
+        ).cleanupOldDeliveries(projectId);
       } catch (e) {
         Log.w('Export', 'superseded delivery cleanup failed: $e');
       }
@@ -490,25 +508,29 @@ class ExportServiceImpl implements ExportService {
       'precheckLayout':
           (options.groupByCarton && plan.hasCartonData) ? 'by-carton' : 'flat',
       'parts': {
-        'precheck': packedPhotos
-            .where((p) => p.category == PhotoCategory.precheck)
-            .length,
-        'supervision': packedPhotos
-            .where((p) => p.category == PhotoCategory.supervision)
-            .length,
+        'precheck':
+            packedPhotos
+                .where((p) => p.category == PhotoCategory.precheck)
+                .length,
+        'supervision':
+            packedPhotos
+                .where((p) => p.category == PhotoCategory.supervision)
+                .length,
       },
       'summary': {
         ...plan.toSummaryJson(),
         'photoCount': packedPhotos.length,
-        'precheckPhotoCount': packedPhotos
-            .where((p) => p.category == PhotoCategory.precheck)
-            .length,
+        'precheckPhotoCount':
+            packedPhotos
+                .where((p) => p.category == PhotoCategory.precheck)
+                .length,
         'unmatchedCount': plan.unmatchedPhotos.where(readable).length,
         'supervisionCount': plan.supervisionPhotos.where(readable).length,
         'missingPhotoCount': missingPhotos.length,
-        'warning': missingPhotos.isEmpty
-            ? null
-            : '${missingPhotos.length} 张源文件不可读，未进入交付包',
+        'warning':
+            missingPhotos.isEmpty
+                ? null
+                : '${missingPhotos.length} 张源文件不可读，未进入交付包',
       },
       'options': options.toJson(),
       'items': [
@@ -676,23 +698,17 @@ class ExportServiceImpl implements ExportService {
           // 打包占 [0.90 .. 1.00]（跨全部卷累计）
           final i = m[1] as int;
           final n = m[2] as int;
-          onProgress(
-            n == 0 ? 1.0 : 0.90 + 0.10 * i / n,
-            '正在打包 $i / $n',
-          );
+          onProgress(n == 0 ? 1.0 : 0.90 + 0.10 * i / n, '正在打包 $i / $n');
           break;
         case 'done':
           final raw = m[1] as List<dynamic>;
-          finish(
-            null,
-            [
-              for (final row in raw)
-                DeliveryVolume(
-                  path: (row as List<dynamic>)[0] as String,
-                  bytes: (row[1] as num).toInt(),
-                ),
-            ],
-          );
+          finish(null, [
+            for (final row in raw)
+              DeliveryVolume(
+                path: (row as List<dynamic>)[0] as String,
+                bytes: (row[1] as num).toInt(),
+              ),
+          ]);
           break;
         case 'error':
           finish(StateError('打包失败：${m[1]}'), null);
@@ -733,8 +749,10 @@ class ExportServiceImpl implements ExportService {
       final probe = File(
         p.join(dir.path, '.probe_${DateTime.now().microsecondsSinceEpoch}'),
       );
-      await probe.writeAsBytes(Uint8List(AppConst.storageProbeBytes),
-          flush: true);
+      await probe.writeAsBytes(
+        Uint8List(AppConst.storageProbeBytes),
+        flush: true,
+      );
       await probe.delete();
       return -1;
     } catch (_) {
@@ -869,10 +887,9 @@ void _packEntry(_PackReq req) {
     if (req.volumeLimit > 0) {
       // 每卷还要装 manifest + 每文件的 ZIP 目录项开销（~512B/文件冗余）
       final budget = req.volumeLimit - manifestBytes - 16 * 1024;
-      volumeIndexes = planVolumes(
-        [for (final s in sizes) s + 512],
-        budget > 0 ? budget : req.volumeLimit,
-      );
+      volumeIndexes = planVolumes([
+        for (final s in sizes) s + 512,
+      ], budget > 0 ? budget : req.volumeLimit);
     } else {
       volumeIndexes = [
         [for (var i = 0; i < n; i++) i],
@@ -897,9 +914,10 @@ void _packEntry(_PackReq req) {
       final indexes = volumeIndexes[v];
       final nn = (v + 1).toString().padLeft(2, '0');
       final mm = volTotal.toString().padLeft(2, '0');
-      final zipPath = volTotal == 1
-          ? '${req.zipBase}.zip'
-          : '${req.zipBase}_第$nn卷-共$mm卷.zip';
+      final zipPath =
+          volTotal == 1
+              ? '${req.zipBase}.zip'
+              : '${req.zipBase}_第$nn卷-共$mm卷.zip';
 
       final output = OutputFileStream(zipPath);
       final encoder = ZipEncoder();
@@ -907,17 +925,19 @@ void _packEntry(_PackReq req) {
       try {
         // ① manifest.json 打头
         final mStat = manifestFile.statSync();
-        final mInput = InputFileStream(req.manifestPath);
-        try {
-          encoder.addFile(
-            ArchiveFile.stream('manifest.json', mInput.length, mInput)
-              ..compress = false
-              ..lastModTime = mStat.modified.millisecondsSinceEpoch ~/ 1000
-              ..mode = mStat.mode,
-          );
-        } finally {
-          mInput.closeSync();
-        }
+        final metadata = jsonDecode(req.manifestJson) as Map<String, dynamic>;
+        metadata['volume'] = {
+          'index': v + 1,
+          'total': volTotal,
+          'photoCount': indexes.length,
+        };
+        final bytes = utf8.encode(jsonEncode(metadata));
+        encoder.addFile(
+          ArchiveFile('manifest.json', bytes.length, bytes)
+            ..compress = false
+            ..lastModTime = mStat.modified.millisecondsSinceEpoch ~/ 1000
+            ..mode = mStat.mode,
+        );
 
         // ② 本卷的照片，ZIP 内用 `/` 分隔符（ZIP 规范要求，不是 `\`）
         for (final i in indexes) {
@@ -928,7 +948,8 @@ void _packEntry(_PackReq req) {
           try {
             encoder.addFile(
               ArchiveFile.stream(rel, input.length, input)
-                ..compress = false // STORE：不压缩
+                ..compress =
+                    false // STORE：不压缩
                 ..lastModTime = stat.modified.millisecondsSinceEpoch ~/ 1000
                 ..mode = stat.mode,
             );

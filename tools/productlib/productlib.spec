@@ -78,6 +78,9 @@ hiddenimports = [
     'tools.productlib.report_gen',
     'tools.productlib.vision',
     'tools.productlib.deps',
+    'tools.productlib.health',
+    'tools.productlib.govern_classifier',
+    'pc_ocr_probe',
     'tools.productlib.upgrade',      # exe --upgrade 子命令要用
     # 缺失照片诊断/一键补拷（routes/photos.py 里函数内 import，静态分析查不到；
     # 漏收 = 打包版 /api/photos/repair-missing 直接 ImportError）

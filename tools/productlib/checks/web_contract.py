@@ -29,6 +29,8 @@ def _find_node():
     """探测 node —— **别硬编码具体小版本**（10-07 踩过：写死 22.22.2-3，
     workbuddy 升级到 22.22.2-6 后两个静态检查双双 FileNotFoundError，
     报错完全指不到「版本号变了」）。扫目录取最新的一个。"""
+    if shutil.which('node'):
+        return shutil.which('node')
     hits = sorted(glob.glob(
         r'C:/Users/Bone/.workbuddy/binaries/node/versions/*/node.exe'))
     return hits[-1] if hits else 'node.exe'
@@ -74,7 +76,14 @@ used |= set(re.findall(r"""getElementById\(\s*['"]([A-Za-z0-9_-]+)['"]""", js))
 used -= set(re.findall(r"if\s*\(\s*\$\('#([A-Za-z0-9_-]+)'\)\s*\)", js))
 # 前缀拼接：'#ctF_'+k 这类截出来的 `ctF_`（_ 结尾）是动态前缀，
 # 运行时是 ctF_seal_no 这样的真 id —— 与既有 `-` 结尾的待遇一致。
-missing = sorted(u for u in used if u not in ids and not u.endswith('-') and not u.endswith('_'))
+# 旧模板的可选节点都有空值保护。新引用仍须检查。
+optional = set()
+for var, node_id, guard in re.findall(
+        r"const\s+(\w+)\s*=\s*\$\('#([\w-]+)'\)[^;\n]*;\s*if\s*\(!?(\w+)\)", js):
+    if var == guard:
+        optional.add(node_id)
+print('optional nodes :', sorted((used - ids) & optional))
+missing = sorted(u for u in used - optional if u not in ids and not u.endswith('-') and not u.endswith('_'))
 print('module closure =', len(closure), '个 |', ', '.join(sorted(closure)))
 print('ids in html    =', len(set(re.findall(r'\bid="([^"]+)"', html))),
       '+ js 动态', len(dyn_ids))

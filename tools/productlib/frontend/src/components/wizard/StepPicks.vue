@@ -90,6 +90,8 @@
                   <!-- 「看大图」独立角标：点图片本身仍是采用/取消（肌肉记忆不能改） -->
                   <span class="wcai-zoom" title="看大图"
                         @click.stop="zoom(p.photo_id, it.code || it.code_norm, p.taken_at)">⤢</span>
+                  <button type="button" style="display:block;margin:2px auto;color:var(--el-color-primary);background:none;border:0;cursor:pointer"
+                          @click.stop="pickOnly(it.code_norm, p.photo_id)">只用这张</button>
                   <span v-if="isPick(it.code_norm, p.photo_id)" class="rec mine">✓</span>
                   <span v-else-if="p.recommended" class="rec"
                         title="后端按当前策略推荐的这一张">建议</span>
@@ -327,10 +329,17 @@ const grpTip = (it) => {
   if (grpCount(it, 'his')) parts.push('历史柜 ' + grpCount(it, 'his'))
   return (it.photo_count || (it.photos || []).length) + ' 张可用'
     + (parts.length ? '（' + parts.join(' / ') + '）' : '')
+    + ' · 本编码已选 ' + (wiz.picks[it.code_norm] || []).length + ' 张'
 }
 function shotTitle(it, p) {
   const base = isPick(it.code_norm, p.photo_id) ? '取消采用' : '设为报告用图'
   return base + (p.reasons && p.reasons.length ? '：' + p.reasons[0] : '')
+}
+
+function pickOnly(code, pid) {
+  wiz.picks[code] = [String(pid)]
+  savePicks()
+  emit('picked')
 }
 
 function togglePick(code, pid) {

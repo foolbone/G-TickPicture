@@ -507,7 +507,9 @@ async function regovern(mode) {
     if (r.tokens_n) bits.push('文字 ' + r.tokens_n + ' 条')
     if (r.links_added) bits.push('自动关联 ' + r.links_added + ' 条')
     if (r.hits_n > r.links_added) bits.push((r.hits_n - r.links_added) + ' 条进待确认')
-    ElMessage.success(label + '完成' + (bits.length ? '：' + bits.join('，') : ''))
+    if (r.ocr_ok === false) ElMessage.warning('本地 OCR 失败：' + (r.ocr_error || '未知错误'))
+    else if (mode === 'ocr' && !r.tokens_n) ElMessage.warning('OCR 未识别到文字，请检查图片清晰度或裁剪后重试')
+    else ElMessage.success(label + '完成' + (bits.length ? '：' + bits.join('，') : ''))
     await reloadSelf()
   } catch (e) {
     ElMessage.error(label + '失败：' + e.message)

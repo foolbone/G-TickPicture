@@ -42,71 +42,91 @@ import build_library as BL  # noqa: E402
 
 from . import schema, store, vision, govern_classifier  # noqa: E402
 
-DATA_DIR = os.path.join(
-    os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
-    'productlib', 'data')
-
-# ═══════════════════════════════════════════════════════════════════
-# OCR 缓存
-# ═══════════════════════════════════════════════════════════════════
-# 实测：249 张照片全量 OCR ≈ 700s；有缓存二次运行 ≈ 5s。
-# 治理是必然要反复调的（阈值、分路规则、纠偏表），不缓存等于每次付 12 分钟。
-# 与 build_library.run_ocr 用同一种 JSON 结构，两边缓存可以互相复用。
-
-OCR_CACHE_PATH = os.path.join(DATA_DIR, '_ocr_cache.json')
-
-# P1 已经用 pc_ocr_probe 跑过同一批照片 —— 直接认它的缓存，不重跑
-LEGACY_CACHE_PATHS = [
-    os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(
-        os.path.abspath(__file__)))), 'library', '_ocr_cache.json'),
-]
-
+# 数据与缓存跟随当前数据库。旧格式缓存保留在磁盘，避免覆盖其他版本的数据。
+DATA_DIR = os.path.dirname(os.path.abspath(store.DEFAULT_DB))
+OCR_CACHE_REVISION = 'rotation-v2'
+OCR_CACHE_PATH = os.path.join(DATA_DIR, '_ocr_cache_v2.json')
 _OCR_CACHE = {}
-# 并行治理（2026-10-18）：多任务线程共享此缓存 dict —— 所有读写拿锁。
-# 最坏情况是某条新缓存晚一轮落盘（下轮重跑时重新 OCR），不丢识别数据。
 _OCR_LOCK = threading.Lock()
 
 
 def load_ocr_cache():
-    """合并自身缓存 + 历史缓存。自身优先（更新的为准）。"""
-    global _OCR_CACHE
-    merged = {}
-    for p in list(LEGACY_CACHE_PATHS) + [OCR_CACHE_PATH]:
-        if not os.path.exists(p):
-            continue
-        try:
-            with open(p, 'r', encoding='utf-8') as f:
-                for r in json.load(f):
-                    if r.get('error'):
-                        continue
-                    merged[r['file']] = r
-        except Exception:  # noqa: BLE001  缓存坏了就当没有，不阻塞治理
-            continue
     with _OCR_LOCK:
-        _OCR_CACHE = merged
-    return len(merged)
+        try:
+            with open(OCR_CACHE_PATH, 'r', encoding='utf-8') as f:
+                entries = json.load(f)
+            for r in entries:
+                if (not r.get('error') and r.get('revision') == OCR_CACHE_REVISION
+                        and isinstance(r.get('texts'), list)):
+                    _OCR_CACHE.setdefault(r['file'], r)
+        except (OSError, ValueError, TypeError, AttributeError, KeyError):
+            pass
+        return len(_OCR_CACHE)
 
 
 def save_ocr_cache():
+    # 缓存只是加速，写入失败不影响已提交的业务数据。
+    import tempfile
     with _OCR_LOCK:
-        return _save_ocr_cache_locked()
+        tmp = None
+        try:
+            os.makedirs(os.path.dirname(OCR_CACHE_PATH), exist_ok=True)
+            with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8',
+                    dir=os.path.dirname(OCR_CACHE_PATH), delete=False) as f:
+                tmp = f.name
+                dump = [dict(v, file=k) for k, v in _OCR_CACHE.items()]
+                json.dump(dump, f, ensure_ascii=False, separators=(',', ':'))
+            os.replace(tmp, OCR_CACHE_PATH)
+            return len(_OCR_CACHE)
+        except OSError:
+            return 0
+        finally:
+            if tmp and os.path.exists(tmp):
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
 
 
-def _save_ocr_cache_locked():
-    os.makedirs(DATA_DIR, exist_ok=True)
-    dump = []
-    for k, v in _OCR_CACHE.items():
-        d = dict(v)          # 缓存条目自带 file 键，不能直接 dict(file=k, **v)
-        d['file'] = k
-        dump.append(d)
-    with open(OCR_CACHE_PATH, 'w', encoding='utf-8') as f:
-        # 2026-10-09 性能：这函数在治理里**每 25 张被调用一次**，而它做的却是
-        # 全量重写 —— 是 O(缓存总量) 的活，缓存越大、调用越频繁，浪费越明显。
-        #   ① 去掉 indent=1：缓存文件不需要给人读，格式化输出在这里纯属白烧 CPU；
-        #   ② 去掉 sorted()：字典顺序对缓存没有意义（Python dict 本就有稳定插入序）。
-        # 彻底解法是迁进 SQLite 表做增量写入（见性能优化方案 P1-B），本次先降开销。
-        json.dump(dump, f, ensure_ascii=False, separators=(',', ':'))
-    return len(dump)
+def _resolved_photo(con, photo):
+    photo = dict(photo)
+    photo['path'] = store.resolve_photo_path(con, photo['id'], photo['path'], repair=False)
+    return photo
+
+
+def _recognize_photo(photo, *, force=False):
+    """只缓存成功的本地 OCR；失败与真正的无文字结果必须区分。"""
+    path = photo['path']
+    if not path or not os.path.isabs(path) or not os.path.isfile(path):
+        raise RuntimeError('本地 OCR 找不到源照片：' + str(path))
+    # 文件内容可能已被替换，不能只信历史数据库中的 md5。
+    digest = hashlib.md5()
+    with open(path, 'rb') as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b''):
+            digest.update(chunk)
+    key = OCR_CACHE_REVISION + ':' + digest.hexdigest()
+    with _OCR_LOCK:
+        cached = _OCR_CACHE.get(key)
+        if not force and cached is not None:
+            return cached, True
+    import pc_ocr_probe as P
+    P.FOUR_DIR_CONF = BL.FOUR_DIR_CONF
+    result = P.run_photo(path, four_dir=True)
+    if result.get('error'):
+        raise RuntimeError('本地 OCR 失败：' + str(result['error']))
+    if (not isinstance(result.get('texts'), list)
+            or any(not isinstance(t, dict) or not isinstance(t.get('t', ''), str)
+                   for t in result['texts'])):
+        raise RuntimeError('本地 OCR 返回了无效结果')
+    r = dict(result, revision=OCR_CACHE_REVISION)
+    with _OCR_LOCK:
+        _OCR_CACHE[key] = r
+    return r, False
+
+
+def _ocr_tokens(texts):
+    return [{'t': t.get('t', ''), 'c': t.get('c', 0.0)}
+            for t in texts if t.get('t', '').strip()]
 
 
 # ═══════════════════════════════════════════════════════════════════
@@ -389,12 +409,6 @@ def _label_crop_ocr(con, photo, texts, kind, det_boxes=None, use_multi=False):
                 merged.append({'t': s, 'c': t.get('c', 0.0)})
                 seen.add(s)
                 added += 1
-        if added:
-            con.execute('DELETE FROM ocr_tokens WHERE photo_id=?',
-                        (photo['id'],))
-            store.add_tokens(con, photo['id'],
-                             [{'t': t.get('t', ''), 'c': t.get('c', 0.0)}
-                              for t in merged])
         return merged, crop
     except Exception:
         return texts, None
@@ -459,7 +473,7 @@ def _kind_from_ocr(hit_count, text_count, box_count):
 # ② + ③ 治理单张
 # ═══════════════════════════════════════════════════════════════════
 
-def govern_one(con, photo, index, use_vision=True, use_ocr=True):
+def govern_one(con, photo, index, use_vision=True, use_ocr=True, *, force_ocr=False):
     """治理一张照片并产出关联候选。
 
     返回 dict：{kind, hits:[(code,score,mode,evidence)], vision_codes, desc}
@@ -470,6 +484,7 @@ def govern_one(con, photo, index, use_vision=True, use_ocr=True):
       3. 如果 kind ∈ {label, unknown} → 标签区域裁剪放大再 OCR 一次（增强读码）
       4. 编码匹配 + 关联候选
     """
+    photo = _resolved_photo(con, photo)
     out = {'kind': None, 'hits': [], 'vision_codes': [], 'desc': None}
 
     # ── 第一步：基础 OCR（先跑，文本喂给大模型分类）──
@@ -479,37 +494,10 @@ def govern_one(con, photo, index, use_vision=True, use_ocr=True):
     det_boxes = []      # 基础 OCR 的检测框（识别文本空 ≠ 检测框空，2026-10-19）
     crop_im = None      # 标签区域裁剪图（标签增强 OCR 后才有；给视觉模型用）
     if use_ocr:
-        cached = _OCR_CACHE.get(photo['file'])
-        try:
-            if cached is not None:
-                raw_texts = cached.get('texts', [])
-                det_boxes = cached.get('det_boxes', [])
-                out['ocr_cached'] = True
-            else:
-                sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-                import pc_ocr_probe as P
-                P.FOUR_DIR_CONF = BL.FOUR_DIR_CONF
-                r = P.run_photo(photo['path'], four_dir=True)
-                raw_texts = r.get('texts', [])
-                det_boxes = r.get('det_boxes', [])
-                with _OCR_LOCK:
-                    _OCR_CACHE[photo['file']] = {
-                        'texts': raw_texts, 'boxes': r.get('boxes', 0),
-                        'det_boxes': det_boxes,
-                        'det_s': r.get('det_s', 0), 'rec_s': r.get('rec_s', 0)}
-                out['ocr_cached'] = False
-            ocr_texts = [{'t': t.get('t', ''), 'c': t.get('c', 0.0)}
-                         for t in raw_texts]
-        except Exception as e:  # noqa: BLE001
-            msg = str(e)
-            try:
-                import pc_ocr_probe as _P
-                if not getattr(_P, 'OCR_AVAILABLE', True):
-                    msg = _P.OCR_MISSING
-            except Exception:  # noqa: BLE001
-                pass
-            store.set_govern(con, photo['id'], 'failed', kind=None, error=msg[:200])
-            return out
+        r, out['ocr_cached'] = _recognize_photo(photo, force=force_ocr)
+        raw_texts = r['texts']
+        det_boxes = r.get('det_boxes', [])
+        ocr_texts = _ocr_tokens(raw_texts)
 
     # ── 第二步：分类（把 OCR 文本拼进大模型 prompt，辅助 label/packing_list 判断）──
     # sup_tag 是监装细分的**建议**（不是定论）：同一趟视觉调用顺带问出来，不额外花钱。
@@ -537,17 +525,9 @@ def govern_one(con, photo, index, use_vision=True, use_ocr=True):
             merged, crop_im = _label_crop_ocr(con, photo, raw_texts, kind, det_boxes,
                                               use_multi=use_multi)
             if merged != raw_texts:
-                ocr_texts = [{'t': t.get('t', ''), 'c': t.get('c', 0.0)}
-                             for t in merged]
+                ocr_texts = _ocr_tokens(merged)
         except Exception:
             crop_im = None  # 增强失败不挡治理
-
-    # OCR token 落库（缓存命中时不重复写）
-    if use_ocr:
-        has = con.execute('SELECT 1 FROM ocr_tokens WHERE photo_id=? LIMIT 1',
-                          (photo['id'],)).fetchone()
-        if not has:
-            store.add_tokens(con, photo['id'], ocr_texts)
 
     # ── OCR 编码匹配（只认精确匹配才自动写；模糊码进人工工作台）──
     # 只有产品图（LINKABLE_KINDS=label/product）写关联（2026-10-17 老板规则
@@ -627,12 +607,23 @@ def govern_one(con, photo, index, use_vision=True, use_ocr=True):
 
     # 高置信场景照 → 'skipped' 口径不变（统计/筛选不漂），但 token 已在上面
     # 全量落库 —— 「跳过」跳的只是视觉读码与关联，不再是「什么都没做」。
+    # 识别、增强与分类完成后才替换文本。事务由调用方提交，
+    # 停止、异常或关联写入失败时旧文本和旧关联一起保留。
+    if use_ocr:
+        store.add_tokens(con, photo['id'], ocr_texts, commit=False)
     state = 'skipped' if (kind in schema.SKIP_KINDS and conf >= 0.85) else 'done'
-    store.set_govern(con, photo['id'], state, kind=kind, kind_conf=conf,
-                     desc=out['desc'] or reason, codes=out['vision_codes'],
-                     model=model, meta=out.get('vision_meta'), usage=out.get('usage'),
-                     sup_tag=sup_tag, sup_tag_conf=sup_conf,
-                     sup_tag_reason=sup_reason)
+    if not use_vision or not vision.enabled():
+        con.execute("UPDATE photos SET govern_state=?,photo_kind=?,kind_conf=?,"
+                    "govern_error=NULL,govern_at=?,photo_usage=COALESCE(?,photo_usage),"
+                    "sup_tag_ai=COALESCE(?,sup_tag_ai),sup_tag_ai_conf=COALESCE(?,sup_tag_ai_conf),"
+                    "sup_tag_ai_reason=COALESCE(?,sup_tag_ai_reason) WHERE id=?",
+                    (state, kind, conf, store.now_iso(), usage, sup_tag, sup_conf, sup_reason, photo['id']))
+    else:
+        store.set_govern(con, photo['id'], state, kind=kind, kind_conf=conf,
+                         desc=out['desc'] or reason, codes=out['vision_codes'],
+                         model=model, meta=out.get('vision_meta'), usage=out.get('usage'),
+                         sup_tag=sup_tag, sup_tag_conf=sup_conf,
+                         sup_tag_reason=sup_reason)
     return out
 
 
@@ -652,13 +643,14 @@ def regovern_one(con, photo, kind, index, regen='full'):
     regen（2026-10-19 老板要求：抽屉里拆成两个按钮）：
       'full' —— 完整链路（默认）：OCR + 视觉读码/描述，花多模态额度；
                 库里已有 token 直接复用（重治是高频小操作）。
-      'ocr'  —— 只跑本地 OCR，一分钱不花：**强制重跑**（先清旧 token，
+      'ocr'  —— 只跑本地 OCR，一分钱不花：**强制重跑**（成功后替换旧 token，
                 老板点它就是要重新提文字，复用旧 token 等于没点），
                 然后照常 token 匹配 + 自动关联；视觉段整段跳过，
                 vision_codes/desc/model 全部保留原值不动。
     """
     out = {'kind': kind, 'hits': [], 'vision_codes': [], 'links_added': 0,
            'tokens_n': 0, 'ocr_ok': True}
+    photo = _resolved_photo(con, photo)
     pid = photo['id']
 
     # ⚠️ ocr_texts 必须预置：下面 except 分支降级时不会赋值，
@@ -667,32 +659,25 @@ def regovern_one(con, photo, kind, index, regen='full'):
     ocr_texts = []
     det_boxes = []   # OCR 检测框（识别文本空 ≠ 检测框空，2026-10-19）
     crop_im = None   # 标签区裁剪放大图（给视觉替代整图，小标签读码）
-    # ── OCR：mode='ocr' 强制重跑（先清旧 token）；'full' 复用已有 token ──
+    # ── OCR：mode='ocr' 强制重跑（成功后替换旧 token）；'full' 复用已有 token ──
     # 全量口径（2026-10-15 需求4）：scene 也跑 —— token 铺底不挑分类。
     have = con.execute(
         'SELECT raw_text,confidence FROM ocr_tokens WHERE photo_id=?',
         (pid,)).fetchall()
-    if regen == 'ocr':
-        con.execute('DELETE FROM ocr_tokens WHERE photo_id=?', (pid,))
-        have = []
-    if have:
-        ocr_texts = [{'t': r['raw_text'], 'c': r['confidence']} for r in have]
-    else:
+    fresh_ocr = regen == 'ocr' or not have
+    load_ocr_cache()
+    if fresh_ocr:
         try:
-            sys.path.insert(0, os.path.dirname(
-                os.path.dirname(os.path.abspath(__file__))))
-            import pc_ocr_probe as P
-            P.FOUR_DIR_CONF = BL.FOUR_DIR_CONF
-            r = P.run_photo(photo['path'], four_dir=True)
-            texts = r.get('texts', [])
+            r, _ = _recognize_photo(photo, force=regen == 'ocr')
+            ocr_texts = _ocr_tokens(r['texts'])
             det_boxes = r.get('det_boxes', [])
-            ocr_texts = [{'t': t.get('t', ''), 'c': t.get('c', 0.0)}
-                         for t in texts]
-            if ocr_texts:
-                store.add_tokens(con, pid, ocr_texts)
-        except Exception as e:  # noqa: BLE001  降级：token 匹配跳过，视觉照走
+        except Exception as e:
             out['ocr_ok'] = False
             out['ocr_error'] = str(e)[:160]
+            if regen == 'ocr':
+                return out
+    else:
+        ocr_texts = [{'t': r['raw_text'], 'c': r['confidence']} for r in have]
     out['tokens_n'] = len(ocr_texts)
 
     # ── 标签区裁剪放大（fix A，2026-10-19）：label/unknown 且文本空但检测框在时，
@@ -701,8 +686,12 @@ def regovern_one(con, photo, kind, index, regen='full'):
     if regen == 'full' and kind in ('label', 'unknown') and (ocr_texts or det_boxes):
         try:
             use_multi = len(det_boxes) <= 8
-            _merged, crop_im = _label_crop_ocr(con, photo, ocr_texts, kind, det_boxes,
-                                               use_multi=use_multi)
+            merged, crop_im = _label_crop_ocr(con, photo, ocr_texts, kind, det_boxes,
+                                             use_multi=use_multi)
+            if merged != ocr_texts:
+                fresh_ocr = True
+                ocr_texts = _ocr_tokens(merged)
+                out['tokens_n'] = len(ocr_texts)
         except Exception:
             crop_im = None
 
@@ -727,6 +716,7 @@ def regovern_one(con, photo, kind, index, regen='full'):
         _d_img = crop_im if (expect_codes and crop_im is not None) else None
         d = vision.describe(photo['path'], expect_codes=expect_codes, image=_d_img)
         if d:
+            out['vision_ok'] = True
             codes, desc, has_product, vmeta = d
             out['vision_codes'] = codes
             out['desc'] = desc
@@ -741,33 +731,32 @@ def regovern_one(con, photo, kind, index, regen='full'):
                         out['hits'].append((code, score, mode,
                                             'VISION:%s「%s」' % (mode, c)))
 
-    # ── 自动关联（只有产品图写；阈值/否决逻辑都在 apply_auto_links）──
+    if not out['ocr_ok'] and not out.get('vision_ok'):
+        return out
+    # 成功后才更新原始文本。自动关联仅在 OCR 确实给出新的可靠匹配时替换。
+    if fresh_ocr and out['ocr_ok']:
+        store.add_tokens(con, pid, ocr_texts, commit=False)
     if kind in schema.LINKABLE_KINDS and out['hits']:
-        out['links_added'] = apply_auto_links(con, pid, out['hits'])
-
-    # ── 写回。人工改判的 kind 原样写回（set_govern 会覆写 photo_kind）；
-    #     desc 保留原描述 —— 治理描述是模型对画面的陈述，跟分类无关。
-    #     ⚠️ mode='ocr' 没跑视觉，vision_codes 保留原值（set_govern 的 codes
-    #     是覆写语义，传空列表会把原读码结果清没 —— ocr_backfill 同坑）。
-    prev = con.execute('SELECT vision_desc,vision_model,vision_codes '
-                       'FROM photos WHERE id=?', (pid,)).fetchone()
-    if regen == 'ocr':
-        prev_codes = None
-        if prev and prev['vision_codes'] and prev['vision_codes'] not in ('', '[]'):
-            try:
-                prev_codes = (json.loads(prev['vision_codes'])
-                              if isinstance(prev['vision_codes'], str)
-                              else prev['vision_codes'])
-            except Exception:  # noqa: BLE001
-                prev_codes = None
-        out['vision_codes'] = prev_codes or []
+        out['links_added'], _ = _apply_photo_links(
+            con, pid, out['hits'], replace=bool(fresh_ocr and out['ocr_ok']))
     state = 'skipped' if kind == 'scene' else 'done'
-    store.set_govern(con, pid, state, kind=kind, kind_conf=None,
-                     desc=out.get('desc') or (prev['vision_desc'] if prev else None)
-                     or '人工改判后重新识别',
-                     codes=out['vision_codes'], model=model or
-                     (prev['vision_model'] if prev else None))
-    con.commit()
+    if out.get('vision_ok'):
+        con.execute("UPDATE photos SET govern_state=?,photo_kind=?,govern_at=?,"
+                    "govern_error=NULL,vision_desc=?,vision_codes=?,vision_model=?,vision_meta=? WHERE id=?",
+                    (state, kind, store.now_iso(), out.get('desc'),
+                     json.dumps(out['vision_codes'], ensure_ascii=False),
+                     model, json.dumps(vmeta, ensure_ascii=False) if vmeta else None, pid))
+    else:
+        # OCR 单独重跑不能改掉视觉描述、手工监装细分等无关字段。
+        raw = con.execute('SELECT vision_codes FROM photos WHERE id=?', (pid,)).fetchone()[0]
+        try:
+            out['vision_codes'] = json.loads(raw or '[]')
+        except (ValueError, TypeError):
+            out['vision_codes'] = []
+        con.execute("UPDATE photos SET govern_state=?,photo_kind=?,govern_at=?,govern_error=NULL WHERE id=?",
+                    (state, kind, store.now_iso(), pid))
+    store.recalc_product_counts(con)
+    save_ocr_cache()
     return out
 
 
@@ -785,60 +774,61 @@ def ocr_backfill(con, container_id='', batch_id='', progress=None):
     rows = con.execute(
         'SELECT p.* FROM photos p JOIN batches b ON b.id=p.batch_id '
         "WHERE (?='' OR b.container_id=?) AND (?='' OR p.batch_id=?) "
+        'AND COALESCE(p.is_invalid,0)=0 AND COALESCE(p.photo_ignored,0)=0 '
         'AND NOT EXISTS (SELECT 1 FROM ocr_tokens t WHERE t.photo_id=p.id) '
         'ORDER BY p.batch_id, p.import_seq, p.rowid',
         (container_id or '', container_id or '',
          batch_id or '', batch_id or '')).fetchall()
-    # 便携化（2026-10-18）：相对 path 必须解析成绝对再用（同 govern_all）
-    rows = [dict(r) for r in rows]
-    for r in rows:
-        r['path'] = store.resolve_photo_path(con, r['id'], r['path'])
     total = len(rows)
     if progress:
         progress(0, total, '', 0)
-    if not total:
-        return {'done': 0, 'total': 0, 'linked': 0}
+    load_ocr_cache()
     index = _build_index(con)
-    done = linked = 0
+    done = linked = ok = failed = empty = 0
+    error_samples = []
     for photo in rows:
-        kind = photo['photo_kind'] or 'unknown'
-        texts = []
         try:
-            sys.path.insert(0, os.path.dirname(
-                os.path.dirname(os.path.abspath(__file__))))
-            import pc_ocr_probe as P
-            P.FOUR_DIR_CONF = BL.FOUR_DIR_CONF
-            r = P.run_photo(photo['path'], four_dir=True)
-            texts = [{'t': t.get('t', ''), 'c': t.get('c', 0.0)}
-                     for t in (r.get('texts') or [])]
-        except Exception:  # noqa: BLE001  单张失败继续跑，别让一张坏图停全场
-            pass
-        if texts:
-            store.add_tokens(con, photo['id'], texts)
-        hits = []
-        hit_codes = set()
-        for t in texts:
-            m = _match_token(index, t.get('t'), t.get('c'))
-            if m and kind in schema.LINKABLE_KINDS:
-                code, score, mode = m
-                if code not in hit_codes:
-                    hit_codes.add(code)
-                    hits.append((code, score, mode,
-                                 'OCR:%s「%s」' % (mode, (t.get('t') or '')[:40])))
-        if hits and kind in schema.LINKABLE_KINDS:
-            linked += apply_auto_links(con, photo['id'], hits)
+            photo = _resolved_photo(con, photo)
+            r, _ = _recognize_photo(photo)
+            texts = _ocr_tokens(r['texts'])
+            kind = photo['photo_kind'] or 'unknown'
+            hits = []
+            hit_codes = set()
+            for t in texts:
+                m = _match_token(index, t['t'], t['c'])
+                if m and kind in schema.LINKABLE_KINDS:
+                    code, score, mode = m
+                    if code not in hit_codes:
+                        hit_codes.add(code)
+                        hits.append((code, score, mode, 'OCR:%s「%s」' % (mode, t['t'][:40])))
+            # 不覆盖在识别期间由另一个任务新写入的 OCR。
+            if not con.execute('SELECT 1 FROM ocr_tokens WHERE photo_id=? LIMIT 1',
+                               (photo['id'],)).fetchone():
+                store.add_tokens(con, photo['id'], texts, commit=False)
+                n, _ = _apply_photo_links(con, photo['id'], hits)
+                con.commit()
+                linked += n
+            ok += 1
+            empty += int(not texts)
+        except Exception as e:
+            con.rollback()
+            failed += 1
+            if len(error_samples) < 8:
+                error_samples.append([photo['file'], str(e)[:160]])
         done += 1
         if progress:
             progress(done, total, photo['file'], linked)
-    con.commit()
-    return {'done': done, 'total': total, 'linked': linked}
+    store.recalc_product_counts(con)
+    save_ocr_cache()
+    return {'done': done, 'total': total, 'linked': linked, 'ok': ok,
+            'failed': failed, 'empty': empty, 'error_samples': error_samples}
 
 
 # ═══════════════════════════════════════════════════════════════════
 # ③ 关联
 # ═══════════════════════════════════════════════════════════════════
 
-def apply_auto_links(con, photo_id, hits, threshold=None):
+def apply_auto_links(con, photo_id, hits, threshold=None, *, atomic=False):
     """把治理产出的命中写成关联。
 
     ⚠️ 只有 ≥ threshold 的才自动写。低于阈值的一律不写 ——
@@ -862,10 +852,28 @@ def apply_auto_links(con, photo_id, hits, threshold=None):
             continue
         source = 'auto_vision' if mode.startswith('VISION') or evidence.startswith('VISION') \
             else 'auto_ocr'
-        store.link(con, cn, photo_id, source, confidence=score,
-                   evidence=evidence, created_by='system')
-        written += 1
+        # 视觉模型独立给出的编码只作为候选。OCR 精确命中已在 hits 前面产生。
+        if source == 'auto_vision':
+            continue
+        if store.link(con, cn, photo_id, source, confidence=score,
+                      evidence=evidence, created_by='system', commit=not atomic):
+            written += 1
     return written
+
+
+
+def _apply_photo_links(con, photo_id, hits, *, replace=False):
+    """在同一事务内更新自动关联；没有可靠的新结果时保留旧关联。"""
+    old = [r[0] for r in con.execute(
+        "SELECT id FROM links WHERE photo_id=? AND source LIKE 'auto_%'", (photo_id,))]
+    n = apply_auto_links(con, photo_id, hits, atomic=True)
+    removed = 0
+    if replace and n:
+        for lid in old:
+            removed += con.execute(
+                "DELETE FROM links WHERE id=? AND photo_id=? AND source LIKE 'auto_%'",
+                (lid, photo_id)).rowcount
+    return n, removed
 
 
 # ═══════════════════════════════════════════════════════════════════
@@ -1115,7 +1123,7 @@ def govern_all(con, limit=None, use_vision=True, use_ocr=True, progress=None,
     只治理这一批，不必把已治理好的历史批次再跑一遍。
     [reset]=True：把范围内唯一照片（is_dup=0）重置为 pending 再跑。
     用途：刚配好多模态、或改了分路/阈值规则后想重算。
-    OCR 有缓存所以重跑很快；多模态每次都真调 API —— 249 张 ≈ 500 次调用，
+    显式重跑刷新 OCR；视觉分类可使用独立缓存 —— 249 张 ≈ 500 次调用，
     前端必须在触发前把这个成本告诉用户。
     [retry_failed]=True：只把范围内 govern_state='failed' 的照片重置为
     pending 再跑，**不清自动关联**（失败的照片本来就没产生关联）。
@@ -1134,34 +1142,10 @@ def govern_all(con, limit=None, use_vision=True, use_ocr=True, progress=None,
         raise ValueError('产品库是空的 —— 请先导入产品清单（第 1 条）')
 
     cleared = 0
-    if reset:
-        _skip = ' AND id NOT IN (SELECT photo_id FROM links)' if skip_linked else ''
-        if batch_id:
-            con.execute("UPDATE photos SET govern_state='pending', govern_error=NULL"
-                        ' WHERE is_dup=0 AND batch_id=?' + _skip, (batch_id,))
-        else:
-            con.execute("UPDATE photos SET govern_state='pending', govern_error=NULL"
-                        ' WHERE is_dup=0' + _skip)
-        # 重新治理 = 规则可能变了，先把旧规则产生的自动关联清掉重算，
-        # 只保留人工关联（老板点的，不动）。
-        # ⚠️ 必须带同样的 batch 范围 —— 范围外的 auto links 清了没人重算。
-        # skip_linked 时只清 pending 的（被跳过照片的 auto link 保留）——
-        # 必须在 UPDATE 之后调：此刻 pending 恰为「本次要重跑的」。
-        cleared = store.clear_auto_links(con, batch_id=batch_id,
-                                         pending_only=skip_linked)
-        con.commit()
-    elif retry_failed:
-        # 只重试失败：不清关联，不碰 pending/done/skipped
-        if batch_id:
-            con.execute("UPDATE photos SET govern_state='pending', govern_error=NULL"
-                        " WHERE is_dup=0 AND batch_id=? AND govern_state='failed'",
-                        (batch_id,))
-        else:
-            con.execute("UPDATE photos SET govern_state='pending', govern_error=NULL"
-                        " WHERE is_dup=0 AND govern_state='failed'")
-        con.commit()
-
-    sql = "SELECT * FROM photos WHERE govern_state='pending' AND is_dup=0"
+    # 重跑时仅扩大读取范围，未处理的照片保持原状态和原关联。
+    sql = "SELECT * FROM photos WHERE is_dup=0 AND COALESCE(is_invalid,0)=0 AND COALESCE(photo_ignored,0)=0"
+    if not reset:
+        sql += " AND govern_state='failed'" if retry_failed else " AND govern_state='pending'"
     args = []
     if batch_id:
         sql += ' AND batch_id=?'
@@ -1177,13 +1161,10 @@ def govern_all(con, limit=None, use_vision=True, use_ocr=True, progress=None,
     # 🔴 便携化（2026-10-18）：path 可能是相对库根的形态 —— 治理线程里
     # 必须 resolve 成绝对路径再用，否则 open('origin/...') 按进程 cwd 解析
     # 必炸 FileNotFound（现场 130 张失败的根因）。Row 不可变 → 转 dict。
-    rows = [dict(r) for r in rows]
-    for r in rows:
-        r['path'] = store.resolve_photo_path(con, r['id'], r['path'])
-
     cached_n = load_ocr_cache()
     t0 = time.time()
     done = ok = failed = skipped = linked = 0
+    processed_ids = set()
     hits_cache = 0
     # 🔴 失败原因分布（2026-10-06）：只有 failed 计数，用户看到「失败 800 张」
     #    完全无从下手。同一类原因会成片重复（模型没配、文件不在、编码没读出），
@@ -1207,21 +1188,30 @@ def govern_all(con, limit=None, use_vision=True, use_ocr=True, progress=None,
             #     UPDATE photos SET govern_state='running'
             # 全代码库没有任何读取方（grep 'running' 只命中 _GOVERN 那个内存状态字典），
             # 它是纯浪费的一次写：每张照片多一条 UPDATE、多一次行版本变动。
-            out = govern_one(con, ph, index, use_vision=use_vision, use_ocr=use_ocr)
+            out = govern_one(con, ph, index, use_vision=use_vision, use_ocr=use_ocr,
+                             force_ocr=bool(reset or retry_failed))
+            if stop_event is not None and stop_event.is_set():
+                con.rollback()
+                break
             if out.get('ocr_cached'):
                 hits_cache += 1
+            n = removed = 0
             if out.get('kind') in schema.SKIP_KINDS:
                 skipped += 1
-            elif out.get('kind') in schema.NO_LINK_KINDS:
-                # 参考文档 / 场景照：内容照样提取，但绝不写关联（用户明确要求）。
-                # 即便上面漏网产生了 hits，这里也兜底不调用 apply_auto_links。
-                pass
-            else:
-                linked += apply_auto_links(con, ph['id'], out.get('hits', []))
+            elif out.get('kind') not in schema.NO_LINK_KINDS:
+                n, removed = _apply_photo_links(con, ph['id'], out.get('hits', []),
+                                                replace=bool(reset or retry_failed))
+            con.commit()
+            linked += n
+            cleared += removed
+            processed_ids.add(ph['id'])
             ok += 1
-        except Exception as e:  # noqa: BLE001
+        except Exception as e:
+            con.rollback()
             msg = str(e)[:200]
-            store.set_govern(con, ph['id'], 'failed', error=msg)
+            con.execute("UPDATE photos SET govern_state='failed',govern_error=? WHERE id=?",
+                        (msg, ph['id']))
+            con.commit()
             failed += 1
             k = _err_kind(msg)
             err_kinds[k] = err_kinds.get(k, 0) + 1
@@ -1241,7 +1231,9 @@ def govern_all(con, limit=None, use_vision=True, use_ocr=True, progress=None,
     save_vision_cache()
 
     # 重复文件跟随原图：不单独治理，直接继承原图的关联
-    inherit_duplicates(con)
+    store.recalc_product_counts(con)
+    if ok and not (stop_event and stop_event.is_set()):
+        inherit_duplicates(con, batch_id=batch_id, source_ids=processed_ids)
 
     return {
         'total': len(rows), 'done': done, 'ok': ok, 'failed': failed,
@@ -1258,26 +1250,44 @@ def govern_all(con, limit=None, use_vision=True, use_ocr=True, progress=None,
     }
 
 
-def inherit_duplicates(con):
+def inherit_duplicates(con, batch_id=None, source_ids=None):
     """重复文件（MD5 相同）继承原图的关联，不重复治理。
 
     实测 249 张里有 13 张是 `- 副本`（MD5 逐字节相同）。
     它们不是独立证据，治理两遍纯属浪费，且会让 photo_count 虚高。
     """
     n = 0
-    for p in con.execute('SELECT * FROM photos WHERE is_dup=1 AND dup_of IS NOT NULL'):
-        src = con.execute('SELECT id FROM photos WHERE file=?', (p['dup_of'],)).fetchone()
-        if not src:
+    sql = ("SELECT * FROM photos WHERE is_dup=1 AND dup_of IS NOT NULL "
+           "AND COALESCE(is_invalid,0)=0 AND COALESCE(photo_ignored,0)=0 "
+           "AND govern_state IN ('pending','failed')")
+    if batch_id:
+        sql += " AND batch_id=?"
+    for p in con.execute(sql, (batch_id,) if batch_id else ()):
+        # 老版本 dup_of 可能指向自身或别批同名文件；仅同批且同 MD5
+        # 的非重复原件可作为继承来源。无法证明的历史记录原样保留。
+        if not p['md5']:
             continue
-        con.execute("UPDATE photos SET govern_state='done',photo_kind="
-                    "(SELECT photo_kind FROM photos WHERE id=?) WHERE id=?",
-                    (src['id'], p['id']))
+        src = con.execute(
+            "SELECT id,photo_kind,govern_state FROM photos WHERE batch_id=? AND md5=? "
+            "AND is_dup=0 AND COALESCE(is_invalid,0)=0 AND COALESCE(photo_ignored,0)=0 "
+            "AND govern_state IN ('done','skipped') ORDER BY (file=?) DESC,id LIMIT 1",
+            (p['batch_id'], p['md5'], p['dup_of'])).fetchone()
+        if not src or (source_ids is not None and src['id'] not in source_ids):
+            continue
+        con.execute("UPDATE photos SET govern_state=?,photo_kind=?,govern_error=NULL WHERE id=?",
+                    (src['govern_state'], src['photo_kind'], p['id']))
         for l in con.execute('SELECT * FROM links WHERE photo_id=?', (src['id'],)):
             try:
+                if con.execute(
+                        "SELECT 1 FROM links WHERE photo_id=? AND source='manual' "
+                        "UNION ALL SELECT 1 FROM auto_link_blocks WHERE photo_id=? AND code_norm=? "
+                        "UNION ALL SELECT 1 FROM cand_reject WHERE photo_id=? AND code_norm=?",
+                        (p['id'], p['id'], l['code_norm'], p['id'], l['code_norm'])).fetchone():
+                    continue
                 con.execute('INSERT OR IGNORE INTO links(code_norm,photo_id,source,'
                             'confidence,evidence,created_at,created_by)'
                             ' VALUES (?,?,?,?,?,?,?)',
-                            (l['code_norm'], p['id'], l['source'], l['confidence'],
+                            (l['code_norm'], p['id'], 'auto_duplicate', l['confidence'],
                              '继承重复文件:' + p['dup_of'], store.now_iso(), 'system'))
                 n += 1
             except Exception:

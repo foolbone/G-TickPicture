@@ -51,7 +51,7 @@
       </el-empty>
 
       <!-- 读不到进度：「还没查完」不等于「没问题」—— 渲染成错误态 + 重试 -->
-      <div v-else-if="!wiz.prog" class="wcard err">
+      <div v-else-if="!wiz.prog || detail.id !== cid || routeCid !== cid" class="wcard err">
         <div class="whead"><b>读不到向导进度</b></div>
         <div class="faint">{{ wiz.loadErr || '读取中…' }}</div>
         <div class="row" style="margin-top:12px">
@@ -124,7 +124,7 @@
         <div class="wdetail">
           <StepContainer v-if="active === 'container'" ref="stepContainer"
                          :detail="detail" :cid="cid" @saved="reload" />
-          <StepChecklist v-else-if="active === 'checklist'" ref="stepChecklist"
+          <StepChecklist v-else-if="active === 'checklist'" ref="stepChecklist" :key="cid"
                          :detail="detail" :cid="cid"
                          @dirty-change="clDirty = $event" @saved="reload" />
           <StepPhotos v-else-if="active === 'photos'" ref="stepPhotos" :cid="cid"
@@ -167,7 +167,7 @@
     <ImportChecklistDialog v-model="impClVisible" @done="reload" />
 
     <!-- 导入照片（与照片库页共用一份实现） -->
-    <ImportPhotosDialog v-model="impPhVisible" :cid="cid" @done="reload" />
+    <ImportPhotosDialog v-model="impPhVisible" :cid="cid" @done="bus.emit('photos:changed')" />
   </div>
 </template>
 
@@ -185,7 +185,7 @@
  *   （旧版遍历 DOM 数改动，Vue 下改成子组件 expose dirtyCount —— 两套真源会漂）。 */
 import { ref, computed, watch, onMounted, onBeforeUnmount } from 'vue'
 import { onBeforeRouteLeave, onBeforeRouteUpdate, useRoute, useRouter } from 'vue-router'
-import { ElMessageBox } from 'element-plus'
+import { ElMessage, ElMessageBox } from 'element-plus'
 import { api } from '../api.js'
 import {
   opts, anchor, bus, loadContainerOptions, loadAllOptions,
@@ -222,7 +222,10 @@ const routeStep = computed(() => {
 let routeSkipGuard = false
 
 /* 路由是当前柜的主真源；anchor 保留给跨页面业务动作共用。 */
-if (routeCid.value && routeCid.value !== anchor.cid) anchor.setCid(routeCid.value)
+if (routeCid.value && routeCid.value !== anchor.cid) {
+  anchor.setCid(routeCid.value)
+  resetForContainer()
+}
 if (routeStep.value) wiz.active = routeStep.value
 
 const stepContainer = ref(null)
@@ -269,6 +272,10 @@ function dirtyCount() {
 }
 
 async function confirmLeave() {
+  if (stepChecklist.value?.busy) {
+    ElMessage.warning('清单正在保存或删除，请稍候')
+    return false
+  }
   const n = dirtyCount()
   if (!n) return true
   try {
@@ -347,7 +354,9 @@ const offPhotosChanged = bus.on('photos:changed', () => { loadProgress(false) })
 /* URL → UI：同一组件在换柜/前进后退时复用，不能只在 onMounted 初始化一次。
    柜变化必须整份清掉④选图等柜相关状态，避免把上一柜的数据带过来。 */
 async function applyRoute() {
-  if (!routeCid.value) {
+  const requestedCid = routeCid.value
+  const requestedStep = routeStep.value
+  if (!requestedCid) {
     anchor.setCid('')
     return router.replace('/containers')
   }
@@ -356,6 +365,7 @@ async function applyRoute() {
     resetForContainer()
   }
   await loadProgress(false)
+  if (routeCid.value !== requestedCid || routeStep.value !== requestedStep) return
 
   /* loadProgress 对不存在的柜会自愈清锚点。此时不能继续渲染旧 URL。 */
   if (!anchor.cid) return router.replace('/containers')

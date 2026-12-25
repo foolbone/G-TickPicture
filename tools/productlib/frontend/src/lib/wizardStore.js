@@ -10,6 +10,7 @@
 import { reactive } from 'vue'
 import { api } from '../api.js'
 import { anchor } from './photosStore.js'
+import { invalidateChecklistRows } from './checklist.js'
 
 export const STEPS = ['container', 'checklist', 'photos', 'picks', 'report']
 
@@ -49,6 +50,8 @@ export const wiz = reactive({
   clRows: [],
   clPage: 0,
   clFor: '',
+  clLoading: false,
+  clError: '',
   /* ④ 选图 */
   picks: {},           // code_norm -> [photo_id,...]（编码采用）
   trucks: [],          // ⑦ 卡车选中的 photo_id（按点选顺序）
@@ -306,8 +309,11 @@ export const nextStepKey = (k) => {
  * ⚠️ 400 +「柜不存在」= **锚点脏了**：localStorage['plCid'] 按 origin 存、
  * 跨库共用，换机器/换库后还指着旧库的柜（老板 10-07 用绿色包在全新环境撞到，
  * 整页 500）。这种就地把锚点清掉并落到第一个柜，不能只弹一句报错。 */
+let progressRequest = 0
 export async function loadProgress(advance) {
+  const request = ++progressRequest
   const cid = anchor.cid
+  const current = () => request === progressRequest && anchor.cid === cid
   if (!cid) {
     wiz.prog = null
     wiz.detail = null
@@ -315,11 +321,15 @@ export async function loadProgress(advance) {
     return
   }
   wiz.loadErr = ''
+  let prog
   try {
-    wiz.prog = await api('/api/containers/' + cid + '/progress')
+    prog = await api('/api/containers/' + cid + '/progress')
+    if (!current()) return
   } catch (e) {
+    if (!current()) return
     const raw = (e && e.message) ? e.message : String(e)
     wiz.prog = null
+    wiz.detail = null
     if (/柜不存在/.test(raw)) {
       anchor.setCid('')
       let items = []
@@ -327,9 +337,10 @@ export async function loadProgress(advance) {
         const d = await api('/api/containers')
         items = (d.items || []).filter((c) => c.container_no !== '_UNCATEGORIZED')
       } catch { /* 拿不到就按空处理，不挡住自愈 */ }
+      if (request !== progressRequest || anchor.cid) return
       wiz.anchorWarn = items.length
         ? '上次选的柜在这个库里没有（换机器或换库后，浏览器里还留着旧柜号「' + cid +
-          '」），已经帮你切到「' + (items[0].container_no || '（未分柜）') +
+          '」），可重新选择「' + (items[0].container_no || '（未分柜）') +
           '」。若那柜的货确实要继续做，把老版本的 data\\ 整个拷到这个版本目录即可。'
         : '上次选的柜在这个库里没有（换机器或换库后，浏览器里还留着旧柜号「' + cid +
           '」），而当前这个柜库还没有柜 —— 先到「柜」页新建一个；' +
@@ -343,7 +354,24 @@ export async function loadProgress(advance) {
     return
   }
   /* 柜详情（①②③④ 的结果详情都从它出）—— 单独 try：详情挂了不连累进度 */
-  try { wiz.detail = await api('/api/containers/' + cid) } catch { wiz.detail = null }
+  let detail
+  try { detail = await api('/api/containers/' + cid) } catch (e) {
+    if (current()) {
+      wiz.prog = null
+      wiz.detail = null
+      wiz.loadErr = '读取柜详情失败：' + e.message
+    }
+    return
+  }
+  if (!current()) return
+  if (!detail || String(detail.id) !== String(cid)) {
+    wiz.prog = null
+    wiz.detail = null
+    wiz.loadErr = '柜详情与当前柜不匹配，请重试'
+    return
+  }
+  wiz.prog = prog
+  wiz.detail = detail
   if (advance && wiz.prog && stepState(wiz.active).done) wiz.active = nextStepKey(wiz.active)
   else if (!wiz.active || !wiz.prog || !wiz.prog.steps[wiz.active]) wiz.active = defaultActive()
 }
@@ -354,6 +382,12 @@ export async function loadReports() {
 
 /** 换柜：把柜相关的状态整份清掉。混着上一个柜的数据比空着更危险。 */
 export function resetForContainer() {
+  ++progressRequest
+  invalidateChecklistRows(wiz)
+  wiz.prog = null
+  wiz.detail = null
+  wiz.loadErr = ''
+  wiz.clError = ''
   wiz.genResult = null
   wiz.reports = null
   wiz.clBatch = ''

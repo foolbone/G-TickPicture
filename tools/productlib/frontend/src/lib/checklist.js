@@ -10,31 +10,98 @@
 /** 拉本柜清单行。默认必须挑**行数最多**的那批，不能挑「最后一个」——
  *  同柜重导会留下一个 0 行的空批次（replace 语义），挑它表格就是空的，
  *  看起来像「清单没导进来」（实测踩过：1003 行的柜默认显示 0 行）。 */
-export async function loadChecklistRows(detail, cid, st) {
-  const bs = (detail ? detail.batches : []).filter((b) => b.kind === 'checklist')
+const requests = new WeakMap()
+export function invalidateChecklistRows(st) {
+  requests.set(st, (requests.get(st) || 0) + 1)
+  st.clLoading = false
+}
+
+export async function loadChecklistRows(detail, cid, st, force = false) {
+  // 拒绝旧柜的详情。每次有效请求（包括无批次/缓存命中）都使之前的请求失效。
+  if (!detail || String(detail.id) !== String(cid)) return []
+  invalidateChecklistRows(st)
+  const request = requests.get(st)
+  const bs = (detail.batches || []).filter((b) => b.kind === 'checklist')
+  st.clError = ''
   if (!bs.length) {
     st.clRows = []
     st.clBatch = ''
     st.clFor = ''
+    st.clPage = 0
     return []
   }
   if (!st.clBatch || !bs.some((b) => b.id === st.clBatch)) {
     const best = bs.reduce((a, b) => ((b.rows || 0) > (a.rows || 0) ? b : a), bs[0])
     st.clBatch = (best.rows || 0) > 0 ? best.id : bs[bs.length - 1].id
   }
-  if (st.clFor === cid + '|' + st.clBatch) return st.clRows   // 已拉过，1000+ 行不便宜
+  const batch = st.clBatch
+  const key = cid + '|' + batch
+  const current = () => requests.get(st) === request && st.clBatch === batch
+  if (!force && st.clFor === key) return st.clRows
+  if (st.clFor !== key) {
+    st.clRows = []
+    st.clPage = 0
+  }
+  st.clFor = ''
+  st.clLoading = true
   try {
     const d = await fetch(
-      '/api/containers/' + cid + '/checklist?batch=' + encodeURIComponent(st.clBatch))
+      '/api/containers/' + encodeURIComponent(cid) + '/checklist?batch=' + encodeURIComponent(batch))
     const j = await d.json()
+    if (!current()) return []
     if (!d.ok) throw new Error(j.detail || ('HTTP ' + d.status))
-    st.clRows = j.items || []
-    st.clPage = 0
-    st.clFor = cid + '|' + st.clBatch
-  } catch {
+    const items = j.items || []
+    if (!Array.isArray(items) || items.some(r => r.batch_id !== batch)) {
+      throw new Error('清单批次不匹配，请重试')
+    }
+    st.clRows = items
+    st.clFor = key
+    return items
+  } catch (e) {
+    if (!current()) return []
     st.clRows = []
+    st.clError = e.message || String(e)
+    if (force) throw e
+    return []
+  } finally {
+    if (current()) st.clLoading = false
   }
-  return st.clRows
+}
+
+/** 只发送实际编辑过的字段，拒绝跨批次行，保留未修改的核对值。 */
+export function buildChecklistEdits(sourceRows, edits, batch) {
+  if (sourceRows.some(r => r.batch_id !== batch)) throw new Error('清单批次不匹配')
+  const orig = (r, f) => r[f] == null ? '' : String(r[f])
+  const prods = Object.create(null)
+  const rows = []
+  Object.keys(edits).forEach((seq) => {
+    const r = sourceRows.find((x) => String(x.seq) === seq)
+    if (!r) return
+    const e = edits[seq]
+    /* 品名 / 规格 → 产品库 */
+    ;['name', 'spec'].forEach((f) => {
+      if (!(f in e) || e[f] === orig(r, f)) return
+      const cn = r.code_norm || r.code
+      if (!cn) return
+      if (!prods[cn]) prods[cn] = {}
+      prods[cn][f] = (e[f] || '').trim()
+    })
+    /* Loading / 核对 → 本批次（端点一次写两个，所以先建再补） */
+    const lq = e.loading_qty !== undefined && e.loading_qty !== orig(r, 'loading_qty')
+    const ck = e.check_result !== undefined && e.check_result !== orig(r, 'check_result')
+    if (!lq && !ck) return
+    let t = rows.find((x) => x.seq === r.seq)
+    if (!t) {
+      t = {
+        batch_id: r.batch_id, seq: r.seq,
+        check_result: r.check_result ?? '', loading_qty: r.loading_qty ?? '',
+      }
+      rows.push(t)
+    }
+    if (lq) t.loading_qty = (e.loading_qty || '').trim()
+    if (ck) t.check_result = (e.check_result || '').trim()
+  })
+  return { prods, rows }
 }
 
 /** 把编辑缓冲区的改动落盘。edits: [{code_norm, name?, spec?}] + rows: [{...}] */

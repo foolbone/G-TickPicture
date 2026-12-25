@@ -341,6 +341,16 @@ def api_photos(state: str = '', kind: str = '', unlinked: int = 0,
         args2 = list(args) + [limit, offset]
         rows = c.execute(sql, args2).fetchall()
         items = [_photo_out(c, r) for r in rows]
+        # 按页批取实际关联。保留原始 vision_codes 供抽屉核查。
+        by_id = {it['id']: it for it in items}
+        for it in items:
+            it['linked_codes'] = []
+        for i in range(0, len(items), 400):
+            ids = [it['id'] for it in items[i:i + 400]]
+            for pid, code in c.execute(
+                    'SELECT photo_id,code_norm FROM links WHERE photo_id IN (%s) '
+                    'ORDER BY code_norm' % ','.join('?' * len(ids)), ids):
+                by_id[pid]['linked_codes'].append(code)
         if mark:
             fm = store.photo_flag_map(c, [r['id'] for r in rows])
             for it in items:
@@ -544,7 +554,7 @@ def api_photo_regovern(pid: str, payload: dict = None):
 
     body: {mode: 'full'|'ocr'}（2026-10-19 老板要求：抽屉里拆成两个按钮）
       · full（缺省，兼容老调用）—— 完整链路，含视觉读码，花多模态额度
-      · ocr  —— 只跑本地 OCR（**强制重跑**，先清旧 token），不花一分钱；
+      · ocr  —— 只跑本地 OCR（**强制重跑**，成功后替换旧 token），不花一分钱；
                 视觉字段（codes/desc/model）原值保留
     """
     c = con()
@@ -558,10 +568,13 @@ def api_photo_regovern(pid: str, payload: dict = None):
         index = pipeline._build_index(c)
         out = pipeline.regovern_one(c, row, row['photo_kind'] or 'unknown',
                                     index, regen=regen)
+        if not out['ocr_ok'] and not out.get('vision_ok'):
+            c.rollback()
+            raise HTTPException(503, '本地 OCR 失败：' + out.get('ocr_error', '未知错误'))
         c.commit()
         return {'ok': True, 'kind': out['kind'], 'tokens_n': out['tokens_n'],
                 'hits_n': len(out['hits']), 'links_added': out['links_added'],
-                'codes': out['vision_codes'], 'ocr_ok': out['ocr_ok'],
+                'codes': out['vision_codes'], 'ocr_ok': out['ocr_ok'], 'ocr_error': out.get('ocr_error', ''),
                 'mode': regen}
     except HTTPException:
         raise
@@ -1379,7 +1392,33 @@ def _safe_stem(name):
     """
     s = re.sub(r'[\\/:*?"<>|\r\n\t]+', '_', str(name or '')).strip(' ._')
     s = re.sub(r'\s+', ' ', s)
-    return s[:40]
+    if len(s) <= 40:
+        return s
+    import hashlib
+    return s[:29] + '_' + hashlib.sha256(s.encode()).hexdigest()[:10]
+
+
+def _delivery_meta(dest, count):
+    path = os.path.join(dest, 'manifest.json')
+    if not os.path.isfile(path):
+        return None, ''
+    try:
+        with open(path, encoding='utf-8-sig') as data:
+            obj = json.load(data)
+        missing = int(obj.get('summary', {}).get('missingPhotoCount', 0))
+        note = ('采集端有 %d 张源照片未打包。' % missing) if missing else ''
+        v = obj.get('volume')
+        if not v:
+            return None, note
+        key = obj['collaboration']['packageId']
+        part, total = int(v['index']), int(v['total'])
+        if not isinstance(key, str) or not key or len(key) > 256 or not 1 <= part <= total <= 10000:
+            raise ValueError()
+        if int(v['photoCount']) != count:
+            raise HTTPException(400, '本卷照片数与交付清单不符，请重新导出本卷')
+        return (key, part, total, missing), note
+    except (OSError, AttributeError, KeyError, ValueError, TypeError):
+        return None, '交付清单无法校验，请核对原包。'
 
 
 @router.post('/api/photos/import-zip')
@@ -1441,7 +1480,9 @@ def api_import_zip(file: UploadFile = File(...), container_id: str = Form(''),
                 if not (target == base or target.startswith(base + os.sep)):
                     raise HTTPException(400, '压缩包里有不安全的路径：%s' % nm)
                 os.makedirs(os.path.dirname(target), exist_ok=True)
-                with zf.open(info) as f, open(target, 'wb') as o:
+                if os.path.exists(target):
+                    raise HTTPException(400, '压缩包内路径重复，请核对原包')
+                with zf.open(info) as f, open(target, 'xb') as o:
                     shutil.copyfileobj(f, o)
                 extracted += 1
         if not extracted:
@@ -1452,6 +1493,7 @@ def api_import_zip(file: UploadFile = File(...), container_id: str = Form(''),
                 probe = store.scan_standard_folder(dest)
             except Exception:  # noqa: BLE001
                 probe = []
+            meta, note = _delivery_meta(dest, len(probe))
             if probe:
                 # ⚠️ import_standard_folder 没有 batch_name 参数（批次名固定
                 #    「标准采集-<顶层目录>」），多传会 TypeError → 500（实测踩过）。
@@ -1486,6 +1528,20 @@ def api_import_zip(file: UploadFile = File(...), container_id: str = Form(''),
                     raise HTTPException(
                         400, '压缩包里没找到图片（支持 jpg/jpeg/png/webp/bmp）；'
                              '如果照片在压缩包里又套了一层 .zip，请先解出来再导')
+            if meta:
+                key, part, total, missing = meta
+                for item in r.get('containers', []):
+                    if item.get('batch_id'):
+                        c.execute('INSERT INTO delivery_volumes VALUES (?,?,?,?,?)',
+                                  (item['batch_id'], *meta))
+                c.commit()
+                received = {row[0] for row in c.execute(
+                    'SELECT part FROM delivery_volumes d JOIN batches b ON b.id=d.batch_id '
+                    'WHERE package=? AND total=? AND b.container_id=?', (key, total, cid))}
+                if len(received) < total:
+                    note += '该柜已登记 %d/%d 卷，请核对其余分卷。' % (len(received), total)
+            if note:
+                r['warn'] = (r.get('warn') or '') + note
             r['zip_files'] = extracted
             return r
         except store.ContainerError as e:

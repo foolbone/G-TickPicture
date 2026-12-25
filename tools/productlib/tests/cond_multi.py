@@ -76,7 +76,11 @@ for tag, cnt in plan:
 
 data = store.loading_report_data(con, c1['id'],
                                  picks={'conds': cond_picks})
-cond = data.get('conditions') or {}
+assert all(len(data['conditions'][tag]) == 1 for tag in cond_picks)
+# 新版选图每槽一张。旧报告重绘仍须支持多图排版，直接向渲染器传旧格式。
+cond = data['conditions'] = {tag: [store.resolve_photo_path(con, pid,
+        con.execute('SELECT path FROM photos WHERE id=?', (pid,)).fetchone()[0])
+        for pid in ids] for tag, ids in cond_picks.items()}
 print('  conditions 张数:', {k: len(v) for k, v in cond.items()})
 
 out = os.path.join(tmp, 'r.docx')

@@ -5,37 +5,41 @@
     </div>
     <template v-else>
       <div class="cl-bar">
-        <el-select v-model="wiz.clBatch" size="small" style="width:240px" @change="onBatch">
+        <el-select :disabled="busy" :model-value="wiz.clBatch" size="small" style="width:240px" @change="onBatch">
           <el-option v-for="b in batches" :key="b.id" :value="b.id"
                      :label="(b.name || b.id) + '（' + (b.rows || 0) + ' 行）'" />
         </el-select>
         <span class="faint">全柜 {{ detail.row_total || 0 }} 行 · 未核对 {{ detail.row_unchecked || 0 }}</span>
         <span class="spacer"></span>
-        <el-button size="small" type="primary" :disabled="!dirtyCount" :loading="saving"
+        <el-button size="small" type="primary" :disabled="!ready || !dirtyCount || busy" :loading="saving"
                    @click="save">保存修改</el-button>
-        <el-button size="small" :disabled="!dirtyCount" @click="reset">还原</el-button>
+        <el-button size="small" :disabled="!ready || !dirtyCount || busy" @click="reset">还原</el-button>
         <span class="faint">{{ dirtyCount ? ('有 ' + dirtyCount + ' 处未保存') : '' }}</span>
         <!-- 2026-10-24 需求 2：导错了要能删掉重来 -->
-        <el-button size="small" type="danger" text :loading="deleting" @click="delBatch">
+        <el-button size="small" type="danger" text :disabled="busy || !ready" :loading="deleting" @click="delBatch">
           删除这份清单
         </el-button>
       </div>
 
-      <el-table v-if="total" :data="pageRows" size="small" border stripe class="cl-table">
+      <div v-if="wiz.clLoading" class="faint">正在读取清单…</div>
+      <div v-else-if="wiz.clError" class="faint">读取清单失败：{{ wiz.clError }}
+        <el-button size="small" :disabled="busy" @click="reload">重试</el-button>
+      </div>
+      <el-table v-else-if="total" :data="pageRows" size="small" border stripe class="cl-table">
         <el-table-column prop="seq" label="#" width="52" />
         <el-table-column label="编码" width="170">
           <template #default="{ row }"><span class="ro" :title="row.code">{{ row.code }}</span></template>
         </el-table-column>
         <el-table-column label="品名" min-width="150">
           <template #default="{ row }">
-            <el-input :model-value="cell(row, 'name')" @update:model-value="setCell(row, 'name', $event)"
+            <el-input :disabled="busy || !ready" :model-value="cell(row, 'name')" @update:model-value="setCell(row, 'name', $event)"
                       size="small" placeholder="未填写"
                       :class="{ dirty: isDirty(row, 'name') }" />
           </template>
         </el-table-column>
         <el-table-column label="规格" width="150">
           <template #default="{ row }">
-            <el-input :model-value="cell(row, 'spec')" @update:model-value="setCell(row, 'spec', $event)"
+            <el-input :disabled="busy || !ready" :model-value="cell(row, 'spec')" @update:model-value="setCell(row, 'spec', $event)"
                       size="small" placeholder="—"
                       :class="{ dirty: isDirty(row, 'spec') }" />
           </template>
@@ -48,20 +52,20 @@
         </el-table-column>
         <el-table-column label="Loading" width="96">
           <template #default="{ row }">
-            <el-input :model-value="cell(row, 'loading_qty')" @update:model-value="setCell(row, 'loading_qty', $event)"
+            <el-input :disabled="busy || !ready" :model-value="cell(row, 'loading_qty')" @update:model-value="setCell(row, 'loading_qty', $event)"
                       size="small" placeholder="—"
                       :class="{ dirty: isDirty(row, 'loading_qty') }" />
           </template>
         </el-table-column>
-        <el-table-column label="核对" width="100">
+        <el-table-column label="核对" width="140">
           <template #default="{ row }">
-            <el-input :model-value="cell(row, 'check_result')" @update:model-value="setCell(row, 'check_result', $event)"
-                      size="small" placeholder="未核对"
+            <el-input :disabled="busy || !ready" :model-value="cell(row, 'check_result')" @update:model-value="setCell(row, 'check_result', $event)"
+                      size="small" :placeholder="(row.check_import || '').trim() ? '清单：' + row.check_import.trim() : '未核对'"
                       :class="{ dirty: isDirty(row, 'check_result') }" />
           </template>
         </el-table-column>
       </el-table>
-      <div v-else class="faint">这个批次没有行快照（旧清单导入，重导一次即可生成）。</div>
+      <div v-else-if="ready" class="faint">这个批次没有行快照（旧清单导入，重导一次即可生成）。</div>
 
       <div v-if="total" class="cl-pager">
         <el-button size="small" :disabled="wiz.clPage <= 0" @click="wiz.clPage--">‹ 上一页</el-button>
@@ -86,10 +90,11 @@
  *
  * 保存时按字段分流：name/spec → 产品库（唯一真源），loading_qty/check_result
  * → 本批次人工核对结论（端点一次写两个字段，要一起带）。 */
-import { ref, reactive, computed, watch } from 'vue'
+import { ref, reactive, computed, watch, onBeforeUnmount } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { wiz, CL_PAGE } from '../../lib/wizardStore.js'
-import { loadChecklistRows, saveChecklistEdits } from '../../lib/checklist.js'
+import { anchor } from '../../lib/photosStore.js'
+import { invalidateChecklistRows, loadChecklistRows, saveChecklistEdits, buildChecklistEdits } from '../../lib/checklist.js'
 
 const props = defineProps({
   detail: { type: Object, required: true },
@@ -99,7 +104,10 @@ const emit = defineEmits(['dirty-change', 'saved'])
 
 const batches = computed(() =>
   (props.detail.batches || []).filter((b) => b.kind === 'checklist'))
-const total = computed(() => wiz.clRows.length)
+const ready = computed(() => !wiz.clLoading && !wiz.clError &&
+  props.detail.id === props.cid && anchor.cid === props.cid &&
+  wiz.clFor === props.cid + '|' + wiz.clBatch)
+const total = computed(() => ready.value ? wiz.clRows.length : 0)
 const pages = computed(() => Math.max(1, Math.ceil(total.value / CL_PAGE)))
 const pageRows = computed(() => {
   if (wiz.clPage > pages.value - 1) wiz.clPage = pages.value - 1
@@ -110,11 +118,22 @@ const pageRows = computed(() => {
 const edits = reactive({})
 const saving = ref(false)
 const deleting = ref(false)
+const busy = computed(() => saving.value || deleting.value)
+let alive = true
+const context = () => ({ cid: props.cid, batch: wiz.clBatch, detail: props.detail })
+const sameContext = c => alive && anchor.cid === c.cid && props.cid === c.cid && wiz.clBatch === c.batch
+onBeforeUnmount(() => {
+  alive = false
+  invalidateChecklistRows(wiz)
+  emit('dirty-change', 0)
+})
 
 /** 删掉当前这份已导入的清单（2026-10-24 需求 2）。
  *  ⚠️ 只删清单本身；产品库里那些编码**不会被删**（可能已被照片关联、
  *     也可能被别的柜用过），文案里必须写清，免得用户以为连带清了产品。 */
 async function delBatch() {
+  if (!ready.value || busy.value) return
+  const ctx = context()
   const b = batches.value.find((x) => x.id === wiz.clBatch)
   if (!b) return
   const rows = b.rows || 0
@@ -126,11 +145,14 @@ async function delBatch() {
       + '· 删完可以重新导入',
       '删除清单', { type: 'warning', confirmButtonText: '删除', cancelButtonText: '取消' })
   } catch { return }
+  if (!sameContext(ctx) || !ready.value || busy.value) return
   deleting.value = true
   try {
     const r = await fetch('/api/checklists/' + b.id, { method: 'DELETE' })
     const d = await r.json().catch(() => ({}))
     if (!r.ok) throw new Error(d.detail || ('HTTP ' + r.status))
+    if (!sameContext(ctx)) return
+    invalidateChecklistRows(wiz)
     ElMessage.success('已删除清单（' + (d.deleted_rows || rows) + ' 行）')
     wiz.clBatch = ''
     wiz.clFor = ''
@@ -151,16 +173,17 @@ function orig(row, f) {
 }
 function cell(row, f) {
   const k = String(row.seq)
-  if (!edits[k]) edits[k] = {}
-  if (!(f in edits[k])) edits[k][f] = orig(row, f)
-  return edits[k][f]
+  return edits[k] && f in edits[k] ? edits[k][f] : orig(row, f)
 }
 function setCell(row, f, v) {
-  cell(row, f)
-  edits[String(row.seq)][f] = v == null ? '' : String(v)
+  if (!ready.value || busy.value || row.batch_id !== wiz.clBatch) return
+  const key = String(row.seq)
+  if (!edits[key]) edits[key] = {}
+  edits[key][f] = v == null ? '' : String(v)
 }
 function isDirty(row, f) {
-  return (edits[String(row.seq)] || {})[f] !== orig(row, f)
+  const e = edits[String(row.seq)] || {}
+  return f in e && e[f] !== orig(row, f)
 }
 const dirtyCount = computed(() => {
   let n = 0
@@ -177,13 +200,22 @@ const dirtyCount = computed(() => {
 watch(dirtyCount, (n) => emit('dirty-change', n), { immediate: true })
 
 async function reload() {
-  Object.keys(edits).forEach((k) => delete edits[k])
+  if (busy.value || !alive || props.cid !== anchor.cid) return
+  const before = wiz.clBatch
+  if (!batches.value.some(b => b.id === before)) Object.keys(edits).forEach(k => delete edits[k])
   await loadChecklistRows(props.detail, props.cid, wiz)
 }
 watch(() => [props.cid, props.detail], reload, { immediate: true })
 
-async function onBatch() {
-  wiz.clFor = ''
+async function onBatch(batch) {
+  if (busy.value || batch === wiz.clBatch) return
+  const ctx = context()
+  if (dirtyCount.value) {
+    try { await ElMessageBox.confirm('切换批次会丢弃未保存的清单修改，继续？', '未保存的修改', { type: 'warning' }) }
+    catch { return }
+  }
+  if (!sameContext(ctx) || busy.value) return
+  wiz.clBatch = batch
   Object.keys(edits).forEach((k) => delete edits[k])
   await loadChecklistRows(props.detail, props.cid, wiz)
 }
@@ -196,40 +228,23 @@ function reset() {
 }
 
 async function save() {
-  const prods = {}
-  const rows = []
-  Object.keys(edits).forEach((seq) => {
-    const r = wiz.clRows.find((x) => String(x.seq) === seq)
-    if (!r) return
-    const e = edits[seq]
-    /* 品名 / 规格 → 产品库 */
-    ;['name', 'spec'].forEach((f) => {
-      if (e[f] === orig(r, f)) return
-      const cn = r.code_norm || r.code
-      if (!cn) return
-      if (!prods[cn]) prods[cn] = {}
-      prods[cn][f] = (e[f] || '').trim()
-    })
-    /* Loading / 核对 → 本批次（端点一次写两个，所以先建再补） */
-    const lq = e.loading_qty !== undefined && e.loading_qty !== orig(r, 'loading_qty')
-    const ck = e.check_result !== undefined && e.check_result !== orig(r, 'check_result')
-    if (!lq && !ck) return
-    let t = rows.find((x) => x.seq === r.seq)
-    if (!t) {
-      t = {
-        batch_id: r.batch_id, seq: r.seq,
-        check_result: r.check_result || '', loading_qty: r.loading_qty || '',
-      }
-      rows.push(t)
-    }
-    if (lq) t.loading_qty = (e.loading_qty || '').trim()
-    if (ck) t.check_result = (e.check_result || '').trim()
-  })
+  if (busy.value || !ready.value || !dirtyCount.value) return
+  const ctx = context()
+  if (wiz.clRows.some(r => r.batch_id !== ctx.batch)) return
+  const { prods, rows } = buildChecklistEdits(wiz.clRows, edits, ctx.batch)
   saving.value = true
   try {
     const r = await saveChecklistEdits(prods, rows)
-    ElMessage.success('已保存：' + r.np + ' 个产品字段 / ' + r.nr + ' 行核对')
+    if (!sameContext(ctx)) return
     Object.keys(edits).forEach((k) => delete edits[k])
+    try {
+      await loadChecklistRows(ctx.detail, ctx.cid, wiz, true)
+    } catch (e) {
+      if (sameContext(ctx)) ElMessage.warning('已保存，但清单刷新失败：' + e.message)
+      return
+    }
+    if (!sameContext(ctx)) return
+    ElMessage.success('已保存：' + r.np + ' 个产品字段 / ' + r.nr + ' 行核对')
     emit('saved')
   } catch (e) {
     ElMessage.error('保存失败：' + e.message)
@@ -238,7 +253,7 @@ async function save() {
   }
 }
 
-defineExpose({ dirtyCount })
+defineExpose({ dirtyCount, busy })
 </script>
 
 <style scoped>

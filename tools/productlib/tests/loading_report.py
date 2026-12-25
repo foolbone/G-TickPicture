@@ -154,8 +154,8 @@ chk('R5 数据源：行数 = 快照行数', s['row_total'] == imp['snap_rows'],
     '%s vs %s' % (s['row_total'], imp['snap_rows']))
 chk('R6 数据源：核对照 2 张（每编码一张）', s['check_photos'] == 2, s['check_photos'])
 # ⑦ 只收 truck_head/loading_process/other —— 4 张柜况照归④，不重复进⑦
-chk('R7 数据源：卡车区块 2 张（other + truck_head，柜况照不重复计入）',
-    s['truck_photos'] == 2, s['truck_photos'])
+chk('R7 数据源：按新版卡车槽位出 5 张（含空柜、侧面和锁门）',
+    s['truck_photos'] == 5, s['truck_photos'])
 chk('R8 数据源：柜况 4 张齐', s['condition_photos'] == 4, s['condition_photos'])
 d_fwd = store.loading_report_data(con, c1['id'], reverse_checks=False)
 chk('R9 数据源：⑥ 倒序开关生效（reverse=True 与 False 顺序相反）',
@@ -211,8 +211,8 @@ chk('R17 Truck 图注是固定英文文案',
     'Truck head' in txt or 'Loading container view' in txt,
     [k for k in ('Truck head', 'Loading container view', 'Empty picture',
                  'Lock door picture') if k in txt])
-# 4 柜况 + 2 核对 + 2 卡车（柜况照只在④出现一次，⑦ 不重复收）
-chk('R18 嵌入图片数 = 4柜况+2核对+2卡车', n_images(out) == 8, n_images(out))
+# 4 柜况 + 2 核对 + 5 卡车，共 11 处引用，重复使用 3 个媒体文件
+chk('R18 独立媒体数 = 8', n_images(out) == 8, n_images(out))
 chk('R19 柜况图注四类都在',
     all(k in txt for k in ('Empty picture', 'Container side picture',
                            'Seal no.', 'Lock door picture')),
@@ -285,6 +285,13 @@ chk('R34 lookup：不传 container_id 时 in_container=None（老调用方不受
 # ══════════════════════════════════════════════════════════════════
 if len(d['checks']) >= 2:
     _c0, _c1 = d['checks'][0], d['checks'][1]
+    try:
+        store.loading_report_data(con, c1['id'], picks={_c0['code']: [_c1['photo_id']]})
+    except store.ContainerError:
+        pass
+    else:
+        raise AssertionError('跨编码选图应被拒绝')
+    store.link(con, store.BL.normalize(_c0['code']), _c1['photo_id'], 'manual')
     d_multi = store.loading_report_data(
         con, c1['id'], picks={_c0['code']: [_c0['photo_id'], _c1['photo_id']]})
     _codes = [x['code'] for x in d_multi['checks']]
@@ -318,11 +325,13 @@ chk('SP2 trucks 顺序跟人工点选一致（other 在前、truck_head 在后�
 d_t3 = store.loading_report_data(con, c1['id'], picks={'trucks': []})
 chk('SP3 trucks=[]：明确留空（⑦ 为 0，与「没表态」是两个决定）',
     d_t3['summary']['truck_photos'] == 0, d_t3['summary']['truck_photos'])
-d_t4 = store.loading_report_data(con, c1['id'], picks={'trucks': ['999999', pre[0]]})
-chk('SP4 trucks 混入不存在/非监装 id：静默丢弃不炸',
-    d_t4['summary']['truck_photos'] == 0, d_t4['summary']['truck_photos'])
-chk('SP5 不带 trucks 键 = 没表态 → 自动（仍 2 张）',
-    store.loading_report_data(con, c1['id'])['summary']['truck_photos'] == 2)
+try:
+    store.loading_report_data(con, c1['id'], picks={'trucks': ['999999', pre[0]]})
+    raise AssertionError('非监装 ID 未被拦截')
+except store.ContainerError:
+    pass
+chk('SP5 不带 trucks 键 = 按槽位自动',
+    store.loading_report_data(con, c1['id'])['summary']['truck_photos'] == 5)
 
 
 def _photo_path(pid):
@@ -349,18 +358,18 @@ d_c2 = store.loading_report_data(
 chk('SP8 conds 指定另一张：④ 换成人工选的那张（单值兼容）',
     d_c2['conditions']['empty_container'] == [_photo_path(_ec[1])],
     os.path.basename(str(d_c2['conditions']['empty_container'])))
-# 2026-10-18 老板规则：细类不限一张 —— list 多选
+# 旧多选兼容，新版每槽只取第一张
 d_c2m = store.loading_report_data(
     con, c1['id'], picks={'conds': {'empty_container': [str(_ec[0]), str(_ec[1])]}})
-chk('SP8m conds 多选：④ 该格出多张（按点选顺序）',
+chk('SP8m conds 多选：④ 每槽一张，取第一张',
     d_c2m['conditions']['empty_container']
-    == [_photo_path(_ec[0]), _photo_path(_ec[1])],
+    == [_photo_path(_ec[0])],
     [os.path.basename(str(p)) for p in d_c2m['conditions']['empty_container']])
-d_c3 = store.loading_report_data(
-    con, c1['id'], picks={'conds': {'empty_container': str(_s5)}})
-chk('SP9 conds 塞 truck_head 的照片进 empty_container 槽：拒绝（tag 不符）',
-    d_c3['conditions']['empty_container'] == [_photo_path(_ec[0])],
-    '槽位图注会印进报告，tag 不符绝不静默换图')
+try:
+    store.loading_report_data(con, c1['id'], picks={'conds': {'empty_container': str(_s5)}})
+    raise AssertionError('错放的柜况选图未被拦截')
+except store.ContainerError:
+    pass
 d_c4 = store.loading_report_data(
     con, c1['id'], picks={'codes': {_c0['code']: _c0['photo_id']},
                           'conds': {'empty_container': str(_ec[1])}})
@@ -371,18 +380,13 @@ chk('SP10 codes + conds 同传：⑥ 照常覆盖、④ 也生效',
 
 # supervision_photos_of：④选图「监装照片」区块的数据源（分组口径后端下发）
 sp = store.supervision_photos_of(con, c1['id'])
-chk('SP11 分组 = 柜况4类 + 卡车3类', len(sp['groups']) == 7,
-    [g['tag'] for g in sp['groups']])
-chk('SP12 kind 归属：柜况组 cond、卡车组 truck',
-    all((g['kind'] == 'cond') == (g['tag'] in schema.CONTAINER_CONDITION_TAGS)
-        for g in sp['groups']))
-chk('SP13 只收本柜监装照（预检 2 张不混入；S4 改标后 total=6）',
-    sp['total'] == 6, sp['total'])
-chk('SP14 组内最新在前（每组第一张 = 自动默认）',
-    all([i['photo_id'] for i in g['items']] ==
-        [i['photo_id'] for i in sorted(g['items'], key=lambda x: x['taken_at'],
-                                       reverse=True)]
-        for g in sp['groups'] if len(g['items']) > 1))
+chk('SP11 柜况和卡车按定义分槽', [(s['section'], s['key']) for s in sp['slots']] ==
+    [('cond', s[0]) for s in schema.CONDITION_SLOTS] + [('truck', s[0]) for s in schema.TRUCK_SLOTS])
+chk('SP12 柜况默认最近一张', all(s['auto_pick'] == s['items'][-1]['photo_id']
+    for s in sp['slots'] if s['section']=='cond' and s['items']))
+chk('SP13 只收本柜监装照', sp['total'] == 6, sp['total'])
+chk('SP14 槽内时间升序', all(g['items']==sorted(g['items'],key=lambda x:x['taken_at'] or '')
+    for g in sp['slots']))
 try:
     store.supervision_photos_of(con, 'NO-SUCH-CID')
     chk('SP15 柜不存在 → ContainerError', False, '没抛')
@@ -471,7 +475,7 @@ _ext = [e for e in _ET.fromstring(_z.read('word/document.xml')).iter(
 _h_in = [int(e.get('cy')) / 914400.0 for e in _ext]
 _grid_h = [h for h in _h_in if h <= report_gen.GRID_PHOTO_H_IN + 1e-6]
 chk('R27 网格照片统一格高（全部 ≤ %.2f" 且无超高竖图）' % report_gen.GRID_PHOTO_H_IN,
-    len(_ext) == 8 and all(h <= report_gen.GRID_PHOTO_H_IN + 1e-6 for h in _h_in),
+    len(_ext) == 11 and all(h <= report_gen.GRID_PHOTO_H_IN + 1e-6 for h in _h_in),
     '高度集合 %s' % sorted(set(round(h, 2) for h in _h_in)))
 # 竖图在统一格高下必须收窄而不是变形：竖图 675x1200 → 宽 = 2.35*675/1200
 bufp, pwp, php = report_gen._prep_photo(os.path.join(sd, 'S_rot.jpg'))
@@ -488,7 +492,7 @@ _wp2 = '{http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing}
 _ext2 = [(int(e.get('cx')), int(e.get('cy')))
          for e in _ET.fromstring(_z.read('word/document.xml')).iter(_wp2+'extent')]
 chk('R29 所有照片嵌入尺寸完全相同（图框归一，%d 张）' % len(_ext2),
-    len(_ext2) == 8 and len(set(_ext2)) == 1, sorted(set(_ext2)))
+    len(_ext2) == 11 and len(set(_ext2)) == 1, sorted(set(_ext2)))
 # 图框像素尺寸也恒定（横竖都合到 1080×806）
 _fb, _fw, _fh = report_gen._prep_photo(os.path.join(sd, 'S_rot.jpg'), frame=True)
 _fb2, _fw2, _fh2 = report_gen._prep_photo(os.path.join(pd, 'P1.jpg'), frame=True)

@@ -28,7 +28,7 @@
             :title="t === 'cand' ? FLAG_TIP.cand : FLAG_TIP.newprod">{{ t === 'cand' ? '待确认' : '新产品' }}</span>
     </div>
     <div v-if="codes.length" class="codes">
-      编码：<b v-for="(c, i) in codes.slice(0, 3)" :key="i">{{ c }}</b>
+      {{ photo.linked_codes?.length ? '关联' : '识别' }}：<b v-for="(c, i) in codes.slice(0, 3)" :key="i">{{ c }}</b>
       <span v-if="codes.length > 3"> +{{ codes.length - 3 }}</span>
     </div>
     <!-- 紧凑模式下 hover 才浮出：文件名 / 时间 / 大小 -->
@@ -66,7 +66,7 @@ const props = defineProps({
 })
 defineEmits(['click'])
 
-const codes = computed(() => jparse(props.photo.vision_codes, []))
+const codes = computed(() => props.photo.linked_codes?.length ? props.photo.linked_codes : jparse(props.photo.vision_codes, []))
 
 /* ── 关联状态徽标（2026-10-24 老板要求「③照片和照片库的缩略图上显示
    已关联和未关联徽标」）──

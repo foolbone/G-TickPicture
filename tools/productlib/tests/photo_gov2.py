@@ -89,8 +89,9 @@ _m = con.execute('SELECT vision_codes,vision_desc,vision_model FROM photos '
                  "WHERE id='r1'").fetchone()
 chk('1b mode=ocr：vision 字段原值保留不被清',
     _m[0] == '[\"ABC-123\"]' and _m[1] == '原描述' and _m[2] == 'vm-1', tuple(_m))
-chk('1c mode=ocr：旧 token 清了重跑（不复用）',
-    out_m['tokens_n'] == 0,   # 假路径 OCR 失败 → 0 条；关键是不复用旧 1 条
+chk('1c mode=ocr：失败保留历史 token，明确报告失败',
+    out_m['tokens_n'] == 0 and not out_m['ocr_ok'] and con.execute(
+        "SELECT raw_text FROM ocr_tokens WHERE photo_id='r1'").fetchone()[0] == 'ABC-123',
     {'tokens_n': out_m['tokens_n'], 'ocr_ok': out_m['ocr_ok']})
 
 mk('r2', kind='packing_list')               # 清单：token 再多也绝不自动关联
